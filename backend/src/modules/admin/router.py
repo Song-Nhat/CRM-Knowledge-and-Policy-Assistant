@@ -11,6 +11,7 @@ from src.modules.admin.schemas import (
     InstantWithdrawalResponse,
     LifecycleTransitionRequest,
     LifecycleTransitionResponse,
+    UptimeProbeResponse,
 )
 from src.modules.admin.service import AdminService
 from src.shared.auth import AuthenticatedUser, require_roles
@@ -70,3 +71,16 @@ async def get_admin_ops_summary(
     """Inspect active RFP/SRS Base Scope limits and runtime flags."""
     _ = current_user
     return service.get_ops_summary()
+
+
+@router.get("/uptime-probe", response_model=UptimeProbeResponse)
+async def probe_ops06_uptime(
+    record_sample: bool = True,
+    db: AsyncSession = Depends(get_db),
+    current_user: AuthenticatedUser = Depends(
+        require_roles(UserRole.STEWARD, UserRole.POLICY_OWNER, UserRole.ADMINISTRATOR)
+    ),
+) -> UptimeProbeResponse:
+    """Execute OPS 06 uptime SLA probe (>=99.5%, 08:00-17:00 Asia/Ho_Chi_Minh)."""
+    _ = current_user
+    return await service.run_ops06_uptime_probe(db, record_sample=record_sample)

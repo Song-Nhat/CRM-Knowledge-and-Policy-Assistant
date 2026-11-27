@@ -3,6 +3,7 @@
 import os
 import time
 from datetime import datetime
+from datetime import time as dt_time
 from typing import Any
 from zoneinfo import ZoneInfo
 
@@ -176,4 +177,77 @@ def withdraw_and_purge_cache(
         "within_sla": within_sla,
         "fail_closed_enforced": True,
         "completed_at_vn": datetime.now(VN_TZ).isoformat(),
+    }
+
+
+def _within_vn_support_hours(now_vn: datetime) -> bool:
+    """Return True if timestamp is inside 08:00-17:00 Asia/Ho_Chi_Minh (OPS 06)."""
+    start_raw = os.getenv("SUPPORT_HOURS_START", "08:00")
+    end_raw = os.getenv("SUPPORT_HOURS_END", "17:00")
+    sh, sm = (int(p) for p in start_raw.split(":", maxsplit=1))
+    eh, em = (int(p) for p in end_raw.split(":", maxsplit=1))
+    return dt_time(sh, sm) <= now_vn.time().replace(tzinfo=None) <= dt_time(eh, em)
+
+
+@app.task(name="src.tasks.index_task.probe_ops06_uptime")
+def probe_ops06_uptime() -> dict[str, object]:
+    """Periodic OPS 06 uptime probe tracking >=99.5% SLA in 08:00-17:00 Asia/Ho_Chi_Minh."""
+    now_vn = datetime.now(VN_TZ)
+    in_window = _within_vn_support_hours(now_vn)
+    redis_url = os.getenv("REDIS_URL", "redis://localhost:6379/0")
+    raw_db_url = os.getenv("DATABASE_URL", "").strip()
+
+    db_ok = False
+    if raw_db_url:
+        engine = create_engine(_sync_database_url(raw_db_url), pool_pre_ping=True)
+        try:
+            with engine.connect() as conn:
+                conn.execute(text("SELECT 1"))
+            db_ok = True
+        except Exception:
+            db_ok = False
+        finally:
+            engine.dispose()
+
+    redis_ok = False
+    total_probes = 0
+    healthy_probes = 0
+    healthy = False
+    try:
+        client = redis.from_url(redis_url, socket_connect_timeout=2, socket_timeout=2)
+        try:
+            redis_ok = bool(client.ping())
+            healthy = db_ok and redis_ok
+            day_key = f"ckpa:ops06:uptime:{now_vn.strftime('%Y-%m-%d')}"
+            if in_window and redis_ok:
+                total_probes = int(client.hincrby(day_key, "total", 1))
+                if healthy:
+                    healthy_probes = int(client.hincrby(day_key, "healthy", 1))
+                else:
+                    healthy_probes = int(client.hget(day_key, "healthy") or 0)
+            elif redis_ok:
+                total_probes = int(client.hget(day_key, "total") or 0)
+                healthy_probes = int(client.hget(day_key, "healthy") or 0)
+        finally:
+            client.close()
+    except redis.RedisError:
+        redis_ok = False
+        healthy = False
+
+    uptime_pct = (
+        round((healthy_probes / total_probes) * 100.0, 3)
+        if total_probes > 0
+        else (100.0 if healthy else 0.0)
+    )
+    return {
+        "timezone": "Asia/Ho_Chi_Minh",
+        "within_support_window": in_window,
+        "healthy": healthy,
+        "components": {"database": db_ok, "redis": redis_ok},
+        "total_probes": total_probes,
+        "healthy_probes": healthy_probes,
+        "uptime_percent": uptime_pct,
+        "target_sla_percent": 99.5,
+        "sla_met": (total_probes > 0 or healthy) and uptime_pct >= 99.5,
+        "checked_at_vn": now_vn.isoformat(),
     }

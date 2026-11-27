@@ -2,15 +2,16 @@
 
 import logging
 from datetime import UTC, datetime
+from datetime import time as dt_time
 from typing import Any, cast
 from zoneinfo import ZoneInfo
 
 import redis
 from celery import Celery
 from kombu.exceptions import KombuError
-from sqlalchemy import delete, select, update
+from sqlalchemy import delete, select, text, update
 from sqlalchemy.engine import CursorResult
-from sqlalchemy.exc import OperationalError
+from sqlalchemy.exc import OperationalError, SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.config import settings
@@ -19,6 +20,7 @@ from src.modules.admin.schemas import (
     AdminOpsSummaryResponse,
     InstantWithdrawalResponse,
     LifecycleTransitionResponse,
+    UptimeProbeResponse,
 )
 from src.modules.answer.models import AnswerCitationRecord, AnswerPackageRecord
 from src.modules.knowledge.models import DocumentVersion, Passage, PassageEmbedding
@@ -40,6 +42,22 @@ class AdminService:
     def __init__(self) -> None:
         self._emergency_disabled: bool = False
         self._emergency_disable_reason: str | None = None
+        self._uptime_total_probes: int = 0
+        self._uptime_healthy_probes: int = 0
+
+    @staticmethod
+    def _parse_hhmm(raw: str) -> dt_time:
+        hour_str, minute_str = raw.strip().split(":", maxsplit=1)
+        return dt_time(int(hour_str), int(minute_str))
+
+    @classmethod
+    def is_within_support_hours(cls, now_vn: datetime | None = None) -> bool:
+        """Return True if timestamp falls within 08:00-17:00 Asia/Ho_Chi_Minh (OPS 06)."""
+        tz = ZoneInfo(settings.APP_TIMEZONE)
+        current = now_vn.astimezone(tz) if now_vn is not None else datetime.now(tz)
+        start = cls._parse_hhmm(settings.SUPPORT_HOURS_START)
+        end = cls._parse_hhmm(settings.SUPPORT_HOURS_END)
+        return start <= current.time().replace(tzinfo=None) <= end
 
     async def transition_policy_status(
         self,
@@ -338,4 +356,89 @@ class AdminService:
             corpus_max_documents=settings.CORPUS_MAX_DOCUMENTS,
             corpus_max_passages=settings.CORPUS_MAX_PASSAGES,
             corpus_max_critical_fields=settings.CORPUS_MAX_CRITICAL_FIELDS,
+        )
+
+    async def run_ops06_uptime_probe(
+        self,
+        db: AsyncSession | None = None,
+        *,
+        now_vn: datetime | None = None,
+        record_sample: bool = True,
+    ) -> UptimeProbeResponse:
+        """Probe DB & Redis health and compute >=99.5% SLA for 08:00-17:00 VN (OPS 06)."""
+        tz = ZoneInfo(settings.APP_TIMEZONE)
+        current_vn = now_vn.astimezone(tz) if now_vn is not None else datetime.now(tz)
+        in_window = self.is_within_support_hours(current_vn)
+
+        db_ok = False
+        if db is not None:
+            try:
+                await db.execute(text("SELECT 1"))
+                db_ok = True
+            except SQLAlchemyError:
+                db_ok = False
+
+        redis_ok = False
+        redis_client: Any = None
+        try:
+            redis_client = redis.from_url(
+                settings.REDIS_URL, socket_connect_timeout=2, socket_timeout=2
+            )
+            redis_ok = bool(redis_client.ping())
+        except redis.RedisError:
+            redis_ok = False
+
+        healthy = db_ok and redis_ok
+        total_probes = self._uptime_total_probes
+        healthy_probes = self._uptime_healthy_probes
+
+        try:
+            if redis_client is not None and redis_ok:
+                day_key = f"ckpa:ops06:uptime:{current_vn.strftime('%Y-%m-%d')}"
+                if record_sample and in_window:
+                    total_probes = int(redis_client.hincrby(day_key, "total", 1))
+                    if healthy:
+                        healthy_probes = int(redis_client.hincrby(day_key, "healthy", 1))
+                    else:
+                        healthy_probes = int(redis_client.hget(day_key, "healthy") or 0)
+                else:
+                    raw_total = redis_client.hget(day_key, "total")
+                    raw_healthy = redis_client.hget(day_key, "healthy")
+                    if raw_total is not None:
+                        total_probes = int(raw_total)
+                        healthy_probes = int(raw_healthy or 0)
+                    elif record_sample and in_window:
+                        total_probes += 1
+                        if healthy:
+                            healthy_probes += 1
+            elif record_sample and in_window:
+                self._uptime_total_probes += 1
+                if healthy:
+                    self._uptime_healthy_probes += 1
+                total_probes = self._uptime_total_probes
+                healthy_probes = self._uptime_healthy_probes
+        finally:
+            if redis_client is not None:
+                redis_client.close()
+
+        uptime_pct = (
+            round((healthy_probes / total_probes) * 100.0, 3)
+            if total_probes > 0
+            else (100.0 if healthy else 0.0)
+        )
+        sla_met = (total_probes > 0 or healthy) and uptime_pct >= 99.5
+
+        return UptimeProbeResponse(
+            timezone=settings.APP_TIMEZONE,
+            support_hours_start=settings.SUPPORT_HOURS_START,
+            support_hours_end=settings.SUPPORT_HOURS_END,
+            within_support_window=in_window,
+            target_sla_percent=99.5,
+            healthy=healthy,
+            components={"database": db_ok, "redis": redis_ok},
+            total_probes=total_probes,
+            healthy_probes=healthy_probes,
+            uptime_percent=uptime_pct,
+            sla_met=sla_met,
+            checked_at_vn=current_vn.isoformat(),
         )
