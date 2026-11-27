@@ -5,10 +5,12 @@ from datetime import UTC, datetime
 from typing import Any, cast
 from zoneinfo import ZoneInfo
 
+import redis
 from celery import Celery
 from kombu.exceptions import KombuError
-from sqlalchemy import update
+from sqlalchemy import delete, select, update
 from sqlalchemy.engine import CursorResult
+from sqlalchemy.exc import OperationalError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.config import settings
@@ -19,12 +21,17 @@ from src.modules.admin.schemas import (
     LifecycleTransitionResponse,
 )
 from src.modules.answer.models import AnswerCitationRecord, AnswerPackageRecord
-from src.modules.knowledge.models import DocumentVersion, Passage
+from src.modules.knowledge.models import DocumentVersion, Passage, PassageEmbedding
 from src.modules.policy.models import CriticalField, PolicyLifecycleEvent, PolicyVersion
 from src.shared.auth import AuthenticatedUser
 from src.shared.contracts import CachePurgePort
 from src.shared.enums import PolicyLifecycleStatus, UserRole
-from src.shared.exceptions import AccessDenied, PolicyNotFound, SourceConflict
+from src.shared.exceptions import (
+    AccessDenied,
+    AuthorityUnavailable,
+    PolicyNotFound,
+    SourceConflict,
+)
 
 
 class AdminService:
@@ -197,6 +204,26 @@ class AdminService:
             .where(CriticalField.policy_version_id == policy_version_id)
             .values(**field_values)
         )
+        if target_status == PolicyLifecycleStatus.WITHDRAWN:
+            await self._purge_search_index_embeddings(db, document_version_id)
+
+    @staticmethod
+    async def _purge_search_index_embeddings(
+        db: AsyncSession, document_version_id: str
+    ) -> int:
+        """Physically delete pgvector PassageEmbedding rows on withdrawal (OPS 05)."""
+        passage_ids_subq = select(Passage.id).where(
+            Passage.document_version_id == document_version_id
+        )
+        try:
+            res = await db.execute(
+                delete(PassageEmbedding).where(PassageEmbedding.passage_id.in_(passage_ids_subq))
+            )
+            return int(cast(CursorResult[Any], res).rowcount or 0)
+        except OperationalError as exc:
+            if "no such table: passage_embeddings" in str(exc).lower():
+                return 0
+            raise
 
     @staticmethod
     async def _mark_answers_stale(db: AsyncSession, document_version_id: str) -> int:
@@ -215,7 +242,34 @@ class AdminService:
         return int(cast(CursorResult[Any], stale_result).rowcount or 0)
 
     @staticmethod
+    def _direct_redis_purge_fallback(
+        policy_version_id: str, document_version_id: str
+    ) -> int:
+        """Fail-closed synchronous Redis reverse-index purge when Celery broker is down."""
+        index_sets = [
+            f"policy_cache_keys:{policy_version_id}",
+            f"search_index_keys:{policy_version_id}",
+            f"doc_cache_keys:{document_version_id}",
+            f"search_index_keys:{document_version_id}",
+        ]
+        client = redis.from_url(settings.REDIS_URL, socket_connect_timeout=2, socket_timeout=2)
+        try:
+            keys_to_delete: set[str | bytes] = set()
+            for set_key in index_sets:
+                members = client.smembers(set_key)
+                if members:
+                    keys_to_delete.update(members)
+            purged = int(client.delete(*keys_to_delete)) if keys_to_delete else 0
+            client.delete(*index_sets)
+            now_vn = datetime.now(ZoneInfo(settings.APP_TIMEZONE)).isoformat()
+            client.set(f"ckpa:withdrawn:pv:{policy_version_id}", now_vn)
+            client.set(f"ckpa:withdrawn:dv:{document_version_id}", now_vn)
+            return purged
+        finally:
+            client.close()
+
     async def _trigger_cache_purge(
+        self,
         policy_version_id: str,
         document_version_id: str,
         cache_purger: CachePurgePort | None,
@@ -235,10 +289,20 @@ class AdminService:
             )
         except KombuError as exc:
             logging.getLogger(__name__).warning(
-                "withdrawal_cache_purge_enqueue_failed",
+                "withdrawal_cache_purge_enqueue_failed_attempting_direct_redis",
                 exc_info=exc,
                 extra={"policy_version_id": policy_version_id},
             )
+            try:
+                self._direct_redis_purge_fallback(policy_version_id, document_version_id)
+            except redis.RedisError as redis_exc:
+                self._emergency_disabled = True
+                self._emergency_disable_reason = (
+                    "OPS 05 fail-closed: both Celery broker and direct Redis purge failed."
+                )
+                raise AuthorityUnavailable(
+                    "OPS 05 fail-closed: unable to purge withdrawn policy caches."
+                ) from redis_exc
 
     async def set_emergency_disable(
         self,
