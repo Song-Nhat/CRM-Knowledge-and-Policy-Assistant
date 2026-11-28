@@ -244,8 +244,9 @@ class AnswerOrchestratorService:
         request: AnswerQueryRequest,
         *,
         is_regenerate: bool = False,
+        emergency_disabled: bool = False,
     ) -> AnswerPackage:
-        """Execute Base Scope guards, PII scan, VN date resolution, and boundary checks."""
+        """Execute Base Scope guards, OPS 05 emergency disable, and VN date resolution."""
         _ = user
         self._assert_non_streaming()
         o1_enabled, o1_record, effective_scope = self._resolve_o1_context(request)
@@ -258,6 +259,31 @@ class AnswerOrchestratorService:
             request.governing_date
         )
         is_future_preview = is_future and request.allow_future_preview
+
+        if emergency_disabled:
+            return self._build_answer_package(
+                answer_id=answer_id,
+                task_id=task_id,
+                status=AnswerStatus.HOLD,
+                request=request,
+                effective_scope=effective_scope,
+                o1_enabled=o1_enabled,
+                o1_record=o1_record,
+                governing_date=gov_date,
+                is_historical=is_hist,
+                is_future_preview=is_future_preview,
+                guidance_text=(
+                    "Trợ lý AI đang tạm dừng theo chế độ khẩn cấp (OPS 05); vui lòng chuyển "
+                    "sang tra cứu thủ công (/api/v1/knowledge/search) hoặc tạo Local Referral "
+                    "(/api/v1/referrals)."
+                ),
+                missing_facts=[
+                    "Tra cứu thủ công văn bản/CSV nội bộ hoặc gửi Local Referral tới Policy Owner."
+                ],
+                hold_reason="OPS 05 Emergency Disable active; fail-closed HOLD enforced.",
+                uncertainty_note="Chế độ Manual Search & Local Referral vẫn hoạt động (<5s).",
+                pii_warning=pii_warning,
+            )
 
         refusal_reason = self._detect_out_of_scope(request.question)
         if refusal_reason is not None:

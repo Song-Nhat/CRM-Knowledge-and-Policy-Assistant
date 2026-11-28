@@ -1,6 +1,8 @@
 """Admin lifecycle approval, instant withdrawal, and Base Scope ops service."""
 
+import json
 import logging
+import time
 from datetime import UTC, datetime
 from datetime import time as dt_time
 from typing import Any, cast
@@ -23,6 +25,7 @@ from src.modules.admin.schemas import (
     UptimeProbeResponse,
 )
 from src.modules.answer.models import AnswerCitationRecord, AnswerPackageRecord
+from src.modules.audit.models import AuditLog
 from src.modules.knowledge.models import DocumentVersion, Passage, PassageEmbedding
 from src.modules.policy.models import CriticalField, PolicyLifecycleEvent, PolicyVersion
 from src.shared.auth import AuthenticatedUser
@@ -327,22 +330,126 @@ class AdminService:
         user: AuthenticatedUser,
         disabled: bool,
         reason: str,
+        db: AsyncSession | None = None,
     ) -> dict[str, object]:
-        """Toggle OPS 05 emergency assistant disable state (Redis scaffold for Gate G1)."""
-        # TODO(G1): Persist toggle in Redis under settings.EMERGENCY_DISABLE_CACHE_KEY and audit.
+        """Toggle OPS 05 emergency disable in Redis + SEC 08 audit (<5s fallback switch)."""
+        started = time.perf_counter()
+        now_vn_iso = datetime.now(ZoneInfo(settings.APP_TIMEZONE)).isoformat()
+        payload = {
+            "disabled": disabled,
+            "reason": reason,
+            "actor_id": user.user_id,
+            "updated_at_vn": now_vn_iso,
+            "fallback_mode": "manual_search_and_referral" if disabled else "normal",
+        }
+
+        redis_persisted = False
+        try:
+            client = redis.from_url(
+                settings.REDIS_URL, socket_connect_timeout=1, socket_timeout=1
+            )
+            try:
+                client.set(settings.EMERGENCY_DISABLE_CACHE_KEY, json.dumps(payload))
+                redis_persisted = True
+            finally:
+                client.close()
+        except redis.RedisError as exc:
+            if not disabled:
+                raise AuthorityUnavailable(
+                    "OPS 05 fail-closed: cannot clear emergency disable while Redis is unavailable."
+                ) from exc
+
         self._emergency_disabled = disabled
         self._emergency_disable_reason = reason
+
+        if db is not None:
+            db.add(
+                AuditLog(
+                    actor_id=user.user_id,
+                    actor_role=",".join(sorted(r.value for r in user.roles)),
+                    action="ops05.emergency_disable",
+                    resource_type="assistant_runtime",
+                    resource_id=settings.EMERGENCY_DISABLE_CACHE_KEY,
+                    outcome="enabled" if disabled else "disabled",
+                    detail=reason,
+                    metadata_json={
+                        "redis_persisted": redis_persisted,
+                        "fallback_mode": payload["fallback_mode"],
+                    },
+                )
+            )
+            await db.commit()
+
+        elapsed_seconds = round(time.perf_counter() - started, 6)
         return {
             "disabled": self._emergency_disabled,
             "reason": reason,
             "actor_id": user.user_id,
             "cache_key": settings.EMERGENCY_DISABLE_CACHE_KEY,
+            "redis_persisted": redis_persisted,
+            "fallback_mode": payload["fallback_mode"],
+            "manual_search_endpoint": "/api/v1/knowledge/search",
+            "referral_endpoint": "/api/v1/referrals",
+            "elapsed_seconds": elapsed_seconds,
+            "within_5s_sla": elapsed_seconds < 5.0,
+            "updated_at_vn": now_vn_iso,
+        }
+
+    async def get_emergency_disable_state(self) -> dict[str, object]:
+        """Inspect current OPS 05 emergency disable state from Redis with local fallback."""
+        try:
+            client = redis.from_url(
+                settings.REDIS_URL, socket_connect_timeout=1, socket_timeout=1
+            )
+            try:
+                raw_val = client.get(settings.EMERGENCY_DISABLE_CACHE_KEY)
+            finally:
+                client.close()
+            if raw_val is not None:
+                text_val = raw_val.decode("utf-8") if isinstance(raw_val, bytes) else str(raw_val)
+                try:
+                    parsed = json.loads(text_val)
+                    disabled = bool(parsed.get("disabled", False))
+                    return {
+                        "disabled": disabled,
+                        "reason": parsed.get("reason"),
+                        "fallback_mode": (
+                            "manual_search_and_referral" if disabled else "normal"
+                        ),
+                        "manual_search_endpoint": "/api/v1/knowledge/search",
+                        "referral_endpoint": "/api/v1/referrals",
+                        "source": "redis",
+                    }
+                except json.JSONDecodeError:
+                    disabled = text_val.strip().lower() in {"1", "true", "yes", "on"}
+                    return {
+                        "disabled": disabled,
+                        "reason": self._emergency_disable_reason,
+                        "fallback_mode": (
+                            "manual_search_and_referral" if disabled else "normal"
+                        ),
+                        "manual_search_endpoint": "/api/v1/knowledge/search",
+                        "referral_endpoint": "/api/v1/referrals",
+                        "source": "redis_raw",
+                    }
+        except redis.RedisError:
+            pass
+
+        return {
+            "disabled": self._emergency_disabled,
+            "reason": self._emergency_disable_reason,
+            "fallback_mode": (
+                "manual_search_and_referral" if self._emergency_disabled else "normal"
+            ),
+            "manual_search_endpoint": "/api/v1/knowledge/search",
+            "referral_endpoint": "/api/v1/referrals",
+            "source": "memory_fallback",
         }
 
     async def is_emergency_disabled(self) -> bool:
         """Check whether OPS 05 emergency assistant disable mode is currently active."""
-        # TODO(G1): Read state from Redis under settings.EMERGENCY_DISABLE_CACHE_KEY.
-        return self._emergency_disabled
+        state = await self.get_emergency_disable_state()
+        return bool(state["disabled"])
 
     def get_ops_summary(self) -> AdminOpsSummaryResponse:
         """Expose active RFP/SRS boundaries and Base Scope pilot telemetry limits."""

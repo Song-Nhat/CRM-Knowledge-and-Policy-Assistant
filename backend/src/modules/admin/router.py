@@ -14,7 +14,7 @@ from src.modules.admin.schemas import (
     UptimeProbeResponse,
 )
 from src.modules.admin.service import AdminService
-from src.shared.auth import AuthenticatedUser, require_roles
+from src.shared.auth import AuthenticatedUser, get_current_user, require_roles
 from src.shared.enums import UserRole
 
 router = APIRouter()
@@ -54,12 +54,22 @@ async def withdraw_policy_immediately(
 @router.post("/emergency-disable")
 async def toggle_emergency_disable(
     payload: EmergencyDisableRequest,
+    db: AsyncSession = Depends(get_db),
     current_user: AuthenticatedUser = Depends(require_roles(UserRole.ADMINISTRATOR)),
 ) -> dict[str, object]:
     """Toggle emergency disable mode while preserving manual CSV lookup fallback (OPS 05)."""
     return await service.set_emergency_disable(
-        current_user, payload.disabled, payload.reason
+        current_user, payload.disabled, payload.reason, db=db
     )
+
+
+@router.get("/emergency-disable")
+async def get_emergency_disable_status(
+    current_user: AuthenticatedUser = Depends(get_current_user),
+) -> dict[str, object]:
+    """Inspect OPS 05 emergency disable & Manual Search / Referral fallback state."""
+    _ = current_user
+    return await service.get_emergency_disable_state()
 
 
 @router.get("/ops-summary", response_model=AdminOpsSummaryResponse)
