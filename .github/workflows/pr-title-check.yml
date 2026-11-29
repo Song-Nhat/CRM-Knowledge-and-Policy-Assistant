@@ -1,0 +1,56 @@
+name: PR Title Convention Check
+
+on:
+  pull_request:
+    types:
+      - opened
+      - edited
+      - synchronize
+      - reopened
+
+permissions:
+  contents: read
+
+jobs:
+  validate-pr-title:
+    name: Validate PR Title
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check PR title syntax
+        env:
+          PR_TITLE: ${{ github.event.pull_request.title }}
+        run: |
+          python3 - <<'PY'
+          import os
+          import re
+          import sys
+
+          title = os.environ.get("PR_TITLE", "").strip()
+          pattern = re.compile(
+              r"^(feat|fix|docs|style|refactor|perf|test|build|ci|chore|revert|ops)"
+              r"\([a-z0-9][a-z0-9,._/-]*\): "
+              r"\[(CKPA-\d+|NO-JIRA)\] "
+              r".{5,}$"
+          )
+          release_pattern = re.compile(r"^release\([a-z0-9._-]+\): .{5,}$")
+
+          if pattern.match(title) or release_pattern.match(title):
+              print(f"PASS: PR title is valid: {title}")
+              sys.exit(0)
+
+          print("FAIL: Invalid PR title format.")
+          print(f"  Received: {title!r}")
+          print("")
+          print("Required format:")
+          print("  <type>(<scope>): [CKPA-XX] <short description>")
+          print("")
+          print("Allowed <type>:")
+          print("  feat, fix, docs, style, refactor, perf, test, build, ci, chore, revert, ops")
+          print("  (or: release(<version>): <description> for release PRs)")
+          print("")
+          print("Valid examples:")
+          print("  feat(admin): [CKPA-94] implement 7-state KNW03 workflow")
+          print("  fix(knowledge): [CKPA-70] block unpublished lineage metadata")
+          print("  chore(github): [NO-JIRA] add PR template and title check")
+          sys.exit(1)
+          PY
