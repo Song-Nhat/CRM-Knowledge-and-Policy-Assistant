@@ -1,6 +1,6 @@
 """Admin governance HTTP router (/api/v1/admin/*)."""
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, Query
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.db import get_db
@@ -14,6 +14,7 @@ from src.modules.admin.schemas import (
     UptimeProbeResponse,
 )
 from src.modules.admin.service import AdminService
+from src.modules.knowledge.change_impact_schemas import ChangeImpactReportResponse
 from src.shared.auth import AuthenticatedUser, get_current_user, require_roles
 from src.shared.enums import UserRole
 
@@ -27,7 +28,7 @@ async def transition_policy_lifecycle(
     payload: LifecycleTransitionRequest,
     db: AsyncSession = Depends(get_db),
     current_user: AuthenticatedUser = Depends(
-        require_roles(UserRole.STEWARD, UserRole.POLICY_OWNER, UserRole.ADMINISTRATOR)
+        require_roles(UserRole.POLICY_OWNER, UserRole.ADMINISTRATOR)
     ),
 ) -> LifecycleTransitionResponse:
     """Execute an auditable KNW 03 lifecycle state transition."""
@@ -94,3 +95,19 @@ async def probe_ops06_uptime(
     """Execute OPS 06 uptime SLA probe (>=99.5%, 08:00-17:00 Asia/Ho_Chi_Minh)."""
     _ = current_user
     return await service.run_ops06_uptime_probe(db, record_sample=record_sample)
+
+
+@router.get("/change-impacts", response_model=list[ChangeImpactReportResponse])
+async def list_change_impacts(
+    policy_version_id: str | None = Query(default=None, max_length=64),
+    limit: int = Query(default=50, ge=1, le=100),
+    db: AsyncSession = Depends(get_db),
+    current_user: AuthenticatedUser = Depends(
+        require_roles(UserRole.STEWARD, UserRole.POLICY_OWNER, UserRole.ADMINISTRATOR)
+    ),
+) -> list[ChangeImpactReportResponse]:
+    """List source/lifecycle change reports and stale-answer counts (KNW 04)."""
+    _ = current_user
+    return await service.list_change_impacts(
+        db, policy_version_id=policy_version_id, limit=limit
+    )
