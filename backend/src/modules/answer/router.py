@@ -2,6 +2,7 @@
 
 from fastapi import APIRouter, Depends
 
+from src.modules.admin.router import service as admin_service
 from src.modules.answer.schemas import AnswerPackage, AnswerQueryRequest
 from src.modules.answer.service import AnswerOrchestratorService
 from src.shared.auth import AuthenticatedUser, get_current_user
@@ -16,7 +17,13 @@ async def ask_policy_question(
     current_user: AuthenticatedUser = Depends(get_current_user),
 ) -> AnswerPackage:
     """Return a validated 7-part AnswerPackage (synchronous only; no unverified stream)."""
-    return service.build_guarded_response(current_user, payload, is_regenerate=False)
+    emergency_disabled = await admin_service.is_emergency_disabled()
+    return service.build_guarded_response(
+        current_user,
+        payload,
+        is_regenerate=False,
+        emergency_disabled=emergency_disabled,
+    )
 
 
 @router.post("/follow-up", response_model=AnswerPackage)
@@ -25,7 +32,13 @@ async def ask_follow_up_question(
     current_user: AuthenticatedUser = Depends(get_current_user),
 ) -> AnswerPackage:
     """Process a clarified follow-up question while preserving the original task_id."""
-    return service.build_guarded_response(current_user, payload, is_regenerate=False)
+    emergency_disabled = await admin_service.is_emergency_disabled()
+    return service.build_guarded_response(
+        current_user,
+        payload,
+        is_regenerate=False,
+        emergency_disabled=emergency_disabled,
+    )
 
 
 @router.post("/regenerate", response_model=AnswerPackage)
@@ -34,4 +47,10 @@ async def regenerate_answer_package(
     current_user: AuthenticatedUser = Depends(get_current_user),
 ) -> AnswerPackage:
     """Regenerate an AnswerPackage preserving task_id after source updates/clarification."""
-    return service.build_guarded_response(current_user, payload, is_regenerate=True)
+    emergency_disabled = await admin_service.is_emergency_disabled()
+    return service.build_guarded_response(
+        current_user,
+        payload,
+        is_regenerate=True,
+        emergency_disabled=emergency_disabled,
+    )

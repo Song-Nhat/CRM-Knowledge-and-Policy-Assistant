@@ -1,9 +1,10 @@
-"""Restricted audit logging, OPS 06 usage metering, and OPS 08 open exit export service."""
+"""Restricted audit logging, OPS 06/08 atomic usage metering, and open exit export service."""
 
 from datetime import datetime
+from zlib import crc32
 from zoneinfo import ZoneInfo
 
-from sqlalchemy import func, select
+from sqlalchemy import func, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.config import settings
@@ -12,8 +13,10 @@ from src.modules.audit.schemas import (
     AuditLogResponse,
     CostMeterSummaryResponse,
     OpenExportResponse,
+    TokenBudgetCheckResponse,
 )
 from src.shared.contracts import QuotaStatus
+from src.shared.exceptions import QuotaExceeded
 
 
 class AuditService:
@@ -164,6 +167,207 @@ class AuditService:
             )
         )
         await db.commit()
+
+    def validate_token_budget(
+        self,
+        *,
+        input_tokens: int,
+        output_tokens: int = 0,
+        instruction_tokens: int = 0,
+        raise_on_exceed: bool = True,
+    ) -> TokenBudgetCheckResponse:
+        """Enforce <=6000 in (incl. instructions) / <=900 out tokens; never truncate."""
+        if input_tokens < 0 or output_tokens < 0 or instruction_tokens < 0:
+            raise ValueError("Token counts must be non-negative.")
+
+        total_input = input_tokens + instruction_tokens
+        max_in = settings.LLM_MAX_INPUT_TOKENS
+        max_out = settings.LLM_MAX_OUTPUT_TOKENS
+        reason: str | None = None
+        allowed = True
+
+        if total_input > max_in:
+            allowed = False
+            reason = (
+                f"OPS 08 input token cap exceeded ({total_input}/{max_in}, "
+                "including instructions); silent truncation is forbidden."
+            )
+        elif output_tokens > max_out:
+            allowed = False
+            reason = (
+                f"OPS 08 output token cap exceeded ({output_tokens}/{max_out}); "
+                "silent truncation is forbidden."
+            )
+
+        result = TokenBudgetCheckResponse(
+            allowed=allowed,
+            input_tokens=input_tokens,
+            instruction_tokens=instruction_tokens,
+            total_input_tokens=total_input,
+            max_input_tokens=max_in,
+            output_tokens=output_tokens,
+            max_output_tokens=max_out,
+            silent_truncation_permitted=False,
+            reason=reason,
+        )
+        if not allowed and raise_on_exceed:
+            raise QuotaExceeded(reason or "OPS 08 token budget exceeded.")
+        return result
+
+    @staticmethod
+    def build_monthly_lock_query(target_month: str) -> object:
+        """Build SELECT ... FOR UPDATE query locking monthly UsageCostMeter rows."""
+        return (
+            select(UsageCostMeter)
+            .where(UsageCostMeter.month_key == target_month)
+            .with_for_update()
+        )
+
+    async def _acquire_postgres_month_lock(self, db: AsyncSession, target_month: str) -> None:
+        """Acquire transaction-scoped advisory lock on PostgreSQL to serialize empty-month races."""
+        bind = getattr(db, "bind", None)
+        dialect_name = getattr(getattr(bind, "dialect", None), "name", "")
+        if dialect_name == "postgresql":
+            lock_id = crc32(f"ckpa:ops08:quota:{target_month}".encode()) & 0x7FFFFFFF
+            await db.execute(text("SELECT pg_advisory_xact_lock(:lock_id)"), {"lock_id": lock_id})
+
+    async def reserve_and_record_usage_atomic(
+        self,
+        db: AsyncSession | None,
+        *,
+        task_id: str,
+        answer_package_id: str | None = None,
+        llm_calls: int = 0,
+        input_tokens: int = 0,
+        instruction_tokens: int = 0,
+        output_tokens: int = 0,
+        is_hold: bool = False,
+        is_error: bool = False,
+        estimated_cost_vnd: float = 0.0,
+        month_key: str | None = None,
+        fail_closed: bool = True,
+    ) -> QuotaStatus:
+        """Atomically enforce 1k packages (incl. holds/failures), 2k calls, and 6k/900 tokens."""
+        target_month = month_key or datetime.now(ZoneInfo(settings.APP_TIMEZONE)).strftime("%Y-%m")
+        if db is None:
+            status = QuotaStatus(
+                month_key=target_month,
+                packages_used=0,
+                package_quota=settings.ANSWER_MAX_PACKAGES_PER_MONTH,
+                llm_calls_used=0,
+                llm_call_quota=settings.LLM_MAX_CALLS_PER_MONTH,
+                allowed=False,
+                reason="Authoritative database session required for atomic OPS 08 quota check.",
+            )
+            if fail_closed:
+                raise QuotaExceeded(status.reason or "Authoritative DB required.")
+            return status
+
+        if llm_calls < 0:
+            raise ValueError("llm_calls must be non-negative.")
+        if llm_calls > settings.LLM_MAX_CALLS_PER_PACKAGE:
+            msg = (
+                f"OPS 08 per-package LLM call cap exceeded "
+                f"({llm_calls}/{settings.LLM_MAX_CALLS_PER_PACKAGE})."
+            )
+            if fail_closed:
+                raise QuotaExceeded(msg)
+            return QuotaStatus(
+                month_key=target_month,
+                packages_used=0,
+                package_quota=settings.ANSWER_MAX_PACKAGES_PER_MONTH,
+                llm_calls_used=0,
+                llm_call_quota=settings.LLM_MAX_CALLS_PER_MONTH,
+                allowed=False,
+                reason=msg,
+            )
+
+        token_check = self.validate_token_budget(
+            input_tokens=input_tokens,
+            output_tokens=output_tokens,
+            instruction_tokens=instruction_tokens,
+            raise_on_exceed=fail_closed,
+        )
+        if not token_check.allowed:
+            return QuotaStatus(
+                month_key=target_month,
+                packages_used=0,
+                package_quota=settings.ANSWER_MAX_PACKAGES_PER_MONTH,
+                llm_calls_used=0,
+                llm_call_quota=settings.LLM_MAX_CALLS_PER_MONTH,
+                allowed=False,
+                reason=token_check.reason,
+            )
+
+        await self._acquire_postgres_month_lock(db, target_month)
+        lock_stmt = (
+            select(UsageCostMeter)
+            .where(UsageCostMeter.month_key == target_month)
+            .with_for_update()
+        )
+        locked_rows = (await db.execute(lock_stmt)).scalars().all()
+        used_packages = len(locked_rows)
+        used_calls = sum(int(row.llm_calls) for row in locked_rows)
+
+        pkg_quota = settings.ANSWER_MAX_PACKAGES_PER_MONTH
+        call_quota = settings.LLM_MAX_CALLS_PER_MONTH
+        if used_packages + 1 > pkg_quota:
+            reason = (
+                f"OPS 08 monthly package cap reached ({used_packages}/{pkg_quota}, "
+                "including holds and failures)."
+            )
+            if fail_closed:
+                raise QuotaExceeded(reason)
+            return QuotaStatus(
+                month_key=target_month,
+                packages_used=used_packages,
+                package_quota=pkg_quota,
+                llm_calls_used=used_calls,
+                llm_call_quota=call_quota,
+                allowed=False,
+                reason=reason,
+            )
+
+        if used_calls + llm_calls > call_quota:
+            reason = (
+                f"OPS 08 monthly LLM call cap exceeded "
+                f"({used_calls + llm_calls}/{call_quota})."
+            )
+            if fail_closed:
+                raise QuotaExceeded(reason)
+            return QuotaStatus(
+                month_key=target_month,
+                packages_used=used_packages,
+                package_quota=pkg_quota,
+                llm_calls_used=used_calls,
+                llm_call_quota=call_quota,
+                allowed=False,
+                reason=reason,
+            )
+
+        db.add(
+            UsageCostMeter(
+                month_key=target_month,
+                task_id=task_id,
+                answer_package_id=answer_package_id,
+                llm_calls=llm_calls,
+                input_tokens=token_check.total_input_tokens,
+                output_tokens=output_tokens,
+                is_hold=is_hold,
+                is_error=is_error,
+                estimated_cost_vnd=estimated_cost_vnd,
+            )
+        )
+        await db.commit()
+        return QuotaStatus(
+            month_key=target_month,
+            packages_used=used_packages + 1,
+            package_quota=pkg_quota,
+            llm_calls_used=used_calls + llm_calls,
+            llm_call_quota=call_quota,
+            allowed=True,
+            reason=None,
+        )
 
     async def record_audit_event(
         self,

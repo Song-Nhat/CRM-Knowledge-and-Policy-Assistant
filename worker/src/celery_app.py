@@ -25,4 +25,9 @@ app.conf.beat_schedule = {
         "task": "src.tasks.index_task.activate_scheduled_policies",
         "schedule": 60.0,
     },
+    # Giám sát uptime OPS 06 (>=99.5%, 08:00-17:00 Asia/Ho_Chi_Minh)
+    "probe-ops06-uptime": {
+        "task": "src.tasks.index_task.probe_ops06_uptime",
+        "schedule": 60.0,
+    },
 }

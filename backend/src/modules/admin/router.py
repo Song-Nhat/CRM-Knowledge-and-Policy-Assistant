@@ -11,10 +11,11 @@ from src.modules.admin.schemas import (
     InstantWithdrawalResponse,
     LifecycleTransitionRequest,
     LifecycleTransitionResponse,
+    UptimeProbeResponse,
 )
 from src.modules.admin.service import AdminService
 from src.modules.knowledge.change_impact_schemas import ChangeImpactReportResponse
-from src.shared.auth import AuthenticatedUser, require_roles
+from src.shared.auth import AuthenticatedUser, get_current_user, require_roles
 from src.shared.enums import UserRole
 
 router = APIRouter()
@@ -54,12 +55,22 @@ async def withdraw_policy_immediately(
 @router.post("/emergency-disable")
 async def toggle_emergency_disable(
     payload: EmergencyDisableRequest,
+    db: AsyncSession = Depends(get_db),
     current_user: AuthenticatedUser = Depends(require_roles(UserRole.ADMINISTRATOR)),
 ) -> dict[str, object]:
     """Toggle emergency disable mode while preserving manual CSV lookup fallback (OPS 05)."""
     return await service.set_emergency_disable(
-        current_user, payload.disabled, payload.reason
+        current_user, payload.disabled, payload.reason, db=db
     )
+
+
+@router.get("/emergency-disable")
+async def get_emergency_disable_status(
+    current_user: AuthenticatedUser = Depends(get_current_user),
+) -> dict[str, object]:
+    """Inspect OPS 05 emergency disable & Manual Search / Referral fallback state."""
+    _ = current_user
+    return await service.get_emergency_disable_state()
 
 
 @router.get("/ops-summary", response_model=AdminOpsSummaryResponse)
@@ -71,6 +82,19 @@ async def get_admin_ops_summary(
     """Inspect active RFP/SRS Base Scope limits and runtime flags."""
     _ = current_user
     return service.get_ops_summary()
+
+
+@router.get("/uptime-probe", response_model=UptimeProbeResponse)
+async def probe_ops06_uptime(
+    record_sample: bool = True,
+    db: AsyncSession = Depends(get_db),
+    current_user: AuthenticatedUser = Depends(
+        require_roles(UserRole.STEWARD, UserRole.POLICY_OWNER, UserRole.ADMINISTRATOR)
+    ),
+) -> UptimeProbeResponse:
+    """Execute OPS 06 uptime SLA probe (>=99.5%, 08:00-17:00 Asia/Ho_Chi_Minh)."""
+    _ = current_user
+    return await service.run_ops06_uptime_probe(db, record_sample=record_sample)
 
 
 @router.get("/change-impacts", response_model=list[ChangeImpactReportResponse])
