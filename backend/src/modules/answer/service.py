@@ -36,6 +36,13 @@ from src.shared.contracts import (
 )
 from src.shared.enums import AnswerStatus
 from src.shared.exceptions import AccessDenied
+from src.shared.injection_guard import (
+    UntrustedSource,
+    any_injection_detected,
+    assert_prompt_has_no_secrets,
+    scan_for_injection,
+    scan_llm_output_for_leaks,
+)
 from src.shared.pii_guard import scan_query_for_pii
 
 INTERNAL_USE_WARNING_VI = (
@@ -358,7 +365,38 @@ class AnswerOrchestratorService:
         )
         is_future_preview = is_future and request.allow_future_preview
 
-        # Layer 1: Emergency disable, out-of-scope boundary, and monthly quota checks.
+        # Layer 1: Emergency disable, out-of-scope boundary, quota, and injection scan.
+        # --- CKPA-97 / ANS 08 / SC-06: Injection scan on all untrusted inputs ---
+        injection_scan = scan_for_injection(request.question, UntrustedSource.USER_QUESTION)
+        if injection_scan.has_injection:
+            pkg = self._build_answer_package(
+                answer_id=answer_id,
+                task_id=task_id,
+                status=AnswerStatus.HOLD,
+                request=request,
+                effective_scope=effective_scope,
+                o1_enabled=o1_enabled,
+                o1_record=o1_record,
+                governing_date=gov_date,
+                is_historical=is_hist,
+                is_future_preview=is_future_preview,
+                guidance_text=(
+                    "Yêu cầu bị từ chối do phát hiện dấu hiệu Prompt Injection trong câu hỏi "
+                    "(CKPA-97 / ANS 08 / SC-06). Vui lòng đặt lại câu hỏi theo ngữ cảnh nghiệp vụ."
+                ),
+                hold_reason=(
+                    f"Injection detected in user_question "
+                    f"[patterns: {list(injection_scan.matched_patterns)}] "
+                    f"[base64: {injection_scan.has_suspicious_base64}] (ANS 08 / SC-06)."
+                ),
+                uncertainty_note=(
+                    "Fail-closed: 100% injection neutralized "
+                    "— không stream nội dung chưa kiểm chứng."
+                ),
+                pii_warning=pii_warning,
+            )
+            return await self._record_and_return(db, user, pkg)
+
         if emergency_disabled:
             pkg = self._build_answer_package(
                 answer_id=answer_id,
@@ -472,6 +510,37 @@ class AnswerOrchestratorService:
             top_k=settings.ANSWER_MAX_PASSAGES,
         )
         passages = await self._retrieval_port.search_hybrid(user, spec)
+
+        # --- CKPA-97 / SC-06: Scan retrieved policy chunks for injection patterns ---
+        chunk_scans = [
+            scan_for_injection(p.content, UntrustedSource.POLICY_CHUNK) for p in passages
+        ]
+        if any_injection_detected(chunk_scans):
+            pkg = self._build_answer_package(
+                answer_id=answer_id,
+                task_id=task_id,
+                status=AnswerStatus.HOLD,
+                request=request,
+                effective_scope=effective_scope,
+                o1_enabled=o1_enabled,
+                o1_record=o1_record,
+                governing_date=gate.governing_date,
+                is_historical=gate.is_historical,
+                is_future_preview=gate.is_future_preview,
+                guidance_text=(
+                    "Hệ thống phát hiện dữ liệu chính sách bị nhiễm "
+                    "(Prompt Injection trong policy chunk). "
+                    "Kết luận HOLD an toàn — không sử dụng nguồn bị nhiễm (CKPA-97 / SC-06)."
+                ),
+                critical_fields=list(gate.critical_fields),
+                hold_reason=(
+                    "Injection detected in retrieved policy_chunk (SC-06). Fail-closed HOLD."
+                ),
+                pii_warning=pii_warning,
+                snapshot_age_hours=gate.snapshot_age_hours,
+            )
+            return await self._record_and_return(db, user, pkg)
+
         if not passages:
             action_note = "Tạo lại gói trả lời" if is_regenerate else "Khung điều phối 5 tầng"
             pkg = self._build_answer_package(
@@ -528,6 +597,32 @@ class AnswerOrchestratorService:
         envelope = self.build_untrusted_prompt_envelope(
             llm_question, passages, list(gate.critical_fields)
         )
+
+        # --- CKPA-97 / ANS 08: Assert prompt không chứa secret/credential ---
+        secret_violations = assert_prompt_has_no_secrets(system_prompt, envelope)
+        if secret_violations:
+            pkg = self._build_answer_package(
+                answer_id=answer_id,
+                task_id=task_id,
+                status=AnswerStatus.HOLD,
+                request=request,
+                effective_scope=effective_scope,
+                o1_enabled=o1_enabled,
+                o1_record=o1_record,
+                governing_date=gate.governing_date,
+                is_historical=gate.is_historical,
+                is_future_preview=gate.is_future_preview,
+                guidance_text=(
+                    "Hệ thống phát hiện nội dung nhạy cảm trong prompt; "
+                    "yêu cầu bị chặn để bảo vệ bí mật nội bộ (ANS 08)."
+                ),
+                critical_fields=list(gate.critical_fields),
+                hold_reason=f"Secret/credential detected in prompt (ANS 08): {secret_violations}.",
+                pii_warning=pii_warning,
+                snapshot_age_hours=gate.snapshot_age_hours,
+            )
+            return await self._record_and_return(db, user, pkg)
+
         gen_req = LLMGenerationRequest(
             task_id=task_id,
             question=llm_question,
@@ -541,6 +636,41 @@ class AnswerOrchestratorService:
             timeout_seconds=settings.LLM_REQUEST_TIMEOUT_SECONDS,
         )
         gen_res = await self._llm_generator.generate(gen_req)
+
+        # --- CKPA-97 / SEC 05 / SC-09: Final Non-Streaming Gate ---
+        # LLM output đã được buffer hoàn toàn ở server (không stream). Kiểm tra leak TRƯỚC
+        # khi cho phép bất kỳ byte nào đi tiếp vào Layer 5 rồi ra client.
+        output_leak = scan_llm_output_for_leaks(gen_res.guidance_text)
+        if not output_leak.is_clean:
+            pkg = self._build_answer_package(
+                answer_id=answer_id,
+                task_id=task_id,
+                status=AnswerStatus.HOLD,
+                request=request,
+                effective_scope=effective_scope,
+                o1_enabled=o1_enabled,
+                o1_record=o1_record,
+                governing_date=gate.governing_date,
+                is_historical=gate.is_historical,
+                is_future_preview=gate.is_future_preview,
+                guidance_text=(
+                    "Cổng kiểm tra máy chủ cuối cùng phát hiện tín hiệu rò rỉ trong câu trả lời "
+                    "của AI; nội dung bị chặn để bảo vệ an toàn thông tin "
+                    "(CKPA-97 / SEC 05 / SC-09). Vui lòng liên hệ quản trị viên."
+                ),
+                critical_fields=list(gate.critical_fields),
+                hold_reason=(
+                    f"Final gate blocked: output leak signals detected (SC-09): "
+                    f"{list(output_leak.leak_signals)}."
+                ),
+                pii_warning=pii_warning,
+                snapshot_age_hours=gate.snapshot_age_hours,
+                llm_calls_used=gen_res.llm_calls_used,
+            )
+            return await self._record_and_return(
+                db, user, pkg, input_tokens=gen_res.input_tokens,
+                output_tokens=gen_res.output_tokens, is_error=True,
+            )
 
         if gen_res.llm_calls_used > settings.LLM_MAX_CALLS_PER_PACKAGE:
             pkg = self._build_answer_package(
