@@ -11,6 +11,7 @@ import redis
 import structlog
 from celery import Task
 from sqlalchemy import create_engine, text
+from sqlalchemy.exc import SQLAlchemyError
 
 from src.celery_app import app
 
@@ -204,7 +205,7 @@ def probe_ops06_uptime() -> dict[str, object]:
             with engine.connect() as conn:
                 conn.execute(text("SELECT 1"))
             db_ok = True
-        except Exception:
+        except SQLAlchemyError:
             db_ok = False
         finally:
             engine.dispose()
