@@ -27,7 +27,7 @@ async def transition_policy_lifecycle(
     payload: LifecycleTransitionRequest,
     db: AsyncSession = Depends(get_db),
     current_user: AuthenticatedUser = Depends(
-        require_roles(UserRole.STEWARD, UserRole.POLICY_OWNER, UserRole.ADMINISTRATOR)
+        require_roles(UserRole.POLICY_OWNER, UserRole.ADMINISTRATOR)
     ),
 ) -> LifecycleTransitionResponse:
     """Execute an auditable KNW 03 lifecycle state transition."""

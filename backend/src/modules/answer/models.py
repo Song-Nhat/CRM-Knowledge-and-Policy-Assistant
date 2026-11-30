@@ -39,5 +39,6 @@ class AnswerCitationRecord(TimestampMixin, Base):
     )
     passage_id: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
     document_version_id: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
+    policy_version_id: Mapped[str | None] = mapped_column(String(64), nullable=True, index=True)
     page_number: Mapped[int] = mapped_column(Integer, nullable=False)
     clause_ref: Mapped[str] = mapped_column(String(255), nullable=False)

@@ -743,15 +743,26 @@ class AnswerOrchestratorService:
             )
 
         for citation in package.citations:
-            db.add(
-                AnswerCitationRecord(
-                    answer_package_id=package.answer_id,
-                    passage_id=citation.passage_id,
-                    document_version_id=citation.document_version_id,
-                    page_number=citation.page_number,
-                    clause_ref=citation.clause_ref,
-                )
+            related_policy_versions: set[str] = {
+                field.policy_version_id
+                for field in package.critical_fields
+                if field.document_version_id == citation.document_version_id
+                and field.policy_version_id is not None
+            }
+            policy_version_ids: list[str | None] = (
+                list(related_policy_versions) if related_policy_versions else [None]
             )
+            for policy_version_id in policy_version_ids:
+                db.add(
+                    AnswerCitationRecord(
+                        answer_package_id=package.answer_id,
+                        passage_id=citation.passage_id,
+                        document_version_id=citation.document_version_id,
+                        policy_version_id=policy_version_id,
+                        page_number=citation.page_number,
+                        clause_ref=citation.clause_ref,
+                    )
+                )
 
     def _detect_out_of_scope(self, question: str) -> str | None:
         lowered = question.lower()

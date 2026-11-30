@@ -2,7 +2,7 @@
 
 from uuid import uuid4
 
-from sqlalchemy import select, update
+from sqlalchemy import or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.modules.answer.models import AnswerCitationRecord, AnswerPackageRecord
@@ -27,14 +27,21 @@ class ChangeImpactService:
         reason: str,
     ) -> ChangeImpactReport:
         answer_ids: list[str] = []
-        if document_version_id:
+        if document_version_id or policy_version_id:
+            citation_filters = []
+            if document_version_id:
+                citation_filters.append(
+                    AnswerCitationRecord.document_version_id == document_version_id
+                )
+            if policy_version_id:
+                citation_filters.append(
+                    AnswerCitationRecord.policy_version_id == policy_version_id
+                )
             answer_ids = list(
                 (
                     await db.execute(
                         select(AnswerCitationRecord.answer_package_id)
-                        .where(
-                            AnswerCitationRecord.document_version_id == document_version_id
-                        )
+                        .where(or_(*citation_filters))
                         .distinct()
                     )
                 )

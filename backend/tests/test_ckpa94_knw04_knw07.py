@@ -84,14 +84,16 @@ async def test_answer_citations_are_persisted_and_change_impact_marks_answer_sta
         session.flush()
         citation = session.execute(select(AnswerCitationRecord)).scalar_one()
         assert citation.document_version_id == "DOC-94:VER-1"
+        citation.policy_version_id = "PVER-94"
+        session.flush()
 
         report = await ChangeImpactService().record_impact(
             db,
             event_type="source_updated",
             source_type="ingestion_passages",
             source_id="BATCH-94",
-            document_version_id="DOC-94:VER-1",
-            policy_version_id=None,
+            document_version_id=None,
+            policy_version_id="PVER-94",
             actor_id="STEWARD-94",
             reason="Authoritative passage changed.",
         )

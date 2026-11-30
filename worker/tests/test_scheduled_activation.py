@@ -6,6 +6,7 @@ from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
 import pytest
+
 from src.tasks import index_task
 
 VN_TZ = ZoneInfo("Asia/Ho_Chi_Minh")
@@ -28,9 +29,16 @@ class _FakeResult:
 
 
 class _FakeScheduledConnection:
-    def __init__(self, effective_from: datetime) -> None:
+    def __init__(
+        self,
+        effective_from: datetime,
+        *,
+        previous_version: dict[str, str] | None = None,
+    ) -> None:
         self.effective_from = effective_from
+        self.previous_version = previous_version
         self.activated_ids: list[str] = []
+        self.superseded_ids: list[str] = []
         self.cutoff: datetime | None = None
 
     async def execute(
@@ -40,18 +48,34 @@ class _FakeScheduledConnection:
     ) -> _FakeResult:
         sql = str(statement)
         params = parameters or {}
-        if "SELECT id, document_version_id" in sql:
+        if "SELECT pv.id, pv.document_version_id" in sql:
             assert "effective_from <= :now_vn" in sql
             cutoff = params["now_vn"]
             assert isinstance(cutoff, datetime)
             self.cutoff = cutoff
             due_rows = (
-                [{"id": "PVER-DUE", "document_version_id": "DVER-DUE"}]
+                [
+                    {
+                        "id": "PVER-DUE",
+                        "document_version_id": "DVER-DUE",
+                        "policy_id": "POLICY",
+                        "supersedes_version_id": None,
+                        "source_supersedes_version_id": (
+                            self.previous_version["document_version_id"]
+                            if self.previous_version
+                            else None
+                        ),
+                    }
+                ]
                 if self.effective_from <= cutoff
                 else []
             )
             return _FakeResult(due_rows)
         if "UPDATE policy_versions" in sql:
+            if "SET status = 'superseded'" in sql:
+                assert self.previous_version is not None
+                self.superseded_ids.append(self.previous_version["id"])
+                return _FakeResult([self.previous_version])
             self.activated_ids.append(str(params["policy_version_id"]))
         if "SELECT DISTINCT answer_package_id" in sql:
             return _FakeResult()
@@ -109,3 +133,28 @@ async def test_worker_activates_only_at_or_after_vietnam_effective_time(
     assert result["activated_count"] == (1 if expected_activated else 0)
     assert result["timezone"] == "Asia/Ho_Chi_Minh"
     assert result["checked_at_vn"] == VN_NOW.isoformat()
+
+
+@pytest.mark.asyncio
+async def test_worker_supersedes_prior_policy_and_source_rows_on_activation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class FrozenDateTime(datetime):
+        @classmethod
+        def now(cls, tz: ZoneInfo | None = None) -> datetime:
+            assert tz == VN_TZ
+            return VN_NOW
+
+    connection = _FakeScheduledConnection(
+        VN_NOW,
+        previous_version={"id": "PVER-OLD", "document_version_id": "DVER-OLD"},
+    )
+    engine = _FakeEngine(connection)
+    monkeypatch.setattr(index_task, "datetime", FrozenDateTime)
+    monkeypatch.setattr(index_task, "create_async_engine", lambda _: engine)
+
+    result = await index_task._activate_scheduled_policies("postgresql+asyncpg://unit-test")
+
+    assert connection.activated_ids == ["PVER-DUE"]
+    assert connection.superseded_ids == ["PVER-OLD"]
+    assert result["activated_count"] == 1

@@ -6,7 +6,7 @@ from zoneinfo import ZoneInfo
 
 from celery import Celery
 from kombu.exceptions import KombuError
-from sqlalchemy import select, update
+from sqlalchemy import or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.config import settings
@@ -24,6 +24,30 @@ from src.shared.auth import AuthenticatedUser
 from src.shared.contracts import CachePurgePort
 from src.shared.enums import PolicyLifecycleStatus, UserRole
 from src.shared.exceptions import AccessDenied, PolicyNotFound, SourceConflict
+
+_TRANSITION_ROLES_BY_TARGET: dict[PolicyLifecycleStatus, frozenset[UserRole]] = {
+    PolicyLifecycleStatus.DRAFT: frozenset(
+        {UserRole.POLICY_OWNER, UserRole.ADMINISTRATOR}
+    ),
+    PolicyLifecycleStatus.OWNER_REVIEWED: frozenset(
+        {UserRole.POLICY_OWNER, UserRole.ADMINISTRATOR}
+    ),
+    PolicyLifecycleStatus.APPROVED: frozenset(
+        {UserRole.POLICY_OWNER, UserRole.ADMINISTRATOR}
+    ),
+    PolicyLifecycleStatus.SCHEDULED: frozenset(
+        {UserRole.POLICY_OWNER, UserRole.ADMINISTRATOR}
+    ),
+    PolicyLifecycleStatus.EFFECTIVE: frozenset(
+        {UserRole.POLICY_OWNER, UserRole.ADMINISTRATOR}
+    ),
+    PolicyLifecycleStatus.SUPERSEDED: frozenset(
+        {UserRole.POLICY_OWNER, UserRole.ADMINISTRATOR}
+    ),
+    PolicyLifecycleStatus.WITHDRAWN: frozenset(
+        {UserRole.POLICY_OWNER, UserRole.ADMINISTRATOR}
+    ),
+}
 
 
 class AdminService:
@@ -68,12 +92,12 @@ class AdminService:
                 f"Illegal transition from {current_status.value} to {target_status.value}."
             )
 
-        if target_status in {
-            PolicyLifecycleStatus.APPROVED,
-            PolicyLifecycleStatus.SCHEDULED,
-            PolicyLifecycleStatus.EFFECTIVE,
-        } and not (user.roles & {UserRole.POLICY_OWNER, UserRole.ADMINISTRATOR}):
-            raise AccessDenied("Only policy_owner or administrator may approve or publish rules.")
+        permitted_roles = _TRANSITION_ROLES_BY_TARGET[target_status]
+        if not (user.roles & permitted_roles):
+            permitted = ", ".join(sorted(role.value for role in permitted_roles))
+            raise AccessDenied(
+                f"Transition to {target_status.value} requires one of these roles: {permitted}."
+            )
 
         if target_status == PolicyLifecycleStatus.EFFECTIVE:
             tz = ZoneInfo(settings.APP_TIMEZONE)
@@ -89,19 +113,14 @@ class AdminService:
                 )
 
         version.status = target_status.value
-        if target_status in {
-            PolicyLifecycleStatus.EFFECTIVE,
-            PolicyLifecycleStatus.SUPERSEDED,
-            PolicyLifecycleStatus.WITHDRAWN,
-        }:
-            await self._sync_authoritative_status(
-                db,
-                policy_version_id=policy_version_id,
-                document_version_id=version.document_version_id,
-                target_status=target_status,
-                actor_id=user.user_id,
-                reason=reason,
-            )
+        await self._sync_authoritative_status(
+            db,
+            policy_version_id=policy_version_id,
+            document_version_id=version.document_version_id,
+            target_status=target_status,
+            actor_id=user.user_id,
+            reason=reason,
+        )
         impact_report = None
         if target_status in {
             PolicyLifecycleStatus.EFFECTIVE,
@@ -115,6 +134,14 @@ class AdminService:
                 source_id=policy_version_id,
                 document_version_id=version.document_version_id,
                 policy_version_id=policy_version_id,
+                actor_id=user.user_id,
+                reason=reason,
+            )
+
+        if target_status == PolicyLifecycleStatus.EFFECTIVE:
+            await self._supersede_previous_policy_version(
+                db,
+                version=version,
                 actor_id=user.user_id,
                 reason=reason,
             )
@@ -264,6 +291,74 @@ class AdminService:
             .where(CriticalField.policy_version_id == policy_version_id)
             .values(**field_values)
         )
+
+    async def _supersede_previous_policy_version(
+        self,
+        db: AsyncSession,
+        *,
+        version: PolicyVersion,
+        actor_id: str,
+        reason: str,
+    ) -> None:
+        """Supersede the prior active policy version named by the source version lineage."""
+        document_version = await db.get(DocumentVersion, version.document_version_id)
+        previous_document_version_id = (
+            version.supersedes_version_id
+            or (
+                document_version.supersedes_version_id
+                if document_version is not None
+                else None
+            )
+        )
+        if not previous_document_version_id:
+            return
+
+        previous_versions = (
+            (
+                await db.execute(
+                    select(PolicyVersion).where(
+                        PolicyVersion.policy_id == version.policy_id,
+                        or_(
+                            PolicyVersion.document_version_id == previous_document_version_id,
+                            PolicyVersion.id == previous_document_version_id,
+                        ),
+                        PolicyVersion.status == PolicyLifecycleStatus.EFFECTIVE.value,
+                    )
+                )
+            )
+            .scalars()
+            .all()
+        )
+        for previous in previous_versions:
+            previous.status = PolicyLifecycleStatus.SUPERSEDED.value
+            await self._sync_authoritative_status(
+                db,
+                policy_version_id=previous.id,
+                document_version_id=previous.document_version_id,
+                target_status=PolicyLifecycleStatus.SUPERSEDED,
+                actor_id=actor_id,
+                reason=reason,
+            )
+            await self._change_impact.record_impact(
+                db,
+                event_type="lifecycle_superseded",
+                source_type="policy_lifecycle",
+                source_id=previous.id,
+                document_version_id=previous.document_version_id,
+                policy_version_id=previous.id,
+                actor_id=actor_id,
+                reason=reason,
+            )
+            db.add(
+                PolicyLifecycleEvent(
+                    policy_version_id=previous.id,
+                    from_status=PolicyLifecycleStatus.EFFECTIVE.value,
+                    to_status=PolicyLifecycleStatus.SUPERSEDED.value,
+                    actor_id=actor_id,
+                    actor_role="system:lifecycle-supersession",
+                    reason=reason,
+                )
+            )
 
     @staticmethod
     async def _trigger_cache_purge(
