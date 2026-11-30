@@ -729,6 +729,16 @@ class AnswerOrchestratorService:
         )
         return package
 
+    async def persist_answer_package(
+        self,
+        db: AsyncSession,
+        user: AuthenticatedUser,
+        package: AnswerPackage,
+    ) -> AnswerPackage:
+        """Persist an AnswerPackage and its citation links for KNW 04 stale tracking."""
+        await self._persist_answer_package(db, user, package)
+        return package
+
     async def _persist_answer_package(
         self,
         db: AsyncSession,

@@ -17,6 +17,7 @@ from sqlalchemy.pool import StaticPool
 from src.db import Base, get_db
 from src.main import app
 from src.modules.admin.router import service as admin_router_service
+from src.modules.answer.models import AnswerCitationRecord, AnswerPackageRecord
 from src.modules.audit.models import AuditLog
 from src.shared.auth import AuthenticatedUser, create_access_token
 from src.shared.enums import UserRole
@@ -43,6 +44,12 @@ class _AsyncSessionAdapter:
     def __init__(self, session: Session) -> None:
         self.session = session
 
+    async def get(self, entity: Any, identity: Any) -> Any:
+        return self.session.get(entity, identity)
+
+    async def execute(self, statement: Any) -> Any:
+        return self.session.execute(statement)
+
     def add(self, entity: Any) -> None:
         self.session.add(entity)
 
@@ -54,7 +61,14 @@ class _AsyncSessionAdapter:
 async def test_ckpa98_p4_emergency_disable_persists_redis_and_audit_under_5s() -> None:
     """Verify toggling Emergency Disable persists to Redis, logs SEC 08 audit, in <5s."""
     engine = create_engine("sqlite+pysqlite:///:memory:")
-    Base.metadata.create_all(engine, tables=[AuditLog.__table__])
+    Base.metadata.create_all(
+        engine,
+        tables=[
+            AuditLog.__table__,
+            AnswerPackageRecord.__table__,
+            AnswerCitationRecord.__table__,
+        ],
+    )
     fake_redis = _FakeRedisKV()
     admin_user = AuthenticatedUser(
         user_id="s5-ngoc-duy",
@@ -122,7 +136,14 @@ def test_ckpa98_p4_live_answer_endpoint_switches_to_manual_fallback_under_5s() -
         connect_args={"check_same_thread": False},
         poolclass=StaticPool,
     )
-    Base.metadata.create_all(engine, tables=[AuditLog.__table__])
+    Base.metadata.create_all(
+        engine,
+        tables=[
+            AuditLog.__table__,
+            AnswerPackageRecord.__table__,
+            AnswerCitationRecord.__table__,
+        ],
+    )
     fake_redis = _FakeRedisKV()
 
     admin_token = create_access_token(
