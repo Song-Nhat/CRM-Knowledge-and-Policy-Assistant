@@ -121,6 +121,7 @@ jobs:
         working-directory: worker
         env:
           DATABASE_URL: postgresql+asyncpg://ckpa:ckpa_pass@localhost:5432/ckpa_db
+          PYTHONPATH: worker
         run: pytest -q tests
 
   frontend-lint-and-build:
