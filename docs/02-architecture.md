@@ -1,6 +1,6 @@
 # 02 — Kiến trúc Tổng thể: Modular Monolith → Microservices (Commercial & RFP-Compliant)
 
-> **Phạm vi tài liệu:** Tài liệu kiến trúc chuẩn cho hệ thống **SongNhat CRM Knowledge & Policy Assistant (CKPA)**, được kiểm toán trực tiếp trên mã nguồn thực tế (`13` module tại `backend/src/modules/`, `3` Celery tasks tại `worker/src/tasks/`, `5` routes tại `frontend/src/app/`, `6` Ports tại [backend/src/shared/contracts.py](../backend/src/shared/contracts.py)).
+> **Phạm vi tài liệu:** Tài liệu kiến trúc chuẩn cho hệ thống **SongNhat CRM Knowledge & Policy Assistant (CKPA)**, được kiểm toán trực tiếp trên mã nguồn thực tế (**6 Bounded Contexts** tại `backend/src/modules/` + **1 `ai_gateway`** tại `backend/src/ai_gateway/` bảo toàn nguyên vẹn **5 tầng** và `13` nhóm route `/api/v1/*`, `3` Celery tasks tại `worker/src/tasks/`, `5` routes tại `frontend/src/app/`, `6` Ports tại [backend/src/shared/contracts.py](../backend/src/shared/contracts.py)).
 >
 > **Nguyên tắc RFP & Thương mại:**
 > - Giữ rạch ròi giữa **Mandatory Base Scope (`M`)** và **Optional (`O` / `O1`)**: Base Scope **không chứa dữ liệu khách hàng thật**, chỉ vận hành trên 2 schema CSV UTF-8 (`Passages` 21 cột & `Critical Fields` 23 cột). Tùy chọn `O1` (1 bản ghi CRM tối thiểu do nhân viên có quyền chọn) tách biệt về cấu hình (`ENABLE_O1_CONTEXT_IMPORT=False`), định giá, đánh giá pháp lý và kiểm thử riêng.
@@ -28,14 +28,14 @@ Mọi thay đổi hiện tại (Monolith) và khi tách Microservices về sau b
 
 Kiểm toán trực tiếp mã nguồn `backend/src/` tại `develop` cho thấy hạ tầng nền tảng đã đủ `13` module và `6` Port contracts, nhưng tồn tại **4 lỗ hổng runtime** (chặn vận hành thương mại) và **7 điểm khớp nối ORM chéo module** (chặn tách Microservices):
 
-### 2.1 Bốn lỗ hổng Runtime cần xử lý ưu tiên (Pre-RC / G2)
+### 2.1 Bốn lỗ hổng Runtime (Pre-RC / G2) — Đã xử lý `G1–G2`, còn `G3–G4`
 
-| # | Vị trí hiện tại | Hiện trạng thực tế | Tác động RFP / Thương mại |
+| # | Vị trí hiện tại | Hiện trạng thực tế (`v0.3.0-g2-rc`) | Tác động RFP / Thương mại |
 |---|---|---|---|
-| **G1** | [answer/router.py](../backend/src/modules/answer/router.py) (`L16–L70`) | `POST /api/v1/answer`, `/follow-up`, `/regenerate` chỉ gọi `build_guarded_response(...)`, **bỏ qua `execute_pipeline`**. | Không chạy Layer 2–5, luôn trả `HOLD` với `citations=[]`, không sinh `AnswerCitationRecord` → `/withdraw` báo `stale_answers_marked = 0` (Issue #48). |
-| **G2** | [retrieval/service.py](../backend/src/modules/retrieval/service.py) (`L244–L259`) | `search_hybrid(...)` vẫn là stub (`TODO(G1)`), truyền mảng rỗng `[]` vào `prefilter_passages`. | Chưa thực thi Hybrid Search (`pgvector` + FTS `unaccent` + `pg_trgm` RRF) trên PostgreSQL. |
-| **G3** | [answer/service.py](../backend/src/modules/answer/service.py) (`L164`, `L573–L594`) | Chưa có concrete adapter implement `LLMGeneratorPort` (`self._llm_generator = None`). | Layer 4 luôn dừng `HOLD` và chưa gắn `citations` từ Layer 3 khi fallback offline. |
-| **G4** | [answer/router.py](../backend/src/modules/answer/router.py) (`L7`) | Import trực tiếp biến toàn cục `from src.modules.admin.router import service as admin_service`. | Rò rỉ state in-memory giữa 2 module; khi chạy multi-replica hoặc tách service sẽ lệch trạng thái `emergency_disabled` (`OPS 05`). |
+| **G1** | [answer/router.py](../backend/src/modules/answer/router.py) & [answer/service.py](../backend/src/modules/answer/service.py) | **Đã xử lý tại PR #51 (`v0.3.0-g2-rc`):** Nối `POST /api/v1/answer`, `/follow-up`, `/regenerate` vào `execute_pipeline` và chuẩn hóa thứ tự flush FK PostgreSQL (`AnswerPackageRecord` → `AnswerCitationRecord`). | Luồng E2E Layer 2–5 đã chạy thông; `/withdraw` đánh dấu `stale_answers_marked >= 1` (đóng Issue #48). |
+| **G2** | [knowledge/retrieval/service.py](../backend/src/modules/knowledge/retrieval/service.py) | **Đã xử lý tại PR #51 (`v0.3.0-g2-rc`):** `search_hybrid(...)` đã truy vấn PostgreSQL thực tế (pre-filter RBAC/`status`/`has_essential_attachments` + Hybrid RRF). | Không còn stub mảng rỗng; đã trả `PassageSummary` xác thực từ DB. |
+| **G3** | [backend/src/ai_gateway/gateway.py](../backend/src/ai_gateway/gateway.py) & [answer/service.py](../backend/src/modules/answer/service.py) | **Đã tạo adapter `OpenAICompatibleGateway` (`LLMGeneratorPort`) tại `backend/src/ai_gateway/`** (non-stream `INV-03`, `SEC 04`, `OPS 06`, fail-closed khi chưa cấu hình `LLM_API_KEY`); nối runtime vào `AnswerService` theo từng môi trường. | Layer 4 đã có cổng chuẩn vendor-neutral (Cloud API trước, AI Local sau); fallback offline giữ nguyên `citations` Tầng 3 + `critical_fields` Tầng 2 mà không bịa đặt. |
+| **G4** | [answer/router.py](../backend/src/modules/answer/router.py) (`L7`) | **Còn mở:** Import trực tiếp biến toàn cục `from src.modules.policy.admin.router import service as admin_service`. | Rò rỉ state in-memory giữa 2 module; cần đưa `emergency_disabled` vào Redis/DB shared state (`ckpa:emergency_disable`) cho multi-replica (`OPS 05`). |
 
 ### 2.2 Bảy điểm khớp nối ORM chéo module (Coupling cản trở Microservices)
 
@@ -53,7 +53,7 @@ Kiểm toán trực tiếp mã nguồn `backend/src/` tại `develop` cho thấy
 
 ## 3. Kiến trúc Hiện tại (Phase 1: Hardened Modular Monolith — Base Scope `M`)
 
-Ở giai đoạn G1–G3 (1 công ty, `<= 20` named users, `<= 5` concurrent, `<= 30` tài liệu / `300` passages / `50` critical fields), hệ thống vận hành tối ưu bằng **Modular Monolith 13 module** + **PostgreSQL 16 (`pgvector` + `unaccent` + `pg_trgm`)** + **Redis 7** + **Celery Worker/Beat**.
+Ở giai đoạn G1–G3 (1 công ty, `<= 20` named users, `<= 5` concurrent, `<= 30` tài liệu / `300` passages / `50` critical fields), hệ thống vận hành tối ưu bằng **Modular Monolith 6 Bounded Contexts + 1 `ai_gateway`** (bảo toàn **5 tầng** và `13` nhóm route `/api/v1/*`) + **PostgreSQL 16 (`pgvector` + `unaccent` + `pg_trgm`)** + **Redis 7** + **Celery Worker/Beat**.
 
 ```mermaid
 flowchart TD
@@ -68,12 +68,12 @@ flowchart TD
         FE["Next.js 14 Frontend (5 routes: /, /chat, /evidence, /admin, /referrals)"]
     end
 
-    subgraph sg_be ["FastAPI Modular Monolith (:8000 /api/v1 — 13 Modules)"]
+    subgraph sg_be ["FastAPI Modular Monolith (:8000 /api/v1 — 6 Bounded Contexts + ai_gateway · 13 Routes)"]
         T1["Tầng 1: Identity, RBAC, PII Guard, Injection Guard, Quota (identity, audit)"]
-        T2["Tầng 2: Deterministic Policy & Selection Gate (policy, selection, knowledge, ingestion)"]
-        T3["Tầng 3: Pre-filtered Vietnamese Hybrid Retrieval (retrieval)"]
-        T4["Tầng 4: Bounded Non-Streaming LLM Gateway (answer + LLMGeneratorPort)"]
-        T5["Tầng 5: Final Validation, Change Impact, Governance (validation, referral, feedback, admin, evaluation)"]
+        T2["Tầng 2: Deterministic Policy & Selection Gate (policy [policy+selection+admin], knowledge [knowledge+ingestion])"]
+        T3["Tầng 3: Pre-filtered Vietnamese Hybrid Retrieval (knowledge/retrieval)"]
+        T4["Tầng 4: Bounded Non-Streaming LLM Gateway (answer + ai_gateway/OpenAICompatibleGateway)"]
+        T5["Tầng 5: Final Validation, Change Impact, Governance (answer/validation, collaboration [referral+feedback], policy/admin, audit/evaluation)"]
     end
 
     subgraph sg_data ["Data, Cache & Async Workers (Asia/Ho_Chi_Minh)"]
@@ -99,23 +99,19 @@ flowchart TD
     WORKER -->|"Embedding Only"| LLM
 ```
 
-### 3.1 Bản đồ 13 Module Backend thực tế (`backend/src/modules/*`)
+### 3.1 Bản đồ 6 Bounded Contexts + 1 `ai_gateway` thực tế (`backend/src/`)
 
-| # | Module | Bounded Context đích | Trách nhiệm lõi | Trạng thái hiện tại |
-|---:|---|---|---|---|
-| 1 | `identity` | Identity & Access | OIDC/JWT, hồ sơ user, `least privilege` & `audience` (`SEC 01`) | Đã có router/service |
-| 2 | `knowledge` | Knowledge & Retrieval | `Document`, `DocumentVersion`, `Passage`, lineage, `SnapshotAge` | Cần tách `ChangeImpact` khỏi ORM `answer` |
-| 3 | `ingestion` | Knowledge & Retrieval | Validate/import 2 CSV UTF-8 (`21`/`23` cột), Manifest, Quarantine, idempotency (`DAT 02, 08`) | Đã sửa `SourceConflict` multi-doc (`PR #50`) |
-| 4 | `retrieval` | Knowledge & Retrieval | Chuẩn hóa VN + `VIETNAMESE_CRM_SYNONYMS`, Pre-filtered Hybrid RRF (`ANS 02, VN 01`) | **Cần nối query DB thật vào `search_hybrid`** |
-| 5 | `policy` | Policy & Governance | `AuthorityEntry` (5 lớp), `PolicyVersion`, `CriticalField`, `governing_date` VN, `DAT 05` Conflict Hold | Đã có logic lõi, cần method nạp candidates từ DB |
-| 6 | `selection` | Policy & Governance | Phân giải 6 chiều `scope` (`DAT 04`) & cô lập tùy chọn `O1` (`ENABLE_O1_CONTEXT_IMPORT=False`) | Mới bổ sung (module thứ 13) |
-| 7 | `admin` | Policy & Governance | Vòng đời `7+2`, **Instant Withdrawal (`<= 300s`)**, `Emergency Disable` (`OPS 05`), `OpsSummary` | Cần chuyển `emergency_disable` sang Redis/DB shared state |
-| 8 | `answer` | Answer Orchestration | Điều phối Pipeline 5 tầng, `AnswerPackage` 7 phần, giữ `task_id` khi `follow-up`/`regenerate` | **Cần nối router → `execute_pipeline` + LLM Adapter** |
-| 9 | `validation` | Answer Orchestration | Kiểm định trích dẫn nguyên văn, toàn vẹn `CriticalField`, live re-check DB (*Worked Case 9*) | Cần bỏ import ORM chéo, dùng Read Port |
-| 10 | `referral` | Collaboration & Feedback | `LocalReferral` (`referred` → `owner_responded` → `closed`), không ghi ngược CRM (`KNW 05`) | Đã có router/service |
-| 11 | `feedback` | Collaboration & Feedback | 5 nhãn phản hồi (`KNW 07`), ẩn danh chủ đề `k >= 5`, hàng đợi `feedback_candidate` (`KNW 06`) | Đã có router/service |
-| 12 | `audit` | Audit, Cost & Compliance | `AuditLog` hạn chế quyền đọc (`SEC 01`), `UsageCostMeter` (`OPS 06`), Open Export (`OPS 08`) | Đã có router/service |
-| 13 | `evaluation` | Evaluation (Offline/QA) | Phân vùng `dev_60`, `val_40`, `sealed_100`, `challenges_80` (Chinese Wall `ensure_partition_access`) | Đã có router/service |
+Cấu trúc thư mục vật lý trong `backend/src/` đã được tổ chức lại thành **6 Bounded Contexts** (`backend/src/modules/*`) + **1 `ai_gateway`** (`backend/src/ai_gateway/`), bảo toàn nguyên vẹn **5 tầng kiến trúc** và toàn bộ **`13` nhóm route `/api/v1/*`** để không phá vỡ Frontend hay bộ kiểm thử:
+
+| # | Bounded Context / Package | Thành phần con (13 route groups `/api/v1/*`) | Tầng (5 Layers) | Trách nhiệm lõi | Trạng thái hiện tại |
+|---:|---|---|---|---|---|
+| 1 | `modules/identity/` | `identity` | Layer 1 | OIDC/JWT, hồ sơ user, `least privilege` & `audience` (`SEC 01`) | Đã triển khai |
+| 2 | `modules/policy/` | `policy` + `selection` + `admin` | Layer 2 & 5 | `AuthorityEntry` (5 lớp), `PolicyVersion`, `CriticalField`, `governing_date` VN, `DAT 05` Conflict Hold; phân giải 6 chiều `scope` (`DAT 04`) & cô lập `O1`; vòng đời `7+2`, **Instant Withdrawal (`<= 300s`)**, `Emergency Disable` (`OPS 05`) | Đã gom về Bounded Context `policy`; tiếp tục chuyển `emergency_disable` sang Redis/DB shared state |
+| 3 | `modules/knowledge/` | `knowledge` + `ingestion` + `retrieval` | Layer 2 & 3 | `Document`, `DocumentVersion`, `Passage`, lineage, `SnapshotAge`; validate/import 2 CSV UTF-8 (`21`/`23` cột), Manifest, Quarantine (`DAT 02, 08`); chuẩn hóa VN + `VIETNAMESE_CRM_SYNONYMS`, Pre-filtered Hybrid RRF (`ANS 02, VN 01`) | Đã gom về Bounded Context `knowledge`; đã nối query PostgreSQL thực tế vào `search_hybrid` (`PR #51`) |
+| 4 | `modules/answer/` | `answer` + `validation` | Layer 4 & 5 | Điều phối Pipeline 5 tầng, `AnswerPackage` 7 phần, giữ `task_id` khi `follow-up`/`regenerate`; kiểm định trích dẫn nguyên văn, toàn vẹn `CriticalField`, live re-check DB (*Worked Case 9*) | Đã gom về Bounded Context `answer`; đã nối router → `execute_pipeline` & flush FK PostgreSQL (`PR #51`) |
+| 5 | `modules/collaboration/` | `referral` + `feedback` | Layer 5 | `LocalReferral` (`referred` → `owner_responded` → `closed`, không ghi ngược CRM `KNW 05`); 5 nhãn phản hồi (`KNW 07`), ẩn danh chủ đề `k >= 5`, hàng đợi `feedback_candidate` (`KNW 06`) | Đã gom về Bounded Context `collaboration` |
+| 6 | `modules/audit/` | `audit` + `evaluation` | Layer 1 & 5 | `AuditLog` hạn chế quyền đọc (`SEC 01`), `UsageCostMeter` (`OPS 06`), Open Export (`OPS 08`); phân vùng `dev_60`, `val_40`, `sealed_100`, `challenges_80` (Chinese Wall `ensure_partition_access`) | Đã gom về Bounded Context `audit` |
+| 7 | `ai_gateway/` | `OpenAICompatibleGateway` (`LLMGeneratorPort`) | Layer 4 | Cổng AI trung lập nhà cung cấp (Cloud API trước, AI Local `vLLM`/`Ollama` sau qua cùng `base_url`), cưỡng chế `stream=False` (`INV-03`), `SEC 04`, `OPS 06` (`<= 6000`/`<= 900` tokens, `<= 20s`), fail-closed `HOLD` khi thiếu `LLM_API_KEY` | Đã triển khai tại `backend/src/ai_gateway/gateway.py` |
 
 ---
 
@@ -163,14 +159,19 @@ flowchart LR
 3. `Answer & Validation Service` tiêu thụ sự kiện (idempotent theo `event_id`) → cập nhật `AnswerPackageRecord.is_stale = True` trên DB riêng của mình + xóa Redis cache `ans:*` (`<= 300s`).
 4. **Chốt chặn đồng bộ cuối cùng (*Worked Case 9*):** Trước khi trả kết quả cho client, Tầng 5 (`ValidationGate`) vẫn thực hiện **live check** trạng thái mới nhất (via `Knowledge & Retrieval` / `Policy` read-through cache đã bị purge hoặc direct check), đảm bảo `0%` cửa sổ rò rỉ kể cả khi sự kiện async đang trên đường truyền.
 
-### 4.2 Thiết kế AI Gateway thương mại (`LLMGeneratorPort`)
-Tách hoàn toàn nghiệp vụ khỏi nhà cung cấp model:
-- **Chuẩn hóa qua `LLMGeneratorPort`:** Hỗ trợ đa provider (`openai`, `gemini`, `anthropic`, hoặc vLLM/on-prem cho khách hàng doanh nghiệp yêu cầu dữ liệu nội bộ) cấu hình bằng `LLM_PROVIDER`, `LLM_BASE_URL`, `LLM_API_KEY`, `LLM_MODEL`.
-- **Kiểm soát chi phí & an toàn cứng:**
-  - `stream = False` bắt buộc (`INV-03`).
-  - Timeout cứng (`20s`), tối đa `2` calls/package, `6.000` input / `900` output tokens (`OPS 06`).
-  - Header/flag `Zero Data Retention` & `No Training` (`SEC 04`).
-  - **Circuit Breaker & Graceful Degradation:** Khi provider lỗi, timeout hoặc chưa cấu hình key → fail-closed trả `HOLD` kèm `citations` (Tầng 3) và `critical_fields` (Tầng 2) để nhân viên vẫn tra cứu được nguyên văn chính sách mà không bị sập dịch vụ.
+### 4.2 Thiết kế AI Gateway thương mại (`LLMGeneratorPort`) — Chiến lược AI 2 Pha
+Tách hoàn toàn 6 domain module khỏi nhà cung cấp mô hình bằng 1 cổng duy nhất tại `backend/src/ai_gateway/` implement `LLMGeneratorPort` ([backend/src/shared/contracts.py](../backend/src/shared/contracts.py)):
+
+- **Pha 1 — Cloud API AI trước (`backend/src/ai_gateway/`):**
+  - **1 Adapter chuẩn OpenAI-compatible duy nhất:** `OpenAICompatibleGateway` sử dụng `httpx.AsyncClient`, cấu hình qua `LLM_PROVIDER`, `LLM_BASE_URL`, `LLM_API_KEY`, `LLM_MODEL`, `EMBEDDING_BASE_URL` (hỗ trợ OpenAI, Gemini OpenAI-compat, hoặc gateway tương thích mà không sửa nghiệp vụ).
+  - **Ràng buộc cứng về chi phí & an toàn:** `stream = False` (`INV-03`), `timeout = 20s`, tối đa `<= 2` calls/package (`OPS 06`), `6.000` input / `900` output tokens, bắt buộc **Structured JSON output**, `LLM_ALLOW_TRAINING = False` & `LLM_ZERO_DATA_RETENTION = True` (`SEC 04`).
+  - **Circuit Breaker & Fail-Closed Fallback:** Khi provider lỗi, timeout hoặc chưa cấu hình `LLM_API_KEY` → fail-closed trả `HOLD` kèm `citations` (Tầng 3) và `critical_fields` (Tầng 2) để nhân viên vẫn tra cứu được nguyên văn chính sách mà không sập dịch vụ.
+  - **Hai luồng thực thi nằm gọn trong ngân sách `<= 2 calls/package`:**
+    1. *Luồng chuẩn (có hits từ Tầng 3):* Phân tích xác định 0-call (`selection` / `retrieval`) → **Call 1** sinh RAG JSON có cấu trúc → **Call 2** (tùy chọn) sửa lỗi định dạng/trích dẫn nếu Tầng 5 (`ValidationGate`) báo lỗi.
+    2. *Luồng câu hỏi mơ hồ (0 hits từ Tầng 3):* **Call 1** phân tích/viết lại truy vấn ngắn (`<= 250` output tokens, chỉ mang tính tư vấn — `INV-01` vẫn thực thi xác định hoàn toàn trong `policy`) → **Call 2** sinh RAG JSON sau khi truy hồi lại.
+- **Pha 2 — AI Local sau (`vLLM` / `Ollama` / `llama.cpp`):**
+  - **Tái sử dụng 100% `ai_gateway`:** Chuyển sang mô hình self-hosted chỉ bằng cách đổi `LLM_BASE_URL` (cùng giao thức OpenAI-compatible), **0 thay đổi** ở 6 domain module.
+  - **Cổng kiểm soát chuyển đổi (`SEC 08` Change Control):** Khóa cấu hình phiên bản model, chạy lại bộ `dev_60/val_40` và kiểm định độc lập `S4`, có kế hoạch rollback tức thời, đáp ứng hiệu năng **`p95 <= 25s` ở `5` phiên đồng thời** (`OPS 02`), và đồng bộ `EMBEDDING_DIM` (kèm re-index) nếu thay mô hình embedding.
 
 ---
 
@@ -190,8 +191,8 @@ Tách hoàn toàn nghiệp vụ khỏi nhà cung cấp model:
 
 | Giai đoạn | Mục tiêu | Công việc kỹ thuật trọng tâm | Tiêu chí hoàn thành |
 |---|---|---|---|
-| **Giai đoạn 1: Chốt Pre-RC & G2 (Ngay bây giờ)** | Hoàn thiện Modular Monolith chuẩn Base Scope `M` | 1. Nối `POST /api/v1/answer` (`/follow-up`, `/regenerate`) vào `execute_pipeline`.<br>2. Nối DB thật vào `PolicyGate` & `RetrievalService.search_hybrid` (`pgvector` + `unaccent` + `pg_trgm`).<br>3. Cài đặt `HttpLLMGenerator` (`LLMGeneratorPort`, non-stream) + fallback `HOLD` kèm `citations` khi chưa có key.<br>4. Đưa `emergency_disabled` vào Redis/DB thay vì singleton in-memory. | Issue #48 đóng trọn vẹn; `POST /answer` → `/withdraw` đạt `stale_answers_marked >= 1` E2E; pass 100% Critical Gates G2 (`0` lỗi rò rỉ/bịa đặt/rút chậm). |
-| **Giai đoạn 2: Gom 13 → 6 (+1) Module & Tách ranh giới dữ liệu (Sau khi đóng băng G2 / đầu G3)** | Xóa phân mảnh & loại bỏ 7 điểm khớp nối ORM chéo | 1. **Gom 13 module → 6 Bounded Contexts (+1 `ai_gateway`)**, giữ nguyên 100% URL `/api/v1/...` để không phá Frontend/tests:<br>• `identity` (`identity`)<br>• `policy` (`policy` + `selection` + `admin`)<br>• `knowledge` (`knowledge` + `ingestion` + `retrieval`)<br>• `answer` (`answer` + `validation`) + package `ai_gateway`<br>• `collaboration` (`referral` + `feedback`)<br>• `audit` (`audit` + `evaluation`)<br>2. Tách logical schema PostgreSQL theo 6 Bounded Contexts.<br>3. Bổ sung bảng `outbox_events` cho `PolicyWithdrawn` & `CorpusImported`.<br>4. Cấm import `models.py` giữa các Bounded Context bằng rule CI (`import-linter`). | 0 import ORM chéo giữa 6 context; ánh xạ 1-1 sang 6 Microservices; toàn bộ giao tiếp đi qua `shared/contracts.py` & domain events; giữ nguyên contract API `/api/v1/...`. |
+| **Giai đoạn 1: Chốt G2-RC & Runtime còn lại (Hiện tại)** | Hoàn thiện Modular Monolith chuẩn Base Scope `M` | **Đã xong:** Nối `POST /api/v1/answer` (`/follow-up`, `/regenerate`) vào `execute_pipeline`, sửa thứ tự flush FK PostgreSQL, nối DB thật vào `RetrievalService.search_hybrid` (`PR #51`), và cài đặt `OpenAICompatibleGateway` tại `backend/src/ai_gateway/` (`LLMGeneratorPort`, Cloud API AI trước, non-stream `INV-03`, `SEC 04`, `OPS 06`, fail-closed).<br>**Còn lại:**<br>1. Hoàn tất wiring runtime `OpenAICompatibleGateway` vào `AnswerService` kèm fallback `HOLD` giữ `citations` & `critical_fields`.<br>2. Đưa `emergency_disabled` vào Redis/DB shared state (`ckpa:emergency_disable`) thay vì singleton in-memory. | `POST /answer` → `/withdraw` đạt `stale_answers_marked >= 1` E2E; `ai_gateway` chạy đủ 2 luồng `<= 2 calls/package`; pass 100% Critical Gates G2 (`0` lỗi rò rỉ/bịa đặt/rút chậm). |
+| **Giai đoạn 2: Tổ chức 6 Bounded Contexts + 1 `ai_gateway` & Cắt coupling ORM** | Xóa phân mảnh & cắt sạch khớp nối ORM chéo | **Đã triển khai tái cấu trúc thư mục vật lý trong `backend/src/`:** Gom 13 module thành **6 Bounded Contexts** (`identity`, `policy` [`policy`+`selection`+`admin`], `knowledge` [`knowledge`+`ingestion`+`retrieval`], `answer` [`answer`+`validation`], `collaboration` [`referral`+`feedback`], `audit` [`audit`+`evaluation`]) + **1 `ai_gateway`**, bảo toàn 100% **5 tầng kiến trúc** và `13` nhóm route `/api/v1/...`.<br>**Tiếp theo (G3):**<br>1. Cắt các điểm import ORM chéo còn lại qua `shared/contracts.py` (Ports) & bảng `outbox_events` (`PolicyWithdrawn`, `CorpusImported`).<br>2. Tách logical schema PostgreSQL theo 6 Bounded Contexts và ép rule CI `import-linter` cấm import `models.py` chéo context. | 0 import ORM chéo giữa 6 context; CI `import-linter` xanh; ánh xạ 1-1 sang 6 Microservices + 1 AI Gateway; giữ nguyên 100% contract API `/api/v1/...`. |
 | **Giai đoạn 3: Tách Microservices có chọn lọc (Thương mại hóa mở rộng)** | Scale độc lập theo tải & đa khách hàng | 1. Tách **AI Gateway Service** đầu tiên (dễ nhất, lợi ích lớn nhất về quota/đa model/bảo mật).<br>2. Tách **Knowledge & Retrieval Service** (tách tải embedding/vector search).<br>3. Bổ sung `tenant_id` + RLS; chỉ tách các service còn lại khi tải hoặc quy mô đội ngũ thực sự yêu cầu. | Đổi Adapter in-process → HTTP/gRPC không sửa nghiệp vụ `execute_pipeline`; giữ nguyên `p95 <= 25s` và `INV-01..06`. |
 
 ---
@@ -205,7 +206,7 @@ Tách hoàn toàn nghiệp vụ khỏi nhà cung cấp model:
 | **ADR-003** | **Cấm Pre-Verification Streaming (`INV-03`)** | Ngăn tuyệt đối việc hiển thị trích dẫn sai hoặc văn bản vừa bị `withdrawn` giữa chừng (*Worked Case 9*). | Phản hồi đồng bộ trong mục tiêu `p95 <= 25s` (`OPS 02`). |
 | **ADR-004** | **PostgreSQL 16 hợp nhất (`pgvector` + `unaccent` + `pg_trgm`) ở Phase 1–2** | Tối ưu chi phí vận hành cho corpus `<= 300` passages, pre-filter RBAC/trạng thái nguyên tử bằng SQL và đơn giản hóa Backup/Restore (`RTO 4h / RPO 24h`). | Khi scale hàng triệu đoạn ở Phase 3, `RetrievalPort` cho phép thay bằng cụm search chuyên dụng mà không sửa `answer`. |
 | **ADR-005** | **2 CSV UTF-8 cho Base Scope (`M`), cô lập hoàn toàn `O1` (`O`) & Open Export (`OPS 08`)** | Bảo vệ 0% PII khách hàng ở Base Scope (`SEC 02`), tránh chi phí tích hợp CRM sống ngoài phạm vi và bảo đảm exit không khóa vendor. | `O1` chỉ bật sau khi có phê duyệt thương mại, pháp lý và kiểm thử riêng. |
-| **ADR-006** | **Vendor-Neutral AI Gateway (`LLMGeneratorPort`) với Fail-Closed Fallback** | Không khóa 1 nhà cung cấp AI (RFP Mục 6 & 13); kiểm soát trần token/chi phí (`OPS 06`) và Zero Data Retention (`SEC 04`). | Khi không có LLM key hoặc provider sập, hệ thống trả `HOLD` kèm `citations` + `critical_fields` xác định. |
+| **ADR-006** | **Vendor-Neutral `ai_gateway` (`OpenAICompatibleGateway`) — Cloud API AI trước, AI Local sau (`vLLM`/`Ollama`/`llama.cpp`)** | Không khóa 1 nhà cung cấp AI (RFP Mục 6 & 13); kiểm soát trần `<= 2 calls/package` & token (`OPS 06`), Zero Data Retention (`SEC 04`), và chuyển sang AI Local chỉ bằng đổi `LLM_BASE_URL` không sửa 6 domain module. | Khi không có key hoặc provider sập → fail-closed `HOLD` kèm `citations` + `critical_fields`; chuyển AI Local bắt buộc qua `SEC 08` Change Control (`dev_60/val_40` + `S4`, `p95 <= 25s`, khớp `EMBEDDING_DIM`). |
 | **ADR-007** | **Transactional Outbox cho `INV-06` khi tách Microservices** | Đảm bảo không bao giờ mất sự kiện thu hồi chính sách giữa `Policy` và `Answer/Retrieval` khi tách DB riêng. | Kết hợp với live re-check ở Tầng 5 để loại bỏ hoàn toàn cửa sổ eventual consistency. |
 
 ---

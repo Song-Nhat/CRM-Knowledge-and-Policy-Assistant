@@ -8,7 +8,7 @@
 
 ### 1.1 Yêu cầu tiên quyết & Biến môi trường
 - **Công cụ cục bộ:** `Python 3.12+`, `Node.js 20+` (nếu chạy `frontend/` trực tiếp ngoài Docker), `Docker` & `Docker Compose v2`.
-- **Khởi tạo cấu hình:** Sao chép [.env.example](../.env.example) thành `.env` tại thư mục gốc repository và điền `LLM_API_KEY` (hoặc cấu hình `LLM_PROVIDER=openai | azure | local` sau khi được `P5` duyệt).
+- **Khởi tạo cấu hình:** Sao chép [.env.example](../.env.example) thành `.env` tại thư mục gốc repository. Giai đoạn 1 sử dụng **Cloud API AI trước** qua `ai_gateway` tương thích OpenAI (`LLM_PROVIDER`, `LLM_BASE_URL`, `LLM_API_KEY`, `LLM_MODEL`, khóa cứng `LLM_ALLOW_TRAINING=false`, `LLM_ZERO_DATA_RETENTION=true` và công bố/phê duyệt nhà cung cấp theo `SEC 04` với `P5` trước khi đưa dữ liệu thật); phương án **AI Local** (`vLLM`/`Ollama`) được chuyển sang giai đoạn sau thông qua cùng cấu hình `LLM_BASE_URL`. *(Lưu ý: `ai_gateway` và wiring `LLM_BASE_URL` trong `backend/src/config.py` đang thuộc hạng mục G2 còn lại, chưa nối sẵn trên tag `v0.3.0-g2-rc`.)*
   - Kiểm tra lại các cờ bất biến trong `.env`: `APP_TIMEZONE=Asia/Ho_Chi_Minh`, `ENABLE_ANSWER_STREAMING=false`, `ANSWER_SYSTEM_PROMPT_PATH=prompts/answer_system_vi.txt`, `LLM_REQUEST_TIMEOUT_SECONDS=20`, `OPS_LATENCY_P95_SECONDS=25`, `EMERGENCY_DISABLE_CACHE_KEY=ckpa:emergency_disable`, `EMBEDDING_DIM=1536`, `IMPORT_SNAPSHOT_STALENESS_HOURS=25`, `CACHE_WITHDRAWAL_MAX_SECONDS=300`.
 
 ### 1.2 Khởi chạy Hybrid Dev (Windows `dev.ps1` / Linux `Makefile`)
@@ -178,6 +178,8 @@ Mọi thay đổi về **nhà cung cấp LLM/Embedding, phiên bản model, syst
 2. Xin phê duyệt của `P1`, `P2` (nếu đổi nội dung/logic chính sách) và `P5` (nếu đổi subprocessor/nơi xử lý dữ liệu — `SEC 04`).
 3. Chạy lại bộ kiểm thử hồi quy + kiểm tra độc lập của `S4` trên các kiểm soát bị ảnh hưởng.
 4. Triển khai kèm khả năng rollback tức thì hoặc tắt khẩn cấp `Emergency Disable`.
+
+> **Chuyển đổi Cloud API AI → AI Local hoặc đổi Embedding Model:** Việc chuyển từ **Cloud API AI** sang **AI Local** (`vLLM`/`Ollama`) hoặc thay đổi mô hình embedding (`EMBEDDING_DIM`) bắt buộc đi qua quy trình `SEC 08` Change Control: lập hồ sơ cấu hình (`LLM_PROVIDER`, `LLM_BASE_URL`, `LLM_MODEL`, `EMBEDDING_DIM`), chạy lại kiểm thử `dev_60/val_40` + kiểm tra độc lập của `S4`, đo lại benchmark độ trễ `p95 <= 25s` ở `5` phiên đồng thời (`OPS 02`) và kèm kế hoạch rollback.
 
 ---
 
