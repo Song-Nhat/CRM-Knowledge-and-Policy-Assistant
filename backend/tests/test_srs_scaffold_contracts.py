@@ -13,9 +13,9 @@ from src.config import settings
 from src.main import app
 from src.modules.answer.schemas import AnswerPackage, AnswerQueryRequest
 from src.modules.answer.service import INTERNAL_USE_WARNING_VI, AnswerOrchestratorService
-from src.modules.evaluation.schemas import EvaluationRunCreateRequest
-from src.modules.evaluation.service import EvaluationService
-from src.modules.ingestion.service import (
+from src.modules.audit.evaluation.schemas import EvaluationRunCreateRequest
+from src.modules.audit.evaluation.service import EvaluationService
+from src.modules.knowledge.ingestion.service import (
     CRITICAL_FIELDS_CSV_COLUMNS,
     PASSAGES_CSV_COLUMNS,
     IngestionService,

@@ -12,7 +12,7 @@ import pytest
 import redis
 from kombu.exceptions import KombuError
 
-from src.modules.admin.service import AdminService
+from src.modules.policy.admin.service import AdminService
 from src.shared.exceptions import AuthorityUnavailable
 
 _REPO_ROOT = Path(__file__).resolve().parents[3]
@@ -187,8 +187,8 @@ async def test_ckpa98_p1_admin_purge_falls_back_to_direct_redis_and_fails_closed
     mock_celery.send_task.side_effect = KombuError("Broker down")
 
     with (
-        patch("src.modules.admin.service.Celery", return_value=mock_celery),
-        patch("src.modules.admin.service.redis.from_url", return_value=fake),
+        patch("src.modules.policy.admin.service.Celery", return_value=mock_celery),
+        patch("src.modules.policy.admin.service.redis.from_url", return_value=fake),
     ):
         await service._trigger_cache_purge("PV-FALLBACK", "DV-FALLBACK", None)
 
@@ -198,9 +198,9 @@ async def test_ckpa98_p1_admin_purge_falls_back_to_direct_redis_and_fails_closed
 
     # Dual outage (Celery + Redis down) -> fail-closed AuthorityUnavailable & emergency disable
     with (
-        patch("src.modules.admin.service.Celery", return_value=mock_celery),
+        patch("src.modules.policy.admin.service.Celery", return_value=mock_celery),
         patch(
-            "src.modules.admin.service.redis.from_url",
+            "src.modules.policy.admin.service.redis.from_url",
             side_effect=redis.ConnectionError("Redis also down"),
         ),
     ):

@@ -20,17 +20,17 @@ from fastapi.testclient import TestClient
 
 from src.config import settings
 from src.main import app
+from src.modules.knowledge.retrieval.service import RetrievalService
 from src.modules.policy.schemas import ApplicabilityCandidate, CriticalFieldItem
-from src.modules.policy.service import PolicyService
-from src.modules.retrieval.service import RetrievalService
-from src.modules.selection.o1_context import (
+from src.modules.policy.selection.o1_context import (
     CustomerContextO1,
     apply_o1_to_scope_dimensions,
     validate_o1_batch_caps,
     validate_o1_customer_record,
 )
-from src.modules.selection.schemas import ScopeDimensions
-from src.modules.selection.service import SelectionService
+from src.modules.policy.selection.schemas import ScopeDimensions
+from src.modules.policy.selection.service import SelectionService
+from src.modules.policy.service import PolicyService
 from src.shared.auth import AuthenticatedUser, create_access_token
 from src.shared.contracts import PolicyGateDecision
 from src.shared.enums import (

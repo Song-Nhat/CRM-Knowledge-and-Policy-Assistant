@@ -10,8 +10,8 @@ from src.db import Base
 from src.modules.answer.models import AnswerCitationRecord, AnswerPackageRecord
 from src.modules.answer.schemas import AnswerCitation, AnswerPackage
 from src.modules.answer.service import AnswerOrchestratorService
-from src.modules.feedback.models import FeedbackCandidate
-from src.modules.feedback.service import FeedbackService
+from src.modules.collaboration.feedback.models import FeedbackCandidate
+from src.modules.collaboration.feedback.service import FeedbackService
 from src.modules.knowledge.change_impact import ChangeImpactService
 from src.modules.knowledge.models import ChangeImpactReport
 from src.shared.auth import AuthenticatedUser
@@ -154,8 +154,8 @@ async def test_unanswered_topic_counts_are_suppressed_until_k_five_and_redact_pi
 
 @pytest.mark.asyncio
 async def test_validation_does_not_disclose_another_users_answer_state() -> None:
-    from src.modules.validation.router import verify_authoritative_state
-    from src.modules.validation.schemas import FinalValidationRequest
+    from src.modules.answer.validation.router import verify_authoritative_state
+    from src.modules.answer.validation.schemas import FinalValidationRequest
 
     engine, session = _create_session([AnswerPackageRecord.__table__])
     try:

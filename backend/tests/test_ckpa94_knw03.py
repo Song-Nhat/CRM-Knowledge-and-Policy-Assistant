@@ -8,11 +8,11 @@ import pytest
 from sqlalchemy import create_engine
 from sqlalchemy.orm import Session
 
-import src.modules.admin.service as admin_service_module
+import src.modules.policy.admin.service as admin_service_module
 from src.db import Base
-from src.modules.admin.models import ALLOWED_LIFECYCLE_TRANSITIONS, KNW03_LIFECYCLE_STATUSES
-from src.modules.admin.service import AdminService
 from src.modules.knowledge.models import Document, DocumentVersion, Passage
+from src.modules.policy.admin.models import ALLOWED_LIFECYCLE_TRANSITIONS, KNW03_LIFECYCLE_STATUSES
+from src.modules.policy.admin.service import AdminService
 from src.modules.policy.models import CriticalField, Policy, PolicyLifecycleEvent, PolicyVersion
 from src.shared.auth import AuthenticatedUser
 from src.shared.enums import PolicyLifecycleStatus, UserRole

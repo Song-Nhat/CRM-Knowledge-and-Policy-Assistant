@@ -7,8 +7,8 @@ from collections import Counter
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from src.modules.feedback.models import FeedbackCandidate
-from src.modules.feedback.schemas import (
+from src.modules.collaboration.feedback.models import FeedbackCandidate
+from src.modules.collaboration.feedback.schemas import (
     FeedbackCandidateResponse,
     FeedbackCreateRequest,
     UnansweredTopicCount,

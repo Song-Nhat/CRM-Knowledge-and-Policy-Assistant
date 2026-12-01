@@ -4,12 +4,12 @@ from fastapi import APIRouter, Depends, Query
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.db import get_db
-from src.modules.feedback.schemas import (
+from src.modules.collaboration.feedback.schemas import (
     FeedbackCandidateResponse,
     FeedbackCreateRequest,
     UnansweredTopicCount,
 )
-from src.modules.feedback.service import FeedbackService
+from src.modules.collaboration.feedback.service import FeedbackService
 from src.shared.auth import AuthenticatedUser, get_current_user, require_roles
 from src.shared.enums import FeedbackReason, UserRole
 

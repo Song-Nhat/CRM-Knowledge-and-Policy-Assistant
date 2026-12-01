@@ -8,8 +8,8 @@ from fastapi import APIRouter, Depends, HTTPException, status
 from pydantic import BaseModel, Field
 
 from src.modules.policy.schemas import ApplicabilityCandidate, CriticalFieldItem
-from src.modules.selection.schemas import ScopeDimensions, SelectionResult
-from src.modules.selection.service import SelectionService
+from src.modules.policy.selection.schemas import ScopeDimensions, SelectionResult
+from src.modules.policy.selection.service import SelectionService
 from src.shared.auth import AuthenticatedUser, get_current_user
 from src.shared.contracts import PolicyGateDecision
 from src.shared.enums import UserRole

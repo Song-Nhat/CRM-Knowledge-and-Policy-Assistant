@@ -12,18 +12,18 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from src.config import settings
 from src.modules.answer.models import AnswerCitationRecord, AnswerPackageRecord
 from src.modules.answer.schemas import AnswerCitation, AnswerPackage, AnswerQueryRequest
+from src.modules.answer.validation.service import ValidationService
 from src.modules.audit.service import AuditService
+from src.modules.knowledge.retrieval.service import RetrievalService
 from src.modules.knowledge.schemas import PassageSummary
 from src.modules.policy.schemas import ApplicabilityCandidate, CriticalFieldItem
-from src.modules.policy.service import PolicyService
-from src.modules.retrieval.service import RetrievalService
-from src.modules.selection.o1_context import (
+from src.modules.policy.selection.o1_context import (
     CustomerContextO1,
     apply_o1_to_scope_dimensions,
     validate_o1_customer_record,
 )
-from src.modules.selection.schemas import ScopeDimensions
-from src.modules.validation.service import ValidationService
+from src.modules.policy.selection.schemas import ScopeDimensions
+from src.modules.policy.service import PolicyService
 from src.shared.auth import AuthenticatedUser
 from src.shared.contracts import (
     AuditMeterPort,

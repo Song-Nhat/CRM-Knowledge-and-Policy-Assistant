@@ -5,8 +5,11 @@ import uuid
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from src.modules.evaluation.models import EvaluationRun
-from src.modules.evaluation.schemas import EvaluationRunCreateRequest, EvaluationRunResponse
+from src.modules.audit.evaluation.models import EvaluationRun
+from src.modules.audit.evaluation.schemas import (
+    EvaluationRunCreateRequest,
+    EvaluationRunResponse,
+)
 from src.shared.auth import AuthenticatedUser, ensure_partition_access
 from src.shared.enums import EvalPartition, ReleaseGate
 

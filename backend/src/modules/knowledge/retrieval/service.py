@@ -8,12 +8,12 @@ from sqlalchemy import select
 
 from src.config import settings
 from src.modules.knowledge.models import DocumentVersion, Passage
-from src.modules.knowledge.schemas import PassageSummary
-from src.modules.retrieval.models import (
+from src.modules.knowledge.retrieval.models import (
     VIETNAMESE_CRM_SYNONYMS,
     VIETNAMESE_NEGATIONS,
     VIETNAMESE_UNACCENT_MAPPINGS,
 )
+from src.modules.knowledge.schemas import PassageSummary
 from src.shared.auth import AuthenticatedUser, check_policy_audience
 from src.shared.contracts import HybridQuerySpec
 from src.shared.enums import PolicyLifecycleStatus

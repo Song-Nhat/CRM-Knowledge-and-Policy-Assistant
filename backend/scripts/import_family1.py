@@ -6,7 +6,7 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 
 from src.db import AsyncSessionLocal
-from src.modules.ingestion.service import IngestionService
+from src.modules.knowledge.ingestion.service import IngestionService
 from src.shared.enums import BatchType
 
 ROOT = Path(__file__).resolve().parents[2]

@@ -17,12 +17,12 @@ from typing import Any
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from src.modules.referral.schemas import (
+from src.modules.collaboration.referral.schemas import (
     AnnexBHandlingResult,
     AnnexBReferralRequest,
     ReferralCreateRequest,
 )
-from src.modules.referral.service import ReferralService
+from src.modules.collaboration.referral.service import ReferralService
 from src.shared.auth import AuthenticatedUser
 from src.shared.enums import AnswerStatus, PolicyFamily
 from src.shared.exceptions import PolicyNotFound

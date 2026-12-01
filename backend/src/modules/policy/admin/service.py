@@ -17,13 +17,6 @@ from sqlalchemy.exc import OperationalError, SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.config import settings
-from src.modules.admin.models import ALLOWED_LIFECYCLE_TRANSITIONS, KNW03_LIFECYCLE_STATUSES
-from src.modules.admin.schemas import (
-    AdminOpsSummaryResponse,
-    InstantWithdrawalResponse,
-    LifecycleTransitionResponse,
-    UptimeProbeResponse,
-)
 from src.modules.audit.models import AuditLog
 from src.modules.knowledge.change_impact import ChangeImpactService
 from src.modules.knowledge.change_impact_schemas import ChangeImpactReportResponse
@@ -32,6 +25,13 @@ from src.modules.knowledge.models import (
     DocumentVersion,
     Passage,
     PassageEmbedding,
+)
+from src.modules.policy.admin.models import ALLOWED_LIFECYCLE_TRANSITIONS, KNW03_LIFECYCLE_STATUSES
+from src.modules.policy.admin.schemas import (
+    AdminOpsSummaryResponse,
+    InstantWithdrawalResponse,
+    LifecycleTransitionResponse,
+    UptimeProbeResponse,
 )
 from src.modules.policy.models import CriticalField, PolicyLifecycleEvent, PolicyVersion
 from src.shared.auth import AuthenticatedUser

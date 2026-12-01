@@ -17,18 +17,18 @@ from sqlalchemy.exc import OperationalError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.config import settings
-from src.modules.ingestion.models import (
+from src.modules.knowledge.change_impact import ChangeImpactService
+from src.modules.knowledge.ingestion.models import (
     ImportBatch,
     ImportManifest,
     ImportRecord,
     QuarantineRow,
 )
-from src.modules.ingestion.schemas import (
+from src.modules.knowledge.ingestion.schemas import (
     CsvValidationReport,
     QuarantineIssue,
     QuarantineItemResponse,
 )
-from src.modules.knowledge.change_impact import ChangeImpactService
 from src.modules.knowledge.models import Document, DocumentVersion, Passage
 from src.modules.policy.models import CriticalField, Policy, PolicyVersion
 from src.shared.enums import (

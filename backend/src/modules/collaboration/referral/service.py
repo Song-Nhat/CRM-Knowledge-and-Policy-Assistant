@@ -18,8 +18,8 @@ from typing import Any
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from src.modules.referral.models import LocalReferral
-from src.modules.referral.schemas import (
+from src.modules.collaboration.referral.models import LocalReferral
+from src.modules.collaboration.referral.schemas import (
     ReferralCreateRequest,
     ReferralResponse,
     ReferralUpdateRequest,

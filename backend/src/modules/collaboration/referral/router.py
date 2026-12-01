@@ -4,15 +4,15 @@ from fastapi import APIRouter, Depends, Query
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.db import get_db
-from src.modules.referral.annex_b_handler import AnnexBReferralHandler
-from src.modules.referral.schemas import (
+from src.modules.collaboration.referral.annex_b_handler import AnnexBReferralHandler
+from src.modules.collaboration.referral.schemas import (
     AnnexBHandlingResult,
     AnnexBReferralRequest,
     ReferralCreateRequest,
     ReferralResponse,
     ReferralUpdateRequest,
 )
-from src.modules.referral.service import ReferralService
+from src.modules.collaboration.referral.service import ReferralService
 from src.shared.auth import AuthenticatedUser, get_current_user, require_roles
 from src.shared.enums import ReferralStatus, UserRole
 

@@ -21,13 +21,13 @@ from sqlalchemy.orm import Session
 
 from src.db import Base
 from src.modules.answer.models import AnswerCitationRecord, AnswerPackageRecord
-from src.modules.ingestion.models import (
+from src.modules.knowledge.ingestion.models import (
     ImportBatch,
     ImportManifest,
     ImportRecord,
     QuarantineRow,
 )
-from src.modules.ingestion.service import (
+from src.modules.knowledge.ingestion.service import (
     MANIFEST_CSV_COLUMNS,
     IngestionService,
     StaleBatchRejected,

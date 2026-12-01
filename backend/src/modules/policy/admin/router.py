@@ -4,7 +4,8 @@ from fastapi import APIRouter, Depends, Query
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.db import get_db
-from src.modules.admin.schemas import (
+from src.modules.knowledge.change_impact_schemas import ChangeImpactReportResponse
+from src.modules.policy.admin.schemas import (
     AdminOpsSummaryResponse,
     EmergencyDisableRequest,
     InstantWithdrawalRequest,
@@ -13,8 +14,7 @@ from src.modules.admin.schemas import (
     LifecycleTransitionResponse,
     UptimeProbeResponse,
 )
-from src.modules.admin.service import AdminService
-from src.modules.knowledge.change_impact_schemas import ChangeImpactReportResponse
+from src.modules.policy.admin.service import AdminService
 from src.shared.auth import AuthenticatedUser, get_current_user, require_roles
 from src.shared.enums import UserRole
 

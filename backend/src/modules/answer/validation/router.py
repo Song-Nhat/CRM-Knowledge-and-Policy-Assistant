@@ -6,15 +6,15 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.db import get_db
 from src.modules.answer.models import AnswerCitationRecord, AnswerPackageRecord
-from src.modules.knowledge.change_impact import ACTIVE_VIEW_REFRESH_INTERVAL_SECONDS
-from src.modules.knowledge.service import KnowledgeService
-from src.modules.policy.models import CriticalField, PolicyVersion
-from src.modules.validation.schemas import (
+from src.modules.answer.validation.schemas import (
     CitationCheckInput,
     FinalValidationRequest,
     FinalValidationResponse,
 )
-from src.modules.validation.service import ValidationService
+from src.modules.answer.validation.service import ValidationService
+from src.modules.knowledge.change_impact import ACTIVE_VIEW_REFRESH_INTERVAL_SECONDS
+from src.modules.knowledge.service import KnowledgeService
+from src.modules.policy.models import CriticalField, PolicyVersion
 from src.shared.auth import AuthenticatedUser, get_current_user
 from src.shared.enums import PolicyLifecycleStatus
 from src.shared.exceptions import (

@@ -33,11 +33,11 @@ from fastapi.testclient import TestClient
 from src.config import settings
 from src.main import app
 from src.modules.policy.schemas import ApplicabilityCandidate
-from src.modules.selection.schemas import (
+from src.modules.policy.selection.schemas import (
     ScopeDimensions,
     SelectionResult,
 )
-from src.modules.selection.service import SelectionService
+from src.modules.policy.selection.service import SelectionService
 from src.shared.auth import AuthenticatedUser, create_access_token
 from src.shared.contracts import PolicyGateDecision
 from src.shared.enums import (

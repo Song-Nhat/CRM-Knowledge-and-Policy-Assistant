@@ -4,10 +4,10 @@ import re
 
 from src.config import settings
 from src.modules.answer.schemas import AnswerPackage
+from src.modules.answer.validation.models import ValidationOutcome
+from src.modules.answer.validation.schemas import CitationCheckInput
 from src.modules.knowledge.schemas import PassageSummary
 from src.modules.policy.schemas import CriticalFieldItem
-from src.modules.validation.models import ValidationOutcome
-from src.modules.validation.schemas import CitationCheckInput
 from src.shared.auth import AuthenticatedUser, check_policy_audience
 from src.shared.enums import (
     AnswerStatus,

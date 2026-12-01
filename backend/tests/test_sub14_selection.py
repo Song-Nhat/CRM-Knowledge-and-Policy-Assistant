@@ -31,8 +31,8 @@ from zoneinfo import ZoneInfo
 import pytest
 
 from src.modules.policy.schemas import ApplicabilityCandidate, CriticalFieldItem
-from src.modules.selection.schemas import ScopeDimensions, SelectionResult
-from src.modules.selection.service import SelectionService
+from src.modules.policy.selection.schemas import ScopeDimensions, SelectionResult
+from src.modules.policy.selection.service import SelectionService
 from src.shared.contracts import PolicyGateDecision
 from src.shared.enums import (
     AuthorityTier,
@@ -372,10 +372,10 @@ class TestScopeMatcher6Dim:
 class TestCriticalFieldLookup:
     """DAT 06, DAT 08: Deterministic lookup – 0% LLM, ≤ 50 rows, annotation checks."""
 
-    from src.modules.selection.schemas import CriticalFieldLookupRequest
+    from src.modules.policy.selection.schemas import CriticalFieldLookupRequest
 
     def test_lookup_returns_fields_for_matching_version(self, svc: SelectionService):
-        from src.modules.selection.schemas import CriticalFieldLookupRequest
+        from src.modules.policy.selection.schemas import CriticalFieldLookupRequest
 
         vid = "V-TEST-001"
         cf = _make_cf(policy_version_id=vid)
@@ -388,7 +388,7 @@ class TestCriticalFieldLookup:
         assert result[0].has_missing_annotations is False
 
     def test_lookup_excludes_other_versions(self, svc: SelectionService):
-        from src.modules.selection.schemas import CriticalFieldLookupRequest
+        from src.modules.policy.selection.schemas import CriticalFieldLookupRequest
 
         vid = "V-MINE"
         other_vid = "V-OTHER"
@@ -401,7 +401,7 @@ class TestCriticalFieldLookup:
         assert result[0].fields_found == 1
 
     def test_lookup_excludes_withdrawn_fields(self, svc: SelectionService):
-        from src.modules.selection.schemas import CriticalFieldLookupRequest
+        from src.modules.policy.selection.schemas import CriticalFieldLookupRequest
 
         vid = "V-WTEST"
         cf_ok = _make_cf(policy_version_id=vid, field_id="OK")
@@ -417,7 +417,7 @@ class TestCriticalFieldLookup:
         assert result[0].fields_found == 1
 
     def test_lookup_excludes_draft_fields(self, svc: SelectionService):
-        from src.modules.selection.schemas import CriticalFieldLookupRequest
+        from src.modules.policy.selection.schemas import CriticalFieldLookupRequest
 
         vid = "V-DRAFT"
         cf_draft = _make_cf(policy_version_id=vid, status=PolicyLifecycleStatus.DRAFT)
@@ -428,7 +428,7 @@ class TestCriticalFieldLookup:
         assert result[0].fields_found == 0
 
     def test_lookup_caps_at_50_rows(self, svc: SelectionService):
-        from src.modules.selection.schemas import CriticalFieldLookupRequest
+        from src.modules.policy.selection.schemas import CriticalFieldLookupRequest
 
         vid = "V-CAP"
         # Create 60 fields; expect cap at 50
@@ -442,7 +442,7 @@ class TestCriticalFieldLookup:
     def test_dat08_missing_source_clause_triggers_annotation_flag(
         self, svc: SelectionService
     ):
-        from src.modules.selection.schemas import CriticalFieldLookupRequest
+        from src.modules.policy.selection.schemas import CriticalFieldLookupRequest
 
         vid = "V-ANN"
         cf_bad = _make_cf(policy_version_id=vid, source_clause="")
@@ -457,7 +457,7 @@ class TestCriticalFieldLookup:
     def test_dat08_missing_value_triggers_annotation_flag(
         self, svc: SelectionService
     ):
-        from src.modules.selection.schemas import CriticalFieldLookupRequest
+        from src.modules.policy.selection.schemas import CriticalFieldLookupRequest
 
         vid = "V-VAL"
         cf_bad = _make_cf(policy_version_id=vid, value="")
@@ -508,7 +508,7 @@ class TestHoldGate:
         assert "DAT05_SOURCE_CONFLICT" in codes
 
     def test_hold_dat08_missing_annotation(self, svc: SelectionService):
-        from src.modules.selection.schemas import CriticalFieldLookupResult
+        from src.modules.policy.selection.schemas import CriticalFieldLookupResult
 
         vid = "V-ANN-HOLD"
         gate = _make_gate_ok([vid])
@@ -525,7 +525,7 @@ class TestHoldGate:
         assert "DAT08_MISSING_TABLE_OR_ANNOTATION" in codes
 
     def test_no_hold_when_all_conditions_pass(self, svc: SelectionService):
-        from src.modules.selection.schemas import CriticalFieldLookupResult
+        from src.modules.policy.selection.schemas import CriticalFieldLookupResult
 
         vid = "V-OK"
         gate = _make_gate_ok([vid])
@@ -541,7 +541,7 @@ class TestHoldGate:
         assert hold.combined_reason_vi is None
 
     def test_hold_combined_reason_contains_all_triggers(self, svc: SelectionService):
-        from src.modules.selection.schemas import CriticalFieldLookupResult
+        from src.modules.policy.selection.schemas import CriticalFieldLookupResult
 
         vid = "V-MULTI"
         gate = _make_gate_conflict(["V-MULTI"])  # DAT 05 conflict
@@ -583,7 +583,7 @@ class TestHoldGate:
         and the pipeline CANNOT proceed.  This test iterates all three to confirm
         100% coverage.
         """
-        from src.modules.selection.schemas import CriticalFieldLookupResult
+        from src.modules.policy.selection.schemas import CriticalFieldLookupResult
 
         # Case 1: No applicable version (DAT 04)
         gate_no_ver = _make_gate_no_versions()
@@ -830,7 +830,7 @@ class TestSelectionSchemaInvariants:
             )
 
     def test_hold_trigger_code_is_constrained_literal(self):
-        from src.modules.selection.schemas import HoldTrigger
+        from src.modules.policy.selection.schemas import HoldTrigger
 
         with pytest.raises(Exception):
             HoldTrigger(
@@ -1073,9 +1073,9 @@ class TestG1BlockerRemediations:
         )
 
     def test_validation_service_blocks_tombstoned_draft_and_partial_digit_matches(self):
+        from src.modules.answer.validation.schemas import CitationCheckInput
+        from src.modules.answer.validation.service import ValidationService
         from src.modules.knowledge.schemas import PassageSummary
-        from src.modules.validation.schemas import CitationCheckInput
-        from src.modules.validation.service import ValidationService
         from src.shared.auth import AuthenticatedUser
         from src.shared.enums import UserRole
         from src.shared.exceptions import CitationValidationFailed, PolicyWithdrawn

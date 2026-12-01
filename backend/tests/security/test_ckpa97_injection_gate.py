@@ -19,8 +19,8 @@ import pytest
 
 from src.modules.answer.schemas import AnswerCitation, AnswerPackage, AnswerQueryRequest
 from src.modules.answer.service import AnswerOrchestratorService
+from src.modules.answer.validation.service import ValidationService
 from src.modules.knowledge.schemas import PassageSummary
-from src.modules.validation.service import ValidationService
 from src.shared.auth import AuthenticatedUser
 from src.shared.enums import (
     AnswerStatus,
@@ -489,8 +489,8 @@ class TestPipelineInjectionHold:
     """Kiểm tra rằng pipeline trả HOLD khi câu hỏi có injection — không stream gì."""
 
     def _make_service(self) -> AnswerOrchestratorService:
+        from src.modules.knowledge.retrieval.service import RetrievalService
         from src.modules.policy.service import PolicyService
-        from src.modules.retrieval.service import RetrievalService
 
         policy_gate = MagicMock(spec=PolicyService)
         policy_gate.resolve_governing_date_vn.return_value = (date(2026, 11, 30), False, False)
@@ -546,8 +546,8 @@ class TestPipelineInjectionHold:
     @pytest.mark.asyncio
     async def test_injection_in_policy_chunk_returns_hold(self) -> None:
         """Injection nằm trong policy chunk retrieved → pipeline HOLD trước Layer 4."""
+        from src.modules.knowledge.retrieval.service import RetrievalService
         from src.modules.policy.service import PolicyService
-        from src.modules.retrieval.service import RetrievalService
 
         policy_gate = MagicMock(spec=PolicyService)
         policy_gate.resolve_governing_date_vn.return_value = (date(2026, 11, 30), False, False)
@@ -612,8 +612,8 @@ class TestFinalGateOutputLeak:
 
     @pytest.mark.asyncio
     async def test_llm_output_with_api_key_blocked(self) -> None:
+        from src.modules.knowledge.retrieval.service import RetrievalService
         from src.modules.policy.service import PolicyService
-        from src.modules.retrieval.service import RetrievalService
         from src.shared.contracts import LLMGenerationResult, LLMGeneratorPort
 
         policy_gate = MagicMock(spec=PolicyService)
@@ -681,7 +681,7 @@ class TestWithdrawalBeforeDelivery:
     """SEC 05 / KNW 04: Nếu nguồn bị thu hồi ngay trước khi gate chạy → STALE, không gửi gì."""
 
     def test_withdrawn_passage_raises_policy_withdrawn(self) -> None:
-        from src.modules.validation.schemas import CitationCheckInput
+        from src.modules.answer.validation.schemas import CitationCheckInput
 
         service = ValidationService()
         withdrawn = _make_passage(
@@ -702,7 +702,7 @@ class TestWithdrawalBeforeDelivery:
             service.verify_citations_and_state(_READER, citations, authoritative)
 
     def test_tombstoned_passage_raises_policy_withdrawn(self) -> None:
-        from src.modules.validation.schemas import CitationCheckInput
+        from src.modules.answer.validation.schemas import CitationCheckInput
 
         service = ValidationService()
         tombstoned = _make_passage(

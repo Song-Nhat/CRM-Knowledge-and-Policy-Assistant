@@ -29,13 +29,13 @@ from functools import lru_cache
 from zoneinfo import ZoneInfo
 
 from src.config import settings
-from src.modules.policy.schemas import ApplicabilityCandidate, CriticalFieldItem
-from src.modules.retrieval.models import (
+from src.modules.knowledge.retrieval.models import (
     VIETNAMESE_CRM_SYNONYMS,
     VIETNAMESE_TECHNICAL_TERMS,
     VIETNAMESE_UNACCENT_MAPPINGS,
 )
-from src.modules.selection.schemas import (
+from src.modules.policy.schemas import ApplicabilityCandidate, CriticalFieldItem
+from src.modules.policy.selection.schemas import (
     CriticalFieldLookupRequest,
     CriticalFieldLookupResult,
     GoverningDateResult,

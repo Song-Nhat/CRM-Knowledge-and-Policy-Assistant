@@ -13,7 +13,7 @@ from typing import Any
 from pydantic import BaseModel, ConfigDict, Field
 
 from src.config import settings
-from src.modules.selection.schemas import ScopeDimensions
+from src.modules.policy.selection.schemas import ScopeDimensions
 
 # Hard caps per CAP-18 / DAT 07
 MAX_O1_INIT_ROWS: int = 2000

@@ -2,8 +2,8 @@
 
 from fastapi import APIRouter, Depends
 
-from src.modules.retrieval.schemas import RetrievalSearchRequest, RetrievalSearchResponse
-from src.modules.retrieval.service import RetrievalService
+from src.modules.knowledge.retrieval.schemas import RetrievalSearchRequest, RetrievalSearchResponse
+from src.modules.knowledge.retrieval.service import RetrievalService
 from src.shared.auth import AuthenticatedUser, get_current_user
 
 router = APIRouter()

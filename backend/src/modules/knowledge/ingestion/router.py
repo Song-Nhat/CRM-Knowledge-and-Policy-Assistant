@@ -7,8 +7,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.config import settings
 from src.db import get_db
-from src.modules.ingestion.schemas import CsvValidationReport, QuarantineItemResponse
-from src.modules.ingestion.service import (
+from src.modules.knowledge.ingestion.schemas import CsvValidationReport, QuarantineItemResponse
+from src.modules.knowledge.ingestion.service import (
     CorpusCeilingExceeded,
     IdempotencyKeyConflict,
     IngestionService,
