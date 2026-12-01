@@ -53,6 +53,9 @@ class _AsyncSessionAdapter:
     def add(self, entity: Any) -> None:
         self.session.add(entity)
 
+    async def flush(self) -> None:
+        self.session.flush()
+
     async def commit(self) -> None:
         self.session.commit()
 
