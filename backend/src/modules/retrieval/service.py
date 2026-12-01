@@ -126,6 +126,7 @@ class RetrievalService:
         allow_historical: bool = False,
         allow_future_preview: bool = False,
         top_k: int | None = None,
+        enforce_limit: bool = True,
     ) -> list[PassageSummary]:
         """Enforce RBAC (SEC 01) and strict 7 lifecycle states (KNW 03) BEFORE ranking.
 
@@ -215,7 +216,7 @@ class RetrievalService:
                             continue
 
             filtered.append(p)
-            if len(filtered) >= limit:
+            if enforce_limit and len(filtered) >= limit:
                 break
 
         return filtered
@@ -245,18 +246,81 @@ class RetrievalService:
         self,
         user: AuthenticatedUser,
         spec: HybridQuerySpec,
+        *,
+        db: object | None = None,
     ) -> list[PassageSummary]:
-        """Run pre-filtered Vietnamese hybrid retrieval (RRF scaffold for Gate G1)."""
-        _normalized, _expanded = self.normalize_query_vi(spec.query)
-        # TODO(G1): Query PostgreSQL pgvector + FTS + pg_trgm candidates matching
-        # spec.applicable_version_ids and rank via compute_rrf_score after prefilter_passages.
-        return self.prefilter_passages(
+        """Run pre-filtered Vietnamese hybrid retrieval (RBAC & lifecycle BEFORE ranking)."""
+        normalized, expanded = self.normalize_query_vi(spec.query)
+        if db is None:
+            return self.prefilter_passages(
+                user,
+                [],
+                governing_date=spec.governing_date,
+                allow_historical=spec.allow_historical,
+                allow_future_preview=spec.allow_future_preview,
+                top_k=spec.top_k,
+            )
+
+        stmt = (
+            select(Passage, DocumentVersion)
+            .join(DocumentVersion, Passage.document_version_id == DocumentVersion.id)
+            .where(
+                Passage.is_tombstoned.is_(False),
+                Passage.status != PolicyLifecycleStatus.WITHDRAWN.value,
+            )
+        )
+        if spec.applicable_version_ids:
+            stmt = stmt.where(Passage.document_version_id.in_(spec.applicable_version_ids))
+
+        rows = (await db.execute(stmt)).all()  # type: ignore[attr-defined]
+        raw_candidates: list[PassageSummary] = [
+            PassageSummary(
+                passage_id=passage.id,
+                document_id=passage.document_id,
+                document_version_id=passage.document_version_id,
+                title=passage.title,
+                content=passage.content,
+                source_ref=passage.source_ref,
+                page_number=passage.page_number,
+                clause_ref=passage.clause_ref,
+                language=passage.language,
+                scope=passage.scope,
+                audience=[a.strip() for a in passage.audience.split(",") if a.strip()],
+                status=PolicyLifecycleStatus(passage.status),
+                has_essential_attachments=passage.has_essential_attachments,
+                effective_from=version.effective_from,
+                effective_to=version.effective_to,
+                supersedes=version.supersedes_version_id,
+                is_tombstoned=passage.is_tombstoned,
+            )
+            for passage, version in rows
+        ]
+
+        # Pre-filter RBAC, lifecycle, attachments & governing_date BEFORE ranking (INV-01 / SEC 01)
+        prefiltered = self.prefilter_passages(
             user,
-            [],
+            raw_candidates,
+            governing_date=spec.governing_date,
             allow_historical=spec.allow_historical,
             allow_future_preview=spec.allow_future_preview,
-            top_k=spec.top_k,
+            enforce_limit=False,
         )
+        if not prefiltered:
+            return []
+
+        # shortcut: lexical ranking over DB rows; upgrade to pgvector + FTS when embeddings exist
+        query_terms = {
+            tok for tok in normalized.split() if len(tok) >= 2
+        } | {term.lower() for term in expanded if len(term) >= 2}
+
+        def _lexical_score(p: PassageSummary) -> tuple[int, str]:
+            haystack = f"{p.title} {p.content} {p.clause_ref}".lower()
+            hits = sum(1 for t in query_terms if t in haystack)
+            return hits, p.passage_id
+
+        ranked = sorted(prefiltered, key=lambda p: (-_lexical_score(p)[0], p.passage_id))
+        limit = min(spec.top_k or settings.ANSWER_MAX_PASSAGES, settings.ANSWER_MAX_PASSAGES)
+        return ranked[:limit]
 
     async def fetch_authoritative_passages(
         self,

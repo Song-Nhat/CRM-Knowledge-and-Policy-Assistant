@@ -15,9 +15,11 @@ from sqlalchemy.pool import StaticPool
 from src.db import Base, get_db
 from src.main import app
 from src.modules.answer.models import AnswerCitationRecord, AnswerPackageRecord
+from src.modules.audit.models import AuditLog, UsageCostMeter
 from src.modules.ingestion.service import IngestionService
 from src.modules.knowledge.change_impact import ChangeImpactService
-from src.modules.knowledge.models import ChangeImpactReport, Document, DocumentVersion
+from src.modules.knowledge.models import ChangeImpactReport, Document, DocumentVersion, Passage
+from src.modules.policy.models import CriticalField, Policy, PolicyVersion
 from src.shared.auth import AuthenticatedUser, create_access_token
 from src.shared.enums import UserRole
 from src.shared.exceptions import SourceConflict
@@ -129,7 +131,7 @@ class _AsyncSessionAdapter:
 
 @pytest.mark.asyncio
 async def test_post_answer_persists_record_and_withdraw_marks_it_stale() -> None:
-    """POST /api/v1/answer persists AnswerPackageRecord so ChangeImpactService can mark it stale."""
+    """POST /api/v1/answer persists AnswerPackageRecord + AnswerCitationRecord for KNW 04 stale."""
     engine = create_engine(
         "sqlite+pysqlite:///:memory:",
         connect_args={"check_same_thread": False},
@@ -138,11 +140,85 @@ async def test_post_answer_persists_record_and_withdraw_marks_it_stale() -> None
     Base.metadata.create_all(
         engine,
         tables=[
+            Document.__table__,
+            DocumentVersion.__table__,
+            Passage.__table__,
+            Policy.__table__,
+            PolicyVersion.__table__,
+            CriticalField.__table__,
+            AuditLog.__table__,
+            UsageCostMeter.__table__,
             AnswerPackageRecord.__table__,
             AnswerCitationRecord.__table__,
             ChangeImpactReport.__table__,
         ],
     )
+    now = datetime(2026, 11, 6, 2, 0, tzinfo=UTC)
+    with Session(engine) as seed:
+        seed.add(_make_doc("DOC-007", "commercial_quoting_approval", "POL-001 / DOC-007.docx"))
+        seed.add(_make_ver("DOC-007", "VER-001"))
+        seed.add(
+            Passage(
+                id="PAS-070",
+                document_id="DOC-007",
+                document_version_id="DOC-007:VER-001",
+                title="Chính sách chiết khấu hiện hành",
+                content=(
+                    "Mức chiết khấu tối đa cho đơn hàng tiêu chuẩn là 10% "
+                    "do Trưởng phòng duyệt."
+                ),
+                source_ref="POL-001 / DOC-007.docx",
+                page_number=1,
+                clause_ref="Điều 1",
+                language="vi",
+                scope="company:SN;branch:all;role:all;customer_category:all;product:all;transaction_scope:all",
+                audience="reader,policy_owner,steward,administrator",
+                status="effective",
+                has_essential_attachments=True,
+                is_tombstoned=False,
+            )
+        )
+        seed.add(
+            Policy(
+                id="POL-001",
+                title="Chính sách chiết khấu",
+                policy_family="commercial_quoting_approval",
+            )
+        )
+        seed.add(
+            PolicyVersion(
+                id="PVER-007",
+                policy_id="POL-001",
+                document_version_id="DOC-007:VER-001",
+                scope="company:SN;branch:all;role:all;customer_category:all;product:all;transaction_scope:all",
+                audience="reader,policy_owner,steward,administrator",
+                status="effective",
+                effective_from=now,
+                recorded_at=now,
+                owner="Policy Owner",
+            )
+        )
+        seed.add(
+            CriticalField(
+                id="CF-007",
+                policy_id="POL-001",
+                policy_version_id="PVER-007",
+                document_version_id="DOC-007:VER-001",
+                field_name="max_discount_pct",
+                field_type="number",
+                operator="<=",
+                value="10",
+                unit="%",
+                approval_role="Trưởng phòng Kinh doanh",
+                source_clause="Điều 1 (PAS-070)",
+                scope="company:SN;branch:all;role:all;customer_category:all;product:all;transaction_scope:all",
+                audience="reader,policy_owner,steward,administrator",
+                status="effective",
+                is_tombstoned=False,
+            )
+        )
+        seed.commit()
+
     reader_token = create_access_token(
         AuthenticatedUser(
             user_id="p4-tra-my",
@@ -165,7 +241,12 @@ async def test_post_answer_persists_record_and_withdraw_marks_it_stale() -> None
                 json={"question": "Chính sách chiết khấu hiện hành là gì?"},
             )
             assert resp.status_code == 200
-            answer_id = resp.json()["answer_id"]
+            body = resp.json()
+            answer_id = body["answer_id"]
+            assert len(body["citations"]) == 1
+            assert body["citations"][0]["document_version_id"] == "DOC-007:VER-001"
+            assert len(body["critical_fields"]) == 1
+            assert body["critical_fields"][0]["policy_version_id"] == "PVER-007"
 
         with Session(engine) as session:
             stored = session.get(AnswerPackageRecord, answer_id)
@@ -173,18 +254,18 @@ async def test_post_answer_persists_record_and_withdraw_marks_it_stale() -> None
             assert stored.user_id == "p4-tra-my"
             assert stored.is_stale is False
 
-            # Link citation and verify ChangeImpactService marks the persisted record stale
-            session.add(
-                AnswerCitationRecord(
-                    answer_package_id=answer_id,
-                    passage_id="PAS-070",
-                    document_version_id="DOC-007:VER-001",
-                    policy_version_id="PVER-007",
-                    page_number=1,
-                    clause_ref="Điều 1",
+            stored_citations = (
+                session.execute(
+                    select(AnswerCitationRecord).where(
+                        AnswerCitationRecord.answer_package_id == answer_id
+                    )
                 )
+                .scalars()
+                .all()
             )
-            session.commit()
+            assert len(stored_citations) == 1
+            assert stored_citations[0].document_version_id == "DOC-007:VER-001"
+            assert stored_citations[0].policy_version_id == "PVER-007"
 
             report = await ChangeImpactService().record_impact(
                 _AsyncSessionAdapter(session),  # type: ignore[arg-type]
