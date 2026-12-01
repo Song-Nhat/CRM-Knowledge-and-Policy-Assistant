@@ -1062,7 +1062,7 @@ class IngestionService:
                             known_passage_versions=known_passage_versions,
                         )
                     )
-                    updated_row = self._upsert_critical_field(
+                    updated_row = await self._upsert_critical_field(
                         db,
                         row,
                         record_id,
@@ -1419,7 +1419,7 @@ class IngestionService:
             setattr(current, key, value)
         return current
 
-    def _upsert_critical_field(
+    async def _upsert_critical_field(
         self,
         db: AsyncSession,
         row: dict[str, str | None],
@@ -1464,6 +1464,7 @@ class IngestionService:
                     source_ref=row.get("source_clause") or "",
                 )
             )
+            await db.flush()
             seen_documents.add(doc_id)
 
         if doc_ver_pk not in seen_doc_versions:
@@ -1480,6 +1481,7 @@ class IngestionService:
                     supersedes_version_id=None,
                 )
             )
+            await db.flush()
             seen_doc_versions.add(doc_ver_pk)
 
         if policy_id not in seen_policies:
@@ -1490,6 +1492,7 @@ class IngestionService:
                     policy_family=policy_family,
                 )
             )
+            await db.flush()
             seen_policies.add(policy_id)
 
         if policy_version_id not in seen_policy_versions:
@@ -1508,6 +1511,7 @@ class IngestionService:
                     approver=approver,
                 )
             )
+            await db.flush()
             seen_policy_versions.add(policy_version_id)
 
         payload = dict(
