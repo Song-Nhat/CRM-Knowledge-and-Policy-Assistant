@@ -16,8 +16,8 @@ from src.db import Base, get_db
 from src.main import app
 from src.modules.answer.models import AnswerCitationRecord, AnswerPackageRecord
 from src.modules.audit.models import AuditLog, UsageCostMeter
-from src.modules.ingestion.service import IngestionService
 from src.modules.knowledge.change_impact import ChangeImpactService
+from src.modules.knowledge.ingestion.service import IngestionService
 from src.modules.knowledge.models import ChangeImpactReport, Document, DocumentVersion, Passage
 from src.modules.policy.models import CriticalField, Policy, PolicyVersion
 from src.shared.auth import AuthenticatedUser, create_access_token
@@ -236,7 +236,10 @@ async def test_post_answer_persists_record_and_withdraw_marks_it_stale() -> None
 
     app.dependency_overrides[get_db] = _override_get_db
     try:
-        with patch("src.modules.admin.router.service.is_emergency_disabled", return_value=False):
+        with patch(
+            "src.modules.policy.admin.router.service.is_emergency_disabled",
+            return_value=False,
+        ):
             client = TestClient(app)
             resp = client.post(
                 "/api/v1/answer",

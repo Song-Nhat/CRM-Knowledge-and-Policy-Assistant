@@ -1,28 +1,31 @@
 """Architecture contract tests for 5-layer Modular Monolith + Constrained RAG skeleton."""
 
+import json
 import xml.etree.ElementTree as ET
 from datetime import date, datetime, timedelta
 from typing import cast
 from zoneinfo import ZoneInfo
 
+import httpx
 import pytest
 from fastapi.testclient import TestClient
 from pgvector.sqlalchemy import Vector
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from src.ai_gateway import OpenAICompatibleGateway
 from src.config import settings
 from src.main import app
-from src.modules.admin.service import AdminService
 from src.modules.answer.schemas import AnswerCitation, AnswerPackage, AnswerQueryRequest
 from src.modules.answer.service import AnswerOrchestratorService
+from src.modules.answer.validation.service import ValidationService
 from src.modules.audit.service import AuditService
 from src.modules.knowledge.models import PassageEmbedding
+from src.modules.knowledge.retrieval.service import RetrievalService
 from src.modules.knowledge.schemas import PassageSummary
 from src.modules.knowledge.service import KnowledgeService
+from src.modules.policy.admin.service import AdminService
 from src.modules.policy.schemas import ApplicabilityCandidate, CriticalFieldItem
 from src.modules.policy.service import PolicyService
-from src.modules.retrieval.service import RetrievalService
-from src.modules.validation.service import ValidationService
 from src.shared.auth import AuthenticatedUser
 from src.shared.contracts import (
     AuditMeterPort,
@@ -660,3 +663,190 @@ def test_health_reports_13_mounted_modules() -> None:
         res = client.get("/health")
     assert res.status_code == 200
     assert res.json()["mounted_modules"] == 13
+
+
+async def test_openai_compatible_gateway_conforms_and_fails_closed_without_api_key() -> None:
+    """Verify Layer 4 AI Gateway satisfies LLMGeneratorPort and fails closed when unconfigured."""
+    gateway = OpenAICompatibleGateway(api_key="")
+    assert isinstance(gateway, LLMGeneratorPort)
+    result = await gateway.generate(
+        LLMGenerationRequest(
+            task_id="TASK-GW-01",
+            question="Chiết khấu tối đa bao nhiêu?",
+            system_prompt="You are a policy assistant.",
+            user_prompt_envelope="<retrieved_passages/>",
+            governing_date=date(2026, 11, 18),
+            passages=(_sample_passage(),),
+        )
+    )
+    assert result.hold_reason is not None and result.hold_reason != ""
+    assert result.llm_calls_used == 0
+    assert result.guidance_text == ""
+
+
+async def test_openai_compatible_gateway_guards_payload_bounds_and_happy_path() -> None:
+    """Verify SEC 04 guards, non-streaming/OPS 06 clamping, and JSON completion parsing."""
+    with pytest.raises(ValueError, match="SEC 04"):
+        OpenAICompatibleGateway(api_key="test-key", allow_training=True)
+    with pytest.raises(ValueError, match="SEC 04"):
+        OpenAICompatibleGateway(api_key="test-key", zero_data_retention=False)
+
+    captured_payload: dict[str, object] = {}
+    captured_timeout: dict[str, float] = {}
+
+    def _handler(req: httpx.Request) -> httpx.Response:
+        captured_payload.update(json.loads(req.content.decode("utf-8")))
+        timeout_ext = req.extensions.get("timeout", {})
+        if isinstance(timeout_ext, dict):
+            captured_timeout.update(
+                {k: float(v) for k, v in timeout_ext.items() if isinstance(v, int | float)}
+            )
+        return httpx.Response(
+            200,
+            json={
+                "model": "gpt-4o-mini",
+                "usage": {"prompt_tokens": 120, "completion_tokens": 45},
+                "choices": [
+                    {
+                        "message": {
+                            "content": json.dumps(
+                                {
+                                    "guidance_text": "Chiết khấu tối đa 10% do QLBH phê duyệt.",
+                                    "verbatim_quotes": [
+                                        "Chiết khấu tối đa 10% cần Quản lý bán hàng phê duyệt."
+                                    ],
+                                    "missing_facts": ["Loại khách hàng"],
+                                }
+                            )
+                        }
+                    }
+                ],
+            },
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(_handler)) as client:
+        gateway = OpenAICompatibleGateway(
+            base_url="https://llm.test/v1",
+            api_key="test-key",
+            model="gpt-4o-mini",
+            client=client,
+        )
+        result = await gateway.generate(
+            LLMGenerationRequest(
+                task_id="TASK-GW-02",
+                question="Chiết khấu tối đa bao nhiêu?",
+                system_prompt="You are a policy assistant.",
+                user_prompt_envelope="<retrieved_passages/>",
+                governing_date=date(2026, 11, 18),
+                passages=(_sample_passage(),),
+                max_output_tokens=2500,
+                timeout_seconds=60,
+            )
+        )
+
+    assert captured_payload["stream"] is False
+    assert isinstance(captured_payload["max_tokens"], int)
+    assert captured_payload["max_tokens"] <= 900
+    assert captured_timeout.get("read", 99.0) <= 20.0
+    assert result.hold_reason is None
+    assert result.guidance_text == "Chiết khấu tối đa 10% do QLBH phê duyệt."
+    assert result.verbatim_quotes == ("Chiết khấu tối đa 10% cần Quản lý bán hàng phê duyệt.",)
+    assert result.missing_facts == ("Loại khách hàng",)
+    assert result.input_tokens == 120
+    assert result.output_tokens == 45
+    assert result.llm_calls_used == 1
+
+
+async def test_openai_compatible_gateway_fails_closed_on_transport_and_malformed_json() -> None:
+    """Verify fail-closed HOLD on HTTP 500, timeout, bad quotes, and non-numeric usage."""
+    sample_req = LLMGenerationRequest(
+        task_id="TASK-GW-03",
+        question="Chiết khấu tối đa bao nhiêu?",
+        system_prompt="You are a policy assistant.",
+        user_prompt_envelope="<retrieved_passages/>",
+        governing_date=date(2026, 11, 18),
+        passages=(_sample_passage(),),
+    )
+
+    # 1) HTTP 500 -> fail-closed HOLD
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(lambda _req: httpx.Response(500, text="server error"))
+    ) as client_500:
+        res_500 = await OpenAICompatibleGateway(
+            base_url="https://llm.test/v1", api_key="test-key", client=client_500
+        ).generate(sample_req)
+    assert res_500.hold_reason is not None and "LLM_GATEWAY_ERROR" in res_500.hold_reason
+    assert res_500.guidance_text == ""
+    assert res_500.llm_calls_used == 1
+
+    # 2) Timeout -> fail-closed HOLD
+    def _timeout_handler(_req: httpx.Request) -> httpx.Response:
+        raise httpx.ReadTimeout("timed out")
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(_timeout_handler)) as client_to:
+        res_to = await OpenAICompatibleGateway(
+            base_url="https://llm.test/v1", api_key="test-key", client=client_to
+        ).generate(sample_req)
+    assert res_to.hold_reason is not None and "LLM_TIMEOUT" in res_to.hold_reason
+    assert res_to.guidance_text == ""
+    assert res_to.llm_calls_used == 1
+
+    # 3) Malformed verbatim_quotes (string instead of list) -> fail-closed HOLD
+    def _bad_quotes_handler(_req: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "model": "gpt-4o-mini",
+                "usage": {"prompt_tokens": 10, "completion_tokens": 5},
+                "choices": [
+                    {
+                        "message": {
+                            "content": json.dumps(
+                                {
+                                    "guidance_text": "Chiết khấu 10%.",
+                                    "verbatim_quotes": "not-a-list",
+                                }
+                            )
+                        }
+                    }
+                ],
+            },
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(_bad_quotes_handler)) as client_bad:
+        res_bad = await OpenAICompatibleGateway(
+            base_url="https://llm.test/v1", api_key="test-key", client=client_bad
+        ).generate(sample_req)
+    assert res_bad.hold_reason is not None and "LLM_INVALID_OUTPUT" in res_bad.hold_reason
+    assert res_bad.guidance_text == ""
+
+    # 4) Non-numeric usage values -> safely default to 0
+    def _bad_usage_handler(_req: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "model": "gpt-4o-mini",
+                "usage": {"prompt_tokens": "bad", "completion_tokens": "NaN"},
+                "choices": [
+                    {
+                        "message": {
+                            "content": json.dumps(
+                                {
+                                    "guidance_text": "Chiết khấu tối đa 10%.",
+                                    "verbatim_quotes": ["Chiết khấu tối đa 10%."],
+                                    "missing_facts": [],
+                                }
+                            )
+                        }
+                    }
+                ],
+            },
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(_bad_usage_handler)) as client_u:
+        res_u = await OpenAICompatibleGateway(
+            base_url="https://llm.test/v1", api_key="test-key", client=client_u
+        ).generate(sample_req)
+    assert res_u.hold_reason is None
+    assert res_u.input_tokens == 0
+    assert res_u.output_tokens == 0

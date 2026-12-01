@@ -7,7 +7,7 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.config import settings
-from src.modules.ingestion.models import ImportBatch
+from src.modules.knowledge.ingestion.models import ImportBatch
 from src.modules.knowledge.models import Document, DocumentVersion, Passage
 from src.modules.knowledge.schemas import (
     DocumentLineageResponse,

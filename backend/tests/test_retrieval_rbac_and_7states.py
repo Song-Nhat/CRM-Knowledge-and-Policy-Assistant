@@ -5,8 +5,8 @@ from zoneinfo import ZoneInfo
 
 import pytest
 
+from src.modules.knowledge.retrieval.service import RetrievalService
 from src.modules.knowledge.schemas import PassageSummary
-from src.modules.retrieval.service import RetrievalService
 from src.shared.auth import AuthenticatedUser, check_policy_audience
 from src.shared.enums import PolicyLifecycleStatus, UserRole
 

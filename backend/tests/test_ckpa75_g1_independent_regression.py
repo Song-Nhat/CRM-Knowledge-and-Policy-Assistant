@@ -27,24 +27,24 @@ from sqlalchemy.orm import Session
 
 from src.config import Settings, settings
 from src.db import Base
-from src.modules.ingestion.models import (
+from src.modules.knowledge.ingestion.models import (
     ImportBatch,
     ImportManifest,
     ImportRecord,
     QuarantineRow,
 )
-from src.modules.ingestion.service import (
+from src.modules.knowledge.ingestion.service import (
     MANIFEST_CSV_COLUMNS,
     IngestionService,
 )
 from src.modules.knowledge.models import Document, DocumentVersion, Passage
+from src.modules.knowledge.retrieval.service import RetrievalService
 from src.modules.knowledge.schemas import PassageSummary
 from src.modules.knowledge.service import KnowledgeService
 from src.modules.policy.schemas import ApplicabilityCandidate, CriticalFieldItem
+from src.modules.policy.selection.schemas import ScopeDimensions
+from src.modules.policy.selection.service import SelectionService
 from src.modules.policy.service import PolicyService
-from src.modules.retrieval.service import RetrievalService
-from src.modules.selection.schemas import ScopeDimensions
-from src.modules.selection.service import SelectionService
 from src.shared.auth import AuthenticatedUser, check_policy_audience
 from src.shared.enums import (
     AuthorityTier,

@@ -13,19 +13,19 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
 from src.config import settings
-from src.modules.admin.router import router as admin_router
 from src.modules.answer.router import router as answer_router
+from src.modules.answer.validation.router import router as validation_router
+from src.modules.audit.evaluation.router import router as evaluation_router
 from src.modules.audit.router import router as audit_router
-from src.modules.evaluation.router import router as evaluation_router
-from src.modules.feedback.router import router as feedback_router
+from src.modules.collaboration.feedback.router import router as feedback_router
+from src.modules.collaboration.referral.router import router as referral_router
 from src.modules.identity.router import router as identity_router
-from src.modules.ingestion.router import router as ingestion_router
+from src.modules.knowledge.ingestion.router import router as ingestion_router
+from src.modules.knowledge.retrieval.router import router as retrieval_router
 from src.modules.knowledge.router import router as knowledge_router
+from src.modules.policy.admin.router import router as admin_router
 from src.modules.policy.router import router as policy_router
-from src.modules.referral.router import router as referral_router
-from src.modules.retrieval.router import router as retrieval_router
-from src.modules.selection.router import router as selection_router
-from src.modules.validation.router import router as validation_router
+from src.modules.policy.selection.router import router as selection_router
 from src.shared.exceptions import (
     AccessDenied,
     AuthorityUnavailable,

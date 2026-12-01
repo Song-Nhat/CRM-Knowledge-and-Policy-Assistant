@@ -4,9 +4,9 @@ from fastapi import APIRouter, Depends
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.db import get_db
-from src.modules.admin.router import service as admin_service
 from src.modules.answer.schemas import AnswerPackage, AnswerQueryRequest
 from src.modules.answer.service import AnswerOrchestratorService
+from src.modules.policy.admin.router import service as admin_service
 from src.shared.auth import AuthenticatedUser, get_current_user
 
 router = APIRouter()
