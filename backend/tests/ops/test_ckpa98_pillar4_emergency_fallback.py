@@ -16,9 +16,9 @@ from sqlalchemy.pool import StaticPool
 
 from src.db import Base, get_db
 from src.main import app
-from src.modules.admin.router import service as admin_router_service
 from src.modules.answer.models import AnswerCitationRecord, AnswerPackageRecord
 from src.modules.audit.models import AuditLog, UsageCostMeter
+from src.modules.policy.admin.router import service as admin_router_service
 from src.shared.auth import AuthenticatedUser, create_access_token
 from src.shared.enums import UserRole
 from src.shared.exceptions import AuthorityUnavailable
@@ -82,7 +82,7 @@ async def test_ckpa98_p4_emergency_disable_persists_redis_and_audit_under_5s() -
 
     with Session(engine) as session:
         db = _AsyncSessionAdapter(session)
-        with patch("src.modules.admin.service.redis.from_url", return_value=fake_redis):
+        with patch("src.modules.policy.admin.service.redis.from_url", return_value=fake_redis):
             res = await admin_router_service.set_emergency_disable(
                 admin_user,
                 True,
@@ -124,7 +124,7 @@ async def test_ckpa98_p4_reenable_fails_closed_when_redis_unavailable() -> None:
         roles=frozenset({UserRole.ADMINISTRATOR}),
     )
     with patch(
-        "src.modules.admin.service.redis.from_url",
+        "src.modules.policy.admin.service.redis.from_url",
         side_effect=redis.ConnectionError("Redis down"),
     ):
         with pytest.raises(AuthorityUnavailable, match="OPS 05 fail-closed"):
@@ -172,7 +172,7 @@ def test_ckpa98_p4_live_answer_endpoint_switches_to_manual_fallback_under_5s() -
 
     app.dependency_overrides[get_db] = _override_get_db
     try:
-        with patch("src.modules.admin.service.redis.from_url", return_value=fake_redis):
+        with patch("src.modules.policy.admin.service.redis.from_url", return_value=fake_redis):
             client = TestClient(app)
             started = time.perf_counter()
 

@@ -7,7 +7,7 @@ from httpx import ASGITransport, AsyncClient
 
 from src.config import settings
 from src.main import app
-from src.modules.admin.router import service as admin_router_service
+from src.modules.policy.admin.router import service as admin_router_service
 
 
 def _clear_redis_emergency_key() -> None:

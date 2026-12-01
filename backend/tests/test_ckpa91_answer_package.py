@@ -17,10 +17,10 @@ from src.modules.answer.service import (
     count_vietnamese_words,
     parse_scope_dimensions_6dim,
 )
+from src.modules.answer.validation.service import ValidationService
 from src.modules.knowledge.schemas import PassageSummary
 from src.modules.policy.schemas import ApplicabilityCandidate, CriticalFieldItem
-from src.modules.selection.o1_context import CustomerContextO1
-from src.modules.validation.service import ValidationService
+from src.modules.policy.selection.o1_context import CustomerContextO1
 from src.shared.auth import AuthenticatedUser, create_access_token
 from src.shared.contracts import (
     HybridQuerySpec,

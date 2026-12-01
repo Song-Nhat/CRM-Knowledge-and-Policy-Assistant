@@ -5,7 +5,7 @@ from datetime import date
 from pydantic import BaseModel, ConfigDict, Field
 
 from src.modules.policy.schemas import CriticalFieldItem
-from src.modules.selection.o1_context import CustomerContextO1
+from src.modules.policy.selection.o1_context import CustomerContextO1
 from src.shared.enums import AnswerStatus
 
 

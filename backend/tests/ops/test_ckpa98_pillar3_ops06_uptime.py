@@ -14,7 +14,7 @@ import pytest
 import redis
 from sqlalchemy.exc import SQLAlchemyError
 
-from src.modules.admin.service import AdminService
+from src.modules.policy.admin.service import AdminService
 
 VN_TZ = ZoneInfo("Asia/Ho_Chi_Minh")
 _REPO_ROOT = Path(__file__).resolve().parents[3]
@@ -99,7 +99,7 @@ async def test_ckpa98_p3_uptime_probe_tracks_995_sla_in_window() -> None:
     day_key = "ckpa:ops06:uptime:2026-11-27"
     fake_redis.hashes[day_key] = {"total": 199, "healthy": 199}
 
-    with patch("src.modules.admin.service.redis.from_url", return_value=fake_redis):
+    with patch("src.modules.policy.admin.service.redis.from_url", return_value=fake_redis):
         # 200th probe fails -> 199/200 = 99.5% -> still meets >=99.5%
         res_995 = await service.run_ops06_uptime_probe(
             _FailingDb(),  # type: ignore[arg-type]
@@ -128,7 +128,7 @@ async def test_ckpa98_p3_uptime_probe_handles_redis_outage_and_off_hours() -> No
     service = AdminService()
     off_hours_ts = datetime(2026, 11, 27, 22, 0, tzinfo=VN_TZ)
     with patch(
-        "src.modules.admin.service.redis.from_url",
+        "src.modules.policy.admin.service.redis.from_url",
         side_effect=redis.ConnectionError("Redis down"),
     ):
         res = await service.run_ops06_uptime_probe(

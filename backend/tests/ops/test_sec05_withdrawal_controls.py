@@ -12,11 +12,11 @@ from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from src.db import Base
-from src.modules.admin.service import AdminService
 from src.modules.answer.models import AnswerCitationRecord, AnswerPackageRecord
-from src.modules.ingestion.models import ImportBatch
+from src.modules.knowledge.ingestion.models import ImportBatch
 from src.modules.knowledge.models import ChangeImpactReport, Document, DocumentVersion, Passage
 from src.modules.knowledge.service import KnowledgeService
+from src.modules.policy.admin.service import AdminService
 from src.modules.policy.models import CriticalField, Policy, PolicyLifecycleEvent, PolicyVersion
 from src.shared.auth import AuthenticatedUser
 from src.shared.enums import PolicyLifecycleStatus, UserRole
