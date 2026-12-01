@@ -21,13 +21,13 @@ async def ask_policy_question(
 ) -> AnswerPackage:
     """Return a validated 7-part AnswerPackage (synchronous only; no unverified stream)."""
     emergency_disabled = await admin_service.is_emergency_disabled()
-    package = service.build_guarded_response(
+    package = await service.execute_pipeline(
         current_user,
         payload,
+        db=db,
         is_regenerate=False,
         emergency_disabled=emergency_disabled,
     )
-    await service.persist_answer_package(db, current_user, package)
     await db.commit()
     return package
 
@@ -40,13 +40,13 @@ async def ask_follow_up_question(
 ) -> AnswerPackage:
     """Process a clarified follow-up question while preserving the original task_id."""
     emergency_disabled = await admin_service.is_emergency_disabled()
-    package = service.build_guarded_response(
+    package = await service.execute_pipeline(
         current_user,
         payload,
+        db=db,
         is_regenerate=False,
         emergency_disabled=emergency_disabled,
     )
-    await service.persist_answer_package(db, current_user, package)
     await db.commit()
     return package
 
@@ -59,12 +59,12 @@ async def regenerate_answer_package(
 ) -> AnswerPackage:
     """Regenerate an AnswerPackage preserving task_id after source updates/clarification."""
     emergency_disabled = await admin_service.is_emergency_disabled()
-    package = service.build_guarded_response(
+    package = await service.execute_pipeline(
         current_user,
         payload,
+        db=db,
         is_regenerate=True,
         emergency_disabled=emergency_disabled,
     )
-    await service.persist_answer_package(db, current_user, package)
     await db.commit()
     return package

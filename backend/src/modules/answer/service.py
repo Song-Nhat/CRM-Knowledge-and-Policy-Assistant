@@ -410,11 +410,15 @@ class AnswerOrchestratorService:
                 is_historical=is_hist,
                 is_future_preview=is_future_preview,
                 guidance_text=(
-                    "Trợ lý đang tạm dừng theo chế độ khẩn cấp (OPS 05); vui lòng tra cứu "
-                    "nguồn CSV nội bộ hoặc liên hệ chủ sở hữu chính sách."
+                    "Trợ lý AI đang tạm dừng theo chế độ khẩn cấp (OPS 05); vui lòng chuyển "
+                    "sang tra cứu thủ công (/api/v1/knowledge/search) hoặc tạo Local Referral "
+                    "(/api/v1/referrals)."
                 ),
+                missing_facts=[
+                    "Tra cứu thủ công văn bản/CSV nội bộ hoặc gửi Local Referral tới Policy Owner."
+                ],
                 hold_reason="OPS 05 Emergency Disable active; fail-closed HOLD enforced.",
-                uncertainty_note="Chế độ tra cứu CSV thủ công vẫn hoạt động.",
+                uncertainty_note="Chế độ Manual Search & Local Referral vẫn hoạt động (<5s).",
                 pii_warning=pii_warning,
             )
             return await self._record_and_return(db, user, pkg)
@@ -469,11 +473,47 @@ class AnswerOrchestratorService:
             request.governing_date
             or datetime.now(ZoneInfo(settings.APP_TIMEZONE)).date()
         )
+        resolved_candidates = candidates
+        resolved_critical_fields = critical_fields
+        pre_retrieved_passages: list[PassageSummary] | None = None
+        if (
+            db is not None
+            and resolved_candidates is None
+            and isinstance(self._retrieval_port, RetrievalService)
+        ):
+            pre_spec = HybridQuerySpec(
+                query=request.question,
+                governing_date=effective_requested_date,
+                scope_filter=effective_scope,
+                applicable_version_ids=(),
+                allow_historical=is_hist,
+                allow_future_preview=is_future_preview,
+                top_k=settings.ANSWER_MAX_PASSAGES,
+            )
+            pre_retrieved_passages = await self._retrieval_port.search_hybrid(
+                user, pre_spec, db=db
+            )
+            if pre_retrieved_passages:
+                matched_doc_ver_ids = list(
+                    dict.fromkeys(p.document_version_id for p in pre_retrieved_passages)
+                )
+                loaded_candidates, loaded_fields = (
+                    await self._policy_service.load_gate_inputs_for_versions(
+                        db,
+                        user,
+                        matched_doc_ver_ids,
+                        allow_historical=is_hist,
+                    )
+                )
+                resolved_candidates = loaded_candidates
+                if resolved_critical_fields is None:
+                    resolved_critical_fields = loaded_fields
+
         gate = self._policy_gate.evaluate_policy_gate(
-            candidates or [],
+            resolved_candidates or [],
             requested_date=effective_requested_date,
             allow_future_preview=request.allow_future_preview,
-            critical_fields=critical_fields,
+            critical_fields=resolved_critical_fields,
         )
         if not gate.can_proceed:
             pkg = self._build_answer_package(
@@ -500,16 +540,25 @@ class AnswerOrchestratorService:
             return await self._record_and_return(db, user, pkg)
 
         # Layer 3: Pre-filtered hybrid Vietnamese retrieval (bounded <= ANSWER_MAX_PASSAGES).
-        spec = HybridQuerySpec(
-            query=request.question,
-            governing_date=gate.governing_date,
-            scope_filter=effective_scope,
-            applicable_version_ids=gate.applicable_version_ids,
-            allow_historical=gate.is_historical,
-            allow_future_preview=gate.is_future_preview,
-            top_k=settings.ANSWER_MAX_PASSAGES,
-        )
-        passages = await self._retrieval_port.search_hybrid(user, spec)
+        if pre_retrieved_passages is not None:
+            allowed_versions = set(gate.applicable_version_ids)
+            passages = [
+                p for p in pre_retrieved_passages if p.document_version_id in allowed_versions
+            ][: settings.ANSWER_MAX_PASSAGES]
+        else:
+            spec = HybridQuerySpec(
+                query=request.question,
+                governing_date=gate.governing_date,
+                scope_filter=effective_scope,
+                applicable_version_ids=gate.applicable_version_ids,
+                allow_historical=gate.is_historical,
+                allow_future_preview=gate.is_future_preview,
+                top_k=settings.ANSWER_MAX_PASSAGES,
+            )
+            if db is not None and isinstance(self._retrieval_port, RetrievalService):
+                passages = await self._retrieval_port.search_hybrid(user, spec, db=db)
+            else:
+                passages = await self._retrieval_port.search_hybrid(user, spec)
 
         # --- CKPA-97 / SC-06: Scan retrieved policy chunks for injection patterns ---
         chunk_scans = [
@@ -571,6 +620,20 @@ class AnswerOrchestratorService:
 
         # Layer 4: Bounded non-streamed LLM generation with untrusted-data XML isolation.
         if self._llm_generator is None:
+            grounded_citations = [
+                AnswerCitation(
+                    document_id=p.document_id,
+                    document_version_id=p.document_version_id,
+                    passage_id=p.passage_id,
+                    title=p.title,
+                    page_number=p.page_number,
+                    clause_ref=p.clause_ref,
+                    quoted_text=p.content[:300],
+                    evidence_url=f"/api/v1/knowledge/passages/{p.passage_id}",
+                    effective_date=p.effective_from.date(),
+                )
+                for p in passages[: settings.ANSWER_MAX_PASSAGES]
+            ]
             pkg = self._build_answer_package(
                 answer_id=answer_id,
                 task_id=task_id,
@@ -584,8 +647,9 @@ class AnswerOrchestratorService:
                 is_future_preview=gate.is_future_preview,
                 guidance_text=(
                     "Bộ sinh ngôn ngữ (Layer 4) chưa được cấu hình (dự kiến Gate G1); "
-                    "hệ thống HOLD kết luận an toàn."
+                    "hệ thống HOLD kết luận an toàn và đính kèm trích dẫn nguồn đã kiểm chứng."
                 ),
+                citations=grounded_citations,
                 critical_fields=list(gate.critical_fields),
                 hold_reason="LLM generator port not configured (scheduled Gate G1).",
                 pii_warning=pii_warning,
