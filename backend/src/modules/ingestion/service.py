@@ -13,6 +13,7 @@ from uuid import uuid4
 from zoneinfo import ZoneInfo
 
 from sqlalchemy import select
+from sqlalchemy.exc import OperationalError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.config import settings
@@ -867,6 +868,8 @@ class IngestionService:
         applied = 0
         changed_sources: set[tuple[str, str | None]] = set()
         known_document_versions: dict[str, DocumentVersion] = {}
+        known_documents: dict[str, Document] = {}
+        known_passage_versions: dict[str, str] = {}
         if source_type == "critical_fields":
             known_document_versions = {
                 version.id: version
@@ -874,6 +877,21 @@ class IngestionService:
                     await db.execute(select(DocumentVersion))
                 ).scalars().all()
             }
+            if known_document_versions:
+                known_documents = {
+                    doc.id: doc
+                    for doc in (await db.execute(select(Document))).scalars().all()
+                }
+            if len(known_document_versions) > 1:
+                try:
+                    known_passage_versions = {
+                        passage_id.upper(): doc_ver_id
+                        for passage_id, doc_ver_id in (
+                            await db.execute(select(Passage.id, Passage.document_version_id))
+                        ).all()
+                    }
+                except OperationalError:
+                    known_passage_versions = {}
         # Batch-prefetch existing authoritative rows and parent IDs to avoid N+1 round-trips.
         record_ids = {self._record_id(row, source_type) for _, row in validated.accepted_rows}
         existing_by_id: dict[str, Passage | CriticalField] = {}
@@ -908,6 +926,8 @@ class IngestionService:
                     self._resolve_critical_field_document_version(
                         row,
                         known_document_versions,
+                        known_documents=known_documents,
+                        known_passage_versions=known_passage_versions,
                     )
                     for _, row in validated.accepted_rows
                 ]
@@ -1038,6 +1058,8 @@ class IngestionService:
                         self._resolve_critical_field_document_version(
                             row,
                             known_document_versions,
+                            known_documents=known_documents,
+                            known_passage_versions=known_passage_versions,
                         )
                     )
                     updated_row = self._upsert_critical_field(
@@ -1110,12 +1132,26 @@ class IngestionService:
         self,
         row: dict[str, str | None],
         known_document_versions: dict[str, DocumentVersion],
+        *,
+        known_documents: dict[str, Document] | None = None,
+        known_passage_versions: dict[str, str] | None = None,
     ) -> tuple[str, str]:
         """Resolve a critical-field version alias to its canonical passage document version."""
-        raw_version_id = row.get("document_version_id") or ""
+        raw_version_id = (row.get("document_version_id") or "").strip()
+        row_doc_id = (row.get("document_id") or "").strip()
+        policy_id = (row.get("policy_id") or "").strip()
+
         exact_version = known_document_versions.get(raw_version_id)
         if exact_version is not None:
             return exact_version.document_id, exact_version.id
+
+        for prefix in (row_doc_id, policy_id):
+            if not prefix:
+                continue
+            composed = self._compose_document_version_id(prefix, raw_version_id)
+            direct_match = known_document_versions.get(composed)
+            if direct_match is not None:
+                return direct_match.document_id, direct_match.id
 
         candidates = [
             version
@@ -1123,18 +1159,65 @@ class IngestionService:
             if version.id.endswith(f":{raw_version_id}")
         ]
         if len(candidates) > 1:
+            if row_doc_id:
+                candidates = [
+                    version for version in candidates if version.document_id == row_doc_id
+                ]
+            elif policy_id:
+                if known_documents:
+                    candidates = [
+                        version
+                        for version in candidates
+                        if version.document_id == policy_id
+                        or self._document_matches_policy(
+                            known_documents.get(version.document_id), policy_id
+                        )
+                    ]
+                else:
+                    direct_doc_matches = [
+                        version for version in candidates if version.document_id == policy_id
+                    ]
+                    if direct_doc_matches:
+                        candidates = direct_doc_matches
+
+            if len(candidates) > 1 and known_passage_versions:
+                source_clause = row.get("source_clause") or ""
+                cited_passages = re.findall(r"\bPAS-\d+\b", source_clause, flags=re.IGNORECASE)
+                cited_version_ids = {
+                    known_passage_versions[pid.upper()]
+                    for pid in cited_passages
+                    if pid.upper() in known_passage_versions
+                }
+                if cited_version_ids:
+                    passage_matches = [
+                        version for version in candidates if version.id in cited_version_ids
+                    ]
+                    if passage_matches:
+                        candidates = passage_matches
+
+        if len(candidates) > 1:
             raise SourceConflict(
-                f"Critical-field document_version_id {raw_version_id!r} matches multiple "
-                "authoritative document versions; import must be reconciled before apply."
+                f"Critical-field document_version_id {raw_version_id!r} (policy_id={policy_id!r}) "
+                "matches multiple authoritative document versions; import must be reconciled "
+                "before apply."
             )
         if candidates:
             return candidates[0].document_id, candidates[0].id
 
-        policy_id = row.get("policy_id") or raw_version_id
+        fallback_prefix = row_doc_id or policy_id or raw_version_id
         return (
-            policy_id,
-            self._compose_document_version_id(policy_id, raw_version_id),
+            fallback_prefix,
+            self._compose_document_version_id(fallback_prefix, raw_version_id),
         )
+
+    def _document_matches_policy(self, doc: Document | None, policy_id: str) -> bool:
+        if doc is None or not policy_id:
+            return False
+        if doc.id == policy_id or doc.policy_family == policy_id:
+            return True
+        if doc.policy_family == self._infer_policy_family(identifier=policy_id):
+            return True
+        return policy_id.upper() in (doc.source_ref or "").upper()
 
     @staticmethod
     def _authoritative_source_values(row: Passage | CriticalField) -> tuple[object, ...]:
