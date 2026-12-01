@@ -19,6 +19,7 @@ class LifecycleTransitionResponse(BaseModel):
     previous_status: PolicyLifecycleStatus
     current_status: PolicyLifecycleStatus
     actor_id: str
+    change_impact_report_id: str | None = None
 
 
 class InstantWithdrawalRequest(BaseModel):
@@ -34,6 +35,7 @@ class InstantWithdrawalResponse(BaseModel):
     status: PolicyLifecycleStatus = PolicyLifecycleStatus.WITHDRAWN
     stale_answers_marked: int
     cache_purge_deadline_seconds: int
+    change_impact_report_id: str
 
 
 class EmergencyDisableRequest(BaseModel):
@@ -55,3 +57,20 @@ class AdminOpsSummaryResponse(BaseModel):
     corpus_max_documents: int
     corpus_max_passages: int
     corpus_max_critical_fields: int
+
+
+class UptimeProbeResponse(BaseModel):
+    """OPS 06 uptime SLA probe telemetry (>=99.5% during 08:00-17:00 Asia/Ho_Chi_Minh)."""
+
+    timezone: str
+    support_hours_start: str
+    support_hours_end: str
+    within_support_window: bool
+    target_sla_percent: float = 99.5
+    healthy: bool
+    components: dict[str, bool]
+    total_probes: int
+    healthy_probes: int
+    uptime_percent: float
+    sla_met: bool
+    checked_at_vn: str

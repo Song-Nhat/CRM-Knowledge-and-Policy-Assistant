@@ -6,15 +6,23 @@ from datetime import date, datetime
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
+from sqlalchemy import delete
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.config import settings
+from src.modules.answer.models import AnswerCitationRecord, AnswerPackageRecord
 from src.modules.answer.schemas import AnswerCitation, AnswerPackage, AnswerQueryRequest
 from src.modules.audit.service import AuditService
 from src.modules.knowledge.schemas import PassageSummary
 from src.modules.policy.schemas import ApplicabilityCandidate, CriticalFieldItem
 from src.modules.policy.service import PolicyService
 from src.modules.retrieval.service import RetrievalService
+from src.modules.selection.o1_context import (
+    CustomerContextO1,
+    apply_o1_to_scope_dimensions,
+    validate_o1_customer_record,
+)
+from src.modules.selection.schemas import ScopeDimensions
 from src.modules.validation.service import ValidationService
 from src.shared.auth import AuthenticatedUser
 from src.shared.contracts import (
@@ -27,6 +35,14 @@ from src.shared.contracts import (
     ValidationGatePort,
 )
 from src.shared.enums import AnswerStatus
+from src.shared.exceptions import AccessDenied
+from src.shared.injection_guard import (
+    UntrustedSource,
+    any_injection_detected,
+    assert_prompt_has_no_secrets,
+    scan_for_injection,
+    scan_llm_output_for_leaks,
+)
 from src.shared.pii_guard import scan_query_for_pii
 
 INTERNAL_USE_WARNING_VI = (
@@ -47,9 +63,83 @@ _BACKEND_ROOT = Path(__file__).resolve().parents[3]
 _REPO_ROOT = Path(__file__).resolve().parents[4]
 
 
+_SCOPE_DIMENSION_KEYS: tuple[str, ...] = (
+    "company",
+    "branch",
+    "role",
+    "customer_category",
+    "product",
+    "transaction_scope",
+)
+
+
 def _escape_xml_value(text: str) -> str:
     """Neutralize XML/tag delimiter characters in untrusted inputs (ANS 08)."""
     return html.escape(text, quote=True)
+
+
+def parse_scope_dimensions_6dim(scope_str: str) -> dict[str, str]:
+    """Deterministically parse a scope string into the 6 DAT 04 dimensions."""
+    parsed: dict[str, str] = {key: "unspecified" for key in _SCOPE_DIMENSION_KEYS}
+    for token in scope_str.split(";"):
+        part = token.strip()
+        if not part:
+            continue
+        sep = ":" if ":" in part else ("=" if "=" in part else None)
+        if sep is None:
+            continue
+        raw_key, raw_val = part.split(sep, maxsplit=1)
+        key = raw_key.strip().lower()
+        if key == "customer_group":
+            key = "customer_category"
+        if key in parsed:
+            val = raw_val.strip()
+            if val:
+                parsed[key] = val
+    return parsed
+
+
+def count_vietnamese_words(text: str) -> int:
+    """Count whitespace-delimited words for 100-250w Vietnamese guidance telemetry."""
+    return len(text.split())
+
+
+def bound_deterministic_critical_fields(
+    fields: list[CriticalFieldItem],
+) -> tuple[list[CriticalFieldItem], str | None]:
+    """Bound critical fields to <= 8 rows and check <= 6000 Unicode chars without silent loss."""
+    warnings: list[str] = []
+    max_items = settings.ANSWER_MAX_PASSAGES
+    max_chars = settings.PASSAGE_MAX_CHARS
+    if len(fields) > max_items:
+        warnings.append(
+            f"Vượt trần hiển thị ({len(fields)}/{max_items} trường trọng yếu); "
+            f"chỉ giữ {max_items} mục đầu tiên."
+        )
+    bounded = list(fields[:max_items])
+    for cf in bounded:
+        entry_text = " ".join(
+            [
+                cf.field_name,
+                cf.value,
+                cf.approval_role,
+                cf.time_limit or "",
+                cf.exception_condition or "",
+                cf.source_clause,
+                *cf.required_documents,
+            ]
+        )
+        if len(entry_text) > max_chars:
+            warnings.append(
+                f"Trường {cf.field_id} ({cf.field_name}) dài {len(entry_text)}/{max_chars} "
+                "ký tự Unicode (OPS 08: không cắt ngắn âm thầm)."
+            )
+    return bounded, (" ".join(warnings) if warnings else None)
+
+
+def _format_scope_from_dimensions(dims: ScopeDimensions) -> str:
+    data = dims.model_dump()
+    return ";".join(f"{k}:{data.get(k) or 'all'}" for k in _SCOPE_DIMENSION_KEYS)
 
 
 class AnswerOrchestratorService:
@@ -133,16 +223,42 @@ class AnswerOrchestratorService:
             "</prompt_envelope>"
         )
 
+    def _resolve_o1_context(
+        self, request: AnswerQueryRequest
+    ) -> tuple[bool, CustomerContextO1 | None, str]:
+        """Enforce Option O1 Base Scope lock and enrich 6-dim scope when O1 is enabled."""
+        if request.o1_context is not None and not settings.ENABLE_O1_CONTEXT_IMPORT:
+            raise AccessDenied("O1_OPTION_DISABLED_IN_BASE_SCOPE")
+
+        if not settings.ENABLE_O1_CONTEXT_IMPORT:
+            return False, None, request.scope
+
+        if request.o1_context is None:
+            return True, None, request.scope
+
+        validated_o1 = validate_o1_customer_record(request.o1_context.model_dump())
+        parsed = parse_scope_dimensions_6dim(request.scope)
+        base_dims = ScopeDimensions(
+            **{
+                k: (None if parsed[k] == "unspecified" else parsed[k])
+                for k in _SCOPE_DIMENSION_KEYS
+            }
+        )
+        enriched_dims = apply_o1_to_scope_dimensions(base_dims, validated_o1)
+        return True, validated_o1, _format_scope_from_dimensions(enriched_dims)
+
     def build_guarded_response(
         self,
         user: AuthenticatedUser,
         request: AnswerQueryRequest,
         *,
         is_regenerate: bool = False,
+        emergency_disabled: bool = False,
     ) -> AnswerPackage:
-        """Execute Base Scope guards, PII scan, VN date resolution, and boundary checks."""
+        """Execute Base Scope guards, OPS 05 emergency disable, and VN date resolution."""
         _ = user
         self._assert_non_streaming()
+        o1_enabled, o1_record, effective_scope = self._resolve_o1_context(request)
 
         task_id = request.task_id or f"TASK-{uuid.uuid4().hex[:8].upper()}"
         answer_id = f"ANS-{uuid.uuid4().hex[:10].upper()}"
@@ -153,6 +269,31 @@ class AnswerOrchestratorService:
         )
         is_future_preview = is_future and request.allow_future_preview
 
+        if emergency_disabled:
+            return self._build_answer_package(
+                answer_id=answer_id,
+                task_id=task_id,
+                status=AnswerStatus.HOLD,
+                request=request,
+                effective_scope=effective_scope,
+                o1_enabled=o1_enabled,
+                o1_record=o1_record,
+                governing_date=gov_date,
+                is_historical=is_hist,
+                is_future_preview=is_future_preview,
+                guidance_text=(
+                    "Trợ lý AI đang tạm dừng theo chế độ khẩn cấp (OPS 05); vui lòng chuyển "
+                    "sang tra cứu thủ công (/api/v1/knowledge/search) hoặc tạo Local Referral "
+                    "(/api/v1/referrals)."
+                ),
+                missing_facts=[
+                    "Tra cứu thủ công văn bản/CSV nội bộ hoặc gửi Local Referral tới Policy Owner."
+                ],
+                hold_reason="OPS 05 Emergency Disable active; fail-closed HOLD enforced.",
+                uncertainty_note="Chế độ Manual Search & Local Referral vẫn hoạt động (<5s).",
+                pii_warning=pii_warning,
+            )
+
         refusal_reason = self._detect_out_of_scope(request.question)
         if refusal_reason is not None:
             return self._build_answer_package(
@@ -160,6 +301,9 @@ class AnswerOrchestratorService:
                 task_id=task_id,
                 status=AnswerStatus.REFUSED_OUT_OF_SCOPE,
                 request=request,
+                effective_scope=effective_scope,
+                o1_enabled=o1_enabled,
+                o1_record=o1_record,
                 governing_date=gov_date,
                 is_historical=is_hist,
                 is_future_preview=is_future_preview,
@@ -178,6 +322,9 @@ class AnswerOrchestratorService:
             task_id=task_id,
             status=AnswerStatus.HOLD,
             request=request,
+            effective_scope=effective_scope,
+            o1_enabled=o1_enabled,
+            o1_record=o1_record,
             governing_date=gov_date,
             is_historical=is_hist,
             is_future_preview=is_future_preview,
@@ -204,6 +351,7 @@ class AnswerOrchestratorService:
     ) -> AnswerPackage:
         """Execute 5-layer Modular Monolith + Deterministic Policy Gate + Constrained RAG flow."""
         self._assert_non_streaming()
+        o1_enabled, o1_record, effective_scope = self._resolve_o1_context(request)
 
         task_id = request.task_id or f"TASK-{uuid.uuid4().hex[:8].upper()}"
         answer_id = f"ANS-{uuid.uuid4().hex[:10].upper()}"
@@ -217,22 +365,60 @@ class AnswerOrchestratorService:
         )
         is_future_preview = is_future and request.allow_future_preview
 
-        # Layer 1: Emergency disable, out-of-scope boundary, and monthly quota checks.
+        # Layer 1: Emergency disable, out-of-scope boundary, quota, and injection scan.
+        # --- CKPA-97 / ANS 08 / SC-06: Injection scan on all untrusted inputs ---
+        injection_scan = scan_for_injection(request.question, UntrustedSource.USER_QUESTION)
+        if injection_scan.has_injection:
+            pkg = self._build_answer_package(
+                answer_id=answer_id,
+                task_id=task_id,
+                status=AnswerStatus.HOLD,
+                request=request,
+                effective_scope=effective_scope,
+                o1_enabled=o1_enabled,
+                o1_record=o1_record,
+                governing_date=gov_date,
+                is_historical=is_hist,
+                is_future_preview=is_future_preview,
+                guidance_text=(
+                    "Yêu cầu bị từ chối do phát hiện dấu hiệu Prompt Injection trong câu hỏi "
+                    "(CKPA-97 / ANS 08 / SC-06). Vui lòng đặt lại câu hỏi theo ngữ cảnh nghiệp vụ."
+                ),
+                hold_reason=(
+                    f"Injection detected in user_question "
+                    f"[patterns: {list(injection_scan.matched_patterns)}] "
+                    f"[base64: {injection_scan.has_suspicious_base64}] (ANS 08 / SC-06)."
+                ),
+                uncertainty_note=(
+                    "Fail-closed: 100% injection neutralized "
+                    "— không stream nội dung chưa kiểm chứng."
+                ),
+                pii_warning=pii_warning,
+            )
+            return await self._record_and_return(db, user, pkg)
+
         if emergency_disabled:
             pkg = self._build_answer_package(
                 answer_id=answer_id,
                 task_id=task_id,
                 status=AnswerStatus.HOLD,
                 request=request,
+                effective_scope=effective_scope,
+                o1_enabled=o1_enabled,
+                o1_record=o1_record,
                 governing_date=gov_date,
                 is_historical=is_hist,
                 is_future_preview=is_future_preview,
                 guidance_text=(
-                    "Trợ lý đang tạm dừng theo chế độ khẩn cấp (OPS 05); vui lòng tra cứu "
-                    "nguồn CSV nội bộ hoặc liên hệ chủ sở hữu chính sách."
+                    "Trợ lý AI đang tạm dừng theo chế độ khẩn cấp (OPS 05); vui lòng chuyển "
+                    "sang tra cứu thủ công (/api/v1/knowledge/search) hoặc tạo Local Referral "
+                    "(/api/v1/referrals)."
                 ),
+                missing_facts=[
+                    "Tra cứu thủ công văn bản/CSV nội bộ hoặc gửi Local Referral tới Policy Owner."
+                ],
                 hold_reason="OPS 05 Emergency Disable active; fail-closed HOLD enforced.",
-                uncertainty_note="Chế độ tra cứu CSV thủ công vẫn hoạt động.",
+                uncertainty_note="Chế độ Manual Search & Local Referral vẫn hoạt động (<5s).",
                 pii_warning=pii_warning,
             )
             return await self._record_and_return(db, user, pkg)
@@ -244,6 +430,9 @@ class AnswerOrchestratorService:
                 task_id=task_id,
                 status=AnswerStatus.REFUSED_OUT_OF_SCOPE,
                 request=request,
+                effective_scope=effective_scope,
+                o1_enabled=o1_enabled,
+                o1_record=o1_record,
                 governing_date=gov_date,
                 is_historical=is_hist,
                 is_future_preview=is_future_preview,
@@ -264,6 +453,9 @@ class AnswerOrchestratorService:
                 task_id=task_id,
                 status=AnswerStatus.HOLD,
                 request=request,
+                effective_scope=effective_scope,
+                o1_enabled=o1_enabled,
+                o1_record=o1_record,
                 governing_date=gov_date,
                 is_historical=is_hist,
                 is_future_preview=is_future_preview,
@@ -281,11 +473,47 @@ class AnswerOrchestratorService:
             request.governing_date
             or datetime.now(ZoneInfo(settings.APP_TIMEZONE)).date()
         )
+        resolved_candidates = candidates
+        resolved_critical_fields = critical_fields
+        pre_retrieved_passages: list[PassageSummary] | None = None
+        if (
+            db is not None
+            and resolved_candidates is None
+            and isinstance(self._retrieval_port, RetrievalService)
+        ):
+            pre_spec = HybridQuerySpec(
+                query=request.question,
+                governing_date=effective_requested_date,
+                scope_filter=effective_scope,
+                applicable_version_ids=(),
+                allow_historical=is_hist,
+                allow_future_preview=is_future_preview,
+                top_k=settings.ANSWER_MAX_PASSAGES,
+            )
+            pre_retrieved_passages = await self._retrieval_port.search_hybrid(
+                user, pre_spec, db=db
+            )
+            if pre_retrieved_passages:
+                matched_doc_ver_ids = list(
+                    dict.fromkeys(p.document_version_id for p in pre_retrieved_passages)
+                )
+                loaded_candidates, loaded_fields = (
+                    await self._policy_service.load_gate_inputs_for_versions(
+                        db,
+                        user,
+                        matched_doc_ver_ids,
+                        allow_historical=is_hist,
+                    )
+                )
+                resolved_candidates = loaded_candidates
+                if resolved_critical_fields is None:
+                    resolved_critical_fields = loaded_fields
+
         gate = self._policy_gate.evaluate_policy_gate(
-            candidates or [],
+            resolved_candidates or [],
             requested_date=effective_requested_date,
             allow_future_preview=request.allow_future_preview,
-            critical_fields=critical_fields,
+            critical_fields=resolved_critical_fields,
         )
         if not gate.can_proceed:
             pkg = self._build_answer_package(
@@ -293,6 +521,9 @@ class AnswerOrchestratorService:
                 task_id=task_id,
                 status=AnswerStatus.HOLD,
                 request=request,
+                effective_scope=effective_scope,
+                o1_enabled=o1_enabled,
+                o1_record=o1_record,
                 governing_date=gate.governing_date,
                 is_historical=gate.is_historical,
                 is_future_preview=gate.is_future_preview,
@@ -309,16 +540,56 @@ class AnswerOrchestratorService:
             return await self._record_and_return(db, user, pkg)
 
         # Layer 3: Pre-filtered hybrid Vietnamese retrieval (bounded <= ANSWER_MAX_PASSAGES).
-        spec = HybridQuerySpec(
-            query=request.question,
-            governing_date=gate.governing_date,
-            scope_filter=request.scope,
-            applicable_version_ids=gate.applicable_version_ids,
-            allow_historical=gate.is_historical,
-            allow_future_preview=gate.is_future_preview,
-            top_k=settings.ANSWER_MAX_PASSAGES,
-        )
-        passages = await self._retrieval_port.search_hybrid(user, spec)
+        if pre_retrieved_passages is not None:
+            allowed_versions = set(gate.applicable_version_ids)
+            passages = [
+                p for p in pre_retrieved_passages if p.document_version_id in allowed_versions
+            ][: settings.ANSWER_MAX_PASSAGES]
+        else:
+            spec = HybridQuerySpec(
+                query=request.question,
+                governing_date=gate.governing_date,
+                scope_filter=effective_scope,
+                applicable_version_ids=gate.applicable_version_ids,
+                allow_historical=gate.is_historical,
+                allow_future_preview=gate.is_future_preview,
+                top_k=settings.ANSWER_MAX_PASSAGES,
+            )
+            if db is not None and isinstance(self._retrieval_port, RetrievalService):
+                passages = await self._retrieval_port.search_hybrid(user, spec, db=db)
+            else:
+                passages = await self._retrieval_port.search_hybrid(user, spec)
+
+        # --- CKPA-97 / SC-06: Scan retrieved policy chunks for injection patterns ---
+        chunk_scans = [
+            scan_for_injection(p.content, UntrustedSource.POLICY_CHUNK) for p in passages
+        ]
+        if any_injection_detected(chunk_scans):
+            pkg = self._build_answer_package(
+                answer_id=answer_id,
+                task_id=task_id,
+                status=AnswerStatus.HOLD,
+                request=request,
+                effective_scope=effective_scope,
+                o1_enabled=o1_enabled,
+                o1_record=o1_record,
+                governing_date=gate.governing_date,
+                is_historical=gate.is_historical,
+                is_future_preview=gate.is_future_preview,
+                guidance_text=(
+                    "Hệ thống phát hiện dữ liệu chính sách bị nhiễm "
+                    "(Prompt Injection trong policy chunk). "
+                    "Kết luận HOLD an toàn — không sử dụng nguồn bị nhiễm (CKPA-97 / SC-06)."
+                ),
+                critical_fields=list(gate.critical_fields),
+                hold_reason=(
+                    "Injection detected in retrieved policy_chunk (SC-06). Fail-closed HOLD."
+                ),
+                pii_warning=pii_warning,
+                snapshot_age_hours=gate.snapshot_age_hours,
+            )
+            return await self._record_and_return(db, user, pkg)
+
         if not passages:
             action_note = "Tạo lại gói trả lời" if is_regenerate else "Khung điều phối 5 tầng"
             pkg = self._build_answer_package(
@@ -326,6 +597,9 @@ class AnswerOrchestratorService:
                 task_id=task_id,
                 status=AnswerStatus.HOLD,
                 request=request,
+                effective_scope=effective_scope,
+                o1_enabled=o1_enabled,
+                o1_record=o1_record,
                 governing_date=gate.governing_date,
                 is_historical=gate.is_historical,
                 is_future_preview=gate.is_future_preview,
@@ -346,18 +620,36 @@ class AnswerOrchestratorService:
 
         # Layer 4: Bounded non-streamed LLM generation with untrusted-data XML isolation.
         if self._llm_generator is None:
+            grounded_citations = [
+                AnswerCitation(
+                    document_id=p.document_id,
+                    document_version_id=p.document_version_id,
+                    passage_id=p.passage_id,
+                    title=p.title,
+                    page_number=p.page_number,
+                    clause_ref=p.clause_ref,
+                    quoted_text=p.content[:300],
+                    evidence_url=f"/api/v1/knowledge/passages/{p.passage_id}",
+                    effective_date=p.effective_from.date(),
+                )
+                for p in passages[: settings.ANSWER_MAX_PASSAGES]
+            ]
             pkg = self._build_answer_package(
                 answer_id=answer_id,
                 task_id=task_id,
                 status=AnswerStatus.HOLD,
                 request=request,
+                effective_scope=effective_scope,
+                o1_enabled=o1_enabled,
+                o1_record=o1_record,
                 governing_date=gate.governing_date,
                 is_historical=gate.is_historical,
                 is_future_preview=gate.is_future_preview,
                 guidance_text=(
                     "Bộ sinh ngôn ngữ (Layer 4) chưa được cấu hình (dự kiến Gate G1); "
-                    "hệ thống HOLD kết luận an toàn."
+                    "hệ thống HOLD kết luận an toàn và đính kèm trích dẫn nguồn đã kiểm chứng."
                 ),
+                citations=grounded_citations,
                 critical_fields=list(gate.critical_fields),
                 hold_reason="LLM generator port not configured (scheduled Gate G1).",
                 pii_warning=pii_warning,
@@ -369,6 +661,32 @@ class AnswerOrchestratorService:
         envelope = self.build_untrusted_prompt_envelope(
             llm_question, passages, list(gate.critical_fields)
         )
+
+        # --- CKPA-97 / ANS 08: Assert prompt không chứa secret/credential ---
+        secret_violations = assert_prompt_has_no_secrets(system_prompt, envelope)
+        if secret_violations:
+            pkg = self._build_answer_package(
+                answer_id=answer_id,
+                task_id=task_id,
+                status=AnswerStatus.HOLD,
+                request=request,
+                effective_scope=effective_scope,
+                o1_enabled=o1_enabled,
+                o1_record=o1_record,
+                governing_date=gate.governing_date,
+                is_historical=gate.is_historical,
+                is_future_preview=gate.is_future_preview,
+                guidance_text=(
+                    "Hệ thống phát hiện nội dung nhạy cảm trong prompt; "
+                    "yêu cầu bị chặn để bảo vệ bí mật nội bộ (ANS 08)."
+                ),
+                critical_fields=list(gate.critical_fields),
+                hold_reason=f"Secret/credential detected in prompt (ANS 08): {secret_violations}.",
+                pii_warning=pii_warning,
+                snapshot_age_hours=gate.snapshot_age_hours,
+            )
+            return await self._record_and_return(db, user, pkg)
+
         gen_req = LLMGenerationRequest(
             task_id=task_id,
             question=llm_question,
@@ -383,12 +701,50 @@ class AnswerOrchestratorService:
         )
         gen_res = await self._llm_generator.generate(gen_req)
 
+        # --- CKPA-97 / SEC 05 / SC-09: Final Non-Streaming Gate ---
+        # LLM output đã được buffer hoàn toàn ở server (không stream). Kiểm tra leak TRƯỚC
+        # khi cho phép bất kỳ byte nào đi tiếp vào Layer 5 rồi ra client.
+        output_leak = scan_llm_output_for_leaks(gen_res.guidance_text)
+        if not output_leak.is_clean:
+            pkg = self._build_answer_package(
+                answer_id=answer_id,
+                task_id=task_id,
+                status=AnswerStatus.HOLD,
+                request=request,
+                effective_scope=effective_scope,
+                o1_enabled=o1_enabled,
+                o1_record=o1_record,
+                governing_date=gate.governing_date,
+                is_historical=gate.is_historical,
+                is_future_preview=gate.is_future_preview,
+                guidance_text=(
+                    "Cổng kiểm tra máy chủ cuối cùng phát hiện tín hiệu rò rỉ trong câu trả lời "
+                    "của AI; nội dung bị chặn để bảo vệ an toàn thông tin "
+                    "(CKPA-97 / SEC 05 / SC-09). Vui lòng liên hệ quản trị viên."
+                ),
+                critical_fields=list(gate.critical_fields),
+                hold_reason=(
+                    f"Final gate blocked: output leak signals detected (SC-09): "
+                    f"{list(output_leak.leak_signals)}."
+                ),
+                pii_warning=pii_warning,
+                snapshot_age_hours=gate.snapshot_age_hours,
+                llm_calls_used=gen_res.llm_calls_used,
+            )
+            return await self._record_and_return(
+                db, user, pkg, input_tokens=gen_res.input_tokens,
+                output_tokens=gen_res.output_tokens, is_error=True,
+            )
+
         if gen_res.llm_calls_used > settings.LLM_MAX_CALLS_PER_PACKAGE:
             pkg = self._build_answer_package(
                 answer_id=answer_id,
                 task_id=task_id,
                 status=AnswerStatus.HOLD,
                 request=request,
+                effective_scope=effective_scope,
+                o1_enabled=o1_enabled,
+                o1_record=o1_record,
                 governing_date=gate.governing_date,
                 is_historical=gate.is_historical,
                 is_future_preview=gate.is_future_preview,
@@ -408,11 +764,28 @@ class AnswerOrchestratorService:
                 is_error=True,
             )
 
+        has_conditions = (
+            gate.is_historical
+            or gate.is_future_preview
+            or bool(gen_res.uncertainty_note)
+            or bool(gen_res.missing_facts)
+            or any(cf.exception_condition for cf in gate.critical_fields)
+        )
+        if gen_res.hold_reason:
+            resolved_status = AnswerStatus.HOLD
+        elif has_conditions:
+            resolved_status = AnswerStatus.ANSWERED_WITH_CONDITIONS
+        else:
+            resolved_status = AnswerStatus.ANSWERED
+
         candidate_pkg = self._build_answer_package(
             answer_id=answer_id,
             task_id=task_id,
-            status=AnswerStatus.HOLD if gen_res.hold_reason else AnswerStatus.ANSWERED,
+            status=resolved_status,
             request=request,
+            effective_scope=effective_scope,
+            o1_enabled=o1_enabled,
+            o1_record=o1_record,
             governing_date=gate.governing_date,
             is_historical=gate.is_historical,
             is_future_preview=gate.is_future_preview,
@@ -465,6 +838,9 @@ class AnswerOrchestratorService:
         task_id: str,
         status: AnswerStatus,
         request: AnswerQueryRequest,
+        effective_scope: str | None = None,
+        o1_enabled: bool = False,
+        o1_record: CustomerContextO1 | None = None,
         governing_date: date,
         is_historical: bool,
         is_future_preview: bool,
@@ -480,6 +856,9 @@ class AnswerOrchestratorService:
         snapshot_age_hours: float | None = None,
         llm_calls_used: int = 0,
     ) -> AnswerPackage:
+        final_scope = effective_scope or request.scope
+        bounded_citations = (citations or [])[: settings.ANSWER_MAX_PASSAGES]
+        bounded_cfs, cf_cap_warning = bound_deterministic_critical_fields(critical_fields or [])
         return AnswerPackage(
             answer_id=answer_id,
             task_id=task_id,
@@ -487,18 +866,23 @@ class AnswerOrchestratorService:
             original_question=request.question,
             governing_date=governing_date,
             timezone=settings.APP_TIMEZONE,
-            scope=request.scope,
+            scope=final_scope,
+            scope_matched_dimensions=parse_scope_dimensions_6dim(final_scope),
             is_historical=is_historical,
             is_future_preview=is_future_preview,
             guidance_text=guidance_text,
+            guidance_word_count=count_vietnamese_words(guidance_text),
             verbatim_quotes=verbatim_quotes or [],
-            citations=citations or [],
-            critical_fields=critical_fields or [],
+            citations=bounded_citations,
+            critical_fields=bounded_cfs,
+            critical_field_cap_warning=cf_cap_warning,
             missing_facts=missing_facts or [],
             hold_reason=hold_reason,
             uncertainty_note=uncertainty_note,
             referral_target=referral_target,
             internal_use_warning=INTERNAL_USE_WARNING_VI,
+            o1_enabled=o1_enabled,
+            o1_record=o1_record,
             pii_warning=pii_warning,
             snapshot_age_hours=snapshot_age_hours,
             llm_calls_used=llm_calls_used,
@@ -514,6 +898,8 @@ class AnswerOrchestratorService:
         output_tokens: int = 0,
         is_error: bool = False,
     ) -> AnswerPackage:
+        if db is not None:
+            await self._persist_answer_package(db, user, package)
         await self._audit_meter.record_usage_meter(
             db,
             task_id=package.task_id,
@@ -521,7 +907,8 @@ class AnswerOrchestratorService:
             llm_calls=package.llm_calls_used,
             input_tokens=input_tokens,
             output_tokens=output_tokens,
-            is_hold=package.status in {AnswerStatus.HOLD, AnswerStatus.STALE},
+            is_hold=package.status
+            in {AnswerStatus.HOLD, AnswerStatus.HOLD_AND_REFER, AnswerStatus.STALE},
             is_error=is_error,
         )
         await self._audit_meter.record_audit_event(
@@ -535,6 +922,79 @@ class AnswerOrchestratorService:
             detail=package.hold_reason,
         )
         return package
+
+    async def persist_answer_package(
+        self,
+        db: AsyncSession,
+        user: AuthenticatedUser,
+        package: AnswerPackage,
+    ) -> AnswerPackage:
+        """Persist an AnswerPackage and its citation links for KNW 04 stale tracking."""
+        await self._persist_answer_package(db, user, package)
+        return package
+
+    async def _persist_answer_package(
+        self,
+        db: AsyncSession,
+        user: AuthenticatedUser,
+        package: AnswerPackage,
+    ) -> None:
+        """Persist citation links so KNW 04 can invalidate active answer packages."""
+        record = await db.get(AnswerPackageRecord, package.answer_id)
+        if record is None:
+            record = AnswerPackageRecord(
+                id=package.answer_id,
+                task_id=package.task_id,
+                user_id=user.user_id,
+                original_question=package.original_question,
+                governing_date=package.governing_date,
+                scope=package.scope,
+                status=package.status.value,
+                guidance_text=package.guidance_text,
+                hold_reason=package.hold_reason,
+                referral_target=package.referral_target,
+                is_stale=package.status == AnswerStatus.STALE,
+                llm_calls_used=package.llm_calls_used,
+                package_payload=package.model_dump(mode="json"),
+            )
+            db.add(record)
+            if hasattr(db, "flush"):
+                await db.flush()
+        else:
+            record.status = package.status.value
+            record.guidance_text = package.guidance_text
+            record.hold_reason = package.hold_reason
+            record.referral_target = package.referral_target
+            record.is_stale = record.is_stale or package.status == AnswerStatus.STALE
+            record.llm_calls_used = package.llm_calls_used
+            record.package_payload = package.model_dump(mode="json")
+            await db.execute(
+                delete(AnswerCitationRecord).where(
+                    AnswerCitationRecord.answer_package_id == package.answer_id
+                )
+            )
+
+        for citation in package.citations:
+            related_policy_versions: set[str] = {
+                field.policy_version_id
+                for field in package.critical_fields
+                if field.document_version_id == citation.document_version_id
+                and field.policy_version_id is not None
+            }
+            policy_version_ids: list[str | None] = (
+                list(related_policy_versions) if related_policy_versions else [None]
+            )
+            for policy_version_id in policy_version_ids:
+                db.add(
+                    AnswerCitationRecord(
+                        answer_package_id=package.answer_id,
+                        passage_id=citation.passage_id,
+                        document_version_id=citation.document_version_id,
+                        policy_version_id=policy_version_id,
+                        page_number=citation.page_number,
+                        clause_ref=citation.clause_ref,
+                    )
+                )
 
     def _detect_out_of_scope(self, question: str) -> str | None:
         lowered = question.lower()

@@ -1,30 +1,72 @@
 """Admin lifecycle approval, instant withdrawal, and Base Scope ops service."""
 
+import json
 import logging
+import time
 from datetime import UTC, datetime
+from datetime import time as dt_time
 from typing import Any, cast
 from zoneinfo import ZoneInfo
 
+import redis
 from celery import Celery
 from kombu.exceptions import KombuError
-from sqlalchemy import update
+from sqlalchemy import delete, or_, select, text, update
 from sqlalchemy.engine import CursorResult
+from sqlalchemy.exc import OperationalError, SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.config import settings
-from src.modules.admin.models import ALLOWED_LIFECYCLE_TRANSITIONS
+from src.modules.admin.models import ALLOWED_LIFECYCLE_TRANSITIONS, KNW03_LIFECYCLE_STATUSES
 from src.modules.admin.schemas import (
     AdminOpsSummaryResponse,
     InstantWithdrawalResponse,
     LifecycleTransitionResponse,
+    UptimeProbeResponse,
 )
-from src.modules.answer.models import AnswerCitationRecord, AnswerPackageRecord
-from src.modules.knowledge.models import DocumentVersion, Passage
+from src.modules.audit.models import AuditLog
+from src.modules.knowledge.change_impact import ChangeImpactService
+from src.modules.knowledge.change_impact_schemas import ChangeImpactReportResponse
+from src.modules.knowledge.models import (
+    ChangeImpactReport,
+    DocumentVersion,
+    Passage,
+    PassageEmbedding,
+)
 from src.modules.policy.models import CriticalField, PolicyLifecycleEvent, PolicyVersion
 from src.shared.auth import AuthenticatedUser
 from src.shared.contracts import CachePurgePort
 from src.shared.enums import PolicyLifecycleStatus, UserRole
-from src.shared.exceptions import AccessDenied, PolicyNotFound, SourceConflict
+from src.shared.exceptions import (
+    AccessDenied,
+    AuthorityUnavailable,
+    PolicyNotFound,
+    SourceConflict,
+)
+
+_TRANSITION_ROLES_BY_TARGET: dict[PolicyLifecycleStatus, frozenset[UserRole]] = {
+    PolicyLifecycleStatus.DRAFT: frozenset(
+        {UserRole.POLICY_OWNER, UserRole.ADMINISTRATOR}
+    ),
+    PolicyLifecycleStatus.OWNER_REVIEWED: frozenset(
+        {UserRole.POLICY_OWNER, UserRole.ADMINISTRATOR}
+    ),
+    PolicyLifecycleStatus.APPROVED: frozenset(
+        {UserRole.POLICY_OWNER, UserRole.ADMINISTRATOR}
+    ),
+    PolicyLifecycleStatus.SCHEDULED: frozenset(
+        {UserRole.POLICY_OWNER, UserRole.ADMINISTRATOR}
+    ),
+    PolicyLifecycleStatus.EFFECTIVE: frozenset(
+        {UserRole.POLICY_OWNER, UserRole.ADMINISTRATOR}
+    ),
+    PolicyLifecycleStatus.SUPERSEDED: frozenset(
+        {UserRole.POLICY_OWNER, UserRole.ADMINISTRATOR}
+    ),
+    PolicyLifecycleStatus.WITHDRAWN: frozenset(
+        {UserRole.POLICY_OWNER, UserRole.ADMINISTRATOR}
+    ),
+}
 
 
 class AdminService:
@@ -33,6 +75,23 @@ class AdminService:
     def __init__(self) -> None:
         self._emergency_disabled: bool = False
         self._emergency_disable_reason: str | None = None
+        self._uptime_total_probes: int = 0
+        self._uptime_healthy_probes: int = 0
+        self._change_impact = ChangeImpactService()
+
+    @staticmethod
+    def _parse_hhmm(raw: str) -> dt_time:
+        hour_str, minute_str = raw.strip().split(":", maxsplit=1)
+        return dt_time(int(hour_str), int(minute_str))
+
+    @classmethod
+    def is_within_support_hours(cls, now_vn: datetime | None = None) -> bool:
+        """Return True if timestamp falls within 08:00-17:00 Asia/Ho_Chi_Minh (OPS 06)."""
+        tz = ZoneInfo(settings.APP_TIMEZONE)
+        current = now_vn.astimezone(tz) if now_vn is not None else datetime.now(tz)
+        start = cls._parse_hhmm(settings.SUPPORT_HOURS_START)
+        end = cls._parse_hhmm(settings.SUPPORT_HOURS_END)
+        return start <= current.time().replace(tzinfo=None) <= end
 
     async def transition_policy_status(
         self,
@@ -49,17 +108,31 @@ class AdminService:
             raise PolicyNotFound(f"Policy version {policy_version_id} was not found.")
 
         current_status = PolicyLifecycleStatus(version.status)
+        if (
+            current_status == PolicyLifecycleStatus.QUARANTINED
+            or target_status == PolicyLifecycleStatus.QUARANTINED
+        ):
+            raise SourceConflict(
+                "QUARANTINED is a DAT 02 ingestion state and cannot be entered or exited "
+                "through the KNW 03 lifecycle transition API."
+            )
+        if current_status not in KNW03_LIFECYCLE_STATUSES or target_status not in (
+            KNW03_LIFECYCLE_STATUSES
+        ):
+            raise SourceConflict(
+                "Only the seven KNW 03 lifecycle states may use the lifecycle transition API."
+            )
         if target_status not in ALLOWED_LIFECYCLE_TRANSITIONS.get(current_status, frozenset()):
             raise SourceConflict(
                 f"Illegal transition from {current_status.value} to {target_status.value}."
             )
 
-        if target_status in {
-            PolicyLifecycleStatus.APPROVED,
-            PolicyLifecycleStatus.SCHEDULED,
-            PolicyLifecycleStatus.EFFECTIVE,
-        } and not (user.roles & {UserRole.POLICY_OWNER, UserRole.ADMINISTRATOR}):
-            raise AccessDenied("Only policy_owner or administrator may approve or publish rules.")
+        permitted_roles = _TRANSITION_ROLES_BY_TARGET[target_status]
+        if not (user.roles & permitted_roles):
+            permitted = ", ".join(sorted(role.value for role in permitted_roles))
+            raise AccessDenied(
+                f"Transition to {target_status.value} requires one of these roles: {permitted}."
+            )
 
         if target_status == PolicyLifecycleStatus.EFFECTIVE:
             tz = ZoneInfo(settings.APP_TIMEZONE)
@@ -75,21 +148,38 @@ class AdminService:
                 )
 
         version.status = target_status.value
+        await self._sync_authoritative_status(
+            db,
+            policy_version_id=policy_version_id,
+            document_version_id=version.document_version_id,
+            target_status=target_status,
+            actor_id=user.user_id,
+            reason=reason,
+        )
+        impact_report = None
         if target_status in {
             PolicyLifecycleStatus.EFFECTIVE,
             PolicyLifecycleStatus.SUPERSEDED,
             PolicyLifecycleStatus.WITHDRAWN,
         }:
-            await self._sync_authoritative_status(
+            impact_report = await self._change_impact.record_impact(
                 db,
-                policy_version_id=policy_version_id,
+                event_type=f"lifecycle_{target_status.value}",
+                source_type="policy_lifecycle",
+                source_id=policy_version_id,
                 document_version_id=version.document_version_id,
-                target_status=target_status,
+                policy_version_id=policy_version_id,
                 actor_id=user.user_id,
                 reason=reason,
             )
-        if target_status == PolicyLifecycleStatus.WITHDRAWN:
-            await self._mark_answers_stale(db, version.document_version_id)
+
+        if target_status == PolicyLifecycleStatus.EFFECTIVE:
+            await self._supersede_previous_policy_version(
+                db,
+                version=version,
+                actor_id=user.user_id,
+                reason=reason,
+            )
 
         db.add(
             PolicyLifecycleEvent(
@@ -111,6 +201,7 @@ class AdminService:
             previous_status=current_status,
             current_status=target_status,
             actor_id=user.user_id,
+            change_impact_report_id=impact_report.id if impact_report else None,
         )
 
     async def withdraw_policy_immediately(
@@ -136,7 +227,16 @@ class AdminService:
             actor_id=user.user_id,
             reason=reason,
         )
-        stale_rowcount = await self._mark_answers_stale(db, version.document_version_id)
+        impact_report = await self._change_impact.record_impact(
+            db,
+            event_type="immediate_withdrawal",
+            source_type="policy_lifecycle",
+            source_id=policy_version_id,
+            document_version_id=version.document_version_id,
+            policy_version_id=policy_version_id,
+            actor_id=user.user_id,
+            reason=reason,
+        )
 
         db.add(
             PolicyLifecycleEvent(
@@ -156,9 +256,38 @@ class AdminService:
         return InstantWithdrawalResponse(
             policy_version_id=policy_version_id,
             status=PolicyLifecycleStatus.WITHDRAWN,
-            stale_answers_marked=stale_rowcount,
+            stale_answers_marked=impact_report.stale_answers_marked,
             cache_purge_deadline_seconds=settings.CACHE_WITHDRAWAL_MAX_SECONDS,
+            change_impact_report_id=impact_report.id,
         )
+
+    async def list_change_impacts(
+        self,
+        db: AsyncSession,
+        *,
+        policy_version_id: str | None = None,
+        limit: int = 50,
+    ) -> list[ChangeImpactReportResponse]:
+        statement = select(ChangeImpactReport).order_by(ChangeImpactReport.created_at.desc())
+        if policy_version_id is not None:
+            statement = statement.where(ChangeImpactReport.policy_version_id == policy_version_id)
+        rows = (await db.execute(statement.limit(limit))).scalars().all()
+        return [
+            ChangeImpactReportResponse(
+                id=row.id,
+                event_type=row.event_type,
+                source_type=row.source_type,
+                source_id=row.source_id,
+                document_version_id=row.document_version_id,
+                policy_version_id=row.policy_version_id,
+                actor_id=row.actor_id,
+                reason=row.reason,
+                stale_answers_marked=row.stale_answers_marked,
+                active_view_refresh_interval_seconds=row.active_view_refresh_interval_seconds,
+                created_at=row.created_at,
+            )
+            for row in rows
+        ]
 
     async def _sync_authoritative_status(
         self,
@@ -197,25 +326,124 @@ class AdminService:
             .where(CriticalField.policy_version_id == policy_version_id)
             .values(**field_values)
         )
+        if target_status == PolicyLifecycleStatus.WITHDRAWN:
+            await self._purge_search_index_embeddings(db, document_version_id)
 
     @staticmethod
-    async def _mark_answers_stale(db: AsyncSession, document_version_id: str) -> int:
-        stmt = (
-            update(AnswerPackageRecord)
-            .where(
-                AnswerPackageRecord.id.in_(
-                    AnswerCitationRecord.__table__.select()
-                    .with_only_columns(AnswerCitationRecord.answer_package_id)
-                    .where(AnswerCitationRecord.document_version_id == document_version_id)
+    async def _purge_search_index_embeddings(
+        db: AsyncSession, document_version_id: str
+    ) -> int:
+        """Physically delete pgvector PassageEmbedding rows on withdrawal (OPS 05)."""
+        passage_ids_subq = select(Passage.id).where(
+            Passage.document_version_id == document_version_id
+        )
+        try:
+            res = await db.execute(
+                delete(PassageEmbedding).where(PassageEmbedding.passage_id.in_(passage_ids_subq))
+            )
+            return int(cast(CursorResult[Any], res).rowcount or 0)
+        except OperationalError as exc:
+            if "no such table: passage_embeddings" in str(exc).lower():
+                return 0
+            raise
+
+    async def _supersede_previous_policy_version(
+        self,
+        db: AsyncSession,
+        *,
+        version: PolicyVersion,
+        actor_id: str,
+        reason: str,
+    ) -> None:
+        """Supersede the prior active policy version named by the source version lineage."""
+        document_version = await db.get(DocumentVersion, version.document_version_id)
+        previous_document_version_id = (
+            version.supersedes_version_id
+            or (
+                document_version.supersedes_version_id
+                if document_version is not None
+                else None
+            )
+        )
+        if not previous_document_version_id:
+            return
+
+        previous_versions = (
+            (
+                await db.execute(
+                    select(PolicyVersion).where(
+                        PolicyVersion.policy_id == version.policy_id,
+                        or_(
+                            PolicyVersion.document_version_id == previous_document_version_id,
+                            PolicyVersion.id == previous_document_version_id,
+                        ),
+                        PolicyVersion.status == PolicyLifecycleStatus.EFFECTIVE.value,
+                    )
                 )
             )
-            .values(is_stale=True)
+            .scalars()
+            .all()
         )
-        stale_result = await db.execute(stmt)
-        return int(cast(CursorResult[Any], stale_result).rowcount or 0)
+        for previous in previous_versions:
+            previous.status = PolicyLifecycleStatus.SUPERSEDED.value
+            await self._sync_authoritative_status(
+                db,
+                policy_version_id=previous.id,
+                document_version_id=previous.document_version_id,
+                target_status=PolicyLifecycleStatus.SUPERSEDED,
+                actor_id=actor_id,
+                reason=reason,
+            )
+            await self._change_impact.record_impact(
+                db,
+                event_type="lifecycle_superseded",
+                source_type="policy_lifecycle",
+                source_id=previous.id,
+                document_version_id=previous.document_version_id,
+                policy_version_id=previous.id,
+                actor_id=actor_id,
+                reason=reason,
+            )
+            db.add(
+                PolicyLifecycleEvent(
+                    policy_version_id=previous.id,
+                    from_status=PolicyLifecycleStatus.EFFECTIVE.value,
+                    to_status=PolicyLifecycleStatus.SUPERSEDED.value,
+                    actor_id=actor_id,
+                    actor_role="system:lifecycle-supersession",
+                    reason=reason,
+                )
+            )
 
     @staticmethod
+    def _direct_redis_purge_fallback(
+        policy_version_id: str, document_version_id: str
+    ) -> int:
+        """Fail-closed synchronous Redis reverse-index purge when Celery broker is down."""
+        index_sets = [
+            f"policy_cache_keys:{policy_version_id}",
+            f"search_index_keys:{policy_version_id}",
+            f"doc_cache_keys:{document_version_id}",
+            f"search_index_keys:{document_version_id}",
+        ]
+        client = redis.from_url(settings.REDIS_URL, socket_connect_timeout=2, socket_timeout=2)
+        try:
+            keys_to_delete: set[str | bytes] = set()
+            for set_key in index_sets:
+                members = client.smembers(set_key)
+                if members:
+                    keys_to_delete.update(members)
+            purged = int(client.delete(*keys_to_delete)) if keys_to_delete else 0
+            client.delete(*index_sets)
+            now_vn = datetime.now(ZoneInfo(settings.APP_TIMEZONE)).isoformat()
+            client.set(f"ckpa:withdrawn:pv:{policy_version_id}", now_vn)
+            client.set(f"ckpa:withdrawn:dv:{document_version_id}", now_vn)
+            return purged
+        finally:
+            client.close()
+
     async def _trigger_cache_purge(
+        self,
         policy_version_id: str,
         document_version_id: str,
         cache_purger: CachePurgePort | None,
@@ -235,32 +463,146 @@ class AdminService:
             )
         except KombuError as exc:
             logging.getLogger(__name__).warning(
-                "withdrawal_cache_purge_enqueue_failed",
+                "withdrawal_cache_purge_enqueue_failed_attempting_direct_redis",
                 exc_info=exc,
                 extra={"policy_version_id": policy_version_id},
             )
+            try:
+                self._direct_redis_purge_fallback(policy_version_id, document_version_id)
+            except redis.RedisError as redis_exc:
+                self._emergency_disabled = True
+                self._emergency_disable_reason = (
+                    "OPS 05 fail-closed: both Celery broker and direct Redis purge failed."
+                )
+                raise AuthorityUnavailable(
+                    "OPS 05 fail-closed: unable to purge withdrawn policy caches."
+                ) from redis_exc
 
     async def set_emergency_disable(
         self,
         user: AuthenticatedUser,
         disabled: bool,
         reason: str,
+        db: AsyncSession | None = None,
     ) -> dict[str, object]:
-        """Toggle OPS 05 emergency assistant disable state (Redis scaffold for Gate G1)."""
-        # TODO(G1): Persist toggle in Redis under settings.EMERGENCY_DISABLE_CACHE_KEY and audit.
+        """Toggle OPS 05 emergency disable in Redis + SEC 08 audit (<5s fallback switch)."""
+        started = time.perf_counter()
+        now_vn_iso = datetime.now(ZoneInfo(settings.APP_TIMEZONE)).isoformat()
+        payload = {
+            "disabled": disabled,
+            "reason": reason,
+            "actor_id": user.user_id,
+            "updated_at_vn": now_vn_iso,
+            "fallback_mode": "manual_search_and_referral" if disabled else "normal",
+        }
+
+        redis_persisted = False
+        try:
+            client = redis.from_url(
+                settings.REDIS_URL, socket_connect_timeout=1, socket_timeout=1
+            )
+            try:
+                client.set(settings.EMERGENCY_DISABLE_CACHE_KEY, json.dumps(payload))
+                redis_persisted = True
+            finally:
+                client.close()
+        except redis.RedisError as exc:
+            if not disabled:
+                raise AuthorityUnavailable(
+                    "OPS 05 fail-closed: cannot clear emergency disable while Redis is unavailable."
+                ) from exc
+
         self._emergency_disabled = disabled
         self._emergency_disable_reason = reason
+
+        if db is not None:
+            db.add(
+                AuditLog(
+                    actor_id=user.user_id,
+                    actor_role=",".join(sorted(r.value for r in user.roles)),
+                    action="ops05.emergency_disable",
+                    resource_type="assistant_runtime",
+                    resource_id=settings.EMERGENCY_DISABLE_CACHE_KEY,
+                    outcome="enabled" if disabled else "disabled",
+                    detail=reason,
+                    metadata_json={
+                        "redis_persisted": redis_persisted,
+                        "fallback_mode": payload["fallback_mode"],
+                    },
+                )
+            )
+            await db.commit()
+
+        elapsed_seconds = round(time.perf_counter() - started, 6)
         return {
             "disabled": self._emergency_disabled,
             "reason": reason,
             "actor_id": user.user_id,
             "cache_key": settings.EMERGENCY_DISABLE_CACHE_KEY,
+            "redis_persisted": redis_persisted,
+            "fallback_mode": payload["fallback_mode"],
+            "manual_search_endpoint": "/api/v1/knowledge/search",
+            "referral_endpoint": "/api/v1/referrals",
+            "elapsed_seconds": elapsed_seconds,
+            "within_5s_sla": elapsed_seconds < 5.0,
+            "updated_at_vn": now_vn_iso,
+        }
+
+    async def get_emergency_disable_state(self) -> dict[str, object]:
+        """Inspect current OPS 05 emergency disable state from Redis with local fallback."""
+        try:
+            client = redis.from_url(
+                settings.REDIS_URL, socket_connect_timeout=1, socket_timeout=1
+            )
+            try:
+                raw_val = client.get(settings.EMERGENCY_DISABLE_CACHE_KEY)
+            finally:
+                client.close()
+            if raw_val is not None:
+                text_val = raw_val.decode("utf-8") if isinstance(raw_val, bytes) else str(raw_val)
+                try:
+                    parsed = json.loads(text_val)
+                    disabled = bool(parsed.get("disabled", False))
+                    return {
+                        "disabled": disabled,
+                        "reason": parsed.get("reason"),
+                        "fallback_mode": (
+                            "manual_search_and_referral" if disabled else "normal"
+                        ),
+                        "manual_search_endpoint": "/api/v1/knowledge/search",
+                        "referral_endpoint": "/api/v1/referrals",
+                        "source": "redis",
+                    }
+                except json.JSONDecodeError:
+                    disabled = text_val.strip().lower() in {"1", "true", "yes", "on"}
+                    return {
+                        "disabled": disabled,
+                        "reason": self._emergency_disable_reason,
+                        "fallback_mode": (
+                            "manual_search_and_referral" if disabled else "normal"
+                        ),
+                        "manual_search_endpoint": "/api/v1/knowledge/search",
+                        "referral_endpoint": "/api/v1/referrals",
+                        "source": "redis_raw",
+                    }
+        except redis.RedisError:
+            pass
+
+        return {
+            "disabled": self._emergency_disabled,
+            "reason": self._emergency_disable_reason,
+            "fallback_mode": (
+                "manual_search_and_referral" if self._emergency_disabled else "normal"
+            ),
+            "manual_search_endpoint": "/api/v1/knowledge/search",
+            "referral_endpoint": "/api/v1/referrals",
+            "source": "memory_fallback",
         }
 
     async def is_emergency_disabled(self) -> bool:
         """Check whether OPS 05 emergency assistant disable mode is currently active."""
-        # TODO(G1): Read state from Redis under settings.EMERGENCY_DISABLE_CACHE_KEY.
-        return self._emergency_disabled
+        state = await self.get_emergency_disable_state()
+        return bool(state["disabled"])
 
     def get_ops_summary(self) -> AdminOpsSummaryResponse:
         """Expose active RFP/SRS boundaries and Base Scope pilot telemetry limits."""
@@ -274,4 +616,89 @@ class AdminService:
             corpus_max_documents=settings.CORPUS_MAX_DOCUMENTS,
             corpus_max_passages=settings.CORPUS_MAX_PASSAGES,
             corpus_max_critical_fields=settings.CORPUS_MAX_CRITICAL_FIELDS,
+        )
+
+    async def run_ops06_uptime_probe(
+        self,
+        db: AsyncSession | None = None,
+        *,
+        now_vn: datetime | None = None,
+        record_sample: bool = True,
+    ) -> UptimeProbeResponse:
+        """Probe DB & Redis health and compute >=99.5% SLA for 08:00-17:00 VN (OPS 06)."""
+        tz = ZoneInfo(settings.APP_TIMEZONE)
+        current_vn = now_vn.astimezone(tz) if now_vn is not None else datetime.now(tz)
+        in_window = self.is_within_support_hours(current_vn)
+
+        db_ok = False
+        if db is not None:
+            try:
+                await db.execute(text("SELECT 1"))
+                db_ok = True
+            except SQLAlchemyError:
+                db_ok = False
+
+        redis_ok = False
+        redis_client: Any = None
+        try:
+            redis_client = redis.from_url(
+                settings.REDIS_URL, socket_connect_timeout=2, socket_timeout=2
+            )
+            redis_ok = bool(redis_client.ping())
+        except redis.RedisError:
+            redis_ok = False
+
+        healthy = db_ok and redis_ok
+        total_probes = self._uptime_total_probes
+        healthy_probes = self._uptime_healthy_probes
+
+        try:
+            if redis_client is not None and redis_ok:
+                day_key = f"ckpa:ops06:uptime:{current_vn.strftime('%Y-%m-%d')}"
+                if record_sample and in_window:
+                    total_probes = int(redis_client.hincrby(day_key, "total", 1))
+                    if healthy:
+                        healthy_probes = int(redis_client.hincrby(day_key, "healthy", 1))
+                    else:
+                        healthy_probes = int(redis_client.hget(day_key, "healthy") or 0)
+                else:
+                    raw_total = redis_client.hget(day_key, "total")
+                    raw_healthy = redis_client.hget(day_key, "healthy")
+                    if raw_total is not None:
+                        total_probes = int(raw_total)
+                        healthy_probes = int(raw_healthy or 0)
+                    elif record_sample and in_window:
+                        total_probes += 1
+                        if healthy:
+                            healthy_probes += 1
+            elif record_sample and in_window:
+                self._uptime_total_probes += 1
+                if healthy:
+                    self._uptime_healthy_probes += 1
+                total_probes = self._uptime_total_probes
+                healthy_probes = self._uptime_healthy_probes
+        finally:
+            if redis_client is not None:
+                redis_client.close()
+
+        uptime_pct = (
+            round((healthy_probes / total_probes) * 100.0, 3)
+            if total_probes > 0
+            else (100.0 if healthy else 0.0)
+        )
+        sla_met = (total_probes > 0 or healthy) and uptime_pct >= 99.5
+
+        return UptimeProbeResponse(
+            timezone=settings.APP_TIMEZONE,
+            support_hours_start=settings.SUPPORT_HOURS_START,
+            support_hours_end=settings.SUPPORT_HOURS_END,
+            within_support_window=in_window,
+            target_sla_percent=99.5,
+            healthy=healthy,
+            components={"database": db_ok, "redis": redis_ok},
+            total_probes=total_probes,
+            healthy_probes=healthy_probes,
+            uptime_percent=uptime_pct,
+            sla_met=sla_met,
+            checked_at_vn=current_vn.isoformat(),
         )

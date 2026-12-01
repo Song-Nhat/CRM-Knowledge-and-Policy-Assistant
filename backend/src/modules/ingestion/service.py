@@ -13,6 +13,7 @@ from uuid import uuid4
 from zoneinfo import ZoneInfo
 
 from sqlalchemy import select
+from sqlalchemy.exc import OperationalError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.config import settings
@@ -27,6 +28,7 @@ from src.modules.ingestion.schemas import (
     QuarantineIssue,
     QuarantineItemResponse,
 )
+from src.modules.knowledge.change_impact import ChangeImpactService
 from src.modules.knowledge.models import Document, DocumentVersion, Passage
 from src.modules.policy.models import CriticalField, Policy, PolicyVersion
 from src.shared.enums import (
@@ -38,6 +40,7 @@ from src.shared.enums import (
     RecordAction,
     UserRole,
 )
+from src.shared.exceptions import SourceConflict
 
 PASSAGES_CSV_COLUMNS: tuple[str, ...] = (
     "passage_id",
@@ -174,6 +177,9 @@ class CorpusCeilingExceeded(Exception):
 class IngestionService:
     """Validates, isolates, and stages Base Scope 2-CSV imports."""
 
+    def __init__(self) -> None:
+        self._change_impact = ChangeImpactService()
+
     def validate_csv_bytes(
         self,
         raw_bytes: bytes,
@@ -262,7 +268,7 @@ class IngestionService:
                 validated=validated,
             )
         batch_id = uuid4().hex
-        applied_rows = await self._apply_authoritative_rows(
+        applied_rows, changed_sources = await self._apply_authoritative_rows(
             db,
             source_type=source_type,
             batch_type=batch_type,
@@ -270,6 +276,17 @@ class IngestionService:
             batch_timestamp=effective_batch_timestamp,
             validated=validated,
         )
+        for document_version_id, policy_version_id in changed_sources:
+            await self._change_impact.record_impact(
+                db,
+                event_type="source_updated",
+                source_type=f"ingestion_{source_type}",
+                source_id=batch_id,
+                document_version_id=document_version_id,
+                policy_version_id=policy_version_id,
+                actor_id=submitted_by,
+                reason="An accepted authoritative record changed in this import batch.",
+            )
         report = validated.report.model_copy(
             update={"batch_id": batch_id, "imported_rows": applied_rows}
         )
@@ -843,12 +860,38 @@ class IngestionService:
         batch_id: str,
         batch_timestamp: datetime,
         validated: _ValidatedBatch,
-    ) -> int:
+    ) -> tuple[int, set[tuple[str, str | None]]]:
         """Apply accepted rows, preserve quarantined LKG, and reconcile full-snapshot omissions."""
         quarantined_ids = {
             issue.record_id for _, _, issue in validated.quarantined_rows if issue.record_id
         }
         applied = 0
+        changed_sources: set[tuple[str, str | None]] = set()
+        known_document_versions: dict[str, DocumentVersion] = {}
+        known_documents: dict[str, Document] = {}
+        known_passage_versions: dict[str, str] = {}
+        if source_type == "critical_fields":
+            known_document_versions = {
+                version.id: version
+                for version in (
+                    await db.execute(select(DocumentVersion))
+                ).scalars().all()
+            }
+            if known_document_versions:
+                known_documents = {
+                    doc.id: doc
+                    for doc in (await db.execute(select(Document))).scalars().all()
+                }
+            if len(known_document_versions) > 1:
+                try:
+                    known_passage_versions = {
+                        passage_id.upper(): doc_ver_id
+                        for passage_id, doc_ver_id in (
+                            await db.execute(select(Passage.id, Passage.document_version_id))
+                        ).all()
+                    }
+                except OperationalError:
+                    known_passage_versions = {}
         # Batch-prefetch existing authoritative rows and parent IDs to avoid N+1 round-trips.
         record_ids = {self._record_id(row, source_type) for _, row in validated.accepted_rows}
         existing_by_id: dict[str, Passage | CriticalField] = {}
@@ -879,17 +922,17 @@ class IngestionService:
                     for _, row in validated.accepted_rows
                 }
             else:
-                doc_ids = {
-                    (row.get("policy_id") or row.get("document_version_id") or "")
-                    for _, row in validated.accepted_rows
-                }
-                doc_ver_pks = {
-                    self._compose_document_version_id(
-                        (row.get("policy_id") or row.get("document_version_id") or ""),
-                        row.get("document_version_id") or "",
+                resolved_versions = [
+                    self._resolve_critical_field_document_version(
+                        row,
+                        known_document_versions,
+                        known_documents=known_documents,
+                        known_passage_versions=known_passage_versions,
                     )
                     for _, row in validated.accepted_rows
-                }
+                ]
+                doc_ids = {document_id for document_id, _ in resolved_versions}
+                doc_ver_pks = {version_id for _, version_id in resolved_versions}
                 policy_ids = {row.get("policy_id") or "" for _, row in validated.accepted_rows}
                 policy_ver_ids = {
                     row.get("policy_version_id") or "" for _, row in validated.accepted_rows
@@ -965,6 +1008,14 @@ class IngestionService:
 
                 if action in {RecordAction.TOMBSTONE.value, RecordAction.DELETE.value}:
                     if current is not None:
+                        changed_sources.add(
+                            (
+                                current.document_version_id,
+                                current.policy_version_id
+                                if isinstance(current, CriticalField)
+                                else None,
+                            )
+                        )
                         current.is_tombstoned = True
                         current.status = PolicyLifecycleStatus.WITHDRAWN.value
                         current.tombstoned_at = batch_timestamp
@@ -975,7 +1026,15 @@ class IngestionService:
                     continue
 
                 if source_type == "passages":
-                    existing_by_id[record_id] = self._upsert_passage(
+                    previous_document_version_id = (
+                        current.document_version_id if current is not None else None
+                    )
+                    previous_values = (
+                        self._authoritative_source_values(current)
+                        if current is not None
+                        else None
+                    )
+                    updated_row: Passage | CriticalField = self._upsert_passage(
                         db,
                         row,
                         record_id,
@@ -985,8 +1044,25 @@ class IngestionService:
                         seen_documents=seen_documents,
                         seen_doc_versions=seen_doc_versions,
                     )
+                    existing_by_id[record_id] = updated_row
                 else:
-                    existing_by_id[record_id] = self._upsert_critical_field(
+                    previous_document_version_id = (
+                        current.document_version_id if current is not None else None
+                    )
+                    previous_values = (
+                        self._authoritative_source_values(current)
+                        if current is not None
+                        else None
+                    )
+                    resolved_document_id, resolved_version_id = (
+                        self._resolve_critical_field_document_version(
+                            row,
+                            known_document_versions,
+                            known_documents=known_documents,
+                            known_passage_versions=known_passage_versions,
+                        )
+                    )
+                    updated_row = await self._upsert_critical_field(
                         db,
                         row,
                         record_id,
@@ -997,6 +1073,28 @@ class IngestionService:
                         seen_doc_versions=seen_doc_versions,
                         seen_policies=seen_policies,
                         seen_policy_versions=seen_policy_versions,
+                        document_id=resolved_document_id,
+                        resolved_document_version_id=resolved_version_id,
+                    )
+                    existing_by_id[record_id] = updated_row
+                updated_values = self._authoritative_source_values(updated_row)
+                if previous_values is not None and previous_values != updated_values:
+                    if previous_document_version_id:
+                        changed_sources.add(
+                            (
+                                previous_document_version_id,
+                                current.policy_version_id
+                                if isinstance(current, CriticalField)
+                                else None,
+                            )
+                        )
+                    changed_sources.add(
+                        (
+                            updated_row.document_version_id,
+                            updated_row.policy_version_id
+                            if isinstance(updated_row, CriticalField)
+                            else None,
+                        )
                     )
                 applied += 1
 
@@ -1012,6 +1110,14 @@ class IngestionService:
             for existing_row in existing_rows:
                 if existing_row.id in present_ids or existing_row.is_tombstoned:
                     continue
+                changed_sources.add(
+                    (
+                        existing_row.document_version_id,
+                        existing_row.policy_version_id
+                        if isinstance(existing_row, CriticalField)
+                        else None,
+                    )
+                )
                 existing_row.is_tombstoned = True
                 existing_row.status = PolicyLifecycleStatus.WITHDRAWN.value
                 existing_row.tombstoned_at = batch_timestamp
@@ -1020,13 +1126,149 @@ class IngestionService:
                 existing_row.last_batch_timestamp = batch_timestamp
                 applied += 1
 
-        return applied
+        return applied, changed_sources
+
+    def _resolve_critical_field_document_version(
+        self,
+        row: dict[str, str | None],
+        known_document_versions: dict[str, DocumentVersion],
+        *,
+        known_documents: dict[str, Document] | None = None,
+        known_passage_versions: dict[str, str] | None = None,
+    ) -> tuple[str, str]:
+        """Resolve a critical-field version alias to its canonical passage document version."""
+        raw_version_id = (row.get("document_version_id") or "").strip()
+        row_doc_id = (row.get("document_id") or "").strip()
+        policy_id = (row.get("policy_id") or "").strip()
+
+        exact_version = known_document_versions.get(raw_version_id)
+        if exact_version is not None:
+            return exact_version.document_id, exact_version.id
+
+        for prefix in (row_doc_id, policy_id):
+            if not prefix:
+                continue
+            composed = self._compose_document_version_id(prefix, raw_version_id)
+            direct_match = known_document_versions.get(composed)
+            if direct_match is not None:
+                return direct_match.document_id, direct_match.id
+
+        candidates = [
+            version
+            for version in known_document_versions.values()
+            if version.id.endswith(f":{raw_version_id}")
+        ]
+        if len(candidates) > 1:
+            if row_doc_id:
+                candidates = [
+                    version for version in candidates if version.document_id == row_doc_id
+                ]
+            elif policy_id:
+                if known_documents:
+                    candidates = [
+                        version
+                        for version in candidates
+                        if version.document_id == policy_id
+                        or self._document_matches_policy(
+                            known_documents.get(version.document_id), policy_id
+                        )
+                    ]
+                else:
+                    direct_doc_matches = [
+                        version for version in candidates if version.document_id == policy_id
+                    ]
+                    if direct_doc_matches:
+                        candidates = direct_doc_matches
+
+            if len(candidates) > 1 and known_passage_versions:
+                source_clause = row.get("source_clause") or ""
+                cited_passages = re.findall(r"\bPAS-\d+\b", source_clause, flags=re.IGNORECASE)
+                cited_version_ids = {
+                    known_passage_versions[pid.upper()]
+                    for pid in cited_passages
+                    if pid.upper() in known_passage_versions
+                }
+                if cited_version_ids:
+                    passage_matches = [
+                        version for version in candidates if version.id in cited_version_ids
+                    ]
+                    if passage_matches:
+                        candidates = passage_matches
+
+        if len(candidates) > 1:
+            raise SourceConflict(
+                f"Critical-field document_version_id {raw_version_id!r} (policy_id={policy_id!r}) "
+                "matches multiple authoritative document versions; import must be reconciled "
+                "before apply."
+            )
+        if candidates:
+            return candidates[0].document_id, candidates[0].id
+
+        fallback_prefix = row_doc_id or policy_id or raw_version_id
+        return (
+            fallback_prefix,
+            self._compose_document_version_id(fallback_prefix, raw_version_id),
+        )
+
+    def _document_matches_policy(self, doc: Document | None, policy_id: str) -> bool:
+        if doc is None or not policy_id:
+            return False
+        if doc.id == policy_id or doc.policy_family == policy_id:
+            return True
+        if doc.policy_family == self._infer_policy_family(identifier=policy_id):
+            return True
+        return policy_id.upper() in (doc.source_ref or "").upper()
+
+    @staticmethod
+    def _authoritative_source_values(row: Passage | CriticalField) -> tuple[object, ...]:
+        if isinstance(row, Passage):
+            return (
+                row.document_id,
+                row.document_version_id,
+                row.title,
+                row.content,
+                row.source_ref,
+                row.page_number,
+                row.clause_ref,
+                row.language,
+                row.scope,
+                row.audience,
+                row.status,
+                row.has_essential_attachments,
+                row.is_tombstoned,
+            )
+        return (
+            row.policy_id,
+            row.policy_version_id,
+            row.document_version_id,
+            row.field_name,
+            row.field_type,
+            row.operator,
+            row.value,
+            row.unit,
+            row.currency,
+            row.approval_role,
+            row.time_limit,
+            row.exception_condition,
+            row.required_documents,
+            row.source_clause,
+            row.scope,
+            row.audience,
+            row.status,
+            row.is_tombstoned,
+        )
 
     @staticmethod
     def _compose_document_version_id(prefix: str, document_version_id: str) -> str:
-        if ":" in document_version_id or not prefix:
-            return document_version_id
-        return f"{prefix}:{document_version_id}"
+        composed_id = (
+            document_version_id
+            if ":" in document_version_id or not prefix
+            else f"{prefix}:{document_version_id}"
+        )
+        if len(composed_id) <= 64:
+            return composed_id
+        digest = hashlib.sha256(composed_id.encode("utf-8")).hexdigest()[:32]
+        return f"{composed_id[:31]}-{digest}"
 
     @staticmethod
     def _infer_policy_family(
@@ -1110,6 +1352,12 @@ class IngestionService:
         document_id = row.get("document_id") or ""
         raw_doc_ver_id = row.get("document_version_id") or ""
         doc_ver_pk = self._compose_document_version_id(document_id, raw_doc_ver_id)
+        raw_supersedes_id = row.get("supersedes") or None
+        supersedes_version_id = (
+            self._compose_document_version_id(document_id, raw_supersedes_id)
+            if raw_supersedes_id
+            else None
+        )
         if document_id not in seen_documents:
             db.add(
                 Document(
@@ -1137,7 +1385,7 @@ class IngestionService:
                     effective_from=effective_from,
                     effective_to=effective_to,
                     status=row.get("status") or "draft",
-                    supersedes_version_id=row.get("supersedes") or None,
+                    supersedes_version_id=supersedes_version_id,
                 )
             )
             seen_doc_versions.add(doc_ver_pk)
@@ -1171,7 +1419,7 @@ class IngestionService:
             setattr(current, key, value)
         return current
 
-    def _upsert_critical_field(
+    async def _upsert_critical_field(
         self,
         db: AsyncSession,
         row: dict[str, str | None],
@@ -1184,12 +1432,13 @@ class IngestionService:
         seen_doc_versions: set[str],
         seen_policies: set[str],
         seen_policy_versions: set[str],
+        document_id: str,
+        resolved_document_version_id: str,
     ) -> CriticalField:
         policy_id = row.get("policy_id") or ""
         policy_version_id = row.get("policy_version_id") or ""
-        raw_doc_ver_id = row.get("document_version_id") or ""
-        doc_id = policy_id or raw_doc_ver_id
-        doc_ver_pk = self._compose_document_version_id(doc_id, raw_doc_ver_id)
+        doc_id = document_id
+        doc_ver_pk = resolved_document_version_id
         effective_from = self._parse_datetime(row.get("effective_from")) or batch_timestamp
         effective_to = self._parse_datetime(row.get("effective_to"))
         recorded_at = self._parse_datetime(row.get("recorded_at")) or effective_from
@@ -1215,6 +1464,8 @@ class IngestionService:
                     source_ref=row.get("source_clause") or "",
                 )
             )
+            if hasattr(db, "flush"):
+                await db.flush()
             seen_documents.add(doc_id)
 
         if doc_ver_pk not in seen_doc_versions:
@@ -1231,6 +1482,8 @@ class IngestionService:
                     supersedes_version_id=None,
                 )
             )
+            if hasattr(db, "flush"):
+                await db.flush()
             seen_doc_versions.add(doc_ver_pk)
 
         if policy_id not in seen_policies:
@@ -1241,6 +1494,8 @@ class IngestionService:
                     policy_family=policy_family,
                 )
             )
+            if hasattr(db, "flush"):
+                await db.flush()
             seen_policies.add(policy_id)
 
         if policy_version_id not in seen_policy_versions:
@@ -1259,6 +1514,8 @@ class IngestionService:
                     approver=approver,
                 )
             )
+            if hasattr(db, "flush"):
+                await db.flush()
             seen_policy_versions.add(policy_version_id)
 
         payload = dict(

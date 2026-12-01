@@ -33,6 +33,20 @@ class CostMeterSummaryResponse(BaseModel):
     error_count: int
 
 
+class TokenBudgetCheckResponse(BaseModel):
+    """Hard token budget validation result (OPS 08: <=6000 in incl. instructions, <=900 out)."""
+
+    allowed: bool
+    input_tokens: int
+    instruction_tokens: int
+    total_input_tokens: int
+    max_input_tokens: int
+    output_tokens: int
+    max_output_tokens: int
+    silent_truncation_permitted: bool = False
+    reason: str | None = None
+
+
 class OpenExportResponse(BaseModel):
     """Standard non-proprietary exit/handover bundle metadata (OPS 08, DEL 06)."""
 
