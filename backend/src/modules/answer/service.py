@@ -958,7 +958,8 @@ class AnswerOrchestratorService:
                 package_payload=package.model_dump(mode="json"),
             )
             db.add(record)
-            await db.flush()
+            if hasattr(db, "flush"):
+                await db.flush()
         else:
             record.status = package.status.value
             record.guidance_text = package.guidance_text
