@@ -1,8 +1,14 @@
 """Celery indexing, scheduled VN activation, and <=5m withdrawal purge tasks (OPS 05)."""
 
 import asyncio
+import hashlib
+import json
+import math
 import os
+import struct
 import time
+import urllib.request
+from collections.abc import Callable
 from datetime import datetime
 from datetime import time as dt_time
 from typing import Any
@@ -77,14 +83,151 @@ def _purge_pg_search_index(document_version_id: str | None) -> int:
         engine.dispose()
 
 
+def _generate_embedding(text_value: str, *, dim: int = 1536) -> tuple[list[float], str]:
+    """Generate a dim-sized embedding via remote OpenAI-compatible API or deterministic SHA-256."""
+    api_key = (os.getenv("OPENAI_API_KEY") or os.getenv("LLM_API_KEY") or "").strip()
+    provider = os.getenv("EMBEDDING_PROVIDER", "").strip().lower()
+    if api_key and provider != "local":
+        api_base = (os.getenv("EMBEDDING_API_BASE") or "https://api.openai.com/v1").rstrip("/")
+        model = os.getenv("EMBEDDING_MODEL", "text-embedding-3-small")
+        payload = json.dumps({"model": model, "input": text_value}).encode("utf-8")
+        request = urllib.request.Request(
+            f"{api_base}/embeddings",
+            data=payload,
+            headers={
+                "Authorization": f"Bearer {api_key}",
+                "Content-Type": "application/json",
+            },
+            method="POST",
+        )
+        with urllib.request.urlopen(request, timeout=15) as response:
+            body = json.loads(response.read().decode("utf-8"))
+        raw_vec = body["data"][0]["embedding"]
+        if not isinstance(raw_vec, list) or len(raw_vec) != dim:
+            raise ValueError(
+                f"Expected {dim}-dim embedding from {model}, got {len(raw_vec) if isinstance(raw_vec, list) else type(raw_vec).__name__}."
+            )
+        return ([float(x) for x in raw_vec], model)
+
+    normalized = " ".join(text_value.strip().lower().split())
+    seed = normalized.encode("utf-8")
+    digest = hashlib.sha256(seed).digest()
+    values: list[float] = []
+    while len(values) < dim:
+        for chunk in struct.unpack(">8I", digest):
+            values.append((chunk / 2147483647.5) - 1.0)
+            if len(values) == dim:
+                break
+        digest = hashlib.sha256(digest + seed).digest()
+
+    norm = math.sqrt(sum(v * v for v in values))
+    if norm == 0.0:
+        values[0] = 1.0
+        norm = 1.0
+    return ([v / norm for v in values], f"local-deterministic-sha256-{dim}")
+
+
+def _format_pgvector(vector: list[float]) -> str:
+    """Format float vector as pgvector text literal."""
+    return "[" + ",".join(f"{value:.8f}" for value in vector) + "]"
+
+
+async def _index_passages_async(
+    document_version_id: str,
+    database_url: str,
+    *,
+    embed_fn: Callable[[str], tuple[list[float], str]] | None = None,
+) -> dict[str, object]:
+    """Select active passages for document_version_id and upsert pgvector embeddings."""
+    dim = int(os.getenv("EMBEDDING_DIM", "1536"))
+    embed = embed_fn or (lambda value: _generate_embedding(value, dim=dim))
+    api_key = (os.getenv("OPENAI_API_KEY") or os.getenv("LLM_API_KEY") or "").strip()
+    provider = os.getenv("EMBEDDING_PROVIDER", "").strip().lower()
+    model_name = (
+        os.getenv("EMBEDDING_MODEL", "text-embedding-3-small")
+        if api_key and provider != "local"
+        else f"local-deterministic-sha256-{dim}"
+    )
+
+    engine = create_async_engine(database_url)
+    indexed_count = 0
+    try:
+        async with engine.begin() as connection:
+            passages = list(
+                (
+                    await connection.execute(
+                        text(
+                            """
+                            SELECT id, title, content
+                            FROM passages
+                            WHERE document_version_id = :dv_id
+                              AND is_tombstoned = FALSE
+                              AND status <> 'withdrawn'
+                            """
+                        ),
+                        {"dv_id": document_version_id},
+                    )
+                )
+                .mappings()
+                .all()
+            )
+
+        # Compute embeddings outside any open DB transaction to avoid holding connections during HTTP I/O.
+        prepared: list[dict[str, str]] = []
+        for passage in passages:
+            passage_text = f"{passage['title']}\n{passage['content']}".strip()
+            vector, model_name = embed(passage_text)
+            if len(vector) != dim:
+                raise ValueError(
+                    f"Expected {dim}-dim embedding for passage {passage['id']}, got {len(vector)}."
+                )
+            prepared.append(
+                {
+                    "pid": str(passage["id"]),
+                    "model": model_name,
+                    "vec": _format_pgvector(vector),
+                }
+            )
+
+        if prepared:
+            async with engine.begin() as connection:
+                for row in prepared:
+                    await connection.execute(
+                        text(
+                            """
+                            INSERT INTO passage_embeddings
+                                (passage_id, embedding_model, embedding, created_at, updated_at)
+                            VALUES
+                                (:pid, :model, CAST(:vec AS vector), now(), now())
+                            ON CONFLICT (passage_id) DO UPDATE
+                            SET embedding_model = EXCLUDED.embedding_model,
+                                embedding = EXCLUDED.embedding,
+                                updated_at = now()
+                            """
+                        ),
+                        row,
+                    )
+                    indexed_count += 1
+    finally:
+        await engine.dispose()
+
+    return {
+        "document_version_id": document_version_id,
+        "status": "indexed",
+        "indexed_count": indexed_count,
+        "embedding_model": model_name,
+        "embedding_dim": dim,
+        "indexed_at": datetime.now(VN_TZ).isoformat(),
+    }
+
+
 @app.task(name="src.tasks.index_task.index_passages")
 def index_passages(document_version_id: str) -> dict[str, object]:
     """Recompute pgvector embeddings for curated passages belonging to a document version."""
-    return {
-        "document_version_id": document_version_id,
-        "status": "indexed_scaffold",
-        "indexed_at": datetime.now(VN_TZ).isoformat(),
-    }
+    database_url = os.getenv(
+        "DATABASE_URL", "postgresql+asyncpg://ckpa:ckpa_pass@localhost:5432/ckpa_db"
+    )
+    return asyncio.run(_index_passages_async(document_version_id, database_url))
 
 
 @app.task(name="src.tasks.index_task.activate_scheduled_policies")
