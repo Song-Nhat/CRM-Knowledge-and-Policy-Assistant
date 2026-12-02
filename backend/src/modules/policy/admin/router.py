@@ -1,6 +1,6 @@
 """Admin governance HTTP router (/api/v1/admin/*)."""
 
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, Depends, Query, Response
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.db import get_db
@@ -110,4 +110,22 @@ async def list_change_impacts(
     _ = current_user
     return await service.list_change_impacts(
         db, policy_version_id=policy_version_id, limit=limit
+    )
+
+
+@router.get("/manual-csv-fallback")
+async def download_approved_manual_csv_fallback(
+    dataset: str = Query(
+        default="passages",
+        pattern="^(passages|critical_fields|passages_template|critical_fields_template)$",
+    ),
+    current_user: AuthenticatedUser = Depends(get_current_user),
+) -> Response:
+    """Serve approved non-Sealed manual CSV fallback fixture (text/csv) in isolated-test."""
+    _ = current_user
+    filename, raw_bytes = service.load_approved_manual_csv(dataset)
+    return Response(
+        content=raw_bytes,
+        media_type="text/csv; charset=utf-8",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
     )
