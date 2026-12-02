@@ -1,9 +1,20 @@
 """BDD & Contract Tests for CKPA-46 (CRM-G1-SUB01): Isolated Test Env & 4-Role IAM."""
 
-import pytest
-from fastapi.testclient import TestClient
+from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
+from typing import Any
 
+import httpx
+import pytest
+from fastapi import HTTPException
+from fastapi.testclient import TestClient
+from jose import jwt
+from redis.exceptions import RedisError
+
+import src.modules.identity.service as identity_service_module
+import src.shared.auth as auth_module
 from src.config import Settings, settings
+from src.db import get_db
 from src.main import app
 from src.modules.identity.router import service as identity_service
 from src.modules.identity.service import SSO_ASSERTION_PREFIX
@@ -13,6 +24,7 @@ from src.shared.auth import (
     AuthenticatedUser,
     create_access_token,
     ensure_partition_access,
+    reset_revoked_tokens,
     validate_compatible_roles,
     verify_access_token,
 )
@@ -315,3 +327,274 @@ def test_g1_sub01_logout_releases_session_slot_and_sealed100_denies_admin(
     with pytest.raises(AccessDenied):
         ensure_partition_access(admin_user, EvalPartition.SEALED_100)
     ensure_partition_access(evaluator_user, EvalPartition.SEALED_100)
+
+
+class _FakeRedis:
+    """In-memory Redis double supporting ZSET sessions and key revocation."""
+
+    def __init__(self) -> None:
+        self.zsets: dict[str, dict[str, float]] = {}
+        self.kv: dict[str, str] = {}
+
+    def zremrangebyscore(self, key: str, _min: str | float, max_score: float) -> int:
+        zset = self.zsets.setdefault(key, {})
+        expired = [m for m, score in zset.items() if score <= float(max_score)]
+        for member in expired:
+            del zset[member]
+        return len(expired)
+
+    def zscore(self, key: str, member: str) -> float | None:
+        return self.zsets.get(key, {}).get(member)
+
+    def zcard(self, key: str) -> int:
+        return len(self.zsets.get(key, {}))
+
+    def zadd(self, key: str, mapping: dict[str, float]) -> int:
+        zset = self.zsets.setdefault(key, {})
+        for member, score in mapping.items():
+            zset[member] = float(score)
+        return len(mapping)
+
+    def zrem(self, key: str, member: str) -> int:
+        return 1 if self.zsets.get(key, {}).pop(member, None) is not None else 0
+
+    def delete(self, *keys: str) -> int:
+        removed = 0
+        for key in keys:
+            if key in self.zsets:
+                del self.zsets[key]
+                removed += 1
+            if key in self.kv:
+                del self.kv[key]
+                removed += 1
+        return removed
+
+    def set(self, key: str, value: str, ex: int | None = None) -> bool:
+        _ = ex
+        self.kv[key] = value
+        return True
+
+    def exists(self, key: str) -> int:
+        return 1 if key in self.kv else 0
+
+    def scan_iter(self, match: str = "*") -> list[str]:
+        prefix = match.rstrip("*")
+        return [k for k in self.kv if k.startswith(prefix)]
+
+
+class _FailingRedis:
+    """Redis double simulating an unreachable Redis server."""
+
+    def _boom(self, *_args: Any, **_kwargs: Any) -> Any:
+        raise RedisError("Redis connection refused")
+
+    zremrangebyscore = _boom
+    zscore = _boom
+    zcard = _boom
+    zadd = _boom
+    zrem = _boom
+    delete = _boom
+    set = _boom
+    exists = _boom
+    scan_iter = _boom
+
+
+class _FakeExecuteResult:
+    def __init__(self, *, scalar_item: Any = None, scalar_list: list[Any] | None = None) -> None:
+        self._scalar_item = scalar_item
+        self._scalar_list = scalar_list or []
+
+    def scalar_one_or_none(self) -> Any:
+        return self._scalar_item
+
+    def scalars(self) -> Any:
+        items = self._scalar_list
+        return SimpleNamespace(all=lambda: items)
+
+
+class _FakeAsyncSession:
+    """Stub AsyncSession returning a configured User and list of UserRoleAssignment."""
+
+    def __init__(self, user: Any, roles: list[Any]) -> None:
+        self._responses = [
+            _FakeExecuteResult(scalar_item=user),
+            _FakeExecuteResult(scalar_list=roles),
+        ]
+        self._idx = 0
+
+    async def execute(self, _stmt: Any) -> _FakeExecuteResult:
+        res = self._responses[self._idx]
+        self._idx += 1
+        return res
+
+
+async def test_ckpa114_logout_revokes_jwt_so_subsequent_me_returns_401(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Calling /logout must revoke the bearer JWT jti so subsequent /me fails with 401."""
+    fake_redis = _FakeRedis()
+    monkeypatch.setattr(auth_module, "get_iam_redis_client", lambda: fake_redis)
+    monkeypatch.setattr(identity_service_module, "get_iam_redis_client", lambda: fake_redis)
+    identity_service.reset_sessions()
+    reset_revoked_tokens()
+
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        tok_res = await client.post(
+            "/api/v1/identity/token",
+            json={"id_token": f"{SSO_ASSERTION_PREFIX}p4-tra-my"},
+        )
+        assert tok_res.status_code == 200
+        token = tok_res.json()["access_token"]
+        headers = {"Authorization": f"Bearer {token}"}
+
+        me_before = await client.get("/api/v1/identity/me", headers=headers)
+        assert me_before.status_code == 200
+
+        logout_res = await client.post("/api/v1/identity/logout", headers=headers)
+        assert logout_res.status_code == 200
+
+        me_after = await client.get("/api/v1/identity/me", headers=headers)
+        assert me_after.status_code == 401
+        assert "revoked" in me_after.json()["detail"].lower()
+
+
+async def test_ckpa114_oidc_signed_id_token_db_backed_login_succeeds_in_production(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Production OIDC JWT login verifies signature, resolves DB User+roles, and uses Redis."""
+    fake_redis = _FakeRedis()
+    monkeypatch.setattr(auth_module, "get_iam_redis_client", lambda: fake_redis)
+    monkeypatch.setattr(identity_service_module, "get_iam_redis_client", lambda: fake_redis)
+
+    oidc_secret = "songnhat-oidc-idp-signing-secret-2026"
+    monkeypatch.setattr(settings, "APP_ENV", "production")
+    monkeypatch.setattr(settings, "APP_SECRET_KEY", "prod-super-strong-secret-key-2026")
+    monkeypatch.setattr(
+        settings,
+        "DATABASE_URL",
+        "postgresql+asyncpg://u:strong@db.internal:5432/ckpa_prod",
+    )
+    monkeypatch.setattr(settings, "OIDC_SHARED_SECRET", oidc_secret)
+    monkeypatch.setattr(settings, "OIDC_ISSUER", "https://sso.songnhat.vn")
+    monkeypatch.setattr(settings, "OIDC_AUDIENCE", "ckpa-api")
+    monkeypatch.setattr(settings, "OIDC_JWKS_JSON", "")
+
+    identity_service.reset_sessions()
+    reset_revoked_tokens()
+
+    db_user = SimpleNamespace(
+        id="prod-user-01",
+        email="prod.owner@songnhat.vn",
+        company="SN",
+        branch="HCM",
+        is_active=True,
+    )
+    db_roles = [
+        SimpleNamespace(
+            user_id="prod-user-01",
+            role_name=UserRole.POLICY_OWNER.value,
+            allowed_audiences="reader,policy_owner;sales",
+        ),
+    ]
+
+    async def _override_get_db() -> Any:
+        yield _FakeAsyncSession(db_user, db_roles)
+
+    app.dependency_overrides[get_db] = _override_get_db
+    try:
+        now = datetime.now(UTC)
+        id_token = jwt.encode(
+            {
+                "sub": "prod-user-01",
+                "email": "prod.owner@songnhat.vn",
+                "iss": "https://sso.songnhat.vn",
+                "aud": "ckpa-api",
+                "iat": int(now.timestamp()),
+                "exp": int((now + timedelta(minutes=10)).timestamp()),
+            },
+            oidc_secret,
+            algorithm="HS256",
+        )
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            res = await client.post("/api/v1/identity/token", json={"id_token": id_token})
+            assert res.status_code == 200
+            access_token = res.json()["access_token"]
+
+            me_res = await client.get(
+                "/api/v1/identity/me",
+                headers={"Authorization": f"Bearer {access_token}"},
+            )
+            assert me_res.status_code == 200
+            body = me_res.json()
+            assert body["user_id"] == "prod-user-01"
+            assert body["roles"] == ["policy_owner"]
+            assert set(body["allowed_audiences"]) == {"reader", "policy_owner", "sales"}
+            assert fake_redis.zcard("ckpa:iam:active_sessions") == 1
+    finally:
+        app.dependency_overrides.pop(get_db, None)
+
+
+async def test_ckpa114_production_fails_closed_503_when_redis_unavailable(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """In production, unreachable Redis must fail closed with 503 on session & revocation checks."""
+    failing_redis = _FailingRedis()
+    monkeypatch.setattr(auth_module, "get_iam_redis_client", lambda: failing_redis)
+    monkeypatch.setattr(identity_service_module, "get_iam_redis_client", lambda: failing_redis)
+
+    oidc_secret = "songnhat-oidc-idp-signing-secret-2026"
+    monkeypatch.setattr(settings, "APP_ENV", "production")
+    monkeypatch.setattr(settings, "APP_SECRET_KEY", "prod-super-strong-secret-key-2026")
+    monkeypatch.setattr(
+        settings,
+        "DATABASE_URL",
+        "postgresql+asyncpg://u:strong@db.internal:5432/ckpa_prod",
+    )
+    monkeypatch.setattr(settings, "OIDC_SHARED_SECRET", oidc_secret)
+    monkeypatch.setattr(settings, "OIDC_ISSUER", "")
+    monkeypatch.setattr(settings, "OIDC_AUDIENCE", "")
+    monkeypatch.setattr(settings, "OIDC_JWKS_JSON", "")
+
+    # 1. Token exchange fails closed with 503 when Redis ZSET session store is unreachable
+    db_user = SimpleNamespace(
+        id="prod-user-02",
+        email="prod.reader@songnhat.vn",
+        company="SN",
+        branch="HN",
+        is_active=True,
+    )
+    db_roles = [
+        SimpleNamespace(
+            user_id="prod-user-02",
+            role_name=UserRole.READER.value,
+            allowed_audiences="reader",
+        ),
+    ]
+    now = datetime.now(UTC)
+    id_token = jwt.encode(
+        {
+            "sub": "prod-user-02",
+            "email": "prod.reader@songnhat.vn",
+            "exp": int((now + timedelta(minutes=10)).timestamp()),
+        },
+        oidc_secret,
+        algorithm="HS256",
+    )
+    with pytest.raises(HTTPException) as exc_session:
+        await identity_service.exchange_token_async(
+            id_token, db=_FakeAsyncSession(db_user, db_roles)  # type: ignore[arg-type]
+        )
+    assert exc_session.value.status_code == 503
+
+    # 2. Token verification fails closed with 503 when Redis revocation store is unreachable
+    prod_user = AuthenticatedUser(
+        user_id="prod-user-02",
+        email="prod.reader@songnhat.vn",
+        roles=frozenset({UserRole.READER}),
+    )
+    token = create_access_token(prod_user, app_env="production")
+    with pytest.raises(HTTPException) as exc_revoke:
+        verify_access_token(token)
+    assert exc_revoke.value.status_code == 503
