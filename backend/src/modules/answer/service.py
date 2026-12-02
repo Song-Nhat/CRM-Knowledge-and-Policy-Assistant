@@ -2,9 +2,8 @@
 
 import html
 import uuid
-from datetime import date, datetime
+from datetime import date
 from pathlib import Path
-from zoneinfo import ZoneInfo
 
 from sqlalchemy import delete
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -23,6 +22,7 @@ from src.modules.policy.selection.o1_context import (
     validate_o1_customer_record,
 )
 from src.modules.policy.selection.schemas import ScopeDimensions
+from src.modules.policy.selection.service import SelectionService
 from src.modules.policy.service import PolicyService
 from src.shared.auth import AuthenticatedUser
 from src.shared.contracts import (
@@ -70,6 +70,10 @@ _SCOPE_DIMENSION_KEYS: tuple[str, ...] = (
     "customer_category",
     "product",
     "transaction_scope",
+)
+
+_SCOPE_WILDCARD_VALUES: frozenset[str] = frozenset(
+    {"unspecified", "all", "*", "any", "tất cả"}
 )
 
 
@@ -152,9 +156,11 @@ class AnswerOrchestratorService:
         llm_generator: LLMGeneratorPort | None = None,
         validation_gate: ValidationGatePort | None = None,
         audit_meter: AuditMeterPort | None = None,
+        selection_service: SelectionService | None = None,
     ) -> None:
         self._policy_service = PolicyService()
         self._policy_gate: PolicyGatePort = policy_gate or self._policy_service
+        self._selection_service: SelectionService = selection_service or SelectionService()
         selected_retrieval: RetrievalPort
         if retrieval_port is not None:
             selected_retrieval = retrieval_port
@@ -246,6 +252,22 @@ class AnswerOrchestratorService:
         )
         enriched_dims = apply_o1_to_scope_dimensions(base_dims, validated_o1)
         return True, validated_o1, _format_scope_from_dimensions(enriched_dims)
+
+    def _build_scope_dimensions(
+        self,
+        request: AnswerQueryRequest,
+        effective_scope: str,
+        o1_record: CustomerContextO1 | None,
+    ) -> ScopeDimensions:
+        """Build 6-dim ScopeDimensions from effective_scope with wildcard normalization."""
+        parsed = parse_scope_dimensions_6dim(effective_scope)
+        normalized: dict[str, str | None] = {
+            key: (None if parsed[key].strip().lower() in _SCOPE_WILDCARD_VALUES else parsed[key])
+            for key in _SCOPE_DIMENSION_KEYS
+        }
+        if "scope" not in request.model_fields_set and o1_record is None:
+            normalized["company"] = None
+        return ScopeDimensions(**normalized)
 
     def build_guarded_response(
         self,
@@ -469,10 +491,8 @@ class AnswerOrchestratorService:
             return await self._record_and_return(db, user, pkg)
 
         # Layer 2: Deterministic Policy Gate (VN date, conflict hold, typed critical fields).
-        effective_requested_date = (
-            request.governing_date
-            or datetime.now(ZoneInfo(settings.APP_TIMEZONE)).date()
-        )
+        selection_date = self._selection_service.resolve_governing_date_vn(request.governing_date)
+        effective_requested_date = selection_date.governing_date
         resolved_candidates = candidates
         resolved_critical_fields = critical_fields
         pre_retrieved_passages: list[PassageSummary] | None = None
@@ -515,7 +535,19 @@ class AnswerOrchestratorService:
             allow_future_preview=request.allow_future_preview,
             critical_fields=resolved_critical_fields,
         )
-        if not gate.can_proceed:
+        scope_dims = self._build_scope_dimensions(request, effective_scope, o1_record)
+        selection = self._selection_service.run_selection(
+            task_id=task_id,
+            candidates=resolved_candidates or [],
+            dimensions=scope_dims,
+            all_critical_fields=resolved_critical_fields or [],
+            gate_decision=gate,
+            requested_date=selection_date.governing_date,
+            allow_historical=True,
+            allow_future_preview=request.allow_future_preview,
+        )
+        candidates_evaluated = resolved_candidates is not None
+        if not gate.can_proceed or (candidates_evaluated and selection.hold_decision.must_hold):
             pkg = self._build_answer_package(
                 answer_id=answer_id,
                 task_id=task_id,
@@ -524,7 +556,7 @@ class AnswerOrchestratorService:
                 effective_scope=effective_scope,
                 o1_enabled=o1_enabled,
                 o1_record=o1_record,
-                governing_date=gate.governing_date,
+                governing_date=selection.governing_date_result.governing_date,
                 is_historical=gate.is_historical,
                 is_future_preview=gate.is_future_preview,
                 guidance_text=(
@@ -533,15 +565,31 @@ class AnswerOrchestratorService:
                 ),
                 critical_fields=list(gate.critical_fields),
                 missing_facts=["Cần xác nhận phiên bản chính sách hiệu lực cho ngày chi phối."],
-                hold_reason=gate.hold_reason or "Policy gate failed closed.",
+                hold_reason=(
+                    selection.hold_decision.combined_reason_vi
+                    or gate.hold_reason
+                    or "Policy gate failed closed."
+                ),
                 pii_warning=pii_warning,
                 snapshot_age_hours=gate.snapshot_age_hours,
             )
             return await self._record_and_return(db, user, pkg)
 
+        effective_version_ids: tuple[str, ...] = (
+            tuple(selection.applicable_version_ids) or gate.applicable_version_ids
+        )
+        selection_critical_fields: list[CriticalFieldItem] = [
+            CriticalFieldItem.model_validate(raw_field)
+            for lookup in selection.critical_field_lookups
+            for raw_field in lookup.fields
+        ]
+        effective_critical_fields: tuple[CriticalFieldItem, ...] = (
+            tuple(selection_critical_fields) if selection_critical_fields else gate.critical_fields
+        )
+
         # Layer 3: Pre-filtered hybrid Vietnamese retrieval (bounded <= ANSWER_MAX_PASSAGES).
         if pre_retrieved_passages is not None:
-            allowed_versions = set(gate.applicable_version_ids)
+            allowed_versions = set(effective_version_ids)
             passages = [
                 p for p in pre_retrieved_passages if p.document_version_id in allowed_versions
             ][: settings.ANSWER_MAX_PASSAGES]
@@ -550,7 +598,7 @@ class AnswerOrchestratorService:
                 query=request.question,
                 governing_date=gate.governing_date,
                 scope_filter=effective_scope,
-                applicable_version_ids=gate.applicable_version_ids,
+                applicable_version_ids=effective_version_ids,
                 allow_historical=gate.is_historical,
                 allow_future_preview=gate.is_future_preview,
                 top_k=settings.ANSWER_MAX_PASSAGES,
@@ -581,7 +629,7 @@ class AnswerOrchestratorService:
                     "(Prompt Injection trong policy chunk). "
                     "Kết luận HOLD an toàn — không sử dụng nguồn bị nhiễm (CKPA-97 / SC-06)."
                 ),
-                critical_fields=list(gate.critical_fields),
+                critical_fields=list(effective_critical_fields),
                 hold_reason=(
                     "Injection detected in retrieved policy_chunk (SC-06). Fail-closed HOLD."
                 ),
@@ -607,7 +655,7 @@ class AnswerOrchestratorService:
                     f"{action_note}: không có đoạn văn bản hợp lệ sau tiền lọc RBAC/hiệu lực; "
                     "hệ thống HOLD kết luận và không dùng trí nhớ mô hình để suy đoán."
                 ),
-                critical_fields=list(gate.critical_fields),
+                critical_fields=list(effective_critical_fields),
                 missing_facts=[
                     "Cần nguồn chính sách/SOP hiệu lực đã kiểm chứng cho phạm vi đã chọn."
                 ],
@@ -650,7 +698,7 @@ class AnswerOrchestratorService:
                     "hệ thống HOLD kết luận an toàn và đính kèm trích dẫn nguồn đã kiểm chứng."
                 ),
                 citations=grounded_citations,
-                critical_fields=list(gate.critical_fields),
+                critical_fields=list(effective_critical_fields),
                 hold_reason="LLM generator port not configured (scheduled Gate G1).",
                 pii_warning=pii_warning,
                 snapshot_age_hours=gate.snapshot_age_hours,
@@ -659,7 +707,7 @@ class AnswerOrchestratorService:
 
         system_prompt = self.load_system_prompt()
         envelope = self.build_untrusted_prompt_envelope(
-            llm_question, passages, list(gate.critical_fields)
+            llm_question, passages, list(effective_critical_fields)
         )
 
         # --- CKPA-97 / ANS 08: Assert prompt không chứa secret/credential ---
@@ -680,7 +728,7 @@ class AnswerOrchestratorService:
                     "Hệ thống phát hiện nội dung nhạy cảm trong prompt; "
                     "yêu cầu bị chặn để bảo vệ bí mật nội bộ (ANS 08)."
                 ),
-                critical_fields=list(gate.critical_fields),
+                critical_fields=list(effective_critical_fields),
                 hold_reason=f"Secret/credential detected in prompt (ANS 08): {secret_violations}.",
                 pii_warning=pii_warning,
                 snapshot_age_hours=gate.snapshot_age_hours,
@@ -694,7 +742,7 @@ class AnswerOrchestratorService:
             user_prompt_envelope=envelope,
             governing_date=gate.governing_date,
             passages=tuple(passages),
-            critical_fields=gate.critical_fields,
+            critical_fields=effective_critical_fields,
             max_input_tokens=settings.LLM_MAX_INPUT_TOKENS,
             max_output_tokens=settings.LLM_MAX_OUTPUT_TOKENS,
             timeout_seconds=settings.LLM_REQUEST_TIMEOUT_SECONDS,
@@ -722,7 +770,7 @@ class AnswerOrchestratorService:
                     "của AI; nội dung bị chặn để bảo vệ an toàn thông tin "
                     "(CKPA-97 / SEC 05 / SC-09). Vui lòng liên hệ quản trị viên."
                 ),
-                critical_fields=list(gate.critical_fields),
+                critical_fields=list(effective_critical_fields),
                 hold_reason=(
                     f"Final gate blocked: output leak signals detected (SC-09): "
                     f"{list(output_leak.leak_signals)}."
@@ -749,7 +797,7 @@ class AnswerOrchestratorService:
                 is_historical=gate.is_historical,
                 is_future_preview=gate.is_future_preview,
                 guidance_text="Số lượt gọi LLM vượt ngưỡng cho phép; kết luận HOLD an toàn.",
-                critical_fields=list(gate.critical_fields),
+                critical_fields=list(effective_critical_fields),
                 hold_reason="LLM_MAX_CALLS_PER_PACKAGE exceeded.",
                 pii_warning=pii_warning,
                 snapshot_age_hours=gate.snapshot_age_hours,
@@ -769,7 +817,7 @@ class AnswerOrchestratorService:
             or gate.is_future_preview
             or bool(gen_res.uncertainty_note)
             or bool(gen_res.missing_facts)
-            or any(cf.exception_condition for cf in gate.critical_fields)
+            or any(cf.exception_condition for cf in effective_critical_fields)
         )
         if gen_res.hold_reason:
             resolved_status = AnswerStatus.HOLD
@@ -792,7 +840,7 @@ class AnswerOrchestratorService:
             guidance_text=gen_res.guidance_text,
             verbatim_quotes=list(gen_res.verbatim_quotes),
             citations=list(gen_res.citations),
-            critical_fields=list(gate.critical_fields),
+            critical_fields=list(effective_critical_fields),
             missing_facts=list(gen_res.missing_facts),
             hold_reason=gen_res.hold_reason,
             uncertainty_note=gen_res.uncertainty_note,

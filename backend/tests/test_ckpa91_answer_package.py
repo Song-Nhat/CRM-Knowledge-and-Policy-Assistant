@@ -125,9 +125,11 @@ class _StubRetrieval:
 class _StubLLM:
     def __init__(self, result: LLMGenerationResult) -> None:
         self._result = result
+        self.calls: int = 0
 
     async def generate(self, request: LLMGenerationRequest) -> LLMGenerationResult:
         _ = request
+        self.calls += 1
         return self._result
 
 
@@ -291,3 +293,155 @@ async def test_answered_with_conditions_and_citation_metadata() -> None:
     assert ValidationService().verify_final_delivery(
         user, pkg, {passage.passage_id: passage}
     ).status == AnswerStatus.ANSWERED_WITH_CONDITIONS
+
+
+def _build_selection_pipeline(
+    passage: PassageSummary,
+) -> tuple[AnswerOrchestratorService, _StubLLM]:
+    citation = AnswerCitation(
+        document_id=passage.document_id,
+        document_version_id=passage.document_version_id,
+        passage_id=passage.passage_id,
+        title=passage.title,
+        page_number=passage.page_number,
+        clause_ref=passage.clause_ref,
+        quoted_text=passage.content,
+        evidence_url=f"/api/v1/knowledge/passages/{passage.passage_id}",
+        effective_date=date(2026, 11, 1),
+    )
+    llm = _StubLLM(
+        LLMGenerationResult(
+            guidance_text="Chiết khấu tối đa 10% do Quản lý bán hàng phê duyệt trong 4 giờ.",
+            verbatim_quotes=(passage.content,),
+            citations=(citation,),
+            input_tokens=100,
+            output_tokens=80,
+            llm_calls_used=1,
+        )
+    )
+    orch = AnswerOrchestratorService(
+        retrieval_port=_StubRetrieval([passage]),
+        llm_generator=llm,
+        audit_meter=_StubAudit(),
+    )
+    return orch, llm
+
+
+async def test_selection_scope_mismatch_triggers_hold_zero_llm_calls() -> None:
+    """CKPA-105: Explicit 6-dim scope mismatch (DN vs HN) holds fail-closed with 0 LLM calls."""
+    user = _sample_user()
+    passage = _sample_passage()
+    orch, llm = _build_selection_pipeline(passage)
+    candidate = ApplicabilityCandidate(
+        version_id="PVER-HN-01",
+        authority_tier=AuthorityTier.POLICY,
+        status=PolicyLifecycleStatus.EFFECTIVE,
+        effective_from=datetime.now(_VN_TZ) - timedelta(days=5),
+        scope="company:SN;branch:HN",
+    )
+
+    pkg = await orch.execute_pipeline(
+        user,
+        AnswerQueryRequest(
+            question="Chiết khấu tối đa chi nhánh Đà Nẵng là bao nhiêu?",
+            scope="company:SN;branch:DN",
+        ),
+        candidates=[candidate],
+        critical_fields=[_sample_cf()],
+    )
+
+    assert pkg.status == AnswerStatus.HOLD
+    assert pkg.llm_calls_used == 0
+    assert llm.calls == 0
+    assert pkg.hold_reason is not None and "DAT 04" in pkg.hold_reason
+
+
+async def test_selection_scope_match_proceeds_to_answered() -> None:
+    """CKPA-105: Explicit 6-dim scope match (HN vs HN) proceeds to ANSWERED."""
+    user = _sample_user()
+    passage = _sample_passage()
+    orch, llm = _build_selection_pipeline(passage)
+    candidate = ApplicabilityCandidate(
+        version_id="PVER-001",
+        authority_tier=AuthorityTier.POLICY,
+        status=PolicyLifecycleStatus.EFFECTIVE,
+        effective_from=datetime.now(_VN_TZ) - timedelta(days=5),
+        scope="company:SN;branch:HN",
+    )
+
+    pkg = await orch.execute_pipeline(
+        user,
+        AnswerQueryRequest(
+            question="Chiết khấu tối đa chi nhánh Hà Nội là bao nhiêu?",
+            scope="company:SN;branch:HN",
+        ),
+        candidates=[candidate],
+        critical_fields=[_sample_cf()],
+    )
+
+    assert pkg.status == AnswerStatus.ANSWERED
+    assert pkg.llm_calls_used == 1
+    assert llm.calls == 1
+    assert len(pkg.critical_fields) == 1
+
+
+async def test_selection_conflicting_candidates_trigger_dat05_hold() -> None:
+    """CKPA-105: Conflicting policy + customer contract triggers DAT 05 HOLD with 0 LLM calls."""
+    user = _sample_user()
+    passage = _sample_passage()
+    orch, llm = _build_selection_pipeline(passage)
+    policy_cand = ApplicabilityCandidate(
+        version_id="PVER-POL-01",
+        authority_tier=AuthorityTier.POLICY,
+        status=PolicyLifecycleStatus.EFFECTIVE,
+        effective_from=datetime.now(_VN_TZ) - timedelta(days=5),
+        scope="company:SN;branch:HN",
+    )
+    contract_cand = ApplicabilityCandidate(
+        version_id="PVER-CTR-01",
+        authority_tier=AuthorityTier.CUSTOMER_CONTRACT,
+        status=PolicyLifecycleStatus.EFFECTIVE,
+        effective_from=datetime.now(_VN_TZ) - timedelta(days=5),
+        scope="company:SN;branch:HN",
+    )
+
+    pkg = await orch.execute_pipeline(
+        user,
+        AnswerQueryRequest(
+            question="Áp dụng mức chiết khấu nào khi hợp đồng khác chính sách?",
+            scope="company:SN;branch:HN",
+        ),
+        candidates=[policy_cand, contract_cand],
+        critical_fields=[_sample_cf()],
+    )
+
+    assert pkg.status == AnswerStatus.HOLD
+    assert pkg.llm_calls_used == 0
+    assert llm.calls == 0
+    assert pkg.hold_reason is not None and "DAT 05" in pkg.hold_reason
+
+
+async def test_selection_o1_disabled_lock_raises_access_denied() -> None:
+    """CKPA-105: O1 context with ENABLE_O1_CONTEXT_IMPORT=False raises AccessDenied."""
+    user = _sample_user()
+    passage = _sample_passage()
+    orch, llm = _build_selection_pipeline(passage)
+    o1 = CustomerContextO1(
+        customer_id="CUST-LOCK-01",
+        customer_tier="b2b",
+        industry_code="MFG",
+        assigned_branch="HN",
+        assigned_company="SN",
+    )
+
+    assert settings.ENABLE_O1_CONTEXT_IMPORT is False
+    with pytest.raises(AccessDenied, match="O1_OPTION_DISABLED_IN_BASE_SCOPE"):
+        await orch.execute_pipeline(
+            user,
+            AnswerQueryRequest(
+                question="Chiết khấu tối đa?",
+                scope="company:SN;branch:HN",
+                o1_context=o1,
+            ),
+        )
+    assert llm.calls == 0
