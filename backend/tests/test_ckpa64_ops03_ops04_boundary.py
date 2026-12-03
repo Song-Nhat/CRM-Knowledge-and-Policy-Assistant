@@ -18,9 +18,9 @@ from zoneinfo import ZoneInfo
 import pytest
 
 from src.modules.policy.schemas import ApplicabilityCandidate, CriticalFieldItem
+from src.modules.policy.selection.schemas import ScopeDimensions
+from src.modules.policy.selection.service import SelectionService
 from src.modules.policy.service import PolicyService
-from src.modules.selection.schemas import ScopeDimensions
-from src.modules.selection.service import SelectionService
 from src.shared.contracts import PolicyGateDecision
 from src.shared.enums import (
     AuthorityTier,

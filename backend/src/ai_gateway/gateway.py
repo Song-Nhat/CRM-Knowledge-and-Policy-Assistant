@@ -1,0 +1,318 @@
+"""Vendor-neutral OpenAI-compatible LLM Gateway satisfying LLMGeneratorPort (Layer 4).
+
+Enforces:
+- INV-03: stream=False strictly (no pre-verification streaming).
+- SEC 04: LLM_ALLOW_TRAINING=False and LLM_ZERO_DATA_RETENTION=True.
+- OPS 06: max_input_tokens <= 6000, max_output_tokens <= 900, timeout_seconds <= 20.
+
+Supports Cloud API providers (OpenAI, Gemini OpenAI-compat, etc.) first and future
+self-hosted AI Local runtimes (vLLM, Ollama, llama.cpp) via the same OpenAI-compatible
+``base_url`` contract without modifying domain modules.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+from typing import Any
+
+import httpx
+
+from src.config import settings
+from src.shared.contracts import LLMGenerationRequest, LLMGenerationResult
+
+DEFAULT_OPENAI_BASE_URL = "https://api.openai.com/v1"
+MAX_INPUT_TOKENS_CEILING = 6000
+MAX_OUTPUT_TOKENS_CEILING = 900
+MAX_TIMEOUT_SECONDS_CEILING = 20
+
+
+class OpenAICompatibleGateway:
+    """Layer 4 bounded, non-streaming OpenAI-compatible adapter for ``LLMGeneratorPort``."""
+
+    def __init__(
+        self,
+        *,
+        base_url: str | None = None,
+        api_key: str | None = None,
+        model: str | None = None,
+        allow_training: bool | None = None,
+        zero_data_retention: bool | None = None,
+        max_input_tokens: int | None = None,
+        max_output_tokens: int | None = None,
+        timeout_seconds: int | None = None,
+        client: httpx.AsyncClient | None = None,
+    ) -> None:
+        resolved_base_url = (
+            base_url
+            if base_url is not None
+            else (
+                getattr(settings, "LLM_BASE_URL", "")
+                or os.getenv("LLM_BASE_URL", DEFAULT_OPENAI_BASE_URL)
+            )
+        )
+        self._base_url = resolved_base_url.rstrip("/")
+        self._api_key = (settings.LLM_API_KEY if api_key is None else api_key).strip()
+        self._model = (settings.LLM_MODEL if model is None else model).strip()
+        self._allow_training = (
+            settings.LLM_ALLOW_TRAINING if allow_training is None else allow_training
+        )
+        self._zero_data_retention = (
+            settings.LLM_ZERO_DATA_RETENTION
+            if zero_data_retention is None
+            else zero_data_retention
+        )
+        self._max_input_tokens = (
+            settings.LLM_MAX_INPUT_TOKENS if max_input_tokens is None else max_input_tokens
+        )
+        self._max_output_tokens = (
+            settings.LLM_MAX_OUTPUT_TOKENS if max_output_tokens is None else max_output_tokens
+        )
+        self._timeout_seconds = (
+            settings.LLM_REQUEST_TIMEOUT_SECONDS
+            if timeout_seconds is None
+            else timeout_seconds
+        )
+        self._client = client
+
+        self._validate_policy_guards()
+
+    def _validate_policy_guards(self) -> None:
+        """Fail fast on SEC 04, INV-03, or OPS 06 ceiling violations."""
+        if self._allow_training:
+            raise ValueError("SEC 04 violation: LLM_ALLOW_TRAINING must be strictly False.")
+        if not self._zero_data_retention:
+            raise ValueError("SEC 04 violation: LLM_ZERO_DATA_RETENTION must be True.")
+        if settings.ENABLE_ANSWER_STREAMING:
+            raise ValueError("INV-03 violation: pre-verification answer streaming is forbidden.")
+        if not (1 <= self._max_input_tokens <= MAX_INPUT_TOKENS_CEILING):
+            raise ValueError(
+                f"OPS 06 violation: max_input_tokens must be in 1..{MAX_INPUT_TOKENS_CEILING}."
+            )
+        if not (1 <= self._max_output_tokens <= MAX_OUTPUT_TOKENS_CEILING):
+            raise ValueError(
+                f"OPS 06 violation: max_output_tokens must be in 1..{MAX_OUTPUT_TOKENS_CEILING}."
+            )
+        if not (1 <= self._timeout_seconds <= MAX_TIMEOUT_SECONDS_CEILING):
+            raise ValueError(
+                f"OPS 06 violation: timeout_seconds must be in 1..{MAX_TIMEOUT_SECONDS_CEILING}."
+            )
+
+    def _build_payload(self, request: LLMGenerationRequest) -> tuple[dict[str, Any], float]:
+        """Build a strictly bounded, non-streaming OpenAI-compatible chat payload."""
+        effective_max_input = min(
+            max(1, request.max_input_tokens),
+            self._max_input_tokens,
+            MAX_INPUT_TOKENS_CEILING,
+        )
+        effective_max_output = min(
+            max(1, request.max_output_tokens),
+            self._max_output_tokens,
+            MAX_OUTPUT_TOKENS_CEILING,
+        )
+        effective_timeout = float(
+            min(
+                max(1, request.timeout_seconds),
+                self._timeout_seconds,
+                MAX_TIMEOUT_SECONDS_CEILING,
+            )
+        )
+
+        # shortcut: approximate Vietnamese char-to-token ratio (~2 chars/token),
+        # upgrade to tokenizer-based counting when exact per-model budgets are required.
+        max_envelope_chars = max(0, effective_max_input * 2 - len(request.system_prompt))
+        bounded_envelope = request.user_prompt_envelope[:max_envelope_chars]
+
+        payload: dict[str, Any] = {
+            "model": self._model,
+            "stream": False,  # INV-03: non-streaming only
+            "temperature": 0.0,
+            "max_tokens": effective_max_output,
+            "response_format": {"type": "json_object"},
+            "messages": [
+                {"role": "system", "content": request.system_prompt},
+                {"role": "user", "content": bounded_envelope},
+            ],
+        }
+        return payload, effective_timeout
+
+    @staticmethod
+    def _safe_nonneg_int(value: Any) -> int:
+        if value is None or isinstance(value, bool):
+            return 0
+        try:
+            return max(0, int(value))
+        except (TypeError, ValueError):
+            return 0
+
+    def _parse_response(self, data: dict[str, Any]) -> LLMGenerationResult:
+        """Parse OpenAI-compatible JSON completion into ``LLMGenerationResult`` (fail-closed)."""
+        raw_usage = data.get("usage")
+        usage: dict[str, Any] = raw_usage if isinstance(raw_usage, dict) else {}
+        input_tokens = self._safe_nonneg_int(usage.get("prompt_tokens"))
+        output_tokens = self._safe_nonneg_int(usage.get("completion_tokens"))
+        model_name = str(data.get("model") or self._model)
+
+        choices = data.get("choices")
+        if not isinstance(choices, list) or not choices:
+            return LLMGenerationResult(
+                guidance_text="",
+                hold_reason="LLM_INVALID_OUTPUT: empty choices from provider.",
+                input_tokens=input_tokens,
+                output_tokens=output_tokens,
+                llm_calls_used=1,
+                model_name=model_name,
+            )
+
+        first = choices[0] if isinstance(choices[0], dict) else {}
+        raw_message = first.get("message")
+        message: dict[str, Any] = raw_message if isinstance(raw_message, dict) else {}
+        raw_content = message.get("content")
+        if not isinstance(raw_content, str) or not raw_content.strip():
+            return LLMGenerationResult(
+                guidance_text="",
+                hold_reason="LLM_INVALID_OUTPUT: empty message content from provider.",
+                input_tokens=input_tokens,
+                output_tokens=output_tokens,
+                llm_calls_used=1,
+                model_name=model_name,
+            )
+
+        try:
+            parsed = json.loads(raw_content)
+        except json.JSONDecodeError:
+            return LLMGenerationResult(
+                guidance_text="",
+                hold_reason="LLM_INVALID_OUTPUT: provider returned non-JSON response.",
+                input_tokens=input_tokens,
+                output_tokens=output_tokens,
+                llm_calls_used=1,
+                model_name=model_name,
+            )
+
+        if not isinstance(parsed, dict):
+            return LLMGenerationResult(
+                guidance_text="",
+                hold_reason="LLM_INVALID_OUTPUT: provider JSON root must be an object.",
+                input_tokens=input_tokens,
+                output_tokens=output_tokens,
+                llm_calls_used=1,
+                model_name=model_name,
+            )
+
+        raw_quotes = parsed.get("verbatim_quotes")
+        if raw_quotes is not None and not isinstance(raw_quotes, list):
+            return LLMGenerationResult(
+                guidance_text="",
+                hold_reason="LLM_INVALID_OUTPUT: verbatim_quotes must be a list.",
+                input_tokens=input_tokens,
+                output_tokens=output_tokens,
+                llm_calls_used=1,
+                model_name=model_name,
+            )
+
+        raw_missing = parsed.get("missing_facts")
+        if raw_missing is not None and not isinstance(raw_missing, list):
+            return LLMGenerationResult(
+                guidance_text="",
+                hold_reason="LLM_INVALID_OUTPUT: missing_facts must be a list.",
+                input_tokens=input_tokens,
+                output_tokens=output_tokens,
+                llm_calls_used=1,
+                model_name=model_name,
+            )
+
+        guidance_text = str(parsed.get("guidance_text") or "").strip()
+        verbatim_quotes = tuple(
+            str(q).strip() for q in (raw_quotes or []) if str(q).strip()
+        )
+        missing_facts = tuple(
+            str(f).strip() for f in (raw_missing or []) if str(f).strip()
+        )
+        raw_hold = parsed.get("hold_reason")
+        hold_reason = str(raw_hold).strip() if raw_hold else None
+        raw_uncertainty = parsed.get("uncertainty_note")
+        uncertainty_note = str(raw_uncertainty).strip() if raw_uncertainty else None
+
+        if not guidance_text and not hold_reason:
+            hold_reason = "LLM_EMPTY_GUIDANCE: provider returned no grounded guidance."
+
+        return LLMGenerationResult(
+            guidance_text=guidance_text,
+            verbatim_quotes=verbatim_quotes,
+            citations=(),
+            missing_facts=missing_facts,
+            hold_reason=hold_reason,
+            uncertainty_note=uncertainty_note,
+            input_tokens=input_tokens,
+            output_tokens=output_tokens,
+            llm_calls_used=1,
+            model_name=model_name,
+        )
+
+    async def generate(self, request: LLMGenerationRequest) -> LLMGenerationResult:
+        """Execute a single bounded, non-streaming constrained RAG call (fail-closed)."""
+        self._validate_policy_guards()
+
+        if not self._api_key:
+            return LLMGenerationResult(
+                guidance_text="",
+                hold_reason=(
+                    "LLM_UNCONFIGURED: LLM_API_KEY is not configured; "
+                    "fail-closed without fabrication."
+                ),
+                llm_calls_used=0,
+                model_name=self._model,
+            )
+
+        payload, timeout_seconds = self._build_payload(request)
+        headers = {
+            "Authorization": f"Bearer {self._api_key}",
+            "Content-Type": "application/json",
+            "X-Zero-Data-Retention": "true",
+        }
+        endpoint = f"{self._base_url}/chat/completions"
+
+        try:
+            if self._client is not None:
+                response = await self._client.post(
+                    endpoint,
+                    json=payload,
+                    headers=headers,
+                    timeout=timeout_seconds,
+                )
+            else:
+                async with httpx.AsyncClient(timeout=timeout_seconds) as client:
+                    response = await client.post(
+                        endpoint,
+                        json=payload,
+                        headers=headers,
+                    )
+            response.raise_for_status()
+            data = response.json()
+        except httpx.TimeoutException:
+            return LLMGenerationResult(
+                guidance_text="",
+                hold_reason=(
+                    f"LLM_TIMEOUT: provider exceeded {int(timeout_seconds)}s timeout (OPS 06)."
+                ),
+                llm_calls_used=1,
+                model_name=self._model,
+            )
+        except (httpx.HTTPError, ValueError) as exc:
+            return LLMGenerationResult(
+                guidance_text="",
+                hold_reason=f"LLM_GATEWAY_ERROR: {type(exc).__name__}.",
+                llm_calls_used=1,
+                model_name=self._model,
+            )
+
+        if not isinstance(data, dict):
+            return LLMGenerationResult(
+                guidance_text="",
+                hold_reason="LLM_INVALID_OUTPUT: provider response body is not a JSON object.",
+                llm_calls_used=1,
+                model_name=self._model,
+            )
+
+        return self._parse_response(data)

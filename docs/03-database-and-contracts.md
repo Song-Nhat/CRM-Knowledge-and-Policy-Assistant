@@ -1,6 +1,6 @@
 # 03 — Cơ sở Dữ liệu & Hợp đồng Dữ liệu / API
 
-> Tài liệu đặc tả lược đồ cơ sở dữ liệu PostgreSQL 16 (`24` bảng ORM trên `9` module lưu trữ), chiến lược đánh chỉ mục tìm kiếm lai, hợp đồng `2` tệp CSV UTF-8, danh mục `12` nhóm API `/api/v1/*`, bảng mã lỗi Fail-Closed, cấu trúc JSON `AnswerPackage` `7` phần và thiết kế `shared/contracts.py` cho đội Dev ở Gate `G1`.
+> Tài liệu đặc tả lược đồ cơ sở dữ liệu PostgreSQL 16 (`24` bảng ORM trên `9` module lưu trữ), chiến lược đánh chỉ mục tìm kiếm lai, hợp đồng `2` tệp CSV UTF-8, danh mục `13` nhóm API `/api/v1/*`, bảng mã lỗi Fail-Closed, cấu trúc JSON `AnswerPackage` `7` phần và thiết kế `shared/contracts.py` cho Baseline G2-RC (`v0.3.0-g2-rc`).
 
 ---
 
@@ -19,7 +19,7 @@ Cấu hình khởi tạo CSDL nằm tại [infra/db/init.sql](../infra/db/init.s
 
 ## 2. Sơ đồ Thực thể Quan hệ (`erDiagram`) & Danh mục Bảng ORM
 
-Tệp [backend/migrations/env.py](../backend/migrations/env.py) nạp `9` module có mô hình ORM, tạo thành **`23` bảng ORM** (`17` bảng thực thể nghiệp vụ lõi + `6` bảng liên kết/sự kiện/đối soát phụ trợ gồm `user_roles`, `import_manifests`, `import_records`, `policy_lifecycle_events`, `answer_citations`, `evaluation_case_results`). Ba module `admin`, `retrieval`, `validation` xử lý logic miền không tạo bảng riêng.
+Tệp [backend/migrations/env.py](../backend/migrations/env.py) nạp `9` module có mô hình ORM, tạo thành **`24` bảng ORM** (`18` bảng thực thể nghiệp vụ lõi + `6` bảng liên kết/sự kiện/đối soát phụ trợ gồm `user_roles`, `import_manifests`, `import_records`, `policy_lifecycle_events`, `answer_citations`, `evaluation_case_results`). Bốn module `admin`, `retrieval`, `selection`, `validation` xử lý logic miền không tạo bảng riêng.
 
 ```mermaid
 erDiagram
@@ -339,7 +339,7 @@ erDiagram
 - **Nạp có kiểm soát:** `POST /api/v1/ingestion/csv/import` yêu cầu `idempotency_key` và manifest checksum. Nạp lại cùng key/cùng nội dung trả lại cùng batch; dùng lại key với nội dung khác trả `409`.
 
 ### 3.2 `passages_template.csv` — `21` Cột UTF-8
-Khớp 100% `PASSAGES_CSV_COLUMNS` trong [backend/src/modules/ingestion/service.py](../backend/src/modules/ingestion/service.py) và tệp mẫu [data/templates/passages_template.csv](../data/templates/passages_template.csv):
+Khớp 100% `PASSAGES_CSV_COLUMNS` trong [backend/src/modules/knowledge/ingestion/service.py](../backend/src/modules/knowledge/ingestion/service.py) và tệp mẫu [data/templates/passages_template.csv](../data/templates/passages_template.csv):
 
 | STT | Tên cột | Kiểu | Bắt buộc | Quy tắc kiểm tra & Quarantine |
 |---:|---|---|:---:|---|
@@ -366,7 +366,7 @@ Khớp 100% `PASSAGES_CSV_COLUMNS` trong [backend/src/modules/ingestion/service.
 | 21 | `record_action` | `enum` | Có | `upsert` hoặc `tombstone`; khác -> **`INVALID_RECORD_ACTION`** |
 
 ### 3.3 `critical_fields_template.csv` — `23` Cột UTF-8
-Khớp 100% `CRITICAL_FIELDS_CSV_COLUMNS` trong [backend/src/modules/ingestion/service.py](../backend/src/modules/ingestion/service.py) và tệp mẫu [data/templates/critical_fields_template.csv](../data/templates/critical_fields_template.csv):
+Khớp 100% `CRITICAL_FIELDS_CSV_COLUMNS` trong [backend/src/modules/knowledge/ingestion/service.py](../backend/src/modules/knowledge/ingestion/service.py) và tệp mẫu [data/templates/critical_fields_template.csv](../data/templates/critical_fields_template.csv):
 
 | STT | Tên cột | Kiểu | Bắt buộc | Quy tắc kiểm tra (`DAT 06, OPS 04`) |
 |---:|---|---|:---:|---|
@@ -405,14 +405,14 @@ Khớp 100% `CRITICAL_FIELDS_CSV_COLUMNS` trong [backend/src/modules/ingestion/s
 
 ---
 
-## 4. Danh mục 12 Nhóm API `/api/v1/*` & Bảng Mã lỗi Fail-Closed
+## 4. Danh mục 13 Nhóm API `/api/v1/*` & Bảng Mã lỗi Fail-Closed
 
 ### 4.1 Danh mục Endpoints Thực tế (`backend/src/main.py` & `modules/*/router.py`)
-*(Không có endpoint công khai nào ngoài `GET /health` và `POST /api/v1/identity/token`.)*
+*(Không có endpoint công khai nào ngoài `GET /health`, `GET /api/v1/selection/health` và `POST /api/v1/identity/token`.)*
 
 | Nhóm Prefix | Endpoint cụ thể | Quyền RBAC yêu cầu | Chức năng chính |
 |---|---|---|---|
-| **Health** | `GET /health` | Public | Trả telemetry: `status`, `timezone`, `streaming_enabled` (`false`), `mounted_modules` (`12`). |
+| **Health** | `GET /health` | Public | Trả telemetry: `status`, `timezone`, `streaming_enabled` (`false`), `mounted_modules` (`13`). |
 | **1. `identity`** | `POST /api/v1/identity/token`, `GET /api/v1/identity/me`, `POST /api/v1/identity/check-permission` | Public (`/token`) / Authenticated | Xác thực OIDC/JWT (G1), trả hồ sơ & kiểm tra quyền `audience`. |
 | **2. `ingestion`** | `POST /api/v1/ingestion/csv/validate`, `POST /api/v1/ingestion/csv/import`, `GET /api/v1/ingestion/quarantine` | `steward`, `policy_owner`, `administrator` | Dry-run hoặc nạp có kiểm soát `2` CSV UTF-8 (`21`/`23` cột) với manifest checksum; xem danh sách dòng `QuarantineRow`. |
 | **3. `knowledge`** | `GET /api/v1/knowledge/passages/{passage_id}`, `GET /api/v1/knowledge/documents/{document_id}/lineage`, `GET /api/v1/knowledge/snapshot-age` | Authenticated (`audience` checked) | Xem chi tiết nguồn trực tiếp (thực thi `403`/`409` đồng nhất với `/chat`), lịch sử `supersedes` & độ tuổi snapshot. |
@@ -424,7 +424,8 @@ Khớp 100% `CRITICAL_FIELDS_CSV_COLUMNS` trong [backend/src/modules/ingestion/s
 | **9. `feedback`** | `POST /api/v1/feedback`, `GET /api/v1/feedback/candidates`, `GET /api/v1/feedback/unanswered-topics` | Authenticated; danh sách/aggregate: `steward`, `policy_owner`, `administrator` | Ghi nhận đúng `5` phân loại `KNW 07` vào hàng đợi (`auto_applied=false`); thống kê topic ẩn danh chỉ trả nhóm có `k >= 5`, không trả reporter/task/answer IDs. |
 | **10. `audit`** | `GET /api/v1/audit/logs`, `GET /api/v1/audit/cost-meter`, `GET /api/v1/audit/export-open` | `privacy_security_owner`, `administrator` (`/logs`); `policy_owner`, `steward`, `administrator` | Xem audit log hạn chế quyền, theo dõi quota tháng & xuất dữ liệu mở `OPS 08`. |
 | **11. `evaluation`** | `POST /api/v1/evaluation/runs`, `GET /api/v1/evaluation/runs` | `independent_evaluator`, `administrator` (chặn dev truy cập `sealed_100`) | Ghi nhận & đọc kết quả đánh giá theo phân vùng độc lập Chinese Wall. |
-| **12. `admin`** | `POST /api/v1/admin/policies/{policy_version_id}/transition`, `POST /api/v1/admin/policies/{policy_version_id}/withdraw`, `POST /api/v1/admin/emergency-disable`, `GET /api/v1/admin/ops-summary`, `GET /api/v1/admin/change-impacts` | `steward`/`policy_owner`/`administrator` (`withdraw`: `policy_owner`, `administrator`; `emergency-disable`: `administrator`) | Chuyển trạng thái vòng đời, xem Change Impact, rút chính sách tức thời (`<= 300s`), tắt khẩn cấp & xem cấu hình. |
+| **12. `selection`** | `POST /api/v1/selection/run`, `GET /api/v1/selection/health` | Authenticated (`allow_future_preview`: `policy_owner`, `steward`, `administrator`); Public (`/health`) | Phân giải `governing_date` (UTC+7), khớp `6` chiều `scope` (`DAT 04`), tra cứu `critical_fields` và quyết định `HOLD` xác định (0% LLM). |
+| **13. `admin`** | `POST /api/v1/admin/policies/{policy_version_id}/transition`, `POST /api/v1/admin/policies/{policy_version_id}/withdraw`, `POST /api/v1/admin/emergency-disable`, `GET /api/v1/admin/ops-summary`, `GET /api/v1/admin/change-impacts` | `steward`/`policy_owner`/`administrator` (`withdraw`: `policy_owner`, `administrator`; `emergency-disable`: `administrator`) | Chuyển trạng thái vòng đời, xem Change Impact, rút chính sách tức thời (`<= 300s`), tắt khẩn cấp & xem cấu hình. |
 
 ### 4.2 Bảng Mã lỗi Fail-Closed (`backend/src/main.py` & `shared/auth.py`)
 
@@ -438,7 +439,7 @@ Mọi domain exception được ánh xạ thống nhất qua `_EXCEPTION_STATUS_
 | `409 Conflict` | `POLICY_WITHDRAWN`, `STALE_ANSWER_BLOCKED`, `SOURCE_CONFLICT` | Nguồn bị `withdrawn` / `tombstoned` (kể cả rút giữa chừng *Worked Case 9*), câu trả lời đã `stale`, chuyển trạng thái vòng đời trái phép hoặc kích hoạt `scheduled` trước giờ VN. |
 | `422 Unprocessable Content` | `INSUFFICIENT_EVIDENCE`, `CITATION_INVALID`, `CRITICAL_FIELD_MISSING` | Thiếu nguồn xác thực, sai lệch trích dẫn nguyên văn (`quoted_text`), hoặc thiếu tham số trường trọng yếu bắt buộc. |
 | `429 Too Many Requests` | `QUOTA_EXCEEDED` (`QuotaExceeded`) | Vượt trần tháng `1.000` `AnswerPackage` hoặc `2.000` LLM calls (Common Bid Basis). |
-| `501 Not Implemented` | Placeholder xác thực trước G1 | `get_current_user` và `POST /api/v1/identity/token` từ chối fail-closed cho tới khi nối OIDC/JWT thật tại Gate `G1`. |
+| `501 Not Implemented` | Guard fail-closed khi cấu hình Auth lỗi | Xác thực OIDC/JWT đã triển khai từ `G1`; `501` được giữ lại làm chốt fail-closed nếu nhà cung cấp Auth/cấu hình chưa sẵn sàng. |
 | `503 Service Unavailable` | `AUTHORITY_UNAVAILABLE` (`AuthorityUnavailable`) | Không kiểm tra được trạng thái thẩm quyền trên PostgreSQL — chặn trả lời & chuyển tra cứu thủ công. |
 
 ---
@@ -506,8 +507,8 @@ Khớp hoàn toàn giữa [backend/src/modules/answer/schemas.py](../backend/src
 }
 ```
 
-### 5.2 Hợp đồng [backend/src/shared/contracts.py](../backend/src/shared/contracts.py) cho Team Dev G1
-Tệp [backend/src/shared/contracts.py](../backend/src/shared/contracts.py) đã chuẩn hóa sẵn `5` value objects (`@dataclass(frozen=True, slots=True)`) và `6` `@runtime_checkable` `Protocol` ports làm ranh giới giao tiếp chuẩn giữa `5` tầng để đội Dev (`S2`, `S3`, `S5`) nối adapter DB/LLM thực ở Gate `G1`:
+### 5.2 Hợp đồng [backend/src/shared/contracts.py](../backend/src/shared/contracts.py) — Baseline G2-RC (`v0.3.0-g2-rc`)
+Tệp [backend/src/shared/contracts.py](../backend/src/shared/contracts.py) chuẩn hóa `5` value objects (`@dataclass(frozen=True, slots=True)`) và `6` `@runtime_checkable` `Protocol` ports làm ranh giới giao tiếp chuẩn giữa `5` tầng trong Baseline G2-RC (`v0.3.0-g2-rc`) và khi tách sang 6 Bounded Contexts + `ai_gateway`:
 
 - **Value Objects chuẩn:** `QuotaStatus`, `PolicyGateDecision`, `HybridQuerySpec`, `LLMGenerationRequest`, `LLMGenerationResult`.
 
@@ -515,7 +516,7 @@ Tệp [backend/src/shared/contracts.py](../backend/src/shared/contracts.py) đã
 |---|---|---|
 | **`PolicyGatePort`** | Tầng 2 (`modules/policy/service.py`) | `resolve_governing_date_vn(requested_date)` và `evaluate_policy_gate(candidates, requested_date, allow_future_preview, critical_fields, snapshot_age_hours, is_snapshot_stale) -> PolicyGateDecision` — chốt `governing_date` giờ VN, phát hiện xung đột `DAT 05` và lọc `CriticalFieldItem` xác định. |
 | **`RetrievalPort`** | Tầng 3 (`modules/retrieval/service.py`) | `compute_rrf_score(vector_rank, fts_rank, trgm_rank, k=60)`, `async search_hybrid(user, spec: HybridQuerySpec) -> list[PassageSummary]` (pre-filter `audience` + `status` + `has_essential_attachments=True` trước RRF, `<= 8` đoạn) và `async fetch_authoritative_passages(user, passage_ids) -> dict[str, PassageSummary]` (live re-fetch ngay trước Tầng 5 `verify_final_delivery`). |
-| **`LLMGeneratorPort`** | Tầng 4 (`modules/answer/`) | `async generate(request: LLMGenerationRequest) -> LLMGenerationResult` — nhận `system_prompt`, `user_prompt_envelope` XML đã `html.escape`, tối đa `8` đoạn, `max_input_tokens=6000`, `max_output_tokens=900`, `timeout_seconds=20`. |
+| **`LLMGeneratorPort`** | Tầng 4 (`backend/src/ai_gateway/`, gọi từ `modules/answer/`) | `async generate(request: LLMGenerationRequest) -> LLMGenerationResult` — cài đặt bởi `OpenAICompatibleGateway` (Cloud API AI trước, chuyển AI Local `vLLM`/`Ollama`/`llama.cpp` sau qua `LLM_BASE_URL`); nhận `system_prompt`, `user_prompt_envelope` XML đã `html.escape`, tối đa `8` đoạn, `stream=False`, `max_input_tokens=6000`, `max_output_tokens=900`, `timeout_seconds=20`, Structured JSON. |
 | **`ValidationGatePort`** | Tầng 5 (`modules/validation/service.py`) | `verify_critical_fields_integrity(guidance_text, critical_fields)` và `verify_final_delivery(user, package, authoritative_passages, emergency_disabled=False) -> AnswerPackage` — re-check quyền + authoritative state cuối DB, chống *Worked Case 9* (`AnswerStatus.STALE` / `HOLD`). |
 | **`AuditMeterPort`** | Tầng 1 & 5 (`modules/audit/service.py`) | `async check_monthly_quota(db=None, month_key=None) -> QuotaStatus`, `async record_usage_meter(...)` và `async record_audit_event(...)` — kiểm soát trần `1.000` pkg / `2.000` calls và ghi đủ `hold`/`error`/tokens. |
 | **`CachePurgePort`** | Tầng 5 & Admin (`worker/src/tasks/index_task.py`) | `async purge_policy_caches(policy_version_id, document_version_id) -> int` — bảo đảm xóa vật lý khóa `ans:*` và `ret:*` trong Redis `<= 300s` sau transaction DB `withdrawn`. |

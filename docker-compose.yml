@@ -102,6 +102,7 @@ services:
       REDIS_URL: redis://redis:6379/0
       CELERY_BROKER_URL: redis://redis:6379/1
       CELERY_RESULT_BACKEND: redis://redis:6379/2
+      CKPA_BACKEND_ROOT: /backend
       LLM_ALLOW_TRAINING: "false"
       LLM_ZERO_DATA_RETENTION: "true"
       LLM_TELEMETRY_ENABLED: "false"
@@ -118,6 +119,7 @@ services:
     volumes:
       - ./worker:/app
       - ./data:/app/data
+      - ./backend:/backend:ro
 
   beat:
     profiles: [app]

@@ -6,7 +6,79 @@ on:
   pull_request:
     branches: ["main", "develop"]
 
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
+  backend-module-scan:
+    name: "Backend Module Scan (${{ matrix.module }})"
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - module: identity
+            path: src/modules/identity
+          - module: policy
+            path: src/modules/policy
+          - module: knowledge
+            path: src/modules/knowledge
+          - module: answer
+            path: src/modules/answer
+          - module: collaboration
+            path: src/modules/collaboration
+          - module: audit
+            path: src/modules/audit
+          - module: ai_gateway
+            path: src/ai_gateway
+          - module: shared
+            path: src/shared
+    defaults:
+      run:
+        working-directory: backend
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+          cache-dependency-path: backend/pyproject.toml
+
+      - name: Install backend dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[dev]"
+
+      - name: Ruff check (${{ matrix.module }})
+        id: ruff
+        run: ruff check ${{ matrix.path }}
+
+      - name: Mypy check (${{ matrix.module }})
+        id: mypy
+        run: mypy ${{ matrix.path }}
+
+      - name: Bytecode compileall (${{ matrix.module }})
+        id: compile
+        run: python -m compileall -q ${{ matrix.path }}
+
+      - name: Write module scan summary
+        if: always()
+        run: |
+          {
+            echo "### Backend Module Scan: \`${{ matrix.module }}\`"
+            echo ""
+            echo "| Module | Path | Ruff | Mypy | Compileall |"
+            echo "| --- | --- | --- | --- | --- |"
+            echo "| \`${{ matrix.module }}\` | \`${{ matrix.path }}\` | ${{ steps.ruff.outcome }} | ${{ steps.mypy.outcome }} | ${{ steps.compile.outcome }} |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
   backend-lint-and-contracts:
     runs-on: ubuntu-latest
     services:
@@ -43,11 +115,58 @@ jobs:
         uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+          cache: "pip"
+          cache-dependency-path: backend/pyproject.toml
 
       - name: Install backend dependencies
         run: |
           python -m pip install --upgrade pip
           pip install -e ".[dev]"
+
+      - name: Architecture Boundary Gate
+        working-directory: .
+        run: |
+          python - <<'PY'
+          import pathlib
+          import re
+
+          modules_dir = pathlib.Path("backend/src/modules")
+          actual = {
+              p.name
+              for p in modules_dir.iterdir()
+              if p.is_dir() and p.name != "__pycache__"
+          }
+          expected = {
+              "answer",
+              "audit",
+              "collaboration",
+              "identity",
+              "knowledge",
+              "policy",
+          }
+          assert actual == expected, (
+              f"Module boundary violation: expected {sorted(expected)}, got {sorted(actual)}"
+          )
+          assert pathlib.Path("backend/src/ai_gateway/gateway.py").is_file(), (
+              "Missing required AI gateway entrypoint: backend/src/ai_gateway/gateway.py"
+          )
+
+          legacy_re = re.compile(
+              r"src\.modules\.(admin|selection|ingestion|retrieval|validation|referral|feedback|evaluation)\b"
+          )
+          hits = []
+          for root in ("backend/src", "backend/tests", "worker/src", "worker/tests"):
+              root_path = pathlib.Path(root)
+              if not root_path.exists():
+                  continue
+              for py_file in root_path.rglob("*.py"):
+                  text = py_file.read_text(encoding="utf-8", errors="ignore")
+                  for lineno, line in enumerate(text.splitlines(), 1):
+                      if legacy_re.search(line):
+                          hits.append(f"{py_file}:{lineno}: {line.strip()}")
+          assert not hits, "Legacy module imports detected:\n" + "\n".join(hits)
+          print("Architecture boundary gate passed (6 modules, gateway present, 0 legacy imports).")
+          PY
 
       - name: Run Alembic migrations against PostgreSQL
         env:
@@ -71,7 +190,87 @@ jobs:
           REDIS_URL: redis://localhost:6379/0
           CELERY_BROKER_URL: redis://localhost:6379/1
           CELERY_RESULT_BACKEND: redis://localhost:6379/2
-        run: pytest -q
+        run: pytest -q --junitxml=junit-backend.xml
+
+      - name: Write Backend Summary
+        if: always()
+        run: |
+          python - <<'PY'
+          import os
+          import pathlib
+          import xml.etree.ElementTree as ET
+
+          summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
+          if not summary_path:
+              raise SystemExit(0)
+
+          xml_path = pathlib.Path("junit-backend.xml")
+          lines = ["### Backend Contract & Pytest Summary", ""]
+          if not xml_path.is_file():
+              lines.append("_`junit-backend.xml` was not generated (an earlier step failed before pytest completed)._")
+              with open(summary_path, "a", encoding="utf-8") as fh:
+                  fh.write("\n".join(lines) + "\n")
+              raise SystemExit(0)
+
+          areas = [
+              "identity",
+              "policy",
+              "knowledge",
+              "answer",
+              "collaboration",
+              "audit",
+              "security",
+              "ops",
+              "architecture/core",
+          ]
+          counts = {area: {"passed": 0, "failed": 0, "skipped": 0} for area in areas}
+
+          def classify(classname: str, name: str) -> str:
+              key = f"{classname}.{name}".lower()
+              if any(tok in key for tok in ("security", "injection", "sec05", "withdrawal")):
+                  return "security"
+              if any(tok in key for tok in (".ops.", "ops01", "ops03", "ops04", "ops06", "ops08", "benchmark", "purge", "uptime", "fallback")):
+                  return "ops"
+              if any(tok in key for tok in ("collaboration", "referral", "feedback", "knw05", "annexb")):
+                  return "collaboration"
+              if any(tok in key for tok in ("knowledge", "ingestion", "retrieval", "knw03", "knw04", "knw07", "lineage")):
+                  return "knowledge"
+              if any(tok in key for tok in ("policy", "selection", "sub14", "authority")):
+                  return "policy"
+              if any(tok in key for tok in ("answer", "validation", "citation")):
+                  return "answer"
+              if any(tok in key for tok in ("identity", "iam", "auth")):
+                  return "identity"
+              if any(tok in key for tok in ("audit", "eval", "cost")):
+                  return "audit"
+              return "architecture/core"
+
+          tree = ET.parse(xml_path)
+          for tc in tree.getroot().iter("testcase"):
+              area = classify(tc.attrib.get("classname", ""), tc.attrib.get("name", ""))
+              if tc.find("failure") is not None or tc.find("error") is not None:
+                  counts[area]["failed"] += 1
+              elif tc.find("skipped") is not None:
+                  counts[area]["skipped"] += 1
+              else:
+                  counts[area]["passed"] += 1
+
+          lines.append("| Area | Passed | Failed | Skipped | Total |")
+          lines.append("| --- | ---: | ---: | ---: | ---: |")
+          tot_p = tot_f = tot_s = 0
+          for area in areas:
+              p = counts[area]["passed"]
+              f = counts[area]["failed"]
+              s = counts[area]["skipped"]
+              tot_p += p
+              tot_f += f
+              tot_s += s
+              lines.append(f"| `{area}` | {p} | {f} | {s} | {p + f + s} |")
+          lines.append(f"| **Total** | **{tot_p}** | **{tot_f}** | **{tot_s}** | **{tot_p + tot_f + tot_s}** |")
+
+          with open(summary_path, "a", encoding="utf-8") as fh:
+              fh.write("\n".join(lines) + "\n")
+          PY
 
   worker-syntax-check:
     runs-on: ubuntu-latest
@@ -97,6 +296,10 @@ jobs:
         uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+          cache: "pip"
+          cache-dependency-path: |
+            backend/pyproject.toml
+            worker/requirements.txt
 
       - name: Install backend, worker, and test dependencies
         run: |
@@ -115,7 +318,7 @@ jobs:
         run: ruff check worker
 
       - name: Compile worker tasks
-        run: python -m compileall worker/src
+        run: python -m compileall -q worker/src
 
       - name: Run worker unit tests
         working-directory: worker
@@ -143,13 +346,76 @@ jobs:
       - name: Install frontend dependencies
         run: npm ci
 
+      - name: Run TypeScript typecheck
+        id: tsc
+        run: npx tsc --noEmit
+
       - name: Run frontend lint
+        id: lint
         run: npm run lint
 
+      - name: Frontend Route & Static Safety Contract
+        id: safety
+        working-directory: .
+        run: |
+          python3 - <<'PY'
+          import pathlib
+          import re
+
+          required_files = [
+              "frontend/src/app/page.tsx",
+              "frontend/src/app/admin/page.tsx",
+              "frontend/src/app/chat/page.tsx",
+              "frontend/src/app/evidence/page.tsx",
+              "frontend/src/app/referrals/page.tsx",
+              "frontend/src/lib/api.ts",
+              "frontend/src/components/AnswerPackageRenderer.tsx",
+              "frontend/src/types/answer.ts",
+          ]
+          missing = [p for p in required_files if not pathlib.Path(p).is_file()]
+          assert not missing, f"Missing required frontend files: {missing}"
+
+          unsafe_re = re.compile(r"(dangerouslySetInnerHTML|\beval\s*\()")
+          unsafe_hits = []
+          for src_file in pathlib.Path("frontend/src").rglob("*.ts*"):
+              if not src_file.is_file():
+                  continue
+              text = src_file.read_text(encoding="utf-8", errors="ignore")
+              for lineno, line in enumerate(text.splitlines(), 1):
+                  if unsafe_re.search(line):
+                      unsafe_hits.append(f"{src_file}:{lineno}: {line.strip()}")
+          assert not unsafe_hits, "Unsafe frontend patterns detected:\n" + "\n".join(unsafe_hits)
+          print("Frontend route & static safety contract passed.")
+          PY
+
       - name: Run frontend build
+        id: build
         run: npm run build
 
+      - name: Install Playwright Chromium
+        run: npx playwright install --with-deps chromium
+
+      - name: Run Playwright E2E tests
+        id: e2e
+        run: npm run test:e2e
+
+      - name: Write Frontend Summary
+        if: always()
+        run: |
+          {
+            echo "### Frontend Quality & Build Summary"
+            echo ""
+            echo "| Check | Outcome |"
+            echo "| --- | --- |"
+            echo "| TypeScript (\`tsc --noEmit\`) | ${{ steps.tsc.outcome }} |"
+            echo "| ESLint (\`next lint\`) | ${{ steps.lint.outcome }} |"
+            echo "| Route & Static Safety Contract | ${{ steps.safety.outcome }} |"
+            echo "| Next.js Build (\`next build\`) | ${{ steps.build.outcome }} |"
+            echo "| Playwright E2E (\`npm run test:e2e\`) | ${{ steps.e2e.outcome }} |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
   csv-contract-check:
+    name: Data, Docs & Chinese-Wall Contracts
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -157,13 +423,54 @@ jobs:
 
       - name: Validate UTF-8 CSV headers (passages 21 cols, critical_fields 23 cols)
         run: |
-          python -c "
+          python3 - <<'PY'
           import csv
-          with open('data/templates/passages_template.csv', encoding='utf-8-sig', newline='') as f:
+
+          with open("data/templates/passages_template.csv", encoding="utf-8-sig", newline="") as f:
               cols = next(csv.reader(f))
-              assert len(cols) == 21, f'Expected 21 cols, got {len(cols)}'
-          with open('data/templates/critical_fields_template.csv', encoding='utf-8-sig', newline='') as f:
+              assert len(cols) == 21, f"Expected 21 cols, got {len(cols)}"
+          with open("data/templates/critical_fields_template.csv", encoding="utf-8-sig", newline="") as f:
               cols = next(csv.reader(f))
-              assert len(cols) == 23, f'Expected 23 cols, got {len(cols)}'
-          print('Template CSV contracts valid')
-          "
+              assert len(cols) == 23, f"Expected 23 cols, got {len(cols)}"
+          print("Template CSV contracts valid")
+          PY
+
+      - name: Validate local Markdown links in README.md and docs/*.md
+        run: |
+          python3 - <<'PY'
+          import pathlib
+          import re
+          import urllib.parse
+
+          link_re = re.compile(r"!?\[[^\]]*\]\(([^)]+)\)")
+          fence_re = re.compile(r"```.*?```", re.S)
+          md_files = [pathlib.Path("README.md")] + sorted(pathlib.Path("docs").glob("*.md"))
+          broken = []
+          for md in md_files:
+              text = fence_re.sub("", md.read_text(encoding="utf-8"))
+              for raw_target in link_re.findall(text):
+                  target = raw_target.strip().split()[0].strip("<>")
+                  if not target or target.startswith(("#", "http://", "https://", "mailto:", "tel:")):
+                      continue
+                  rel = urllib.parse.unquote(target.split("#", 1)[0].split("?", 1)[0])
+                  if not rel:
+                      continue
+                  if not (md.parent / rel).resolve().exists():
+                      broken.append(f"{md}: {target}")
+          assert not broken, "Broken local markdown links:\n" + "\n".join(broken)
+          print(f"Validated local markdown links across {len(md_files)} files (0 broken).")
+          PY
+
+      - name: Validate Chinese-Wall (no restricted files tracked)
+        run: |
+          python3 - <<'PY'
+          import subprocess
+
+          tracked = subprocess.check_output(["git", "ls-files"], text=True).splitlines()
+          forbidden = [
+              f for f in tracked
+              if "_restricted_out_of_repo" in f or "SongNhat_RFP_Mapping" in f
+          ]
+          assert not forbidden, "Chinese-Wall violation — forbidden tracked files:\n" + "\n".join(forbidden)
+          print(f"Chinese-Wall verified across {len(tracked)} tracked files (0 violations).")
+          PY

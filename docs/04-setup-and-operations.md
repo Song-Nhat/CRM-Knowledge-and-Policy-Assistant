@@ -8,7 +8,7 @@
 
 ### 1.1 Yêu cầu tiên quyết & Biến môi trường
 - **Công cụ cục bộ:** `Python 3.12+`, `Node.js 20+` (nếu chạy `frontend/` trực tiếp ngoài Docker), `Docker` & `Docker Compose v2`.
-- **Khởi tạo cấu hình:** Sao chép [.env.example](../.env.example) thành `.env` tại thư mục gốc repository và điền `LLM_API_KEY` (hoặc cấu hình `LLM_PROVIDER=openai | azure | local` sau khi được `P5` duyệt).
+- **Khởi tạo cấu hình:** Sao chép [.env.example](../.env.example) thành `.env` tại thư mục gốc repository. Giai đoạn 1 sử dụng **Cloud API AI trước** qua `ai_gateway` tương thích OpenAI (`LLM_PROVIDER`, `LLM_BASE_URL`, `LLM_API_KEY`, `LLM_MODEL`, khóa cứng `LLM_ALLOW_TRAINING=false`, `LLM_ZERO_DATA_RETENTION=true` và công bố/phê duyệt nhà cung cấp theo `SEC 04` với `P5` trước khi đưa dữ liệu thật); phương án **AI Local** (`vLLM`/`Ollama`) được chuyển sang giai đoạn sau thông qua cùng cấu hình `LLM_BASE_URL`. *(Lưu ý: `ai_gateway` và wiring `LLM_BASE_URL` trong `backend/src/config.py` đang thuộc hạng mục G2 còn lại, chưa nối sẵn trên tag `v0.3.0-g2-rc`.)*
   - Kiểm tra lại các cờ bất biến trong `.env`: `APP_TIMEZONE=Asia/Ho_Chi_Minh`, `ENABLE_ANSWER_STREAMING=false`, `ANSWER_SYSTEM_PROMPT_PATH=prompts/answer_system_vi.txt`, `LLM_REQUEST_TIMEOUT_SECONDS=20`, `OPS_LATENCY_P95_SECONDS=25`, `EMERGENCY_DISABLE_CACHE_KEY=ckpa:emergency_disable`, `EMBEDDING_DIM=1536`, `IMPORT_SNAPSHOT_STALENESS_HOURS=25`, `CACHE_WITHDRAWAL_MAX_SECONDS=300`.
 
 ### 1.2 Khởi chạy Hybrid Dev (Windows `dev.ps1` / Linux `Makefile`)
@@ -61,7 +61,9 @@ Tất cả lịch trình chạy theo múi giờ **`Asia/Ho_Chi_Minh`** (`app.con
 | `check_staleness` | Beat mỗi **`3600s` (`1h`)** | Kiểm tra độ tuổi bản chụp dữ liệu cuối cùng so với `IMPORT_SNAPSHOT_STALENESS_HOURS=25` (**cảnh báo `> 25h`** trên `/chat`, `/evidence`, `/admin`). |
 | `activate_scheduled_policies` | Beat mỗi **`60s`** | Quét các bản ghi `scheduled` có `effective_from <= now_vn` (`Asia/Ho_Chi_Minh`) để chuyển sang `effective` (`KNW 03`); cấm kích hoạt sớm trước giờ duyệt. |
 | `withdraw_and_purge_cache` | Sự kiện tức thời (on-demand) | Chạy ngay khi `Policy Owner` / `Administrator` gọi `POST /api/v1/admin/policies/{id}/withdraw`; `SCAN` và `DEL` toàn bộ khóa `ans:*{id}*`, `ret:*{id}*` trong Redis với hạn tối đa **`<= 300s` (`<= 5` phút)**. |
-| `run_batch_import` & `index_passages` | Khi Steward nạp CSV | Xử lý idempotent lô `<= 500` dòng trong `<= 30` phút (`OPS 01`) và cập nhật `Vector(1536)` trong `passage_embeddings`. |
+| `run_batch_import` & `index_passages` | Khi có batch `validated` được đưa vào worker / theo `document_version_id` | Xử lý idempotent lô `<= 500` dòng trong `<= 30` phút (`OPS 01`) và cập nhật `Vector(1536)` trong `passage_embeddings`. `index_passages` cần cấu hình embedding provider thực; `EMBEDDING_PROVIDER=local` chỉ dành cho test/dev và bị cấm ở production. |
+
+> **Ranh giới luồng import:** API CSV hiện vẫn áp dụng dữ liệu đồng bộ và lưu batch ở trạng thái `completed`; nó chưa enqueue `run_batch_import`. Worker import chỉ xử lý batch đã được staging với trạng thái `validated`. Khi triển khai worker import, cần mount mã nguồn `backend` và đặt `CKPA_BACKEND_ROOT` trỏ tới backend checkout.
 
 ### 2.1 KNW 03/04/07 — Workflow, Change Impact & Feedback
 - **Workflow KNW 03:** Bảy trạng thái chính thức là `draft → owner_reviewed → approved → scheduled → effective → superseded / withdrawn`; `quarantined` thuộc riêng DAT 02 và không phải trạng thái lifecycle. Lệnh chuyển sang `effective` bị từ chối nếu `effective_from` còn ở tương lai theo `Asia/Ho_Chi_Minh`; worker chỉ kích hoạt `scheduled` khi đã đến hạn.
@@ -178,6 +180,8 @@ Mọi thay đổi về **nhà cung cấp LLM/Embedding, phiên bản model, syst
 2. Xin phê duyệt của `P1`, `P2` (nếu đổi nội dung/logic chính sách) và `P5` (nếu đổi subprocessor/nơi xử lý dữ liệu — `SEC 04`).
 3. Chạy lại bộ kiểm thử hồi quy + kiểm tra độc lập của `S4` trên các kiểm soát bị ảnh hưởng.
 4. Triển khai kèm khả năng rollback tức thì hoặc tắt khẩn cấp `Emergency Disable`.
+
+> **Chuyển đổi Cloud API AI → AI Local hoặc đổi Embedding Model:** Việc chuyển từ **Cloud API AI** sang **AI Local** (`vLLM`/`Ollama`) hoặc thay đổi mô hình embedding (`EMBEDDING_DIM`) bắt buộc đi qua quy trình `SEC 08` Change Control: lập hồ sơ cấu hình (`LLM_PROVIDER`, `LLM_BASE_URL`, `LLM_MODEL`, `EMBEDDING_DIM`), chạy lại kiểm thử `dev_60/val_40` + kiểm tra độc lập của `S4`, đo lại benchmark độ trễ `p95 <= 25s` ở `5` phiên đồng thời (`OPS 02`) và kèm kế hoạch rollback.
 
 ---
 

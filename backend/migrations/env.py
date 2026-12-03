@@ -14,14 +14,14 @@ if config.config_file_name:
     fileConfig(config.config_file_name)
 
 import src.modules.answer.models  # noqa: E402, F401
+import src.modules.audit.evaluation.models  # noqa: E402, F401
 import src.modules.audit.models  # noqa: E402, F401
-import src.modules.evaluation.models  # noqa: E402, F401
-import src.modules.feedback.models  # noqa: E402, F401
+import src.modules.collaboration.feedback.models  # noqa: E402, F401
+import src.modules.collaboration.referral.models  # noqa: E402, F401
 import src.modules.identity.models  # noqa: E402, F401
-import src.modules.ingestion.models  # noqa: E402, F401
+import src.modules.knowledge.ingestion.models  # noqa: E402, F401
 import src.modules.knowledge.models  # noqa: E402, F401
 import src.modules.policy.models  # noqa: E402, F401
-import src.modules.referral.models  # noqa: E402, F401
 from src.db import Base  # noqa: E402
 
 target_metadata = Base.metadata

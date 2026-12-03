@@ -1,20 +1,25 @@
 """Authentication, 4-role IAM & RBAC enforcement (SEC 01, SEC 06, SRS-FR-02)."""
 
 import re
+import uuid
 from collections.abc import Callable, Coroutine
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
+import redis
 from fastapi import Depends, HTTPException, status
 from fastapi.security import OAuth2PasswordBearer
 from jose import JWTError, jwt
+from redis.exceptions import RedisError
 
 from src.config import settings
 from src.shared.enums import EvalPartition, UserRole
 from src.shared.exceptions import AccessDenied
 
 oauth2_scheme = OAuth2PasswordBearer(tokenUrl="/api/v1/identity/token")
+REVOKED_JTI_KEY_PREFIX = "ckpa:iam:revoked_jti:"
+_REVOKED_JTIS: dict[str, int] = {}
 
 # Four core software system roles defined in RFP Section 2 (p.4) / SYS-01..SYS-04
 SECTION2_CORE_SYSTEM_ROLES: frozenset[UserRole] = frozenset(
@@ -46,6 +51,91 @@ class AuthenticatedUser:
     company: str = "SN"
     branch: str = "all"
     allowed_audiences: frozenset[str] = field(default_factory=lambda: frozenset({"reader"}))
+    jti: str = ""
+    exp: int | None = None
+
+
+_IAM_REDIS_CLIENTS: dict[str, Any] = {}
+
+
+def _is_production_env() -> bool:
+    return settings.APP_ENV.strip().lower() == "production"
+
+
+def get_iam_redis_client() -> Any:
+    """Return a cached short-timeout Redis client/pool for IAM session cap & JWT revocation."""
+    url = settings.REDIS_URL
+    client = _IAM_REDIS_CLIENTS.get(url)
+    if client is None:
+        client = redis.Redis.from_url(
+            url,
+            decode_responses=True,
+            socket_connect_timeout=0.2,
+            socket_timeout=0.2,
+        )
+        _IAM_REDIS_CLIENTS[url] = client
+    return client
+
+
+def _prune_revoked_jtis(now_ts: int) -> None:
+    expired = [k for k, exp_ts in _REVOKED_JTIS.items() if exp_ts <= now_ts]
+    for k in expired:
+        del _REVOKED_JTIS[k]
+
+
+def revoke_access_token(jti: str, exp_ts: int | None) -> None:
+    """Revoke a JWT ID until expiry in Redis (fail-closed 503 in prod, memory fallback in dev)."""
+    if not jti:
+        return
+    now_ts = int(datetime.now(UTC).timestamp())
+    ttl = max(
+        1,
+        (exp_ts - now_ts)
+        if exp_ts is not None
+        else settings.JWT_ACCESS_TOKEN_EXPIRE_MINUTES * 60,
+    )
+    try:
+        client = get_iam_redis_client()
+        client.set(f"{REVOKED_JTI_KEY_PREFIX}{jti}", "1", ex=ttl)
+        return
+    except (RedisError, OSError, ValueError) as exc:
+        if _is_production_env():
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="IAM revocation store (Redis) unavailable (fail-closed SEC 01).",
+            ) from exc
+    _prune_revoked_jtis(now_ts)
+    _REVOKED_JTIS[jti] = now_ts + ttl
+
+
+def is_token_revoked(jti: str) -> bool:
+    """Check whether a JWT ID has been revoked (fail-closed 503 in prod if Redis unavailable)."""
+    if not jti:
+        return False
+    try:
+        client = get_iam_redis_client()
+        return bool(client.exists(f"{REVOKED_JTI_KEY_PREFIX}{jti}"))
+    except (RedisError, OSError, ValueError) as exc:
+        if _is_production_env():
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="IAM revocation store (Redis) unavailable (fail-closed SEC 01).",
+            ) from exc
+    now_ts = int(datetime.now(UTC).timestamp())
+    _prune_revoked_jtis(now_ts)
+    return jti in _REVOKED_JTIS
+
+
+def reset_revoked_tokens() -> None:
+    """Clear revoked JWT state in memory and Redis for deterministic testing."""
+    _REVOKED_JTIS.clear()
+    try:
+        client = get_iam_redis_client()
+        keys = list(client.scan_iter(match=f"{REVOKED_JTI_KEY_PREFIX}*"))
+        if keys:
+            client.delete(*keys)
+    except (RedisError, OSError, ValueError):
+        pass
 
 
 def validate_compatible_roles(roles: frozenset[UserRole]) -> bool:
@@ -224,6 +314,7 @@ def create_access_token(
         "branch": user.branch,
         "allowed_audiences": sorted(user.allowed_audiences),
         "env": target_env,
+        "jti": uuid.uuid4().hex,
         "iat": int(now.timestamp()),
         "exp": int((now + timedelta(minutes=ttl_minutes)).timestamp()),
     }
@@ -280,6 +371,20 @@ def verify_access_token(token: str) -> AuthenticatedUser:
             detail="Role combination violates least-privilege or SoD policy (RULE-11-04/05).",
         )
 
+    jti = str(payload.get("jti") or "").strip()
+    raw_exp = payload.get("exp")
+    exp = int(raw_exp) if isinstance(raw_exp, int | float) else None
+    if _is_production_env() and not jti:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Bearer token missing required jti claim in production (SEC 01).",
+        )
+    if jti and is_token_revoked(jti):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Bearer token has been revoked (SEC 01).",
+        )
+
     raw_aud = payload.get("allowed_audiences")
     audiences = (
         frozenset(str(a).strip().lower() for a in raw_aud if str(a).strip())
@@ -293,6 +398,8 @@ def verify_access_token(token: str) -> AuthenticatedUser:
         company=str(payload.get("company") or "SN"),
         branch=str(payload.get("branch") or "all"),
         allowed_audiences=audiences,
+        jti=jti,
+        exp=exp,
     )
 
 

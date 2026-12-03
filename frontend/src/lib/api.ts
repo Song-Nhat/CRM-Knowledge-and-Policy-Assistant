@@ -5,14 +5,20 @@
 import type {
   AdminOpsSummary,
   AnswerPackage,
+  CostMeterSummary,
+  CsvValidationReport,
   CustomerContextO1,
   DocumentLineageResponse,
+  FeedbackCandidateItem,
   KNW01FlagRequest,
+  OpenExportBundle,
   PassageSummary,
   PolicyFamily,
   PolicyLifecycleStatus,
+  QuarantineItem,
   ReferralItem,
   SnapshotAgeResponse,
+  UnansweredTopicCount,
 } from "../types/answer";
 
 const API_BASE =
@@ -172,4 +178,57 @@ export async function getDocumentLineage(documentId: string): Promise<DocumentLi
 /** Current corpus snapshot freshness telemetry. */
 export async function getSnapshotAge(): Promise<SnapshotAgeResponse> {
   return requestJson<SnapshotAgeResponse>("/knowledge/snapshot-age");
+}
+
+/** KNW 01 / KNW 06 feedback candidates queue. */
+export async function listFeedbackCandidates(): Promise<FeedbackCandidateItem[]> {
+  return requestJson<FeedbackCandidateItem[]>("/feedback/candidates");
+}
+
+/** Anonymous aggregated unanswered topics (suppressed until k=5). */
+export async function listUnansweredTopics(): Promise<UnansweredTopicCount[]> {
+  return requestJson<UnansweredTopicCount[]>("/feedback/unanswered-topics");
+}
+
+/** Monthly usage & cost meter (OPS 06). */
+export async function getMonthlyCostMeter(): Promise<CostMeterSummary> {
+  return requestJson<CostMeterSummary>("/audit/cost-meter");
+}
+
+/** Open non-proprietary exit/handover bundle metadata (OPS 08). */
+export async function exportOpenHandover(): Promise<OpenExportBundle> {
+  return requestJson<OpenExportBundle>("/audit/export-open");
+}
+
+/** Quarantined CSV rows awaiting steward remediation. */
+export async function listQuarantineItems(): Promise<QuarantineItem[]> {
+  return requestJson<QuarantineItem[]>("/ingestion/quarantine");
+}
+
+/** Upload CSV + manifest for Base Scope 2-CSV ingestion. */
+export async function importCsvBatch(params: {
+  sourceType: "passages" | "critical_fields";
+  batchType: "snapshot" | "delta";
+  idempotencyKey: string;
+  file: File;
+  manifestFile: File;
+}): Promise<CsvValidationReport> {
+  const qs = new URLSearchParams({
+    source_type: params.sourceType,
+    batch_type: params.batchType,
+    idempotency_key: params.idempotencyKey,
+  });
+  const form = new FormData();
+  form.append("file", params.file);
+  form.append("manifest_file", params.manifestFile);
+
+  const response = await fetch(`${API_BASE}/api/v1/ingestion/csv/import?${qs.toString()}`, {
+    method: "POST",
+    body: form,
+  });
+  if (!response.ok) {
+    const text = await response.text();
+    throw new ApiError(response.status, `API ${response.status}: ${text}`);
+  }
+  return (await response.json()) as CsvValidationReport;
 }

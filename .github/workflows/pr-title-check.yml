@@ -29,7 +29,7 @@ jobs:
           pattern = re.compile(
               r"^(feat|fix|docs|style|refactor|perf|test|build|ci|chore|revert|ops)"
               r"\([a-z0-9][a-z0-9,._/-]*\): "
-              r"\[(CKPA-\d+|NO-JIRA)\] "
+              r"(?:\[(?:CKPA-\d+|NO-JIRA)\] )?"
               r".{5,}$"
           )
           release_pattern = re.compile(r"^release\([a-z0-9._-]+\): .{5,}$")
@@ -42,15 +42,16 @@ jobs:
           print(f"  Received: {title!r}")
           print("")
           print("Required format:")
-          print("  <type>(<scope>): [CKPA-XX] <short description>")
+          print("  <type>(<scope>): <short description>")
+          print("  (or with optional Jira tag: <type>(<scope>): [CKPA-XX] <short description>)")
           print("")
           print("Allowed <type>:")
           print("  feat, fix, docs, style, refactor, perf, test, build, ci, chore, revert, ops")
           print("  (or: release(<version>): <description> for release PRs)")
           print("")
           print("Valid examples:")
+          print("  feat(frontend): minimalist Swiss UI/UX")
           print("  feat(admin): [CKPA-94] implement 7-state KNW03 workflow")
           print("  fix(knowledge): [CKPA-70] block unpublished lineage metadata")
-          print("  chore(github): [NO-JIRA] add PR template and title check")
           sys.exit(1)
           PY

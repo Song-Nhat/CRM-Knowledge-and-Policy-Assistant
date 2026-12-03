@@ -9,7 +9,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.config import settings
-from src.modules.policy.models import AuthorityEntry, CriticalField
+from src.modules.policy.models import AuthorityEntry, CriticalField, PolicyVersion
 from src.modules.policy.schemas import (
     ApplicabilityCandidate,
     ApplicabilityResult,
@@ -311,3 +311,74 @@ class PolicyService:
             )
             for r in visible_rows
         ]
+
+    async def load_gate_inputs_for_versions(
+        self,
+        db: AsyncSession,
+        user: AuthenticatedUser,
+        document_version_ids: list[str],
+        *,
+        allow_historical: bool = False,
+    ) -> tuple[list[ApplicabilityCandidate], list[CriticalFieldItem]]:
+        """Load RBAC-filtered applicability candidates and critical fields for matched versions."""
+        if not document_version_ids:
+            return [], []
+
+        primary_doc_ver_id = document_version_ids[0]
+        matched_versions = (
+            await db.execute(
+                select(PolicyVersion).where(
+                    PolicyVersion.document_version_id == primary_doc_ver_id,
+                    PolicyVersion.status != PolicyLifecycleStatus.WITHDRAWN.value,
+                )
+            )
+        ).scalars().all()
+
+        if matched_versions:
+            policy_ids = {pv.policy_id for pv in matched_versions}
+            all_policy_versions = (
+                await db.execute(
+                    select(PolicyVersion).where(
+                        PolicyVersion.policy_id.in_(policy_ids),
+                        PolicyVersion.status != PolicyLifecycleStatus.WITHDRAWN.value,
+                    )
+                )
+            ).scalars().all()
+        else:
+            all_policy_versions = []
+
+        is_reader_only = not bool(user.roles & _PRIVILEGED_POLICY_ROLES)
+        allowed_reader_statuses = {PolicyLifecycleStatus.EFFECTIVE.value}
+        if allow_historical:
+            allowed_reader_statuses.add(PolicyLifecycleStatus.SUPERSEDED.value)
+
+        visible_pvs: list[PolicyVersion] = []
+        for pv in all_policy_versions:
+            audiences = [a.strip() for a in pv.audience.split(",") if a.strip()]
+            if not check_policy_audience(user, audiences):
+                continue
+            if is_reader_only and pv.status not in allowed_reader_statuses:
+                continue
+            visible_pvs.append(pv)
+
+        candidates = [
+            ApplicabilityCandidate(
+                version_id=pv.document_version_id,
+                authority_tier=AuthorityTier.POLICY,
+                status=PolicyLifecycleStatus(pv.status),
+                effective_from=pv.effective_from,
+                effective_to=pv.effective_to,
+                scope=pv.scope,
+            )
+            for pv in visible_pvs
+        ]
+
+        critical_fields: list[CriticalFieldItem] = []
+        for pv in visible_pvs:
+            critical_fields.extend(
+                await self.list_critical_fields(
+                    db, user, pv.id, allow_historical=allow_historical
+                )
+            )
+
+        return candidates, critical_fields

@@ -22,7 +22,7 @@ Hệ thống được thiết kế theo mô hình **5 tầng** bảo đảm ki�
 
 1. **Edge Gateway:** `Nginx` reverse proxy (`:80`, cấu hình tại [`infra/nginx/nginx.conf`](./infra/nginx/nginx.conf)) định tuyến `/` và `/api/*`.
 2. **Presentation:** `Next.js 14` / `TypeScript 5` (`:3000` — `/`, `/chat` Split-Screen Workspace, `/evidence`, `/referrals`, `/admin`).
-3. **Application & Deterministic Policy Gate:** `FastAPI` Modular Monolith (`:8000 /api/v1/*`, `13` modules gồm `selection`) — thực thi RBAC/audience, vòng đời chính sách `7+2` trạng thái, ngày hiệu lực múi giờ `Asia/Ho_Chi_Minh`, ma trận thẩm quyền `5` lớp và trường trọng yếu (`critical_fields`) bằng Python/SQL xác định; pipeline **Constrained RAG** giới hạn `<= 8` đoạn / `6.000` input tokens / `900` output tokens / `<= 2` LLM calls/package và chỉ trả `AnswerPackage` sau bước validation + kiểm tra trạng thái nguồn lần cuối (cấm pre-verification streaming).
+3. **Application & Deterministic Policy Gate:** `FastAPI` Modular Monolith (`:8000 /api/v1/*`, tổ chức theo **6 Bounded Contexts + 1 `ai_gateway`** ánh xạ chặt vào kiến trúc **5 tầng**, bảo toàn `13` nhóm route `/api/v1/*`) — thực thi RBAC/audience, vòng đời chính sách `7+2` trạng thái, ngày hiệu lực múi giờ `Asia/Ho_Chi_Minh`, ma trận thẩm quyền `5` lớp và trường trọng yếu (`critical_fields`) bằng Python/SQL xác định; pipeline **Constrained RAG** qua `ai_gateway` giới hạn `<= 8` đoạn / `6.000` input tokens / `900` output tokens / `<= 2` LLM calls/package và chỉ trả `AnswerPackage` sau bước validation + kiểm tra trạng thái nguồn lần cuối (cấm pre-verification streaming).
 4. **Async Worker & Scheduler:** `Celery Worker + Beat` (`5.4+`, `Asia/Ho_Chi_Minh`) xử lý batch CSV (`<= 500` dòng/lô), lập chỉ mục vector, kích hoạt chính sách `scheduled` theo phút, kiểm tra `Snapshot Age` theo giờ (`check_staleness`) và xóa cache thu hồi khẩn cấp (`<= 5` phút).
 5. **Data & Cache:** `PostgreSQL 16` (`pgvector + unaccent + pg_trgm`) lưu dữ liệu quan hệ, trạng thái thẩm quyền, tìm kiếm ngữ nghĩa và từ khóa/trigram tiếng Việt; `Redis 7` làm Celery broker/backend, cache và purge tức thời.
 
@@ -53,10 +53,18 @@ flowchart LR
 ```text
 .
 ├── .github/workflows/ci.yml      # CI pipeline (ruff, mypy, pytest, worker compileall, CSV contract check)
-├── backend/                      # Active G0/G1 runtime — FastAPI Modular Monolith (13 modules, Alembic)
+├── backend/                      # Active G0/G1/G2 runtime — FastAPI Modular Monolith (6 Bounded Contexts + ai_gateway, Alembic)
 │   ├── migrations/               # Alembic database migrations
-│   ├── src/modules/              # admin, answer, audit, evaluation, feedback, identity, ingestion,
-│   │                             # knowledge, policy, referral, retrieval, selection, validation
+│   ├── src/
+│   │   ├── modules/              # 6 Bounded Contexts ánh xạ 5 tầng (bảo toàn 13 route groups /api/v1/*)
+│   │   │   ├── identity/         # Layer 1 — Identity, RBAC & audience
+│   │   │   ├── policy/           # Layer 2 & 5 — policy + selection (6-dim scope, O1) + admin (7+2 lifecycle, withdrawal)
+│   │   │   ├── knowledge/        # Layer 2 & 3 — knowledge + ingestion (2 CSV UTF-8) + retrieval (Hybrid RRF)
+│   │   │   ├── answer/           # Layer 4 & 5 — answer (7-part AnswerPackage orchestrator) + validation (ValidationGate)
+│   │   │   ├── collaboration/    # Layer 5 — referral (Owner Referral) + feedback (5 nhãn, k >= 5)
+│   │   │   └── audit/            # Layer 1 & 5 — audit (AuditLog, UsageCostMeter, Open Export) + evaluation (Chinese Wall)
+│   │   ├── ai_gateway/           # Layer 4 — Vendor-neutral OpenAICompatibleGateway (Cloud API trước, AI Local sau)
+│   │   └── shared/               # 6 Port contracts (contracts.py), auth, PII/injection guards, enums
 │   └── tests/                    # Unit, contract, eval/ & ops/ test suites
 ├── worker/                       # Active G0/G1 runtime — Celery Worker + Beat (import_task, index_task, eval_task)
 ├── frontend/src/app/             # Active G0/G1 runtime — Next.js 14 App Router (/, chat, evidence, referrals, admin)
@@ -71,20 +79,12 @@ flowchart LR
 │   ├── README.md                 # Mục lục điều hướng tài liệu & lộ trình đọc theo vai trò
 │   ├── 01-overview.md            # Tổng quan nghiệp vụ, Base Scope (M) & ranh giới O / O1
 │   ├── 02-architecture.md        # Kiến trúc 5 tầng, Modular Monolith, RAG Gate & phân tách 4 không gian
-│   ├── 03-database-and-contracts.md  # ERD 23 bảng, PostgreSQL/pgvector & hợp đồng 2 CSV UTF-8
+│   ├── 03-database-and-contracts.md  # ERD 24 bảng, PostgreSQL/pgvector & hợp đồng 2 CSV UTF-8
 │   ├── 04-setup-and-operations.md    # Cài đặt, vận hành, kiểm thử 4 tầng & OPS 01–08
 │   ├── 05-roadmap-and-team.md    # Lộ trình 5 Gate (G0–G4), 10 vai RFP & quy tắc Dual-Hat
 │   ├── rfp-compliance-matrix.md  # Ma trận đánh giá tuân thủ RFP & truy vết Jira (G0–G4)
-│   ├── architecture/             # Hợp đồng API, ma trận RBAC 8 vai trò & cấu hình khóa Gate G0
 │   ├── specs/g0/                 # 20 tệp đặc tả G0 (policy-and-scope, rbac-and-legal, architecture-and-contracts, qa-and-operations)
-│   └── work-packages/            # Báo cáo kiểm toán & tổng kết G1 (CKPA-55, 56, 70, 71, 74, 80)
-├── legacy/                       # Archived S4 Python/Streamlit prototype (ngoài active G0/G1 runtime)
-│   ├── docs/                     # Tài liệu riêng của prototype cũ
-│   ├── prompts/                  # Prompt S4 đã lưu trữ
-│   ├── s4/                       # Prototype services & Streamlit components
-│   ├── tests/                    # Tests cho prototype cũ
-│   ├── pytest.ini                # Cấu hình pytest riêng cho legacy/tests
-│   └── requirements.txt          # Dependency riêng của prototype
+│   └── work-packages/            # Báo cáo kiểm toán & tổng kết G1/G2-RC (CKPA-55, 56, 70, 71, 74, 80, 101)
 ├── .env.example                  # Biến môi trường mẫu (Base Scope M)
 ├── docker-compose.yml            # Stack dev/test cô lập: db, redis + các service dưới --profile app
 ├── dev.ps1 & Makefile            # Script thao tác nhanh cho local dev, lint, mypy, pytest, check-csv, migrate
@@ -162,12 +162,6 @@ npm run lint
 npm run build
 ```
 
-Để chạy bộ test của prototype đã lưu trữ trong `legacy/tests/`:
-
-```bash
-python -m pytest -c legacy/pytest.ini legacy/tests -q
-```
-
 ---
 
 ## Tài liệu Dự án (`docs/`)
@@ -177,14 +171,13 @@ Xem mục lục đầy đủ và lộ trình đọc theo vai trò tại [docs/RE
 | Tài liệu | Nội dung chính |
 |---|---|
 | [docs/01-overview.md](./docs/01-overview.md) | Mục tiêu nghiệp vụ, phạm vi Base Scope (`M`), ranh giới ngoài phạm vi (`O`) & tách riêng `O1` |
-| [docs/02-architecture.md](./docs/02-architecture.md) | Kiến trúc 5 tầng, `6` bất biến (`INV-01..06`), `Celery Worker + Beat`, `5` ADRs & phân tách 4 không gian Repo/Môi trường |
-| [docs/03-database-and-contracts.md](./docs/03-database-and-contracts.md) | Thiết kế CSDL (`PostgreSQL 16 + pgvector + unaccent + pg_trgm`), `erDiagram` 23 bảng, vòng đời `7+2` & hợp đồng 2 CSV UTF-8 |
+| [docs/02-architecture.md](./docs/02-architecture.md) | Kiến trúc 5 tầng, `6` bất biến (`INV-01..06`), `6 Bounded Contexts + 1 ai_gateway` (Cloud API trước, AI Local sau), `Celery Worker + Beat`, `7` ADRs & phân tách 4 không gian Repo/Môi trường |
+| [docs/03-database-and-contracts.md](./docs/03-database-and-contracts.md) | Thiết kế CSDL (`PostgreSQL 16 + pgvector + unaccent + pg_trgm`), `erDiagram` 24 bảng, vòng đời `7+2` & hợp đồng 2 CSV UTF-8 |
 | [docs/04-setup-and-operations.md](./docs/04-setup-and-operations.md) | Cài đặt, vận hành, kiểm thử 4 tầng (`60/40/100 Sealed` + `80 Challenges`), `OPS 01–08`, Backup/Restore & Open Exit |
 | [docs/05-roadmap-and-team.md](./docs/05-roadmap-and-team.md) | Lộ trình `5` Release Gates (`G0–G4`), đội `10` người chuẩn RFP (`P1–P5`, `S1–S5`), quy tắc **Dual-Hat** & quy chuẩn Git/Jira |
 | [docs/rfp-compliance-matrix.md](./docs/rfp-compliance-matrix.md) | Ma trận đánh giá tuân thủ RFP & truy vết Jira theo cổng nghiệm thu (`G0–G4`) |
-| [docs/architecture/rbac-matrix.md](./docs/architecture/rbac-matrix.md) | Hợp đồng API `/api/v1/*`, cấu trúc `AnswerPackage` 7 phần, ma trận RBAC 8 vai trò & cấu hình khóa Gate G0 |
 | [`docs/specs/g0/`](./docs/specs/g0/) | Bộ `20` tệp đặc tả kỹ thuật Gate G0 (phạm vi & chính sách, RBAC & pháp lý, kiến trúc & hợp đồng, QA & vận hành) |
-| [`docs/work-packages/`](./docs/work-packages/) | Báo cáo kiểm toán & tổng kết gói công việc G1 (`CKPA-55`, `CKPA-56`, `CKPA-70`, `CKPA-71`, `CKPA-74`, `CKPA-80`) |
+| [`docs/work-packages/`](./docs/work-packages/) | Báo cáo kiểm toán & tổng kết gói công việc G1/G2-RC (`CKPA-55`, `CKPA-56`, `CKPA-70`, `CKPA-71`, `CKPA-74`, `CKPA-80`, `CKPA-101`) |
 
 ---
 

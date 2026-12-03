@@ -12,9 +12,14 @@ from zoneinfo import ZoneInfo
 
 import pytest
 import redis
+from sqlalchemy import create_engine
 from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.orm import Session
 
-from src.modules.admin.service import AdminService
+from src.db import Base
+from src.modules.audit.models import AuditLog
+from src.modules.policy.admin.service import AdminService
+from src.shared.exceptions import AuthorityUnavailable
 
 VN_TZ = ZoneInfo("Asia/Ho_Chi_Minh")
 _REPO_ROOT = Path(__file__).resolve().parents[3]
@@ -68,10 +73,21 @@ class _FakeRedisHash:
         self.closed = True
 
 
-class _HealthyDb:
-    async def execute(self, statement: Any) -> int:
-        _ = statement
-        return 1
+class _SQLiteDb:
+    def __init__(self, session: Session) -> None:
+        self.session = session
+
+    async def execute(self, statement: Any) -> Any:
+        return self.session.execute(statement)
+
+    def add(self, item: object) -> None:
+        self.session.add(item)
+
+    async def flush(self) -> None:
+        self.session.flush()
+
+    async def commit(self) -> None:
+        self.session.commit()
 
 
 class _FailingDb:
@@ -99,7 +115,7 @@ async def test_ckpa98_p3_uptime_probe_tracks_995_sla_in_window() -> None:
     day_key = "ckpa:ops06:uptime:2026-11-27"
     fake_redis.hashes[day_key] = {"total": 199, "healthy": 199}
 
-    with patch("src.modules.admin.service.redis.from_url", return_value=fake_redis):
+    with patch("src.modules.policy.admin.service.redis.from_url", return_value=fake_redis):
         # 200th probe fails -> 199/200 = 99.5% -> still meets >=99.5%
         res_995 = await service.run_ops06_uptime_probe(
             _FailingDb(),  # type: ignore[arg-type]
@@ -123,22 +139,51 @@ async def test_ckpa98_p3_uptime_probe_tracks_995_sla_in_window() -> None:
 
 
 @pytest.mark.asyncio
-async def test_ckpa98_p3_uptime_probe_handles_redis_outage_and_off_hours() -> None:
-    """Verify probe handles Redis outage gracefully and skips off-hours SLA mutation."""
-    service = AdminService()
+async def test_ckpa98_p3_uptime_probe_uses_persistent_database_when_redis_is_down() -> None:
+    """Verify fallback counters persist across service instances and skip off-hours writes."""
+    engine = create_engine("sqlite+pysqlite:///:memory:")
+    Base.metadata.create_all(engine, tables=[AuditLog.__table__])
+    in_hours_ts = datetime(2026, 11, 27, 10, 0, tzinfo=VN_TZ)
     off_hours_ts = datetime(2026, 11, 27, 22, 0, tzinfo=VN_TZ)
+    with Session(engine) as session:
+        db = _SQLiteDb(session)
+        with patch(
+            "src.modules.policy.admin.service.redis.from_url",
+            side_effect=redis.ConnectionError("Redis down"),
+        ):
+            recorded = await AdminService().run_ops06_uptime_probe(
+                db,  # type: ignore[arg-type]
+                now_vn=in_hours_ts,
+            )
+            reread = await AdminService().run_ops06_uptime_probe(
+                db,  # type: ignore[arg-type]
+                now_vn=in_hours_ts,
+                record_sample=False,
+            )
+            off_hours = await AdminService().run_ops06_uptime_probe(
+                db,  # type: ignore[arg-type]
+                now_vn=off_hours_ts,
+            )
+
+    assert recorded.total_probes == 1
+    assert recorded.healthy_probes == 0
+    assert reread.total_probes == 1
+    assert off_hours.within_support_window is False
+    assert off_hours.total_probes == 1
+    assert off_hours.components == {"database": True, "redis": False}
+    engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_ckpa98_p3_uptime_probe_fails_without_a_persistent_counter_store() -> None:
     with patch(
-        "src.modules.admin.service.redis.from_url",
+        "src.modules.policy.admin.service.redis.from_url",
         side_effect=redis.ConnectionError("Redis down"),
     ):
-        res = await service.run_ops06_uptime_probe(
-            _HealthyDb(),  # type: ignore[arg-type]
-            now_vn=off_hours_ts,
-        )
-    assert res.within_support_window is False
-    assert res.healthy is False
-    assert res.components == {"database": True, "redis": False}
-    assert res.total_probes == 0
+        with pytest.raises(AuthorityUnavailable, match="neither Redis counters nor a database"):
+            await AdminService().run_ops06_uptime_probe(
+                now_vn=datetime(2026, 11, 27, 22, 0, tzinfo=VN_TZ),
+            )
 
 
 def test_ckpa98_p3_celery_beat_registers_and_runs_ops06_probe() -> None:

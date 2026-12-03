@@ -33,22 +33,22 @@ from src.db import Base, get_db
 from src.main import app
 from src.modules.answer.schemas import AnswerCitation, AnswerQueryRequest
 from src.modules.answer.service import AnswerOrchestratorService
-from src.modules.knowledge.schemas import PassageSummary
-from src.modules.policy.schemas import ApplicabilityCandidate, CriticalFieldItem
-from src.modules.policy.service import PolicyService
-from src.modules.referral.annex_b_handler import (
+from src.modules.collaboration.referral.annex_b_handler import (
     ANNEX_B_CONTRACTS,
     AnnexBCaseId,
     AnnexBReferralHandler,
     resolve_annex_b_contract,
 )
-from src.modules.referral.models import LocalReferral
-from src.modules.referral.schemas import (
+from src.modules.collaboration.referral.models import LocalReferral
+from src.modules.collaboration.referral.schemas import (
     AnnexBReferralRequest,
     ReferralCreateRequest,
     ReferralUpdateRequest,
 )
-from src.modules.referral.service import ReferralService
+from src.modules.collaboration.referral.service import ReferralService
+from src.modules.knowledge.schemas import PassageSummary
+from src.modules.policy.schemas import ApplicabilityCandidate, CriticalFieldItem
+from src.modules.policy.service import PolicyService
 from src.shared.auth import AuthenticatedUser, create_access_token
 from src.shared.contracts import HybridQuerySpec, LLMGenerationRequest, LLMGenerationResult
 from src.shared.enums import (

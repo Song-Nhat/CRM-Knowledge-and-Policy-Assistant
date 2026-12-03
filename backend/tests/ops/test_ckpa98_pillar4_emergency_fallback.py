@@ -16,8 +16,9 @@ from sqlalchemy.pool import StaticPool
 
 from src.db import Base, get_db
 from src.main import app
-from src.modules.admin.router import service as admin_router_service
-from src.modules.audit.models import AuditLog
+from src.modules.answer.models import AnswerCitationRecord, AnswerPackageRecord
+from src.modules.audit.models import AuditLog, UsageCostMeter
+from src.modules.policy.admin.router import service as admin_router_service
 from src.shared.auth import AuthenticatedUser, create_access_token
 from src.shared.enums import UserRole
 from src.shared.exceptions import AuthorityUnavailable
@@ -43,8 +44,17 @@ class _AsyncSessionAdapter:
     def __init__(self, session: Session) -> None:
         self.session = session
 
+    async def get(self, entity: Any, identity: Any) -> Any:
+        return self.session.get(entity, identity)
+
+    async def execute(self, statement: Any) -> Any:
+        return self.session.execute(statement)
+
     def add(self, entity: Any) -> None:
         self.session.add(entity)
+
+    async def flush(self) -> None:
+        self.session.flush()
 
     async def commit(self) -> None:
         self.session.commit()
@@ -54,7 +64,15 @@ class _AsyncSessionAdapter:
 async def test_ckpa98_p4_emergency_disable_persists_redis_and_audit_under_5s() -> None:
     """Verify toggling Emergency Disable persists to Redis, logs SEC 08 audit, in <5s."""
     engine = create_engine("sqlite+pysqlite:///:memory:")
-    Base.metadata.create_all(engine, tables=[AuditLog.__table__])
+    Base.metadata.create_all(
+        engine,
+        tables=[
+            AuditLog.__table__,
+            UsageCostMeter.__table__,
+            AnswerPackageRecord.__table__,
+            AnswerCitationRecord.__table__,
+        ],
+    )
     fake_redis = _FakeRedisKV()
     admin_user = AuthenticatedUser(
         user_id="s5-ngoc-duy",
@@ -64,7 +82,7 @@ async def test_ckpa98_p4_emergency_disable_persists_redis_and_audit_under_5s() -
 
     with Session(engine) as session:
         db = _AsyncSessionAdapter(session)
-        with patch("src.modules.admin.service.redis.from_url", return_value=fake_redis):
+        with patch("src.modules.policy.admin.service.redis.from_url", return_value=fake_redis):
             res = await admin_router_service.set_emergency_disable(
                 admin_user,
                 True,
@@ -74,8 +92,13 @@ async def test_ckpa98_p4_emergency_disable_persists_redis_and_audit_under_5s() -
             assert res["disabled"] is True
             assert res["redis_persisted"] is True
             assert res["fallback_mode"] == "manual_search_and_referral"
+            assert res["manual_search_endpoint"] == "/api/v1/retrieval/search"
+            assert res["referral_endpoint"] == "/api/v1/referral"
             assert res["within_5s_sla"] is True
             assert float(str(res["elapsed_seconds"])) < 5.0
+            current_state = await admin_router_service.get_emergency_disable_state()
+            assert current_state["manual_search_endpoint"] == "/api/v1/retrieval/search"
+            assert current_state["referral_endpoint"] == "/api/v1/referral"
             assert await admin_router_service.is_emergency_disabled() is True
 
             raw_json = fake_redis.store["ckpa:emergency_disable"]
@@ -106,7 +129,7 @@ async def test_ckpa98_p4_reenable_fails_closed_when_redis_unavailable() -> None:
         roles=frozenset({UserRole.ADMINISTRATOR}),
     )
     with patch(
-        "src.modules.admin.service.redis.from_url",
+        "src.modules.policy.admin.service.redis.from_url",
         side_effect=redis.ConnectionError("Redis down"),
     ):
         with pytest.raises(AuthorityUnavailable, match="OPS 05 fail-closed"):
@@ -122,7 +145,15 @@ def test_ckpa98_p4_live_answer_endpoint_switches_to_manual_fallback_under_5s() -
         connect_args={"check_same_thread": False},
         poolclass=StaticPool,
     )
-    Base.metadata.create_all(engine, tables=[AuditLog.__table__])
+    Base.metadata.create_all(
+        engine,
+        tables=[
+            AuditLog.__table__,
+            UsageCostMeter.__table__,
+            AnswerPackageRecord.__table__,
+            AnswerCitationRecord.__table__,
+        ],
+    )
     fake_redis = _FakeRedisKV()
 
     admin_token = create_access_token(
@@ -146,7 +177,7 @@ def test_ckpa98_p4_live_answer_endpoint_switches_to_manual_fallback_under_5s() -
 
     app.dependency_overrides[get_db] = _override_get_db
     try:
-        with patch("src.modules.admin.service.redis.from_url", return_value=fake_redis):
+        with patch("src.modules.policy.admin.service.redis.from_url", return_value=fake_redis):
             client = TestClient(app)
             started = time.perf_counter()
 

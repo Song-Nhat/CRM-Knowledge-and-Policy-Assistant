@@ -36,10 +36,10 @@ from src.modules.answer.models import AnswerCitationRecord, AnswerPackageRecord
 from src.modules.answer.schemas import AnswerCitation, AnswerQueryRequest
 from src.modules.answer.service import AnswerOrchestratorService, PipelineStageTimings
 from src.modules.audit.models import AuditLog, UsageCostMeter
+from src.modules.knowledge.retrieval.cache import PermissionScopedRetrievalCache
+from src.modules.knowledge.retrieval.service import RetrievalService
 from src.modules.knowledge.schemas import PassageSummary
 from src.modules.policy.schemas import ApplicabilityCandidate, CriticalFieldItem
-from src.modules.retrieval.cache import PermissionScopedRetrievalCache
-from src.modules.retrieval.service import RetrievalService
 from src.shared.auth import AuthenticatedUser, create_access_token
 from src.shared.contracts import HybridQuerySpec, LLMGenerationRequest, LLMGenerationResult
 from src.shared.enums import (

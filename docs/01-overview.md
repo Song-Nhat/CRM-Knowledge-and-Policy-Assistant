@@ -31,10 +31,10 @@ Khớp với `PolicyFamily` trong [backend/src/shared/enums.py](../backend/src/s
 *(Lưu ý: Nếu bất kỳ họ nào thiếu Policy Owner hoặc thiếu nguồn đã phê duyệt tại `G0`, phạm vi phải thu hẹp tương ứng hoặc nâng cấp nguồn trước khi build; Supplier Team tuyệt đối không tự bịa quy tắc.)*
 
 ### 2.2 Tách biệt `Base Scope (M)` và Tùy chọn `O1` / `O`
-- **`M` (Mandatory — Base Scope):** Hệ thống chỉ xử lý đúng **`2` nguồn CSV UTF-8** đã biên tập và phê duyệt: `passages` và `critical_fields`. Không nhập hồ sơ khách hàng, lịch sử giao dịch CRM hay hộp thư.
-- **`O1` (Selected CRM Context — Ngoài Codebase Base Scope):**
-  - **Trạng thái hiện tại:** **Không được triển khai trong Base Scope**. Trong mã nguồn, cấu hình (`backend/src/config.py`), schema DB và endpoint API hiện tại **không chứa** bảng, trường hay luồng nào cho `O1` (được kiểm soát bằng contract tests tại [backend/tests/test_srs_scaffold_contracts.py](../backend/tests/test_srs_scaffold_contracts.py) và [backend/tests/test_architecture_contracts.py](../backend/tests/test_architecture_contracts.py)).
-  - **Điều kiện kích hoạt sau này (nếu có):** Chỉ thực hiện dưới dạng **Change Request tách biệt có báo giá và phê duyệt pháp lý riêng tại Gate `G0`** (hoặc sau `G0`) về nhu cầu lặp lại, quyền xử lý dữ liệu tối thiểu (`allowlist`), quyền người dùng và mức giá tăng thêm (schema CSV thứ `3`: trần `2.000` dòng ban đầu, `5.000` dòng lưu giữ, chọn tối đa `1` bản ghi kiểm soát theo `DAT 07`).
+- **`M` (Mandatory — Base Scope):** Hệ thống chứa **0% hồ sơ khách hàng thật**, chỉ xử lý đúng **`2` nguồn CSV UTF-8** đã biên tập và phê duyệt: `passages` và `critical_fields`. Không nhập hồ sơ khách hàng, lịch sử giao dịch CRM hay hộp thư.
+- **`O1` (Selected CRM Context — Tùy chọn cô lập khỏi Base Scope):**
+  - **Trạng thái hiện tại:** **Tắt mặc định và cô lập cứng khỏi Base Scope (`M`)** qua cờ `ENABLE_O1_CONTEXT_IMPORT = False` trong [backend/src/config.py](../backend/src/config.py) — mọi yêu cầu nạp ngữ cảnh `O1` đều bị chặn fail-closed với `403 Forbidden` (được kiểm soát bằng contract tests tại [backend/tests/test_srs_scaffold_contracts.py](../backend/tests/test_srs_scaffold_contracts.py) và [backend/tests/test_architecture_contracts.py](../backend/tests/test_architecture_contracts.py)).
+  - **Điều kiện kích hoạt sau này (nếu có):** Chỉ mở cờ và triển khai dưới dạng **Change Request tách biệt có phê duyệt thương mại, pháp lý và kiểm thử riêng** (tại hoặc sau Gate `G0`) về nhu cầu lặp lại, danh mục trường tối thiểu (`allowlist`), quyền người dùng và mức giá tăng thêm (schema CSV thứ `3`: trần `2.000` dòng ban đầu, `5.000` dòng lưu giữ, chọn tối đa `1` bản ghi kiểm soát theo `DAT 07`).
 - **`O` (Optional):** Mọi hạng mục tùy chọn khác (ví dụ: sinh câu trả lời tiếng Anh, tích hợp thêm họ chính sách mới, hỗ trợ OCR/trích xuất bảng biểu tự động) phải được báo giá, phê duyệt phạm vi, kiểm soát quyền và kiểm thử tách biệt.
 
 ---
