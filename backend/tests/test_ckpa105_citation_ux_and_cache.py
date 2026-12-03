@@ -2,12 +2,18 @@
 
 from __future__ import annotations
 
+import argparse
+import asyncio
+import json
+import sys
 import unicodedata
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
 
+import httpx
+import pytest
 from sqlalchemy import create_engine
 from sqlalchemy.orm import Session
 
@@ -190,6 +196,19 @@ def test_guidance_assessment_and_protected_token_trimming() -> None:
     )
     assert did_trim_tail is False
     assert "999999999" in kept
+
+    # Regression for PR #68 Major #1: numeric boundary (?<!\d)5(?!\d) must not match "15" or "250"
+    boundary_text = (
+        " ".join(["Quy trình xử lý hồ sơ trong 15 giờ tối đa 250 từ tiêu chuẩn."] * 24)
+        + " Mức chiết khấu đặc biệt 5% chỉ áp dụng khi có xác nhận từ Giám đốc."
+    )
+    assert count_vietnamese_words(boundary_text) > 250
+    assert "5%" not in " ".join(boundary_text.split()[:250])
+    kept_boundary, did_trim_boundary = trim_guidance_at_sentence_boundary(
+        boundary_text, protected_tokens=("5",)
+    )
+    assert did_trim_boundary is False
+    assert "5%" in kept_boundary
 
 
 # ---------------------------------------------------------------------------
@@ -435,4 +454,187 @@ def test_frontend_workspace_ux_citation_refinements() -> None:
     assert '.normalize("NFC")' in renderer
     assert "memo(" in renderer
     assert 'data-testid="workspace-latency-badge"' in chat_page
+    assert "onOpenEvidence={setDrawerPassageId}" in chat_page
+    assert "onOpenEvidence={(id)" not in chat_page
     assert '.normalize("NFC")' in evidence_page
+
+
+# ---------------------------------------------------------------------------
+# 5. Concurrency & OPS 02 live-http fail-closed regression tests (PR #68)
+# ---------------------------------------------------------------------------
+
+
+async def test_orchestrator_last_stage_timings_isolated_across_concurrent_tasks() -> None:
+    """Singleton AnswerOrchestratorService uses ContextVar so parallel runs never clobber."""
+    reader = _user("u-ctx", UserRole.READER, "reader")
+    passage = _passage("PSG-CTX", doc_ver="DVER-CTX", audience=["reader"])
+
+    class _FastPort:
+        def compute_rrf_score(self, v, f, t=None, *, k=60) -> float:
+            _ = v, f, t, k
+            return 1.0
+
+        async def search_hybrid(self, u, spec) -> list[PassageSummary]:
+            _ = u, spec
+            return [passage]
+
+        async def fetch_authoritative_passages(self, u, pids, db=None) -> dict[str, PassageSummary]:
+            _ = u, db
+            return {passage.passage_id: passage} if passage.passage_id in pids else {}
+
+    class _DelayLLM:
+        async def generate(self, req: LLMGenerationRequest) -> LLMGenerationResult:
+            if "SLOW" in req.question:
+                await asyncio.sleep(0.04)
+            else:
+                await asyncio.sleep(0.005)
+            cit = AnswerCitation(
+                document_id=passage.document_id,
+                document_version_id=passage.document_version_id,
+                passage_id=passage.passage_id,
+                title=passage.title,
+                page_number=1,
+                clause_ref=passage.clause_ref,
+                quoted_text=passage.content,
+                evidence_url=f"/api/v1/knowledge/passages/{passage.passage_id}",
+            )
+            return LLMGenerationResult(
+                guidance_text=" ".join(["Chiết khấu tối đa 10% hợp lệ."] * 12),
+                verbatim_quotes=(passage.content,),
+                citations=(cit,),
+                input_tokens=50,
+                output_tokens=60,
+                llm_calls_used=1,
+            )
+
+    orch = AnswerOrchestratorService(
+        retrieval_port=_FastPort(),
+        llm_generator=_DelayLLM(),
+        audit_meter=_StubAudit(),
+    )
+    cand = ApplicabilityCandidate(
+        version_id="DVER-CTX",
+        authority_tier=AuthorityTier.POLICY,
+        status=PolicyLifecycleStatus.EFFECTIVE,
+        effective_from=datetime.now(VN_TZ) - timedelta(days=5),
+        scope="company:SN",
+    )
+
+    async def _run_one(label: str) -> tuple[float, float | None]:
+        _, returned_timings = await orch.execute_pipeline_with_timings(
+            reader,
+            AnswerQueryRequest(question=f"Chiết khấu {label}?", scope="company:SN;branch:all"),
+            candidates=[cand],
+            critical_fields=[],
+        )
+        scoped_timings = orch.last_stage_timings
+        return returned_timings.layer4_llm_ms, (
+            scoped_timings.layer4_llm_ms if scoped_timings is not None else None
+        )
+
+    (slow_ret, slow_ctx), (fast_ret, fast_ctx) = await asyncio.gather(
+        _run_one("SLOW"),
+        _run_one("FAST"),
+    )
+    assert slow_ret == slow_ctx and slow_ret >= 30.0
+    assert fast_ret == fast_ctx and fast_ret < slow_ret
+
+
+async def test_benchmark_ops02_live_http_token_exchange_and_fail_closed() -> None:
+    """Verify --mode live-http uses /identity/token + /logout and fails closed on 401/500."""
+    backend_dir = REPO_ROOT / "backend"
+    if str(backend_dir) not in sys.path:
+        sys.path.insert(0, str(backend_dir))
+
+    from scripts.benchmark_ops02 import (  # noqa: E402
+        P4_CONCURRENT_USER_IDS,
+        _run_live_http_round,
+        main_async,
+    )
+
+    dev_tasks = [
+        {
+            "Question_VN": "Quy định chiết khấu B2B tối đa?",
+            "Governing_Date_VN": "2026-12-01",
+            "Scope": "company:SN;branch:all",
+        }
+    ]
+
+    # Case 1: 200 OK flow exchanges tokens for P4 accounts and revokes via /logout
+    issued_logins: list[str] = []
+    logged_out_tokens: list[str] = []
+
+    def _ok_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/v1/identity/token":
+            body = json.loads(request.content.decode("utf-8"))
+            id_tok = str(body["id_token"])
+            issued_logins.append(id_tok)
+            return httpx.Response(200, json={"access_token": f"tok-{len(issued_logins)}"})
+        if request.url.path == "/api/v1/identity/logout":
+            auth = request.headers.get("Authorization", "")
+            logged_out_tokens.append(auth.removeprefix("Bearer "))
+            return httpx.Response(200, json={"revoked": True})
+        if request.url.path == "/api/v1/answer":
+            auth = request.headers.get("Authorization", "")
+            assert auth.startswith("Bearer tok-")
+            return httpx.Response(200, json={"status": "answered"})
+        return httpx.Response(404)
+
+    ok_summary = await _run_live_http_round(
+        1,
+        base_url="http://mock.local",
+        dev_tasks=dev_tasks,
+        concurrency=5,
+        requests_per_user=2,
+        transport=httpx.MockTransport(_ok_handler),
+    )
+    assert ok_summary.total_requests == 10
+    assert ok_summary.error_count == 0
+    assert issued_logins == [f"sso:songnhat:g1:{uid}" for uid in P4_CONCURRENT_USER_IDS]
+    assert set(logged_out_tokens) == {f"tok-{i}" for i in range(1, 6)}
+
+    ok_args = argparse.Namespace(
+        mode="live-http",
+        base_url="http://mock.local",
+        access_token=None,
+        rounds=1,
+        concurrency=5,
+        requests_per_user=1,
+        simulated_llm_ms=0.0,
+    )
+    await main_async(ok_args, transport=httpx.MockTransport(_ok_handler))
+
+    # Case 2: 401/500 fail-closed excludes error latencies and exits non-zero
+    err_logouts: list[str] = []
+    answer_calls = 0
+
+    def _fail_handler(request: httpx.Request) -> httpx.Response:
+        nonlocal answer_calls
+        if request.url.path == "/api/v1/identity/token":
+            return httpx.Response(200, json={"access_token": "tok-err"})
+        if request.url.path == "/api/v1/identity/logout":
+            err_logouts.append(request.headers.get("Authorization", ""))
+            return httpx.Response(200, json={"revoked": True})
+        if request.url.path == "/api/v1/answer":
+            answer_calls += 1
+            status = 401 if answer_calls % 2 == 1 else 500
+            return httpx.Response(status, json={"detail": "error"})
+        return httpx.Response(404)
+
+    fail_summary = await _run_live_http_round(
+        1,
+        base_url="http://mock.local",
+        dev_tasks=dev_tasks,
+        concurrency=5,
+        requests_per_user=2,
+        transport=httpx.MockTransport(_fail_handler),
+    )
+    assert fail_summary.error_count == 10
+    assert fail_summary.total_requests == 0
+    assert fail_summary.p50_ms == 0.0
+    assert fail_summary.p95_ms == 0.0
+    assert len(err_logouts) == 5
+
+    with pytest.raises(SystemExit) as exc_info:
+        await main_async(ok_args, transport=httpx.MockTransport(_fail_handler))
+    assert exc_info.value.code == 1

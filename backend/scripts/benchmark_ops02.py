@@ -19,6 +19,7 @@ import asyncio
 import csv
 import math
 import statistics
+import sys
 import time
 from dataclasses import dataclass
 from datetime import date, datetime
@@ -40,7 +41,7 @@ from src.modules.knowledge.retrieval.cache import PermissionScopedRetrievalCache
 from src.modules.knowledge.retrieval.service import RetrievalService
 from src.modules.knowledge.schemas import PassageSummary
 from src.modules.policy.schemas import ApplicabilityCandidate, CriticalFieldItem
-from src.shared.auth import AuthenticatedUser, create_access_token
+from src.shared.auth import AuthenticatedUser
 from src.shared.contracts import HybridQuerySpec, LLMGenerationRequest, LLMGenerationResult
 from src.shared.enums import (
     AnswerStatus,
@@ -56,6 +57,13 @@ DEV_60_PATH = ROOT / "data" / "eval" / "60_dev_tasks_nonleaking_clean_pii.csv"
 CORPUS_PATH = ROOT / "data" / "g1" / "full" / "Policy_Corpus_G1_Full.csv"
 CRITICAL_FIELDS_PATH = ROOT / "data" / "g1" / "full" / "Critical_Fields_G1_Full.csv"
 VN_TZ = ZoneInfo("Asia/Ho_Chi_Minh")
+P4_CONCURRENT_USER_IDS: tuple[str, ...] = (
+    "p4-staff-sales-01",
+    "p4-staff-sales-02",
+    "p4-staff-cs-01",
+    "p4-staff-warranty-01",
+    "p4-staff-warranty-02",
+)
 
 
 class _AsyncSessionAdapter:
@@ -448,50 +456,79 @@ async def _run_live_http_round(
     dev_tasks: list[dict[str, str]],
     concurrency: int = 5,
     requests_per_user: int = 20,
+    access_tokens: list[str] | None = None,
+    transport: httpx.AsyncBaseTransport | None = None,
 ) -> RoundSummary:
-    tokens = [
-        create_access_token(
-            AuthenticatedUser(
-                user_id=f"ops02-user-{i + 1}",
-                email=f"ops02_{i + 1}@songnhat.vn",
-                roles=frozenset({UserRole.READER}),
-                allowed_audiences=frozenset({"reader"}),
-            )
+    if concurrency < 1:
+        raise ValueError("concurrency must be >= 1.")
+    if access_tokens is None and concurrency > len(P4_CONCURRENT_USER_IDS):
+        raise ValueError(
+            f"Max {len(P4_CONCURRENT_USER_IDS)} P4 accounts available without --access-token."
         )
-        for i in range(concurrency)
-    ]
+
     latencies_ms: list[float] = []
     holds = 0
     errors = 0
+    issued_tokens: list[str] = []
 
-    async with httpx.AsyncClient(base_url=base_url, timeout=30.0) as client:
+    async with httpx.AsyncClient(
+        base_url=base_url.rstrip("/"),
+        timeout=30.0,
+        transport=transport,
+    ) as client:
+        try:
+            if access_tokens:
+                worker_tokens = [access_tokens[i % len(access_tokens)] for i in range(concurrency)]
+            else:
+                for uid in P4_CONCURRENT_USER_IDS[:concurrency]:
+                    tok_resp = await client.post(
+                        "/api/v1/identity/token",
+                        json={"id_token": f"sso:songnhat:g1:{uid}"},
+                    )
+                    tok_resp.raise_for_status()
+                    token = str(tok_resp.json()["access_token"])
+                    issued_tokens.append(token)
+                worker_tokens = issued_tokens
 
-        async def _http_worker(worker_idx: int) -> None:
-            nonlocal holds, errors
-            headers = {"Authorization": f"Bearer {tokens[worker_idx]}"}
-            for req_idx in range(requests_per_user):
-                row = dev_tasks[(worker_idx * requests_per_user + req_idx) % len(dev_tasks)]
-                payload = {
-                    "question": row["Question_VN"],
-                    "task_id": f"HTTP-R{round_index}-U{worker_idx}-{req_idx}",
-                    "governing_date": row["Governing_Date_VN"].split()[0],
-                    "scope": row["Scope"],
-                }
-                t0 = time.perf_counter()
-                try:
-                    resp = await client.post("/api/v1/answer", json=payload, headers=headers)
-                    elapsed_ms = (time.perf_counter() - t0) * 1000.0
-                    latencies_ms.append(elapsed_ms)
-                    if resp.status_code >= 400:
-                        errors += 1
-                    else:
+            async def _http_worker(worker_idx: int) -> None:
+                nonlocal holds, errors
+                headers = {"Authorization": f"Bearer {worker_tokens[worker_idx]}"}
+                for req_idx in range(requests_per_user):
+                    row = dev_tasks[(worker_idx * requests_per_user + req_idx) % len(dev_tasks)]
+                    payload = {
+                        "question": row["Question_VN"],
+                        "task_id": f"HTTP-R{round_index}-U{worker_idx}-{req_idx}",
+                        "governing_date": row["Governing_Date_VN"].split()[0],
+                        "scope": row["Scope"],
+                    }
+                    t0 = time.perf_counter()
+                    try:
+                        resp = await client.post("/api/v1/answer", json=payload, headers=headers)
+                        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+                        if resp.status_code >= 400:
+                            errors += 1
+                            continue
                         data = resp.json()
-                        if data.get("status") in {"hold", "hold_and_refer", "stale"}:
+                        latencies_ms.append(elapsed_ms)
+                        if isinstance(data, dict) and data.get("status") in {
+                            "hold",
+                            "hold_and_refer",
+                            "stale",
+                        }:
                             holds += 1
-                except Exception:
-                    errors += 1
+                    except (httpx.HTTPError, ValueError):
+                        errors += 1
 
-        await asyncio.gather(*(_http_worker(idx) for idx in range(concurrency)))
+            await asyncio.gather(*(_http_worker(idx) for idx in range(concurrency)))
+        finally:
+            for tok in issued_tokens:
+                try:
+                    await client.post(
+                        "/api/v1/identity/logout",
+                        headers={"Authorization": f"Bearer {tok}"},
+                    )
+                except httpx.HTTPError:
+                    pass
 
     sorted_lat = sorted(latencies_ms)
     return RoundSummary(
@@ -507,15 +544,31 @@ async def _run_live_http_round(
     )
 
 
+def _assert_ops02_passed(label: str, rounds: list[RoundSummary]) -> None:
+    limit_ms = float(settings.OPS_LATENCY_P95_SECONDS * 1000)
+    total_errors = sum(r.error_count for r in rounds)
+    total_success = sum(r.total_requests for r in rounds)
+    p95_mean = statistics.mean([r.p95_ms for r in rounds]) if rounds else 0.0
+    if total_errors > 0 or total_success == 0 or p95_mean > limit_ms:
+        print(
+            f"[FAIL] {label}: errors={total_errors}, success={total_success}, "
+            f"p95_mean={p95_mean:.3f} ms (limit={limit_ms:.1f} ms)",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+
+
 def _print_report(label: str, rounds: list[RoundSummary]) -> None:
     p95_vals = [r.p95_ms for r in rounds]
     p50_vals = [r.p50_ms for r in rounds]
     p95_std = round(statistics.stdev(p95_vals), 3) if len(p95_vals) > 1 else 0.0
-    print(f"\n=== {label} ({len(rounds)} rounds x {rounds[0].total_requests} reqs @ 5 VUs) ===")
+    print(
+        f"\n=== {label} ({len(rounds)} rounds x {rounds[0].total_requests} ok reqs) ==="
+    )
     for r in rounds:
         print(
-            f"  Round {r.round_index}: p50={r.p50_ms:.3f} ms | p95={r.p95_ms:.3f} ms | "
-            f"mean={r.mean_ms:.3f} ms | max={r.max_ms:.3f} ms | "
+            f"  Round {r.round_index}: ok={r.total_requests} | p50={r.p50_ms:.3f} ms | "
+            f"p95={r.p95_ms:.3f} ms | mean={r.mean_ms:.3f} ms | max={r.max_ms:.3f} ms | "
             f"holds={r.hold_count} | errors={r.error_count}"
         )
         if r.stage_means_ms:
@@ -527,9 +580,14 @@ def _print_report(label: str, rounds: list[RoundSummary]) -> None:
     )
 
 
-async def main_async(args: argparse.Namespace) -> None:
+async def main_async(
+    args: argparse.Namespace,
+    *,
+    transport: httpx.AsyncBaseTransport | None = None,
+) -> None:
     dev_tasks = _load_non_sealed_dev_tasks()
     if args.mode == "live-http":
+        tokens: list[str] | None = getattr(args, "access_token", None) or None
         rounds = [
             await _run_live_http_round(
                 idx + 1,
@@ -537,10 +595,14 @@ async def main_async(args: argparse.Namespace) -> None:
                 dev_tasks=dev_tasks,
                 concurrency=args.concurrency,
                 requests_per_user=args.requests_per_user,
+                access_tokens=tokens,
+                transport=transport,
             )
             for idx in range(args.rounds)
         ]
-        _print_report(f"OPS 02 LIVE HTTP ({args.base_url})", rounds)
+        label = f"OPS 02 LIVE HTTP ({args.base_url})"
+        _print_report(label, rounds)
+        _assert_ops02_passed(label, rounds)
         return
 
     passages, fields = _load_corpus()
@@ -572,6 +634,8 @@ async def main_async(args: argparse.Namespace) -> None:
     ]
     _print_report("LOCAL PIPELINE — WITHOUT RETRIEVAL CACHE", uncached)
     _print_report("LOCAL PIPELINE — WITH PERMISSION-SCOPED CACHE", cached)
+    _assert_ops02_passed("LOCAL PIPELINE — WITHOUT RETRIEVAL CACHE", uncached)
+    _assert_ops02_passed("LOCAL PIPELINE — WITH PERMISSION-SCOPED CACHE", cached)
 
 
 def main() -> None:
@@ -582,6 +646,12 @@ def main() -> None:
         default="local-pipeline",
     )
     parser.add_argument("--base-url", default="http://127.0.0.1:8000")
+    parser.add_argument(
+        "--access-token",
+        action="append",
+        default=None,
+        help="Optional pre-issued bearer token(s) for --mode live-http.",
+    )
     parser.add_argument("--rounds", type=int, default=3)
     parser.add_argument("--concurrency", type=int, default=5)
     parser.add_argument("--requests-per-user", type=int, default=20)

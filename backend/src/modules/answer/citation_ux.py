@@ -269,7 +269,12 @@ def trim_guidance_at_sentence_boundary(
     lowered_candidate = re.sub(r"[.,_\s]", "", best_candidate.lower())
     for token in protected_tokens:
         norm_tok = re.sub(r"[.,_\s]", "", normalize_vietnamese_nfc(token).lower())
-        if norm_tok and norm_tok not in lowered_candidate:
+        if not norm_tok:
+            continue
+        if any(ch.isdigit() for ch in norm_tok):
+            if not re.search(rf"(?<!\d){re.escape(norm_tok)}(?!\d)", lowered_candidate):
+                return normalized, False
+        elif norm_tok not in lowered_candidate:
             return normalized, False
 
     return best_candidate, True

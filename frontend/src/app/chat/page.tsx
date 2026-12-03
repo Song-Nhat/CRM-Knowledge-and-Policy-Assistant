@@ -575,7 +575,7 @@ export default function ChatWorkspacePage() {
             pkg={answer}
             onKNW01Flag={handleKNW01Flag}
             onReferral={handleReferral}
-            onOpenEvidence={(id) => setDrawerPassageId(id)}
+            onOpenEvidence={setDrawerPassageId}
           />
         )}
       </section>

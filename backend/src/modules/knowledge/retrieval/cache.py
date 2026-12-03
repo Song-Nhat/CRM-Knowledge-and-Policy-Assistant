@@ -29,6 +29,10 @@ class PermissionScopedRetrievalCache:
     Implements CachePurgePort (`purge_policy_caches`). Never shares cached entries across
     different user_id/allowed_audiences sets, and Layer 5 authoritative re-fetch remains
     mandatory before releasing any AnswerPackage.
+
+    Note: This cache is process-local (in-memory). Before enabling it in a multi-worker
+    production deployment, wire `AdminService` withdrawal/RBAC events to Redis pub-sub or
+    a shared distributed purge mechanism so all workers invalidate concurrently.
     """
 
     def __init__(self, *, ttl_seconds: float = 120.0, max_entries: int = 512) -> None:

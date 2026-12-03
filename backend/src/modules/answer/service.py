@@ -3,6 +3,7 @@
 import html
 import time
 import uuid
+from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import date
 from pathlib import Path
@@ -120,6 +121,11 @@ class PipelineStageTimings:
     total_ms: float = 0.0
 
 
+_LAST_STAGE_TIMINGS: ContextVar[PipelineStageTimings | None] = ContextVar(
+    "ckpa_last_stage_timings", default=None
+)
+
+
 def bound_deterministic_critical_fields(
     fields: list[CriticalFieldItem],
 ) -> tuple[list[CriticalFieldItem], str | None]:
@@ -183,7 +189,11 @@ class AnswerOrchestratorService:
         self._validation_gate: ValidationGatePort = validation_gate or ValidationService()
         self._audit_meter: AuditMeterPort = audit_meter or AuditService()
         self._prompt_cache: dict[str, tuple[int, int, str]] = {}
-        self.last_stage_timings: PipelineStageTimings | None = None
+
+    @property
+    def last_stage_timings(self) -> PipelineStageTimings | None:
+        """Return the current async context's stage timings without cross-request races."""
+        return _LAST_STAGE_TIMINGS.get()
 
     def load_system_prompt(self, prompt_path: str | Path | None = None) -> str:
         """Load the authoritative Vietnamese system prompt with mtime-safe caching."""
@@ -397,7 +407,7 @@ class AnswerOrchestratorService:
         is_regenerate: bool = False,
     ) -> AnswerPackage:
         """Execute 5-layer Modular Monolith + Deterministic Policy Gate + Constrained RAG flow."""
-        pkg, timings = await self.execute_pipeline_with_timings(
+        pkg, _timings = await self.execute_pipeline_with_timings(
             user,
             request,
             db=db,
@@ -406,7 +416,6 @@ class AnswerOrchestratorService:
             emergency_disabled=emergency_disabled,
             is_regenerate=is_regenerate,
         )
-        self.last_stage_timings = timings
         return pkg
 
     async def execute_pipeline_with_timings(
@@ -443,7 +452,7 @@ class AnswerOrchestratorService:
                 layer5_persist_audit_ms=round(t_l5_persist, 3),
                 total_ms=round((time.perf_counter() - t_start) * 1000.0, 3),
             )
-            self.last_stage_timings = timings
+            _LAST_STAGE_TIMINGS.set(timings)
             return pkg_out, timings
 
         t1_s = time.perf_counter()
