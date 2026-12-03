@@ -1,64 +1,93 @@
 import Link from "next/link";
 
+const WORKSPACES = [
+  {
+    href: "/chat",
+    code: "/chat",
+    title: "Tra cứu chính sách",
+    subtitle: "Hỏi đáp chính sách (trái) & bằng chứng, trường trọng yếu (phải).",
+    badge: "Workspace",
+  },
+  {
+    href: "/evidence",
+    code: "/evidence",
+    title: "Kho nguồn & Phiên bản",
+    subtitle: "Nguyên văn điều khoản gốc, lịch sử phiên bản và quyền audience.",
+    badge: "KNW 02",
+  },
+  {
+    href: "/referrals",
+    code: "/referrals",
+    title: "Chuyển xử lý & Phản hồi",
+    subtitle: "Theo dõi phiếu chuyển chủ sở hữu & hàng đợi Steward (KNW 07).",
+    badge: "KNW 06",
+  },
+  {
+    href: "/admin",
+    code: "/admin",
+    title: "Quản trị & Thu hồi",
+    subtitle: "Thông số Base Scope, thu hồi khẩn cấp ≤ 5 phút & xuất mở (OPS 08).",
+    badge: "Admin",
+  },
+];
+
 export default function HomePage() {
   return (
-    <main style={{ maxWidth: 960, margin: "0 auto", padding: "2rem", fontFamily: "sans-serif" }}>
-      <h1>SongNhat CRM Knowledge &amp; Policy Assistant (CKPA)</h1>
-      <p>
-        Hệ thống trợ lý tra cứu chính sách CRM nội bộ dựa trên nguồn đã phê duyệt (Base Scope).
-        Mọi hướng dẫn đều qua kiểm chứng trích dẫn và trường trọng yếu trước khi hiển thị.
-      </p>
+    <div style={{ display: "grid", gap: 18 }}>
+      <div
+        style={{
+          display: "grid",
+          gridTemplateColumns: "repeat(auto-fit, minmax(300px, 1fr))",
+          gap: 14,
+        }}
+      >
+        {WORKSPACES.map((item) => (
+          <Link
+            key={item.href}
+            href={item.href}
+            className="ckpa-card"
+            style={{
+              display: "grid",
+              gap: 8,
+              transition: "border-color 150ms ease",
+            }}
+          >
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
+              <span style={{ fontWeight: 600, fontSize: 15, color: "var(--text-primary)" }}>
+                {item.title}
+              </span>
+              <span className="ckpa-chip mono">{item.badge}</span>
+            </div>
+            <p style={{ margin: 0, fontSize: 13, color: "var(--text-secondary)" }}>
+              {item.subtitle}
+            </p>
+            <span className="mono" style={{ fontSize: 12, color: "var(--accent-primary)" }}>
+              {item.code} →
+            </span>
+          </Link>
+        ))}
+      </div>
 
       <div
         role="note"
+        className="ckpa-card"
         style={{
-          padding: "1rem",
-          border: "1px solid #d97706",
-          backgroundColor: "#fffbeb",
-          borderRadius: 6,
-          margin: "1.25rem 0",
+          background: "var(--warn-bg)",
+          borderColor: "var(--warn-border)",
+          color: "var(--warn-fg)",
+          display: "grid",
+          gap: 6,
+          padding: "12px 16px",
+          fontSize: 12.5,
         }}
       >
-        <strong>Cảnh báo sử dụng nội bộ:</strong> Hướng dẫn làm việc nội bộ — nhân viên phải kiểm
-        tra hoàn cảnh, nguồn hiện hành và thẩm quyền trước khi hành động; không thay thế phê duyệt
-        hay thực thi. Không nhập SĐT, email hoặc CCCD/MST khách hàng vào ô câu hỏi (`SEC 02`).
+        <div>
+          <strong>SEC 02 · Nội bộ:</strong> Kiểm tra hoàn cảnh, nguồn hiện hành và thẩm quyền trước khi hành động; không nhập SĐT, email hoặc CCCD/MST khách hàng.
+        </div>
+        <div>
+          <strong>OPS 05 · Dự phòng:</strong> Khi hệ thống tạm khóa, tra cứu 2 tệp CSV đã phê duyệt tại kho nội bộ (08:00–17:00 VN).
+        </div>
       </div>
-
-      <nav style={{ display: "grid", gridTemplateColumns: "repeat(2, minmax(0, 1fr))", gap: "1rem" }}>
-        <Link href="/chat" style={{ padding: "1rem", border: "1px solid #cbd5e1", borderRadius: 6 }}>
-          <strong>/chat — Split-Screen Workspace</strong>
-          <div>Hỏi đáp chính sách (trái) &amp; Bằng chứng, Trường trọng yếu (phải)</div>
-        </Link>
-        <Link
-          href="/evidence"
-          style={{ padding: "1rem", border: "1px solid #cbd5e1", borderRadius: 6 }}
-        >
-          <strong>/evidence — Source &amp; Version Viewer</strong>
-          <div>Xem nguyên văn điều khoản gốc, lịch sử phiên bản và quyền audience</div>
-        </Link>
-        <Link
-          href="/referrals"
-          style={{ padding: "1rem", border: "1px solid #cbd5e1", borderRadius: 6 }}
-        >
-          <strong>/referrals — Local Referral &amp; Candidates</strong>
-          <div>Theo dõi chuyển xử lý chủ sở hữu chính sách &amp; phản hồi 5 lý do (KNW 07)</div>
-        </Link>
-        <Link
-          href="/admin"
-          style={{ padding: "1rem", border: "1px solid #cbd5e1", borderRadius: 6 }}
-        >
-          <strong>/admin — Governance, Withdrawal &amp; Cost Meter</strong>
-          <div>Nhập 2 CSV UTF-8, duyệt 7 trạng thái, rút khẩn cấp &le;5 phút, xuất mở (OPS 08)</div>
-        </Link>
-      </nav>
-
-      <section style={{ marginTop: "2rem", color: "#475569", fontSize: "0.9rem" }}>
-        <p>
-          Phương án dự phòng thủ công (`OPS 05`): Khi hệ thống tạm khóa hoặc bảo trì, nhân viên tra
-          cứu trực tiếp gói 2 tệp CSV đã phê duyệt tại kho tài liệu nội bộ giờ hành chính VN (08:00
-          &ndash; 17:00).
-        </p>
-      </section>
-    </main>
+    </div>
   );
 }

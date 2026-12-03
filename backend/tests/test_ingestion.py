@@ -3,7 +3,7 @@
 import csv
 import hashlib
 import io
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
@@ -728,3 +728,233 @@ async def test_enforce_corpus_ceiling_rejects_over_limit_batch(
                 enforce_corpus_ceiling=True,
             )
         assert session.scalar(select(func.count()).select_from(Passage)) == 0
+
+
+@pytest.mark.asyncio
+async def test_worker_applies_a_validated_staged_batch_idempotently() -> None:
+    _, rows = _read_csv((FAMILY1 / "Policy_Corpus_Family1.csv").read_bytes())
+    row = rows[0]
+    batch_id = "BATCH-WORKER-STAGED"
+    engine = create_engine("sqlite+pysqlite:///:memory:")
+    tables = [
+        ImportBatch.__table__,
+        ImportManifest.__table__,
+        ImportRecord.__table__,
+        QuarantineRow.__table__,
+        Document.__table__,
+        DocumentVersion.__table__,
+        Passage.__table__,
+        Policy.__table__,
+        PolicyVersion.__table__,
+        CriticalField.__table__,
+    ]
+    Base.metadata.create_all(engine, tables=[*tables, *_CHANGE_IMPACT_TABLES])
+    with Session(engine) as session:
+        session.add(
+            ImportBatch(
+                id=batch_id,
+                source_type="passages",
+                batch_type=BatchType.FULL_SNAPSHOT.value,
+                batch_timestamp=datetime.now(UTC),
+                idempotency_key="worker-staged-batch-test",
+                submitted_by="worker-test",
+                status="validated",
+            )
+        )
+        session.add(
+            ImportManifest(
+                batch_id=batch_id,
+                expected_rows=1,
+                received_rows=1,
+                accepted_rows=1,
+                rejected_rows=0,
+                quarantined_rows=0,
+                summary_json={},
+            )
+        )
+        session.add(
+            ImportRecord(
+                batch_id=batch_id,
+                source_type="passages",
+                record_id=row["passage_id"],
+                row_number=2,
+                raw_payload=row,
+            )
+        )
+        session.commit()
+
+        service = IngestionService()
+        db = _AsyncSessionAdapter(session)
+        result = await service.process_staged_batch(
+            db,
+            batch_id,
+            max_rows=500,
+            expected_source_type="passages",
+            expected_batch_type=BatchType.FULL_SNAPSHOT.value,
+        )
+
+        assert result["status"] == "completed"
+        assert result["processed_rows"] == 1
+        assert session.get(Passage, row["passage_id"]) is not None
+        assert session.get(ImportBatch, batch_id).status == "completed"
+
+        replay = await service.process_staged_batch(
+            db,
+            batch_id,
+            max_rows=500,
+            expected_source_type="passages",
+            expected_batch_type=BatchType.FULL_SNAPSHOT.value,
+        )
+        assert replay["status"] == "already_completed"
+        assert replay["processed_rows"] == 1
+
+
+@pytest.mark.asyncio
+async def test_worker_persists_corpus_ceiling_rejection(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from src.config import settings
+
+    monkeypatch.setattr(settings, "CORPUS_MAX_PASSAGES", 0)
+    _, rows = _read_csv((FAMILY1 / "Policy_Corpus_Family1.csv").read_bytes())
+    row = rows[0]
+    batch_id = "BATCH-WORKER-CORPUS-CEILING"
+    engine = create_engine("sqlite+pysqlite:///:memory:")
+    tables = [
+        ImportBatch.__table__,
+        ImportManifest.__table__,
+        ImportRecord.__table__,
+        QuarantineRow.__table__,
+        Document.__table__,
+        DocumentVersion.__table__,
+        Passage.__table__,
+        Policy.__table__,
+        PolicyVersion.__table__,
+        CriticalField.__table__,
+    ]
+    Base.metadata.create_all(engine, tables=[*tables, *_CHANGE_IMPACT_TABLES])
+    with Session(engine) as session:
+        session.add(
+            ImportBatch(
+                id=batch_id,
+                source_type="passages",
+                batch_type=BatchType.DELTA.value,
+                batch_timestamp=datetime.now(UTC),
+                idempotency_key="worker-corpus-ceiling-test",
+                submitted_by="worker-test",
+                status="validated",
+            )
+        )
+        session.add(
+            ImportManifest(
+                batch_id=batch_id,
+                expected_rows=1,
+                received_rows=1,
+                accepted_rows=1,
+                rejected_rows=0,
+                quarantined_rows=0,
+                summary_json={},
+            )
+        )
+        session.add(
+            ImportRecord(
+                batch_id=batch_id,
+                source_type="passages",
+                record_id=row["passage_id"],
+                row_number=2,
+                raw_payload=row,
+            )
+        )
+        session.commit()
+
+        db = _AsyncSessionAdapter(session)
+        result = await IngestionService().process_staged_batch(
+            db,
+            batch_id,
+            max_rows=500,
+            expected_source_type="passages",
+            expected_batch_type=BatchType.DELTA.value,
+        )
+        await db.commit()
+
+        assert result["status"] == "rejected_corpus_ceiling"
+        assert "exceeds Base Scope ceiling" in result["rejection_reason"]
+        assert session.get(ImportBatch, batch_id).status == "rejected"
+        assert session.scalar(select(func.count()).select_from(Passage)) == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("newer_status", "expected_status"),
+    [("validated", "completed"), ("completed", "rejected_stale")],
+)
+async def test_worker_stale_check_only_considers_completed_batches(
+    newer_status: str,
+    expected_status: str,
+) -> None:
+    batch_id = "BATCH-WORKER-STALE-CURRENT"
+    newer_batch_id = "BATCH-WORKER-STALE-NEWER"
+    now = datetime.now(UTC)
+    engine = create_engine("sqlite+pysqlite:///:memory:")
+    tables = [
+        ImportBatch.__table__,
+        ImportManifest.__table__,
+        ImportRecord.__table__,
+        QuarantineRow.__table__,
+        Document.__table__,
+        DocumentVersion.__table__,
+        Passage.__table__,
+        Policy.__table__,
+        PolicyVersion.__table__,
+        CriticalField.__table__,
+    ]
+    Base.metadata.create_all(engine, tables=[*tables, *_CHANGE_IMPACT_TABLES])
+    with Session(engine) as session:
+        session.add_all(
+            [
+                ImportBatch(
+                    id=batch_id,
+                    source_type="passages",
+                    batch_type=BatchType.DELTA.value,
+                    batch_timestamp=now,
+                    idempotency_key="worker-stale-current-test",
+                    submitted_by="worker-test",
+                    status="validated",
+                ),
+                ImportBatch(
+                    id=newer_batch_id,
+                    source_type="passages",
+                    batch_type=BatchType.DELTA.value,
+                    batch_timestamp=now + timedelta(minutes=1),
+                    idempotency_key="worker-stale-newer-test",
+                    submitted_by="worker-test",
+                    status=newer_status,
+                ),
+            ]
+        )
+        session.add(
+            ImportManifest(
+                batch_id=batch_id,
+                expected_rows=0,
+                received_rows=0,
+                accepted_rows=0,
+                rejected_rows=0,
+                quarantined_rows=0,
+                summary_json={},
+            )
+        )
+        session.commit()
+
+        db = _AsyncSessionAdapter(session)
+        result = await IngestionService().process_staged_batch(
+            db,
+            batch_id,
+            max_rows=500,
+            expected_source_type="passages",
+            expected_batch_type=BatchType.DELTA.value,
+        )
+        await db.commit()
+
+        assert result["status"] == expected_status
+        expected_batch_state = "rejected" if newer_status == "completed" else "completed"
+        assert session.get(ImportBatch, batch_id).status == expected_batch_state

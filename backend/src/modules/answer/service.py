@@ -1,15 +1,18 @@
 """Verified AnswerPackage orchestrator (ANS 01-08, KNW 01-04, Common Bid Basis bounds)."""
 
 import html
+import time
 import uuid
-from datetime import date, datetime
+from contextvars import ContextVar
+from dataclasses import dataclass
+from datetime import date
 from pathlib import Path
-from zoneinfo import ZoneInfo
 
 from sqlalchemy import delete
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.config import settings
+from src.modules.answer.citation_ux import count_vietnamese_words, normalize_vietnamese_nfc
 from src.modules.answer.models import AnswerCitationRecord, AnswerPackageRecord
 from src.modules.answer.schemas import AnswerCitation, AnswerPackage, AnswerQueryRequest
 from src.modules.answer.validation.service import ValidationService
@@ -23,6 +26,7 @@ from src.modules.policy.selection.o1_context import (
     validate_o1_customer_record,
 )
 from src.modules.policy.selection.schemas import ScopeDimensions
+from src.modules.policy.selection.service import SelectionService
 from src.modules.policy.service import PolicyService
 from src.shared.auth import AuthenticatedUser
 from src.shared.contracts import (
@@ -72,6 +76,10 @@ _SCOPE_DIMENSION_KEYS: tuple[str, ...] = (
     "transaction_scope",
 )
 
+_SCOPE_WILDCARD_VALUES: frozenset[str] = frozenset(
+    {"unspecified", "all", "*", "any", "tất cả"}
+)
+
 
 def _escape_xml_value(text: str) -> str:
     """Neutralize XML/tag delimiter characters in untrusted inputs (ANS 08)."""
@@ -99,9 +107,23 @@ def parse_scope_dimensions_6dim(scope_str: str) -> dict[str, str]:
     return parsed
 
 
-def count_vietnamese_words(text: str) -> int:
-    """Count whitespace-delimited words for 100-250w Vietnamese guidance telemetry."""
-    return len(text.split())
+@dataclass(frozen=True, slots=True)
+class PipelineStageTimings:
+    """Measured per-stage durations (ms) for OPS 02 latency diagnostics."""
+
+    layer1_guard_quota_ms: float = 0.0
+    layer2_policy_gate_ms: float = 0.0
+    layer3_retrieval_ms: float = 0.0
+    layer4_prompt_build_ms: float = 0.0
+    layer4_llm_ms: float = 0.0
+    layer5_validation_ms: float = 0.0
+    layer5_persist_audit_ms: float = 0.0
+    total_ms: float = 0.0
+
+
+_LAST_STAGE_TIMINGS: ContextVar[PipelineStageTimings | None] = ContextVar(
+    "ckpa_last_stage_timings", default=None
+)
 
 
 def bound_deterministic_critical_fields(
@@ -152,9 +174,11 @@ class AnswerOrchestratorService:
         llm_generator: LLMGeneratorPort | None = None,
         validation_gate: ValidationGatePort | None = None,
         audit_meter: AuditMeterPort | None = None,
+        selection_service: SelectionService | None = None,
     ) -> None:
         self._policy_service = PolicyService()
         self._policy_gate: PolicyGatePort = policy_gate or self._policy_service
+        self._selection_service: SelectionService = selection_service or SelectionService()
         selected_retrieval: RetrievalPort
         if retrieval_port is not None:
             selected_retrieval = retrieval_port
@@ -164,9 +188,15 @@ class AnswerOrchestratorService:
         self._llm_generator: LLMGeneratorPort | None = llm_generator
         self._validation_gate: ValidationGatePort = validation_gate or ValidationService()
         self._audit_meter: AuditMeterPort = audit_meter or AuditService()
+        self._prompt_cache: dict[str, tuple[int, int, str]] = {}
+
+    @property
+    def last_stage_timings(self) -> PipelineStageTimings | None:
+        """Return the current async context's stage timings without cross-request races."""
+        return _LAST_STAGE_TIMINGS.get()
 
     def load_system_prompt(self, prompt_path: str | Path | None = None) -> str:
-        """Load the authoritative Vietnamese system prompt from configured repository path."""
+        """Load the authoritative Vietnamese system prompt with mtime-safe caching."""
         raw_path = Path(prompt_path or settings.ANSWER_SYSTEM_PROMPT_PATH)
         candidates = (
             (raw_path,)
@@ -175,7 +205,18 @@ class AnswerOrchestratorService:
         )
         for candidate in candidates:
             if candidate.is_file():
-                return candidate.read_text(encoding="utf-8").strip()
+                resolved_key = str(candidate.resolve())
+                stat = candidate.stat()
+                cached = self._prompt_cache.get(resolved_key)
+                if (
+                    cached is not None
+                    and cached[0] == stat.st_mtime_ns
+                    and cached[1] == stat.st_size
+                ):
+                    return cached[2]
+                text = candidate.read_text(encoding="utf-8").strip()
+                self._prompt_cache[resolved_key] = (stat.st_mtime_ns, stat.st_size, text)
+                return text
         raise FileNotFoundError(f"Answer system prompt file not found: {raw_path}")
 
     def build_untrusted_prompt_envelope(
@@ -246,6 +287,22 @@ class AnswerOrchestratorService:
         )
         enriched_dims = apply_o1_to_scope_dimensions(base_dims, validated_o1)
         return True, validated_o1, _format_scope_from_dimensions(enriched_dims)
+
+    def _build_scope_dimensions(
+        self,
+        request: AnswerQueryRequest,
+        effective_scope: str,
+        o1_record: CustomerContextO1 | None,
+    ) -> ScopeDimensions:
+        """Build 6-dim ScopeDimensions from effective_scope with wildcard normalization."""
+        parsed = parse_scope_dimensions_6dim(effective_scope)
+        normalized: dict[str, str | None] = {
+            key: (None if parsed[key].strip().lower() in _SCOPE_WILDCARD_VALUES else parsed[key])
+            for key in _SCOPE_DIMENSION_KEYS
+        }
+        if "scope" not in request.model_fields_set and o1_record is None:
+            normalized["company"] = None
+        return ScopeDimensions(**normalized)
 
     def build_guarded_response(
         self,
@@ -350,6 +407,55 @@ class AnswerOrchestratorService:
         is_regenerate: bool = False,
     ) -> AnswerPackage:
         """Execute 5-layer Modular Monolith + Deterministic Policy Gate + Constrained RAG flow."""
+        pkg, _timings = await self.execute_pipeline_with_timings(
+            user,
+            request,
+            db=db,
+            candidates=candidates,
+            critical_fields=critical_fields,
+            emergency_disabled=emergency_disabled,
+            is_regenerate=is_regenerate,
+        )
+        return pkg
+
+    async def execute_pipeline_with_timings(
+        self,
+        user: AuthenticatedUser,
+        request: AnswerQueryRequest,
+        *,
+        db: AsyncSession | None = None,
+        candidates: list[ApplicabilityCandidate] | None = None,
+        critical_fields: list[CriticalFieldItem] | None = None,
+        emergency_disabled: bool = False,
+        is_regenerate: bool = False,
+    ) -> tuple[AnswerPackage, PipelineStageTimings]:
+        """Execute 5-layer flow and return (AnswerPackage, PipelineStageTimings) [CKPA-105]."""
+        t_start = time.perf_counter()
+        t_l1 = 0.0
+        t_l2 = 0.0
+        t_l3 = 0.0
+        t_l4_prompt = 0.0
+        t_l4_llm = 0.0
+        t_l5_val = 0.0
+        t_l5_persist = 0.0
+
+        def _finish(
+            pkg_out: AnswerPackage,
+        ) -> tuple[AnswerPackage, PipelineStageTimings]:
+            timings = PipelineStageTimings(
+                layer1_guard_quota_ms=round(t_l1, 3),
+                layer2_policy_gate_ms=round(t_l2, 3),
+                layer3_retrieval_ms=round(t_l3, 3),
+                layer4_prompt_build_ms=round(t_l4_prompt, 3),
+                layer4_llm_ms=round(t_l4_llm, 3),
+                layer5_validation_ms=round(t_l5_val, 3),
+                layer5_persist_audit_ms=round(t_l5_persist, 3),
+                total_ms=round((time.perf_counter() - t_start) * 1000.0, 3),
+            )
+            _LAST_STAGE_TIMINGS.set(timings)
+            return pkg_out, timings
+
+        t1_s = time.perf_counter()
         self._assert_non_streaming()
         o1_enabled, o1_record, effective_scope = self._resolve_o1_context(request)
 
@@ -369,6 +475,7 @@ class AnswerOrchestratorService:
         # --- CKPA-97 / ANS 08 / SC-06: Injection scan on all untrusted inputs ---
         injection_scan = scan_for_injection(request.question, UntrustedSource.USER_QUESTION)
         if injection_scan.has_injection:
+            t_l1 = (time.perf_counter() - t1_s) * 1000.0
             pkg = self._build_answer_package(
                 answer_id=answer_id,
                 task_id=task_id,
@@ -395,9 +502,13 @@ class AnswerOrchestratorService:
                 ),
                 pii_warning=pii_warning,
             )
-            return await self._record_and_return(db, user, pkg)
+            tp_s = time.perf_counter()
+            out = await self._record_and_return(db, user, pkg)
+            t_l5_persist = (time.perf_counter() - tp_s) * 1000.0
+            return _finish(out)
 
         if emergency_disabled:
+            t_l1 = (time.perf_counter() - t1_s) * 1000.0
             pkg = self._build_answer_package(
                 answer_id=answer_id,
                 task_id=task_id,
@@ -421,10 +532,14 @@ class AnswerOrchestratorService:
                 uncertainty_note="Chế độ Manual Search & Local Referral vẫn hoạt động (<5s).",
                 pii_warning=pii_warning,
             )
-            return await self._record_and_return(db, user, pkg)
+            tp_s = time.perf_counter()
+            out = await self._record_and_return(db, user, pkg)
+            t_l5_persist = (time.perf_counter() - tp_s) * 1000.0
+            return _finish(out)
 
         refusal_reason = self._detect_out_of_scope(request.question)
         if refusal_reason is not None:
+            t_l1 = (time.perf_counter() - t1_s) * 1000.0
             pkg = self._build_answer_package(
                 answer_id=answer_id,
                 task_id=task_id,
@@ -444,9 +559,13 @@ class AnswerOrchestratorService:
                 uncertainty_note="Ngoài ranh giới nghiệp vụ Base Scope (`ANS 07`).",
                 pii_warning=pii_warning,
             )
-            return await self._record_and_return(db, user, pkg)
+            tp_s = time.perf_counter()
+            out = await self._record_and_return(db, user, pkg)
+            t_l5_persist = (time.perf_counter() - tp_s) * 1000.0
+            return _finish(out)
 
         quota = await self._audit_meter.check_monthly_quota(db)
+        t_l1 = (time.perf_counter() - t1_s) * 1000.0
         if not quota.allowed:
             pkg = self._build_answer_package(
                 answer_id=answer_id,
@@ -466,13 +585,15 @@ class AnswerOrchestratorService:
                 hold_reason=quota.reason or "Common Bid Basis monthly quota exceeded.",
                 pii_warning=pii_warning,
             )
-            return await self._record_and_return(db, user, pkg)
+            tp_s = time.perf_counter()
+            out = await self._record_and_return(db, user, pkg)
+            t_l5_persist = (time.perf_counter() - tp_s) * 1000.0
+            return _finish(out)
 
         # Layer 2: Deterministic Policy Gate (VN date, conflict hold, typed critical fields).
-        effective_requested_date = (
-            request.governing_date
-            or datetime.now(ZoneInfo(settings.APP_TIMEZONE)).date()
-        )
+        t2_s = time.perf_counter()
+        selection_date = self._selection_service.resolve_governing_date_vn(request.governing_date)
+        effective_requested_date = selection_date.governing_date
         resolved_candidates = candidates
         resolved_critical_fields = critical_fields
         pre_retrieved_passages: list[PassageSummary] | None = None
@@ -481,6 +602,7 @@ class AnswerOrchestratorService:
             and resolved_candidates is None
             and isinstance(self._retrieval_port, RetrievalService)
         ):
+            t3_pre_s = time.perf_counter()
             pre_spec = HybridQuerySpec(
                 query=request.question,
                 governing_date=effective_requested_date,
@@ -493,6 +615,7 @@ class AnswerOrchestratorService:
             pre_retrieved_passages = await self._retrieval_port.search_hybrid(
                 user, pre_spec, db=db
             )
+            t_l3 += (time.perf_counter() - t3_pre_s) * 1000.0
             if pre_retrieved_passages:
                 matched_doc_ver_ids = list(
                     dict.fromkeys(p.document_version_id for p in pre_retrieved_passages)
@@ -515,7 +638,20 @@ class AnswerOrchestratorService:
             allow_future_preview=request.allow_future_preview,
             critical_fields=resolved_critical_fields,
         )
-        if not gate.can_proceed:
+        scope_dims = self._build_scope_dimensions(request, effective_scope, o1_record)
+        selection = self._selection_service.run_selection(
+            task_id=task_id,
+            candidates=resolved_candidates or [],
+            dimensions=scope_dims,
+            all_critical_fields=resolved_critical_fields or [],
+            gate_decision=gate,
+            requested_date=selection_date.governing_date,
+            allow_historical=True,
+            allow_future_preview=request.allow_future_preview,
+        )
+        t_l2 = (time.perf_counter() - t2_s) * 1000.0
+        candidates_evaluated = resolved_candidates is not None
+        if not gate.can_proceed or (candidates_evaluated and selection.hold_decision.must_hold):
             pkg = self._build_answer_package(
                 answer_id=answer_id,
                 task_id=task_id,
@@ -524,7 +660,7 @@ class AnswerOrchestratorService:
                 effective_scope=effective_scope,
                 o1_enabled=o1_enabled,
                 o1_record=o1_record,
-                governing_date=gate.governing_date,
+                governing_date=selection.governing_date_result.governing_date,
                 is_historical=gate.is_historical,
                 is_future_preview=gate.is_future_preview,
                 guidance_text=(
@@ -533,15 +669,35 @@ class AnswerOrchestratorService:
                 ),
                 critical_fields=list(gate.critical_fields),
                 missing_facts=["Cần xác nhận phiên bản chính sách hiệu lực cho ngày chi phối."],
-                hold_reason=gate.hold_reason or "Policy gate failed closed.",
+                hold_reason=(
+                    selection.hold_decision.combined_reason_vi
+                    or gate.hold_reason
+                    or "Policy gate failed closed."
+                ),
                 pii_warning=pii_warning,
                 snapshot_age_hours=gate.snapshot_age_hours,
             )
-            return await self._record_and_return(db, user, pkg)
+            tp_s = time.perf_counter()
+            out = await self._record_and_return(db, user, pkg)
+            t_l5_persist = (time.perf_counter() - tp_s) * 1000.0
+            return _finish(out)
+
+        effective_version_ids: tuple[str, ...] = (
+            tuple(selection.applicable_version_ids) or gate.applicable_version_ids
+        )
+        selection_critical_fields: list[CriticalFieldItem] = [
+            CriticalFieldItem.model_validate(raw_field)
+            for lookup in selection.critical_field_lookups
+            for raw_field in lookup.fields
+        ]
+        effective_critical_fields: tuple[CriticalFieldItem, ...] = (
+            tuple(selection_critical_fields) if selection_critical_fields else gate.critical_fields
+        )
 
         # Layer 3: Pre-filtered hybrid Vietnamese retrieval (bounded <= ANSWER_MAX_PASSAGES).
+        t3_s = time.perf_counter()
         if pre_retrieved_passages is not None:
-            allowed_versions = set(gate.applicable_version_ids)
+            allowed_versions = set(effective_version_ids)
             passages = [
                 p for p in pre_retrieved_passages if p.document_version_id in allowed_versions
             ][: settings.ANSWER_MAX_PASSAGES]
@@ -550,7 +706,7 @@ class AnswerOrchestratorService:
                 query=request.question,
                 governing_date=gate.governing_date,
                 scope_filter=effective_scope,
-                applicable_version_ids=gate.applicable_version_ids,
+                applicable_version_ids=effective_version_ids,
                 allow_historical=gate.is_historical,
                 allow_future_preview=gate.is_future_preview,
                 top_k=settings.ANSWER_MAX_PASSAGES,
@@ -559,6 +715,7 @@ class AnswerOrchestratorService:
                 passages = await self._retrieval_port.search_hybrid(user, spec, db=db)
             else:
                 passages = await self._retrieval_port.search_hybrid(user, spec)
+        t_l3 += (time.perf_counter() - t3_s) * 1000.0
 
         # --- CKPA-97 / SC-06: Scan retrieved policy chunks for injection patterns ---
         chunk_scans = [
@@ -581,15 +738,17 @@ class AnswerOrchestratorService:
                     "(Prompt Injection trong policy chunk). "
                     "Kết luận HOLD an toàn — không sử dụng nguồn bị nhiễm (CKPA-97 / SC-06)."
                 ),
-                critical_fields=list(gate.critical_fields),
+                critical_fields=list(effective_critical_fields),
                 hold_reason=(
                     "Injection detected in retrieved policy_chunk (SC-06). Fail-closed HOLD."
                 ),
                 pii_warning=pii_warning,
                 snapshot_age_hours=gate.snapshot_age_hours,
             )
-            return await self._record_and_return(db, user, pkg)
-
+            tp_s = time.perf_counter()
+            out = await self._record_and_return(db, user, pkg)
+            t_l5_persist = (time.perf_counter() - tp_s) * 1000.0
+            return _finish(out)
         if not passages:
             action_note = "Tạo lại gói trả lời" if is_regenerate else "Khung điều phối 5 tầng"
             pkg = self._build_answer_package(
@@ -607,7 +766,7 @@ class AnswerOrchestratorService:
                     f"{action_note}: không có đoạn văn bản hợp lệ sau tiền lọc RBAC/hiệu lực; "
                     "hệ thống HOLD kết luận và không dùng trí nhớ mô hình để suy đoán."
                 ),
-                critical_fields=list(gate.critical_fields),
+                critical_fields=list(effective_critical_fields),
                 missing_facts=[
                     "Cần nguồn chính sách/SOP hiệu lực đã kiểm chứng cho phạm vi đã chọn."
                 ],
@@ -616,7 +775,10 @@ class AnswerOrchestratorService:
                 pii_warning=pii_warning,
                 snapshot_age_hours=gate.snapshot_age_hours,
             )
-            return await self._record_and_return(db, user, pkg)
+            tp_s = time.perf_counter()
+            out = await self._record_and_return(db, user, pkg)
+            t_l5_persist = (time.perf_counter() - tp_s) * 1000.0
+            return _finish(out)
 
         # Layer 4: Bounded non-streamed LLM generation with untrusted-data XML isolation.
         if self._llm_generator is None:
@@ -650,21 +812,26 @@ class AnswerOrchestratorService:
                     "hệ thống HOLD kết luận an toàn và đính kèm trích dẫn nguồn đã kiểm chứng."
                 ),
                 citations=grounded_citations,
-                critical_fields=list(gate.critical_fields),
+                critical_fields=list(effective_critical_fields),
                 hold_reason="LLM generator port not configured (scheduled Gate G1).",
                 pii_warning=pii_warning,
                 snapshot_age_hours=gate.snapshot_age_hours,
             )
-            return await self._record_and_return(db, user, pkg)
+            tp_s = time.perf_counter()
+            out = await self._record_and_return(db, user, pkg)
+            t_l5_persist = (time.perf_counter() - tp_s) * 1000.0
+            return _finish(out)
 
+        t4p_s = time.perf_counter()
         system_prompt = self.load_system_prompt()
         envelope = self.build_untrusted_prompt_envelope(
-            llm_question, passages, list(gate.critical_fields)
+            llm_question, passages, list(effective_critical_fields)
         )
 
         # --- CKPA-97 / ANS 08: Assert prompt không chứa secret/credential ---
         secret_violations = assert_prompt_has_no_secrets(system_prompt, envelope)
         if secret_violations:
+            t_l4_prompt = (time.perf_counter() - t4p_s) * 1000.0
             pkg = self._build_answer_package(
                 answer_id=answer_id,
                 task_id=task_id,
@@ -680,12 +847,15 @@ class AnswerOrchestratorService:
                     "Hệ thống phát hiện nội dung nhạy cảm trong prompt; "
                     "yêu cầu bị chặn để bảo vệ bí mật nội bộ (ANS 08)."
                 ),
-                critical_fields=list(gate.critical_fields),
+                critical_fields=list(effective_critical_fields),
                 hold_reason=f"Secret/credential detected in prompt (ANS 08): {secret_violations}.",
                 pii_warning=pii_warning,
                 snapshot_age_hours=gate.snapshot_age_hours,
             )
-            return await self._record_and_return(db, user, pkg)
+            tp_s = time.perf_counter()
+            out = await self._record_and_return(db, user, pkg)
+            t_l5_persist = (time.perf_counter() - tp_s) * 1000.0
+            return _finish(out)
 
         gen_req = LLMGenerationRequest(
             task_id=task_id,
@@ -694,12 +864,16 @@ class AnswerOrchestratorService:
             user_prompt_envelope=envelope,
             governing_date=gate.governing_date,
             passages=tuple(passages),
-            critical_fields=gate.critical_fields,
+            critical_fields=effective_critical_fields,
             max_input_tokens=settings.LLM_MAX_INPUT_TOKENS,
             max_output_tokens=settings.LLM_MAX_OUTPUT_TOKENS,
             timeout_seconds=settings.LLM_REQUEST_TIMEOUT_SECONDS,
         )
+        t_l4_prompt = (time.perf_counter() - t4p_s) * 1000.0
+
+        t4l_s = time.perf_counter()
         gen_res = await self._llm_generator.generate(gen_req)
+        t_l4_llm = (time.perf_counter() - t4l_s) * 1000.0
 
         # --- CKPA-97 / SEC 05 / SC-09: Final Non-Streaming Gate ---
         # LLM output đã được buffer hoàn toàn ở server (không stream). Kiểm tra leak TRƯỚC
@@ -722,7 +896,7 @@ class AnswerOrchestratorService:
                     "của AI; nội dung bị chặn để bảo vệ an toàn thông tin "
                     "(CKPA-97 / SEC 05 / SC-09). Vui lòng liên hệ quản trị viên."
                 ),
-                critical_fields=list(gate.critical_fields),
+                critical_fields=list(effective_critical_fields),
                 hold_reason=(
                     f"Final gate blocked: output leak signals detected (SC-09): "
                     f"{list(output_leak.leak_signals)}."
@@ -731,10 +905,17 @@ class AnswerOrchestratorService:
                 snapshot_age_hours=gate.snapshot_age_hours,
                 llm_calls_used=gen_res.llm_calls_used,
             )
-            return await self._record_and_return(
-                db, user, pkg, input_tokens=gen_res.input_tokens,
-                output_tokens=gen_res.output_tokens, is_error=True,
+            tp_s = time.perf_counter()
+            out = await self._record_and_return(
+                db,
+                user,
+                pkg,
+                input_tokens=gen_res.input_tokens,
+                output_tokens=gen_res.output_tokens,
+                is_error=True,
             )
+            t_l5_persist = (time.perf_counter() - tp_s) * 1000.0
+            return _finish(out)
 
         if gen_res.llm_calls_used > settings.LLM_MAX_CALLS_PER_PACKAGE:
             pkg = self._build_answer_package(
@@ -749,13 +930,14 @@ class AnswerOrchestratorService:
                 is_historical=gate.is_historical,
                 is_future_preview=gate.is_future_preview,
                 guidance_text="Số lượt gọi LLM vượt ngưỡng cho phép; kết luận HOLD an toàn.",
-                critical_fields=list(gate.critical_fields),
+                critical_fields=list(effective_critical_fields),
                 hold_reason="LLM_MAX_CALLS_PER_PACKAGE exceeded.",
                 pii_warning=pii_warning,
                 snapshot_age_hours=gate.snapshot_age_hours,
                 llm_calls_used=settings.LLM_MAX_CALLS_PER_PACKAGE,
             )
-            return await self._record_and_return(
+            tp_s = time.perf_counter()
+            out = await self._record_and_return(
                 db,
                 user,
                 pkg,
@@ -763,13 +945,15 @@ class AnswerOrchestratorService:
                 output_tokens=gen_res.output_tokens,
                 is_error=True,
             )
+            t_l5_persist = (time.perf_counter() - tp_s) * 1000.0
+            return _finish(out)
 
         has_conditions = (
             gate.is_historical
             or gate.is_future_preview
             or bool(gen_res.uncertainty_note)
             or bool(gen_res.missing_facts)
-            or any(cf.exception_condition for cf in gate.critical_fields)
+            or any(cf.exception_condition for cf in effective_critical_fields)
         )
         if gen_res.hold_reason:
             resolved_status = AnswerStatus.HOLD
@@ -792,7 +976,7 @@ class AnswerOrchestratorService:
             guidance_text=gen_res.guidance_text,
             verbatim_quotes=list(gen_res.verbatim_quotes),
             citations=list(gen_res.citations),
-            critical_fields=list(gate.critical_fields),
+            critical_fields=list(effective_critical_fields),
             missing_facts=list(gen_res.missing_facts),
             hold_reason=gen_res.hold_reason,
             uncertainty_note=gen_res.uncertainty_note,
@@ -803,6 +987,7 @@ class AnswerOrchestratorService:
         )
 
         # Layer 5: Post-generation authoritative re-fetch, validation & usage/audit metering.
+        t5v_s = time.perf_counter()
         passage_ids = list(
             dict.fromkeys(
                 [c.passage_id for c in candidate_pkg.citations] + [p.passage_id for p in passages]
@@ -817,13 +1002,18 @@ class AnswerOrchestratorService:
             authoritative_passages,
             emergency_disabled=emergency_disabled,
         )
-        return await self._record_and_return(
+        t_l5_val = (time.perf_counter() - t5v_s) * 1000.0
+
+        tp_s = time.perf_counter()
+        out = await self._record_and_return(
             db,
             user,
             verified,
             input_tokens=gen_res.input_tokens,
             output_tokens=gen_res.output_tokens,
         )
+        t_l5_persist = (time.perf_counter() - tp_s) * 1000.0
+        return _finish(out)
 
     def _assert_non_streaming(self) -> None:
         if settings.ENABLE_ANSWER_STREAMING:
@@ -857,21 +1047,22 @@ class AnswerOrchestratorService:
         llm_calls_used: int = 0,
     ) -> AnswerPackage:
         final_scope = effective_scope or request.scope
+        normalized_guidance = normalize_vietnamese_nfc(guidance_text)
         bounded_citations = (citations or [])[: settings.ANSWER_MAX_PASSAGES]
         bounded_cfs, cf_cap_warning = bound_deterministic_critical_fields(critical_fields or [])
         return AnswerPackage(
             answer_id=answer_id,
             task_id=task_id,
             status=status,
-            original_question=request.question,
+            original_question=normalize_vietnamese_nfc(request.question),
             governing_date=governing_date,
             timezone=settings.APP_TIMEZONE,
             scope=final_scope,
             scope_matched_dimensions=parse_scope_dimensions_6dim(final_scope),
             is_historical=is_historical,
             is_future_preview=is_future_preview,
-            guidance_text=guidance_text,
-            guidance_word_count=count_vietnamese_words(guidance_text),
+            guidance_text=normalized_guidance,
+            guidance_word_count=count_vietnamese_words(normalized_guidance),
             verbatim_quotes=verbatim_quotes or [],
             citations=bounded_citations,
             critical_fields=bounded_cfs,

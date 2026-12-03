@@ -19,6 +19,8 @@ from typing import Any
 import httpx
 
 from src.config import settings
+from src.modules.answer.schemas import AnswerCitation
+from src.modules.knowledge.schemas import PassageSummary
 from src.shared.contracts import LLMGenerationRequest, LLMGenerationResult
 
 DEFAULT_OPENAI_BASE_URL = "https://api.openai.com/v1"
@@ -145,7 +147,84 @@ class OpenAICompatibleGateway:
         except (TypeError, ValueError):
             return 0
 
-    def _parse_response(self, data: dict[str, Any]) -> LLMGenerationResult:
+    @staticmethod
+    def _build_grounded_citations(
+        parsed: dict[str, Any],
+        request: LLMGenerationRequest | None,
+        verbatim_quotes: tuple[str, ...],
+    ) -> tuple[AnswerCitation, ...]:
+        """Build deterministic AnswerCitation objects strictly from request.passages."""
+        if request is None or not request.passages:
+            return ()
+
+        passages_by_id = {p.passage_id: p for p in request.passages}
+        seen_ids: set[str] = set()
+        citations: list[AnswerCitation] = []
+
+        def _make_citation(passage: PassageSummary, quote_text: str) -> AnswerCitation:
+            return AnswerCitation(
+                document_id=passage.document_id,
+                document_version_id=passage.document_version_id,
+                passage_id=passage.passage_id,
+                title=passage.title,
+                page_number=passage.page_number,
+                clause_ref=passage.clause_ref,
+                quoted_text=quote_text,
+                evidence_url=f"/api/v1/knowledge/passages/{passage.passage_id}",
+                effective_date=passage.effective_from.date(),
+                owner=None,
+            )
+
+        raw_citations = parsed.get("citations")
+        raw_cited_ids = parsed.get("cited_passage_ids")
+
+        if raw_citations is not None or raw_cited_ids is not None:
+            entries: list[Any] = [*(raw_citations or []), *(raw_cited_ids or [])]
+            for entry in entries:
+                if isinstance(entry, dict):
+                    pid = str(entry.get("passage_id") or "").strip()
+                    raw_quote = str(entry.get("quoted_text") or "").strip()
+                elif isinstance(entry, str):
+                    pid = entry.strip()
+                    raw_quote = ""
+                else:
+                    continue
+
+                if not pid or pid in seen_ids:
+                    continue
+                passage = passages_by_id.get(pid)
+                if passage is None:
+                    continue
+
+                if raw_quote:
+                    quote_text = raw_quote
+                else:
+                    matched_quote = next(
+                        (q for q in verbatim_quotes if q in passage.content),
+                        "",
+                    )
+                    quote_text = matched_quote or passage.content
+
+                citations.append(_make_citation(passage, quote_text))
+                seen_ids.add(pid)
+            return tuple(citations)
+
+        for quote in verbatim_quotes:
+            for passage in request.passages:
+                if passage.passage_id in seen_ids:
+                    continue
+                if quote in passage.content:
+                    citations.append(_make_citation(passage, quote))
+                    seen_ids.add(passage.passage_id)
+                    break
+
+        return tuple(citations)
+
+    def _parse_response(
+        self,
+        data: dict[str, Any],
+        request: LLMGenerationRequest | None = None,
+    ) -> LLMGenerationResult:
         """Parse OpenAI-compatible JSON completion into ``LLMGenerationResult`` (fail-closed)."""
         raw_usage = data.get("usage")
         usage: dict[str, Any] = raw_usage if isinstance(raw_usage, dict) else {}
@@ -222,6 +301,28 @@ class OpenAICompatibleGateway:
                 model_name=model_name,
             )
 
+        raw_citations = parsed.get("citations")
+        if raw_citations is not None and not isinstance(raw_citations, list):
+            return LLMGenerationResult(
+                guidance_text="",
+                hold_reason="LLM_INVALID_OUTPUT: citations must be a list.",
+                input_tokens=input_tokens,
+                output_tokens=output_tokens,
+                llm_calls_used=1,
+                model_name=model_name,
+            )
+
+        raw_cited_ids = parsed.get("cited_passage_ids")
+        if raw_cited_ids is not None and not isinstance(raw_cited_ids, list):
+            return LLMGenerationResult(
+                guidance_text="",
+                hold_reason="LLM_INVALID_OUTPUT: cited_passage_ids must be a list.",
+                input_tokens=input_tokens,
+                output_tokens=output_tokens,
+                llm_calls_used=1,
+                model_name=model_name,
+            )
+
         guidance_text = str(parsed.get("guidance_text") or "").strip()
         verbatim_quotes = tuple(
             str(q).strip() for q in (raw_quotes or []) if str(q).strip()
@@ -237,10 +338,16 @@ class OpenAICompatibleGateway:
         if not guidance_text and not hold_reason:
             hold_reason = "LLM_EMPTY_GUIDANCE: provider returned no grounded guidance."
 
+        citations = (
+            ()
+            if hold_reason
+            else self._build_grounded_citations(parsed, request, verbatim_quotes)
+        )
+
         return LLMGenerationResult(
             guidance_text=guidance_text,
             verbatim_quotes=verbatim_quotes,
-            citations=(),
+            citations=citations,
             missing_facts=missing_facts,
             hold_reason=hold_reason,
             uncertainty_note=uncertainty_note,
@@ -315,4 +422,4 @@ class OpenAICompatibleGateway:
                 model_name=self._model,
             )
 
-        return self._parse_response(data)
+        return self._parse_response(data, request)

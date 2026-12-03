@@ -11,6 +11,7 @@ from src.modules.answer.models import AnswerCitationRecord, AnswerPackageRecord
 from src.modules.answer.schemas import AnswerCitation, AnswerPackage
 from src.modules.answer.service import AnswerOrchestratorService
 from src.modules.collaboration.feedback.models import FeedbackCandidate
+from src.modules.collaboration.feedback.schemas import FeedbackCreateRequest
 from src.modules.collaboration.feedback.service import FeedbackService
 from src.modules.knowledge.change_impact import ChangeImpactService
 from src.modules.knowledge.models import ChangeImpactReport
@@ -33,6 +34,12 @@ class _SessionAdapter:
 
     def add(self, entity: object) -> None:
         self.session.add(entity)
+
+    async def commit(self) -> None:
+        self.session.commit()
+
+    async def refresh(self, entity: object) -> None:
+        self.session.refresh(entity)
 
 
 def _create_session(tables: list[object]) -> tuple[object, Session]:
@@ -109,6 +116,182 @@ async def test_answer_citations_are_persisted_and_change_impact_marks_answer_sta
 
 
 @pytest.mark.asyncio
+async def test_change_impact_marks_each_matching_answer_once_across_both_version_keys() -> None:
+    tables = [
+        AnswerPackageRecord.__table__,
+        AnswerCitationRecord.__table__,
+        ChangeImpactReport.__table__,
+    ]
+    engine, session = _create_session(tables)
+    try:
+        session.add_all(
+            [
+                AnswerPackageRecord(
+                    id="ANS-MATCHED",
+                    task_id="TASK-MATCHED",
+                    user_id="USER-94",
+                    original_question="Question",
+                    governing_date=date(2026, 12, 2),
+                    scope="company:SN",
+                    status=AnswerStatus.ANSWERED.value,
+                    guidance_text="Answer",
+                    is_stale=False,
+                ),
+                AnswerPackageRecord(
+                    id="ANS-UNRELATED",
+                    task_id="TASK-UNRELATED",
+                    user_id="USER-94",
+                    original_question="Other question",
+                    governing_date=date(2026, 12, 2),
+                    scope="company:SN",
+                    status=AnswerStatus.ANSWERED.value,
+                    guidance_text="Other answer",
+                    is_stale=False,
+                ),
+            ]
+        )
+        session.flush()
+        session.add_all(
+            [
+                AnswerCitationRecord(
+                    answer_package_id="ANS-MATCHED",
+                    passage_id="PAS-MATCHED-1",
+                    document_version_id="DOC-94:VER-1",
+                    policy_version_id="PVER-94",
+                    page_number=1,
+                    clause_ref="1.1",
+                ),
+                AnswerCitationRecord(
+                    answer_package_id="ANS-MATCHED",
+                    passage_id="PAS-MATCHED-2",
+                    document_version_id="DOC-94:VER-1",
+                    policy_version_id="PVER-94",
+                    page_number=1,
+                    clause_ref="1.2",
+                ),
+                AnswerCitationRecord(
+                    answer_package_id="ANS-UNRELATED",
+                    passage_id="PAS-OTHER",
+                    document_version_id="DOC-OTHER:VER-1",
+                    policy_version_id="PVER-OTHER",
+                    page_number=1,
+                    clause_ref="2.1",
+                ),
+            ]
+        )
+        session.flush()
+
+        report = await ChangeImpactService().record_impact(
+            _SessionAdapter(session),
+            event_type="source_updated",
+            source_type="ingestion_passages",
+            source_id="BATCH-94",
+            document_version_id="DOC-94:VER-1",
+            policy_version_id="PVER-94",
+            actor_id="STEWARD-94",
+            reason="Authoritative source changed.",
+        )
+        session.flush()
+
+        assert report.stale_answers_marked == 1
+        assert session.get(AnswerPackageRecord, "ANS-MATCHED").is_stale is True
+        assert session.get(AnswerPackageRecord, "ANS-UNRELATED").is_stale is False
+    finally:
+        session.close()
+        engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_stale_answer_is_blocked_and_reports_active_view_refresh_limit() -> None:
+    from src.modules.answer.validation.router import verify_authoritative_state
+    from src.modules.answer.validation.schemas import (
+        CitationCheckInput,
+        FinalValidationRequest,
+    )
+    from src.modules.knowledge.change_impact import ACTIVE_VIEW_REFRESH_INTERVAL_SECONDS
+
+    tables = [
+        AnswerPackageRecord.__table__,
+        AnswerCitationRecord.__table__,
+        ChangeImpactReport.__table__,
+    ]
+    engine, session = _create_session(tables)
+    try:
+        session.add(
+            AnswerPackageRecord(
+                id="ANS-STALE",
+                task_id="TASK-STALE",
+                user_id="USER-94",
+                original_question="Question",
+                governing_date=date(2026, 12, 2),
+                scope="company:SN",
+                status=AnswerStatus.ANSWERED.value,
+                guidance_text="Potentially outdated answer",
+                is_stale=False,
+            )
+        )
+        session.flush()
+        session.add(
+            AnswerCitationRecord(
+                answer_package_id="ANS-STALE",
+                passage_id="PAS-STALE",
+                document_version_id="DOC-STALE:VER-1",
+                policy_version_id="PVER-STALE",
+                page_number=1,
+                clause_ref="1.1",
+            )
+        )
+        session.flush()
+
+        report = await ChangeImpactService().record_impact(
+            _SessionAdapter(session),
+            event_type="withdrawn",
+            source_type="policy_lifecycle",
+            source_id="PVER-STALE",
+            document_version_id=None,
+            policy_version_id="PVER-STALE",
+            actor_id="OWNER-94",
+            reason="Policy withdrawn.",
+        )
+        session.flush()
+
+        user = AuthenticatedUser(
+            user_id="USER-94",
+            email="user@example.test",
+            roles=frozenset({UserRole.READER}),
+            allowed_audiences=frozenset({"reader"}),
+        )
+        response = await verify_authoritative_state(
+            FinalValidationRequest(
+                answer_id="ANS-STALE",
+                citations=[
+                    CitationCheckInput(
+                        passage_id="PAS-STALE",
+                        document_id="DOC-STALE",
+                        document_version_id="DOC-STALE:VER-1",
+                        quoted_text="Potentially outdated answer",
+                    )
+                ],
+            ),
+            _SessionAdapter(session),
+            user,
+        )
+
+        assert report.stale_answers_marked == 1
+        assert response.is_valid is False
+        assert response.stale is True
+        assert response.verified_citations_count == 0
+        assert (
+            response.active_view_refresh_interval_seconds
+            == ACTIVE_VIEW_REFRESH_INTERVAL_SECONDS
+            <= 60
+        )
+    finally:
+        session.close()
+        engine.dispose()
+
+
+@pytest.mark.asyncio
 async def test_unanswered_topic_counts_are_suppressed_until_k_five_and_redact_pii() -> None:
     engine, session = _create_session([FeedbackCandidate.__table__])
     try:
@@ -147,6 +330,40 @@ async def test_unanswered_topic_counts_are_suppressed_until_k_five_and_redact_pi
         assert topics[0].count == 5
         assert "staff@example.com" not in topics[0].topic
         assert "[redacted_email]" in topics[0].topic
+    finally:
+        session.close()
+        engine.dispose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reason", list(FeedbackReason))
+async def test_feedback_reasons_are_queued_without_auto_application(
+    reason: FeedbackReason,
+) -> None:
+    engine, session = _create_session([FeedbackCandidate.__table__])
+    try:
+        user = AuthenticatedUser(
+            user_id="STEWARD-94",
+            email="steward@example.test",
+            roles=frozenset({UserRole.STEWARD}),
+            allowed_audiences=frozenset({"reader", "steward"}),
+        )
+        item = await FeedbackService().submit_feedback(
+            _SessionAdapter(session),
+            user,
+            FeedbackCreateRequest(
+                task_id="TASK-FEEDBACK-94",
+                reason=reason,
+                comment="Review this source feedback.",
+            ),
+        )
+
+        assert item.reason == reason
+        assert item.candidate_status == "feedback_candidate"
+        assert item.auto_applied is False
+        stored = session.get(FeedbackCandidate, item.id)
+        assert stored is not None
+        assert stored.auto_applied is False
     finally:
         session.close()
         engine.dispose()

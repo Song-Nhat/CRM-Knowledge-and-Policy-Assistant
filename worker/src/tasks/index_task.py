@@ -1,8 +1,14 @@
 """Celery indexing, scheduled VN activation, and <=5m withdrawal purge tasks (OPS 05)."""
 
 import asyncio
+import hashlib
+import json
+import math
 import os
+import struct
 import time
+import urllib.request
+from collections.abc import Callable
 from datetime import datetime
 from datetime import time as dt_time
 from typing import Any
@@ -77,14 +83,248 @@ def _purge_pg_search_index(document_version_id: str | None) -> int:
         engine.dispose()
 
 
+def _local_embedding(text_value: str, *, dim: int) -> list[float]:
+    normalized = " ".join(text_value.strip().lower().split())
+    seed = normalized.encode("utf-8")
+    digest = hashlib.sha256(seed).digest()
+    values: list[float] = []
+    while len(values) < dim:
+        for chunk in struct.unpack(">8I", digest):
+            values.append((chunk / 2147483647.5) - 1.0)
+            if len(values) == dim:
+                break
+        digest = hashlib.sha256(digest + seed).digest()
+
+    norm = math.sqrt(sum(v * v for v in values))
+    if norm == 0.0:
+        values[0] = 1.0
+        norm = 1.0
+    return [v / norm for v in values]
+
+
+def _generate_embeddings(
+    text_values: list[str], *, dim: int = 1536
+) -> tuple[list[list[float]], str]:
+    """Generate semantic embeddings in bounded batches; local vectors require explicit opt-in."""
+    provider = os.getenv("EMBEDDING_PROVIDER", "").strip().lower()
+    if provider == "local":
+        allowed_local_envs = {"test", "local", "development", "isolated-test"}
+        app_env = os.getenv("APP_ENV", "development").strip().lower()
+        if app_env not in allowed_local_envs:
+            raise RuntimeError(
+                "The deterministic local embedding provider is allowed only in "
+                f"{', '.join(sorted(allowed_local_envs))}; APP_ENV={app_env!r}."
+            )
+        return (
+            [_local_embedding(text_value, dim=dim) for text_value in text_values],
+            f"local-deterministic-sha256-{dim}",
+        )
+
+    api_key = (
+        os.getenv("EMBEDDING_API_KEY")
+        or os.getenv("OPENAI_API_KEY")
+        or os.getenv("LLM_API_KEY")
+        or ""
+    ).strip()
+    if not api_key:
+        raise RuntimeError(
+            "Embedding indexing requires EMBEDDING_API_KEY, OPENAI_API_KEY, "
+            "LLM_API_KEY, or explicit EMBEDDING_PROVIDER=local in non-production."
+        )
+
+    api_base = (os.getenv("EMBEDDING_API_BASE") or "https://api.openai.com/v1").rstrip("/")
+    model = os.getenv("EMBEDDING_MODEL", "text-embedding-3-small")
+    batch_size = int(os.getenv("EMBEDDING_BATCH_SIZE", "64"))
+    if batch_size < 1:
+        raise ValueError("EMBEDDING_BATCH_SIZE must be greater than zero.")
+
+    vectors: list[list[float]] = []
+    for offset in range(0, len(text_values), batch_size):
+        batch = text_values[offset : offset + batch_size]
+        payload = json.dumps({"model": model, "input": batch}).encode("utf-8")
+        request = urllib.request.Request(
+            f"{api_base}/embeddings",
+            data=payload,
+            headers={
+                "Authorization": f"Bearer {api_key}",
+                "Content-Type": "application/json",
+            },
+            method="POST",
+        )
+        with urllib.request.urlopen(request, timeout=60) as response:
+            body = json.loads(response.read().decode("utf-8"))
+        raw_data = body.get("data") if isinstance(body, dict) else None
+        if not isinstance(raw_data, list) or len(raw_data) != len(batch):
+            raise ValueError(f"Embedding provider returned an invalid batch for model {model}.")
+
+        indexed_vectors: list[list[float] | None] = [None] * len(batch)
+        for item in raw_data:
+            if not isinstance(item, dict):
+                raise TypeError("Embedding provider returned an invalid vector entry.")
+            index = item.get("index")
+            raw_vector = item.get("embedding")
+            if (
+                not isinstance(index, int)
+                or isinstance(index, bool)
+                or index < 0
+                or index >= len(batch)
+                or not isinstance(raw_vector, list)
+                or len(raw_vector) != dim
+            ):
+                raise ValueError(
+                    f"Expected indexed {dim}-dim embeddings from {model}; "
+                    "provider response shape was invalid."
+                )
+            vector = [float(value) for value in raw_vector]
+            if not all(math.isfinite(value) for value in vector):
+                raise ValueError(f"Embedding provider returned a non-finite value from {model}.")
+            indexed_vectors[index] = vector
+        if any(vector is None for vector in indexed_vectors):
+            raise ValueError(f"Embedding provider omitted an input vector for model {model}.")
+        vectors.extend([vector for vector in indexed_vectors if vector is not None])
+
+    return vectors, model
+
+
+def _generate_embedding(text_value: str, *, dim: int = 1536) -> tuple[list[float], str]:
+    """Generate one embedding while preserving the original helper contract."""
+    vectors, model = _generate_embeddings([text_value], dim=dim)
+    return vectors[0], model
+
+
+def _format_pgvector(vector: list[float]) -> str:
+    """Format float vector as pgvector text literal."""
+    return "[" + ",".join(f"{value:.8f}" for value in vector) + "]"
+
+
+async def _index_passages_async(
+    document_version_id: str,
+    database_url: str,
+    *,
+    embed_fn: Callable[[str], tuple[list[float], str]] | None = None,
+    embed_batch_fn: Callable[[list[str]], tuple[list[list[float]], str]] | None = None,
+) -> dict[str, object]:
+    """Upsert current pgvector embeddings for passages in one document version."""
+    dim = int(os.getenv("EMBEDDING_DIM", "1536"))
+    engine = create_async_engine(database_url)
+    indexed_count = 0
+    deleted_count = 0
+    try:
+        async with engine.begin() as connection:
+            deleted = await connection.execute(
+                text(
+                    """
+                    DELETE FROM passage_embeddings AS pe
+                    USING passages AS p
+                    WHERE pe.passage_id = p.id
+                      AND p.document_version_id = :dv_id
+                      AND (
+                          p.is_tombstoned = TRUE
+                          OR p.status IN ('withdrawn', 'quarantined')
+                      )
+                    """
+                ),
+                {"dv_id": document_version_id},
+            )
+            deleted_count = max(0, int(deleted.rowcount or 0))
+            passages = list(
+                (
+                    await connection.execute(
+                        text(
+                            """
+                            SELECT id, title, content
+                            FROM passages
+                            WHERE document_version_id = :dv_id
+                              AND is_tombstoned = FALSE
+                              AND status NOT IN ('withdrawn', 'quarantined')
+                            """
+                        ),
+                        {"dv_id": document_version_id},
+                    )
+                )
+                .mappings()
+                .all()
+            )
+
+        passage_texts = [f"{row['title']}\n{row['content']}".strip() for row in passages]
+        if not passage_texts:
+            vectors, model_name = [], ""
+        elif embed_batch_fn is not None:
+            vectors, model_name = embed_batch_fn(passage_texts)
+        elif embed_fn is not None:
+            embedded = [embed_fn(text_value) for text_value in passage_texts]
+            vectors = [vector for vector, _ in embedded]
+            model_name = embedded[0][1] if embedded else f"unconfigured-{dim}"
+            if any(model != model_name for _, model in embedded):
+                raise ValueError("Embedding provider model changed within one indexing batch.")
+        else:
+            vectors, model_name = _generate_embeddings(passage_texts, dim=dim)
+        if len(vectors) != len(passages):
+            raise ValueError(
+                f"Embedding provider returned {len(vectors)} vectors for {len(passages)} passages."
+            )
+
+        prepared: list[dict[str, str]] = []
+        for passage, vector in zip(passages, vectors, strict=True):
+            if len(vector) != dim:
+                raise ValueError(
+                    f"Expected {dim}-dim embedding for passage {passage['id']}, got {len(vector)}."
+                )
+            if not all(math.isfinite(value) for value in vector):
+                raise ValueError(f"Embedding for passage {passage['id']} contains non-finite values.")
+            prepared.append(
+                {
+                    "pid": str(passage["id"]),
+                    "dv_id": document_version_id,
+                    "model": model_name,
+                    "vec": _format_pgvector(vector),
+                }
+            )
+
+        if prepared:
+            async with engine.begin() as connection:
+                for row in prepared:
+                    result = await connection.execute(
+                        text(
+                            """
+                            INSERT INTO passage_embeddings
+                                (passage_id, embedding_model, embedding, created_at, updated_at)
+                            SELECT p.id, :model, CAST(:vec AS vector), now(), now()
+                            FROM passages AS p
+                            WHERE p.id = :pid
+                              AND p.document_version_id = :dv_id
+                              AND p.is_tombstoned = FALSE
+                              AND p.status NOT IN ('withdrawn', 'quarantined')
+                            ON CONFLICT (passage_id) DO UPDATE
+                            SET embedding_model = EXCLUDED.embedding_model,
+                                embedding = EXCLUDED.embedding,
+                                updated_at = now()
+                            """
+                        ),
+                        row,
+                    )
+                    indexed_count += max(0, int(result.rowcount or 0))
+    finally:
+        await engine.dispose()
+
+    return {
+        "document_version_id": document_version_id,
+        "status": "indexed",
+        "indexed_count": indexed_count,
+        "deleted_count": deleted_count,
+        "embedding_model": model_name if passages else None,
+        "embedding_dim": dim,
+        "indexed_at": datetime.now(VN_TZ).isoformat(),
+    }
+
+
 @app.task(name="src.tasks.index_task.index_passages")
 def index_passages(document_version_id: str) -> dict[str, object]:
     """Recompute pgvector embeddings for curated passages belonging to a document version."""
-    return {
-        "document_version_id": document_version_id,
-        "status": "indexed_scaffold",
-        "indexed_at": datetime.now(VN_TZ).isoformat(),
-    }
+    database_url = os.getenv(
+        "DATABASE_URL", "postgresql+asyncpg://ckpa:ckpa_pass@localhost:5432/ckpa_db"
+    )
+    return asyncio.run(_index_passages_async(document_version_id, database_url))
 
 
 @app.task(name="src.tasks.index_task.activate_scheduled_policies")

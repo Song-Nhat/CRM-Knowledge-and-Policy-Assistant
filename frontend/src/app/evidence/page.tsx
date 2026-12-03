@@ -7,7 +7,6 @@
  * Assignee: [S3] Phạm Lương Yến Nhi
  */
 
-import Link from "next/link";
 import { useEffect, useState } from "react";
 
 import { getDocumentLineage, getPassageById, getSnapshotAge } from "../../lib/api";
@@ -18,34 +17,31 @@ import type {
   SnapshotAgeResponse,
 } from "../../types/answer";
 
-const STATUS_LABELS: Record<PolicyLifecycleStatus, { label: string; color: string }> = {
-  draft:              { label: "Nháp",         color: "#64748b" },
-  owner_reviewed:     { label: "Owner đã xem", color: "#7c3aed" },
-  approved:           { label: "Đã phê duyệt", color: "#0369a1" },
-  scheduled:          { label: "Hẹn giờ",      color: "#b45309" },
-  effective:          { label: "Hiệu lực",     color: "#166534" },
-  superseded:         { label: "Đã thay thế",  color: "#78350f" },
-  withdrawn:          { label: "Đã thu hồi",   color: "#991b1b" },
-  feedback_candidate: { label: "Chờ Steward",  color: "#7c3aed" },
-  quarantined:        { label: "Cách ly",      color: "#7f1d1d" },
+const STATUS_STYLES: Record<
+  PolicyLifecycleStatus,
+  { label: string; bg: string; fg: string }
+> = {
+  draft: { label: "Nháp", bg: "var(--bg-muted)", fg: "var(--text-muted)" },
+  owner_reviewed: { label: "Owner đã xem", bg: "var(--violet-bg)", fg: "var(--violet-fg)" },
+  approved: { label: "Đã phê duyệt", bg: "var(--info-bg)", fg: "var(--info-fg)" },
+  scheduled: { label: "Hẹn giờ", bg: "var(--warn-bg)", fg: "var(--warn-fg)" },
+  effective: { label: "Hiệu lực", bg: "var(--ok-bg)", fg: "var(--ok-fg)" },
+  superseded: { label: "Đã thay thế", bg: "var(--warn-bg)", fg: "var(--warn-fg)" },
+  withdrawn: { label: "Đã thu hồi", bg: "var(--danger-bg)", fg: "var(--danger-fg)" },
+  feedback_candidate: { label: "Chờ Steward", bg: "var(--violet-bg)", fg: "var(--violet-fg)" },
+  quarantined: { label: "Cách ly", bg: "var(--danger-bg)", fg: "var(--danger-fg)" },
 };
 
 const ACTIVE_VIEW_REFRESH_INTERVAL_MS = 60_000;
 
 function StatusTag({ status }: { status: PolicyLifecycleStatus }) {
-  const cfg = STATUS_LABELS[status] ?? { label: status, color: "#334155" };
+  const cfg = STATUS_STYLES[status] ?? {
+    label: status,
+    bg: "var(--bg-muted)",
+    fg: "var(--text-secondary)",
+  };
   return (
-    <span
-      style={{
-        display: "inline-block",
-        padding: "0.15rem 0.6rem",
-        borderRadius: "9999px",
-        fontSize: "0.75rem",
-        fontWeight: 700,
-        backgroundColor: `${cfg.color}22`,
-        color: cfg.color,
-      }}
-    >
+    <span className="ckpa-pill" style={{ backgroundColor: cfg.bg, color: cfg.fg }}>
       {cfg.label}
     </span>
   );
@@ -132,75 +128,68 @@ export default function EvidenceViewerPage() {
   }, [passageId, allowHistorical]);
 
   return (
-    <main
-      style={{
-        maxWidth: 920,
-        margin: "0 auto",
-        padding: "2rem",
-        fontFamily: "system-ui, sans-serif",
-      }}
-    >
-      <header
+    <div style={{ display: "grid", gap: 16 }}>
+      <div
+        role="note"
+        className="ckpa-card"
         style={{
+          background: "var(--warn-bg)",
+          borderColor: "var(--warn-border)",
+          color: "var(--warn-fg)",
+          padding: "10px 14px",
+          fontSize: 12.5,
           display: "flex",
           justifyContent: "space-between",
           alignItems: "center",
-          marginBottom: "1.25rem",
+          flexWrap: "wrap",
+          gap: 8,
         }}
       >
-        <h1 style={{ fontSize: "1.15rem", margin: 0 }}>Xem Bằng chứng &amp; Lịch sử Phiên bản</h1>
-        <Link href="/chat" style={{ fontSize: "0.82rem" }}>
-          ← Quay lại Workspace
-        </Link>
-      </header>
-
-      <p
-        style={{
-          fontSize: "0.78rem",
-          padding: "0.4rem 0.75rem",
-          backgroundColor: "#fffbeb",
-          border: "1px solid #fde68a",
-          borderRadius: 4,
-          color: "#78350f",
-          margin: "0 0 1rem",
-        }}
-      >
-        <strong>KNW 02:</strong> Kiểm tra quyền <code>audience</code> và trạng thái{" "}
-        <code>effective / superseded / withdrawn</code> trực tiếp qua{" "}
-        <code>GET /api/v1/knowledge/passages/{"{passage_id}"}</code>. Trang tự kiểm tra lại khi focus
-        và mỗi 60 giây; thay đổi có thể trễ tối đa một chu kỳ polling.
-      </p>
+        <span>
+          <strong>KNW 02:</strong> Kiểm tra trực tiếp <code>audience</code> và trạng thái vòng đời
+          (tự làm mới khi focus &amp; mỗi 60s).
+        </span>
+        {snapshotAge?.snapshot_age_hours != null && (
+          <span
+            className="ckpa-pill"
+            style={{
+              backgroundColor: snapshotAge.is_stale ? "var(--danger-bg)" : "var(--ok-bg)",
+              color: snapshotAge.is_stale ? "var(--danger-fg)" : "var(--ok-fg)",
+            }}
+          >
+            Snapshot: {snapshotAge.snapshot_age_hours}h{snapshotAge.is_stale ? " · Cũ" : ""}
+          </span>
+        )}
+      </div>
 
       {!passageId && (
         <div
+          className="ckpa-card"
           style={{
-            padding: "1.5rem",
-            border: "1px dashed #cbd5e1",
-            borderRadius: 8,
-            color: "#94a3b8",
+            borderStyle: "dashed",
+            color: "var(--text-muted)",
             textAlign: "center",
+            padding: 28,
           }}
         >
-          Không có <code>passage_id</code> trong URL. Mở từ nút &ldquo;Mở Evidence Viewer&rdquo;
-          trong trang Hỏi đáp.
+          Chưa có <code>passage_id</code>. Mở từ nút &ldquo;Mở Evidence Viewer&rdquo; trong trang Tra cứu.
         </div>
       )}
 
       {passageId && loading && (
-        <p style={{ color: "#64748b" }}>
-          Đang tải trích đoạn <code>{passageId}</code>…
-        </p>
+        <div className="ckpa-card" style={{ color: "var(--text-muted)" }}>
+          Đang tải trích đoạn <code className="mono">{passageId}</code>…
+        </div>
       )}
 
       {error && (
         <div
           role="alert"
+          className="ckpa-card"
           style={{
-            padding: "0.75rem",
-            backgroundColor: "#fee2e2",
-            color: "#7f1d1d",
-            borderRadius: 6,
-            marginBottom: "1rem",
+            backgroundColor: "var(--danger-bg)",
+            borderColor: "var(--danger-border)",
+            color: "var(--danger-fg)",
           }}
         >
           <strong>Fail-Closed:</strong> {error}
@@ -209,112 +198,141 @@ export default function EvidenceViewerPage() {
 
       {passage && (
         <>
-          {(passage.status === "withdrawn" || passage.status === "superseded" || passage.is_tombstoned) && (
+          {(passage.status === "withdrawn" ||
+            passage.status === "superseded" ||
+            passage.is_tombstoned) && (
             <div
               role="alert"
+              className="ckpa-card"
               style={{
-                padding: "0.75rem 1rem",
-                backgroundColor: "#fee2e2",
-                border: "1px solid #fca5a5",
-                borderRadius: 6,
-                color: "#7f1d1d",
-                fontWeight: 700,
-                marginBottom: "1rem",
+                backgroundColor: "var(--danger-bg)",
+                borderColor: "var(--danger-border)",
+                color: "var(--danger-fg)",
+                fontWeight: 600,
               }}
             >
               Tài liệu này{" "}
               {passage.status === "withdrawn" || passage.is_tombstoned
-                ? "đã bị thu hồi / xóa (withdrawn)"
+                ? "đã bị thu hồi (withdrawn)"
                 : "đã bị thay thế (superseded)"}
-              . Tuyệt đối không dùng làm căn cứ cho giao dịch hiện tại.
+              . Không dùng làm căn cứ cho giao dịch hiện tại.
             </div>
           )}
 
-          <section style={SECTION_STYLE}>
-            <div
-              style={{
-                display: "flex",
-                justifyContent: "space-between",
-                alignItems: "flex-start",
-                flexWrap: "wrap",
-                gap: "0.5rem",
-              }}
-            >
-              <h2 style={{ ...H2_STYLE, margin: 0 }}>{passage.title}</h2>
-              <StatusTag status={passage.status} />
-            </div>
+          <div className="ckpa-evidence-grid">
+            <section className="ckpa-card" style={{ display: "grid", gap: 12 }}>
+              <div
+                style={{
+                  display: "flex",
+                  justifyContent: "space-between",
+                  alignItems: "flex-start",
+                  gap: 10,
+                  flexWrap: "wrap",
+                }}
+              >
+                <h2 style={{ margin: 0, fontSize: 16, fontWeight: 600 }}>{passage.title}</h2>
+                <StatusTag status={passage.status} />
+              </div>
 
-            <dl style={DL_STYLE}>
-              <dt>Passage ID</dt>
-              <dd>
-                <code>{passage.passage_id}</code>
-              </dd>
-              <dt>Mã tài liệu / Phiên bản</dt>
-              <dd>
-                <code>{passage.document_id}</code> · <code>{passage.document_version_id}</code>
-              </dd>
-              <dt>Điều khoản / Trang</dt>
-              <dd>
-                {passage.clause_ref} (trang {passage.page_number})
-              </dd>
-              <dt>Hiệu lực từ / đến</dt>
-              <dd>
-                {passage.effective_from} → {passage.effective_to ?? "Không giới hạn"}
-              </dd>
-              <dt>Đối tượng (audience)</dt>
-              <dd>{passage.audience.join(", ") || "—"}</dd>
-              <dt>Phụ lục thiết yếu (DAT 08)</dt>
-              <dd>{passage.has_essential_attachments ? "Đầy đủ" : "Thiếu phụ lục/chú thích"}</dd>
-              <dt>Nguồn gốc (source_ref)</dt>
-              <dd>
-                <code>{passage.source_ref}</code>
-              </dd>
-              {lineage && (
-                <>
-                  <dt>Chủ sở hữu / Lớp thẩm quyền</dt>
-                  <dd>
-                    {lineage.owner} · <code>{lineage.authority_tier}</code> ({lineage.policy_family})
-                  </dd>
-                </>
-              )}
-              {snapshotAge?.snapshot_age_hours != null && (
-                <>
-                  <dt>Snapshot Age</dt>
-                  <dd style={{ color: snapshotAge.is_stale ? "#991b1b" : "#166534" }}>
-                    {snapshotAge.snapshot_age_hours} giờ
-                    {snapshotAge.is_stale && " (Cảnh báo cũ)"}
-                  </dd>
-                </>
-              )}
-            </dl>
-          </section>
+              <blockquote
+                style={{
+                  margin: 0,
+                  padding: "12px 14px",
+                  borderLeft: "3px solid var(--accent-primary)",
+                  backgroundColor: "var(--accent-soft)",
+                  borderRadius: "0 8px 8px 0",
+                  whiteSpace: "pre-wrap",
+                  lineHeight: 1.7,
+                  fontSize: 13.5,
+                  color: "var(--text-primary)",
+                }}
+              >
+                {passage.content.normalize("NFC")}
+              </blockquote>
+            </section>
 
-          <section style={SECTION_STYLE}>
-            <h2 style={H2_STYLE}>Nội dung trích đoạn</h2>
-            <blockquote
-              style={{
-                margin: 0,
-                padding: "0.75rem 1rem",
-                borderLeft: "4px solid #3b82f6",
-                backgroundColor: "#eff6ff",
-                whiteSpace: "pre-wrap",
-                lineHeight: 1.75,
-                fontSize: "0.9rem",
-              }}
-            >
-              {passage.content}
-            </blockquote>
-          </section>
+            <section className="ckpa-card" style={{ display: "grid", gap: 10 }}>
+              <h3 style={{ margin: 0, fontSize: 13.5, fontWeight: 600, color: "var(--text-muted)" }}>
+                Thuộc tính nguồn
+              </h3>
+              <dl
+                style={{
+                  display: "grid",
+                  gridTemplateColumns: "auto 1fr",
+                  gap: "6px 12px",
+                  margin: 0,
+                  fontSize: 12.5,
+                }}
+              >
+                <dt style={{ color: "var(--text-muted)" }}>Passage</dt>
+                <dd style={{ margin: 0 }}>
+                  <code>{passage.passage_id}</code>
+                </dd>
+                <dt style={{ color: "var(--text-muted)" }}>Tài liệu</dt>
+                <dd style={{ margin: 0 }}>
+                  <code>{passage.document_id}</code> · <code>{passage.document_version_id}</code>
+                </dd>
+                <dt style={{ color: "var(--text-muted)" }}>Điều khoản</dt>
+                <dd style={{ margin: 0 }}>
+                  {passage.clause_ref} (tr. {passage.page_number})
+                </dd>
+                <dt style={{ color: "var(--text-muted)" }}>Hiệu lực</dt>
+                <dd style={{ margin: 0 }}>
+                  {passage.effective_from} → {passage.effective_to ?? "Không giới hạn"}
+                </dd>
+                <dt style={{ color: "var(--text-muted)" }}>Audience</dt>
+                <dd style={{ margin: 0 }}>{passage.audience.join(", ") || "—"}</dd>
+                <dt style={{ color: "var(--text-muted)" }}>Phụ lục</dt>
+                <dd style={{ margin: 0 }}>
+                  {passage.has_essential_attachments ? "Đầy đủ (DAT 08)" : "Thiếu phụ lục"}
+                </dd>
+                <dt style={{ color: "var(--text-muted)" }}>Nguồn gốc</dt>
+                <dd style={{ margin: 0, wordBreak: "break-all" }}>
+                  <code>{passage.source_ref}</code>
+                </dd>
+                {lineage && (
+                  <>
+                    <dt style={{ color: "var(--text-muted)" }}>Chủ sở hữu</dt>
+                    <dd style={{ margin: 0 }}>
+                      {lineage.owner} · <code>{lineage.authority_tier}</code> ({lineage.policy_family})
+                    </dd>
+                  </>
+                )}
+                {snapshotAge?.snapshot_age_hours != null && (
+                  <>
+                    <dt style={{ color: "var(--text-muted)" }}>Độ tuổi bản dữ liệu</dt>
+                    <dd
+                      style={{
+                        margin: 0,
+                        color: snapshotAge.is_stale ? "var(--danger-fg)" : "var(--ok-fg)",
+                      }}
+                    >
+                      {snapshotAge.snapshot_age_hours} giờ
+                      {snapshotAge.is_stale && " (Cảnh báo cũ)"}
+                    </dd>
+                  </>
+                )}
+              </dl>
+            </section>
+          </div>
 
           {lineage && lineage.versions.length > 0 && (
-            <section style={SECTION_STYLE}>
-              <h2 style={H2_STYLE}>Lịch sử Phiên bản (Lineage)</h2>
-              <table style={{ width: "100%", borderCollapse: "collapse", fontSize: "0.82rem" }}>
+            <section className="ckpa-card" style={{ display: "grid", gap: 10, overflowX: "auto" }}>
+              <h3 style={{ margin: 0, fontSize: 14, fontWeight: 600 }}>Lịch sử phiên bản</h3>
+              <table style={{ width: "100%", borderCollapse: "collapse", fontSize: 12.5 }}>
                 <thead>
-                  <tr style={{ backgroundColor: "#f1f5f9" }}>
-                    {["Mã phiên bản", "Trạng thái", "Hiệu lực từ", "Hiệu lực đến", "Ghi nhận", "Thay thế"].map(
+                  <tr style={{ backgroundColor: "var(--bg-muted)", textAlign: "left" }}>
+                    {["Phiên bản", "Trạng thái", "Hiệu lực từ", "Đến", "Ghi nhận", "Thay thế"].map(
                       (h) => (
-                        <th key={h} style={TH_STYLE}>
+                        <th
+                          key={h}
+                          style={{
+                            padding: "8px 10px",
+                            fontWeight: 600,
+                            borderBottom: "1px solid var(--border-subtle)",
+                            whiteSpace: "nowrap",
+                          }}
+                        >
                           {h}
                         </th>
                       )
@@ -322,84 +340,80 @@ export default function EvidenceViewerPage() {
                   </tr>
                 </thead>
                 <tbody>
-                  {lineage.versions.map((entry) => (
-                    <tr
-                      key={entry.document_version_id}
-                      style={{
-                        backgroundColor:
-                          entry.document_version_id === passage.document_version_id
-                            ? "#f0fdf4"
-                            : "transparent",
-                      }}
-                    >
-                      <td style={TD_STYLE}>
-                        <code style={{ fontSize: "0.76rem" }}>{entry.document_version_id}</code>
-                        {entry.document_version_id === passage.document_version_id && (
-                          <span style={{ marginLeft: "0.4rem", fontSize: "0.7rem", color: "#166534" }}>
-                            (hiện tại)
-                          </span>
-                        )}
-                      </td>
-                      <td style={TD_STYLE}>
-                        <StatusTag status={entry.status} />
-                      </td>
-                      <td style={TD_STYLE}>{entry.effective_from}</td>
-                      <td style={TD_STYLE}>{entry.effective_to ?? "—"}</td>
-                      <td style={TD_STYLE}>{entry.recorded_at}</td>
-                      <td style={TD_STYLE}>
-                        {entry.supersedes ? (
-                          <code style={{ fontSize: "0.74rem" }}>{entry.supersedes}</code>
-                        ) : (
-                          "—"
-                        )}
-                      </td>
-                    </tr>
-                  ))}
+                  {lineage.versions.map((entry) => {
+                    const isCurrent = entry.document_version_id === passage.document_version_id;
+                    return (
+                      <tr
+                        key={entry.document_version_id}
+                        style={{
+                          backgroundColor: isCurrent ? "var(--ok-bg)" : "transparent",
+                        }}
+                      >
+                        <td
+                          style={{
+                            padding: "8px 10px",
+                            borderBottom: "1px solid var(--border-subtle)",
+                          }}
+                        >
+                          <code>{entry.document_version_id}</code>
+                          {isCurrent && (
+                            <span
+                              className="ckpa-chip"
+                              style={{ marginLeft: 6, padding: "1px 6px", fontSize: 11 }}
+                            >
+                              hiện tại
+                            </span>
+                          )}
+                        </td>
+                        <td
+                          style={{
+                            padding: "8px 10px",
+                            borderBottom: "1px solid var(--border-subtle)",
+                          }}
+                        >
+                          <StatusTag status={entry.status} />
+                        </td>
+                        <td
+                          style={{
+                            padding: "8px 10px",
+                            borderBottom: "1px solid var(--border-subtle)",
+                          }}
+                        >
+                          {entry.effective_from}
+                        </td>
+                        <td
+                          style={{
+                            padding: "8px 10px",
+                            borderBottom: "1px solid var(--border-subtle)",
+                          }}
+                        >
+                          {entry.effective_to ?? "—"}
+                        </td>
+                        <td
+                          style={{
+                            padding: "8px 10px",
+                            borderBottom: "1px solid var(--border-subtle)",
+                          }}
+                        >
+                          {entry.recorded_at}
+                        </td>
+                        <td
+                          style={{
+                            padding: "8px 10px",
+                            borderBottom: "1px solid var(--border-subtle)",
+                          }}
+                        >
+                          {entry.supersedes ? <code>{entry.supersedes}</code> : "—"}
+                        </td>
+                      </tr>
+                    );
+                  })}
                 </tbody>
               </table>
             </section>
           )}
         </>
       )}
-    </main>
+    </div>
   );
 }
-
-const SECTION_STYLE: React.CSSProperties = {
-  padding: "1rem",
-  border: "1px solid #e2e8f0",
-  borderRadius: 8,
-  marginBottom: "1rem",
-  backgroundColor: "#fff",
-};
-
-const H2_STYLE: React.CSSProperties = {
-  fontSize: "0.95rem",
-  fontWeight: 700,
-  color: "#1e293b",
-  borderBottom: "1px solid #e2e8f0",
-  paddingBottom: "0.4rem",
-  margin: "0 0 0.5rem",
-};
-
-const DL_STYLE: React.CSSProperties = {
-  display: "grid",
-  gridTemplateColumns: "auto 1fr",
-  gap: "0.25rem 0.75rem",
-  margin: 0,
-  fontSize: "0.83rem",
-};
-
-const TH_STYLE: React.CSSProperties = {
-  padding: "0.4rem 0.5rem",
-  textAlign: "left",
-  fontWeight: 600,
-  borderBottom: "2px solid #cbd5e1",
-  whiteSpace: "nowrap",
-};
-
-const TD_STYLE: React.CSSProperties = {
-  padding: "0.4rem 0.5rem",
-  borderBottom: "1px solid #e2e8f0",
-  verticalAlign: "top",
-};

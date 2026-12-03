@@ -1,12 +1,19 @@
 """Identity, 4-role IAM, session concurrency cap, and SEC 08 audit trail service."""
 
+import json
+import re
 from datetime import UTC, datetime, timedelta
-from typing import NoReturn
+from typing import Any, NoReturn
 from zoneinfo import ZoneInfo
 
 from fastapi import HTTPException, status
+from jose import JWTError, jwt
+from redis.exceptions import RedisError
+from sqlalchemy import func, select
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.config import settings
+from src.modules.identity.models import User, UserRoleAssignment
 from src.modules.identity.schemas import (
     IamEnvironmentStatusResponse,
     PermissionCheckResponse,
@@ -19,10 +26,14 @@ from src.shared.auth import (
     AuthenticatedUser,
     check_policy_audience,
     create_access_token,
+    get_iam_redis_client,
+    revoke_access_token,
     validate_compatible_roles,
 )
+from src.shared.enums import UserRole
 
 SSO_ASSERTION_PREFIX = "sso:songnhat:g1:"
+ACTIVE_SESSIONS_REDIS_KEY = "ckpa:iam:active_sessions"
 
 
 class IdentityService:
@@ -32,8 +43,12 @@ class IdentityService:
         self._active_sessions: dict[str, datetime] = {}
         self._audit_events: list[dict[str, object]] = []
 
+    @staticmethod
+    def _is_production() -> bool:
+        return settings.APP_ENV.strip().lower() == "production"
+
     def _prune_expired_sessions(self) -> None:
-        """Remove sessions whose JWT expiry timestamp has elapsed."""
+        """Remove in-memory sessions whose JWT expiry timestamp has elapsed."""
         now = datetime.now(UTC)
         expired = [uid for uid, expires_at in self._active_sessions.items() if expires_at <= now]
         for uid in expired:
@@ -69,15 +84,122 @@ class IdentityService:
         return list(self._audit_events)
 
     def reset_sessions(self) -> None:
-        """Clear active session tracker for deterministic testing."""
+        """Clear active session tracker in memory and Redis for deterministic testing."""
         self._active_sessions.clear()
+        try:
+            client = get_iam_redis_client()
+            client.delete(ACTIVE_SESSIONS_REDIS_KEY)
+        except (RedisError, OSError, ValueError):
+            pass
 
     def release_session(self, user_id: str) -> None:
-        """Release an active named-user session slot."""
+        """Release an active named-user session slot (fail-closed 503 in prod if Redis down)."""
+        try:
+            client = get_iam_redis_client()
+            client.zrem(ACTIVE_SESSIONS_REDIS_KEY, user_id)
+            return
+        except (RedisError, OSError, ValueError) as exc:
+            if self._is_production():
+                raise HTTPException(
+                    status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                    detail="IAM session store (Redis) unavailable (fail-closed SEC 01).",
+                ) from exc
         self._active_sessions.pop(user_id, None)
 
+    def _get_active_sessions_count(self) -> int:
+        """Return active concurrent session count from Redis ZSET or dev/test memory fallback."""
+        now_ts = datetime.now(UTC).timestamp()
+        try:
+            client = get_iam_redis_client()
+            client.zremrangebyscore(ACTIVE_SESSIONS_REDIS_KEY, "-inf", now_ts)
+            return int(client.zcard(ACTIVE_SESSIONS_REDIS_KEY))
+        except (RedisError, OSError, ValueError) as exc:
+            if self._is_production():
+                raise HTTPException(
+                    status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                    detail="IAM session store (Redis) unavailable (fail-closed SEC 01).",
+                ) from exc
+        self._prune_expired_sessions()
+        return len(self._active_sessions)
+
+    def _raise_session_cap_reached(self, user: AuthenticatedUser) -> NoReturn:
+        self._record_sec08_audit(
+            actor_id=user.user_id,
+            actor_role=",".join(sorted(r.value for r in user.roles)),
+            action="iam.concurrent_session_check",
+            resource_id="identity/token",
+            outcome="hold",
+            detail=(
+                f"Concurrent session cap ({settings.PILOT_MAX_CONCURRENT_SESSIONS}) reached."
+            ),
+        )
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail=(
+                f"Maximum concurrent sessions ({settings.PILOT_MAX_CONCURRENT_SESSIONS}) "
+                "reached for Base Scope pilot."
+            ),
+        )
+
+    _ACQUIRE_SESSION_LUA = (
+        "redis.call('ZREMRANGEBYSCORE', KEYS[1], '-inf', tonumber(ARGV[1])) "
+        "local existing = redis.call('ZSCORE', KEYS[1], ARGV[2]) "
+        "local count = redis.call('ZCARD', KEYS[1]) "
+        "if not existing and count >= tonumber(ARGV[3]) then return 0 end "
+        "redis.call('ZADD', KEYS[1], tonumber(ARGV[4]), ARGV[2]) "
+        "return 1"
+    )
+
+    def _acquire_session_slot(self, user: AuthenticatedUser) -> None:
+        """Atomically enforce 5-concurrent-session cap via Redis Lua (fail-closed 503 in prod)."""
+        now = datetime.now(UTC)
+        now_ts = now.timestamp()
+        expiry = now + timedelta(minutes=settings.JWT_ACCESS_TOKEN_EXPIRE_MINUTES)
+        expiry_ts = expiry.timestamp()
+
+        try:
+            client = get_iam_redis_client()
+            if hasattr(client, "eval"):
+                acquired = int(
+                    client.eval(
+                        self._ACQUIRE_SESSION_LUA,
+                        1,
+                        ACTIVE_SESSIONS_REDIS_KEY,
+                        str(now_ts),
+                        user.user_id,
+                        str(settings.PILOT_MAX_CONCURRENT_SESSIONS),
+                        str(expiry_ts),
+                    )
+                )
+                if not acquired:
+                    self._raise_session_cap_reached(user)
+                return
+            client.zremrangebyscore(ACTIVE_SESSIONS_REDIS_KEY, "-inf", now_ts)
+            existing = client.zscore(ACTIVE_SESSIONS_REDIS_KEY, user.user_id)
+            active_count = int(client.zcard(ACTIVE_SESSIONS_REDIS_KEY))
+            if existing is None and active_count >= settings.PILOT_MAX_CONCURRENT_SESSIONS:
+                self._raise_session_cap_reached(user)
+            client.zadd(ACTIVE_SESSIONS_REDIS_KEY, {user.user_id: expiry_ts})
+            return
+        except (RedisError, OSError, ValueError) as exc:
+            if self._is_production():
+                raise HTTPException(
+                    status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                    detail="IAM session store (Redis) unavailable (fail-closed SEC 01).",
+                ) from exc
+
+        self._prune_expired_sessions()
+        if (
+            user.user_id not in self._active_sessions
+            and len(self._active_sessions) >= settings.PILOT_MAX_CONCURRENT_SESSIONS
+        ):
+            self._raise_session_cap_reached(user)
+        self._active_sessions[user.user_id] = expiry
+
     def logout(self, user: AuthenticatedUser) -> dict[str, object]:
-        """Release the user's active session slot and record a SEC 08 audit event."""
+        """Revoke JWT first (fail-closed), then release active session slot and record audit."""
+        if user.jti:
+            revoke_access_token(user.jti, user.exp)
         self.release_session(user.user_id)
         role_str = ",".join(sorted(r.value for r in user.roles))
         self._record_sec08_audit(
@@ -86,43 +208,28 @@ class IdentityService:
             action="iam.logout",
             resource_id=user.user_id,
             outcome="success",
-            detail="Released active session slot via logout.",
+            detail="Released active session slot and revoked JWT via logout.",
         )
         return {"status": "logged_out", "user_id": user.user_id}
 
-    def exchange_token(self, id_token: str) -> TokenResponse:
-        """Exchange a Gate G1 organizational assertion for an environment-bound JWT (SEC 01)."""
-        iso = settings.verify_sec06_test_prod_isolation()
-        cleaned = id_token.strip()
-        if (
-            settings.APP_ENV.strip().lower() == "production"
-            and cleaned.startswith(SSO_ASSERTION_PREFIX)
-        ):
+    def _resolve_g1_prefix_user(self, cleaned: str) -> AuthenticatedUser:
+        """Resolve static Gate G1 SSO prefix assertion (allowed only in development/test)."""
+        env_norm = settings.APP_ENV.strip().lower()
+        if env_norm in {"staging", "production"}:
+            detail = (
+                "Static G1 SSO assertion prefix is forbidden in production."
+                if env_norm == "production"
+                else "Static G1 SSO assertion prefix is forbidden in staging."
+            )
             self._record_sec08_audit(
                 actor_id="anonymous",
                 actor_role="unauthenticated",
                 action="iam.token_exchange",
                 resource_id="identity/token",
                 outcome="denied",
-                detail="Static G1 SSO assertion prefix is forbidden in production.",
+                detail=detail,
             )
-            raise HTTPException(
-                status_code=status.HTTP_401_UNAUTHORIZED,
-                detail="Static G1 SSO assertion prefix is forbidden in production.",
-            )
-        if not cleaned.startswith(SSO_ASSERTION_PREFIX):
-            self._record_sec08_audit(
-                actor_id="anonymous",
-                actor_role="unauthenticated",
-                action="iam.token_exchange",
-                resource_id="identity/token",
-                outcome="denied",
-                detail="Rejected assertion without valid SongNhat SSO prefix.",
-            )
-            raise HTTPException(
-                status_code=status.HTTP_401_UNAUTHORIZED,
-                detail="Invalid organizational SSO assertion format (fail-closed SEC 01).",
-            )
+            raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail=detail)
 
         user_id = cleaned.removeprefix(SSO_ASSERTION_PREFIX).strip()
         if len(G1_NAMED_USERS_DIRECTORY) > settings.PILOT_MAX_NAMED_USERS:
@@ -159,33 +266,212 @@ class IdentityService:
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail="Assigned roles violate RULE-11-04/05 compatibility matrix.",
             )
+        return user
 
-        self._prune_expired_sessions()
-        if (
-            user.user_id not in self._active_sessions
-            and len(self._active_sessions) >= settings.PILOT_MAX_CONCURRENT_SESSIONS
-        ):
+    def _verify_oidc_id_token(self, id_token: str) -> dict[str, Any]:
+        """Verify an OIDC/SSO JWT id_token using configured JWKS or shared secret (SEC 01)."""
+        key: Any
+        if settings.OIDC_JWKS_JSON.strip():
+            try:
+                key = json.loads(settings.OIDC_JWKS_JSON)
+            except json.JSONDecodeError as exc:
+                self._record_sec08_audit(
+                    actor_id="anonymous",
+                    actor_role="unauthenticated",
+                    action="iam.token_exchange",
+                    resource_id="identity/token",
+                    outcome="denied",
+                    detail="Invalid OIDC_JWKS_JSON configuration (fail-closed SEC 01).",
+                )
+                raise HTTPException(
+                    status_code=status.HTTP_401_UNAUTHORIZED,
+                    detail="OIDC JWKS configuration is invalid (fail-closed SEC 01).",
+                ) from exc
+        elif settings.OIDC_SHARED_SECRET.strip():
+            key = settings.OIDC_SHARED_SECRET
+        else:
             self._record_sec08_audit(
-                actor_id=user.user_id,
-                actor_role=",".join(sorted(r.value for r in user.roles)),
-                action="iam.concurrent_session_check",
+                actor_id="anonymous",
+                actor_role="unauthenticated",
+                action="iam.token_exchange",
                 resource_id="identity/token",
-                outcome="hold",
-                detail=(
-                    f"Concurrent session cap ({settings.PILOT_MAX_CONCURRENT_SESSIONS}) reached."
-                ),
+                outcome="denied",
+                detail="Rejected assertion without valid SongNhat SSO prefix or OIDC verifier.",
             )
             raise HTTPException(
-                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
-                detail=(
-                    f"Maximum concurrent sessions ({settings.PILOT_MAX_CONCURRENT_SESSIONS}) "
-                    "reached for Base Scope pilot."
-                ),
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Invalid organizational SSO assertion format (fail-closed SEC 01).",
             )
 
-        self._active_sessions[user.user_id] = datetime.now(UTC) + timedelta(
-            minutes=settings.JWT_ACCESS_TOKEN_EXPIRE_MINUTES
+        decode_kwargs: dict[str, Any] = {
+            "algorithms": settings.OIDC_ALGORITHMS,
+            "options": {
+                "verify_exp": True,
+                "require_exp": True,
+                "verify_aud": bool(settings.OIDC_AUDIENCE.strip()),
+                "verify_iss": bool(settings.OIDC_ISSUER.strip()),
+            },
+        }
+        if settings.OIDC_AUDIENCE.strip():
+            decode_kwargs["audience"] = settings.OIDC_AUDIENCE.strip()
+        if settings.OIDC_ISSUER.strip():
+            decode_kwargs["issuer"] = settings.OIDC_ISSUER.strip()
+
+        try:
+            claims: dict[str, Any] = jwt.decode(id_token, key, **decode_kwargs)
+        except JWTError as exc:
+            self._record_sec08_audit(
+                actor_id="anonymous",
+                actor_role="unauthenticated",
+                action="iam.token_exchange",
+                resource_id="identity/token",
+                outcome="denied",
+                detail="OIDC id_token signature/claims verification failed.",
+            )
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Invalid or expired OIDC id_token (fail-closed SEC 01).",
+            ) from exc
+        return claims
+
+    async def _resolve_oidc_user(
+        self, id_token: str, db: AsyncSession | None
+    ) -> AuthenticatedUser:
+        """Verify OIDC JWT and resolve active DB User + UserRoleAssignment with SoD checks."""
+        claims = self._verify_oidc_id_token(id_token)
+        sub = str(claims.get("sub") or "").strip()
+        email = str(claims.get("email") or "").strip().lower()
+        if not sub and not email:
+            self._record_sec08_audit(
+                actor_id="anonymous",
+                actor_role="unauthenticated",
+                action="iam.token_exchange",
+                resource_id="identity/token",
+                outcome="denied",
+                detail="OIDC id_token missing sub and email claims.",
+            )
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="OIDC id_token missing identity subject/email claims (SEC 01).",
+            )
+
+        if db is None:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Identity database session unavailable (fail-closed SEC 01).",
+            )
+
+        from sqlalchemy.exc import MultipleResultsFound
+
+        db_user: User | None = None
+        try:
+            if sub:
+                user_result = await db.execute(
+                    select(User).where(User.is_active.is_(True), User.id == sub)
+                )
+                db_user = user_result.scalar_one_or_none()
+            if db_user is None and email and (not sub or claims.get("email_verified") is True):
+                email_result = await db.execute(
+                    select(User).where(User.is_active.is_(True), func.lower(User.email) == email)
+                )
+                db_user = email_result.scalar_one_or_none()
+        except MultipleResultsFound as exc:
+            self._record_sec08_audit(
+                actor_id=sub or email,
+                actor_role="unassigned",
+                action="iam.token_exchange",
+                resource_id="identity/token",
+                outcome="denied",
+                detail="Ambiguous identity directory match (MultipleResultsFound).",
+            )
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Ambiguous user match in identity directory (fail-closed SEC 01).",
+            ) from exc
+        if db_user is None or not db_user.is_active:
+            self._record_sec08_audit(
+                actor_id=sub or email,
+                actor_role="unassigned",
+                action="iam.token_exchange",
+                resource_id="identity/token",
+                outcome="denied",
+                detail="OIDC principal not found or inactive in identity directory.",
+            )
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="User is not registered or inactive in identity directory.",
+            )
+
+        roles_result = await db.execute(
+            select(UserRoleAssignment).where(UserRoleAssignment.user_id == db_user.id)
         )
+        assignments = list(roles_result.scalars().all())
+        if not assignments:
+            self._record_sec08_audit(
+                actor_id=db_user.id,
+                actor_role="unassigned",
+                action="iam.token_exchange",
+                resource_id=db_user.id,
+                outcome="denied",
+                detail="Active user has no assigned IAM roles.",
+            )
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="User has no assigned roles in identity directory.",
+            )
+
+        parsed_roles_set: set[UserRole] = set()
+        audiences_set: set[str] = set()
+        for assignment in assignments:
+            try:
+                parsed_roles_set.add(UserRole(assignment.role_name.strip()))
+            except ValueError as exc:
+                self._record_sec08_audit(
+                    actor_id=db_user.id,
+                    actor_role=assignment.role_name,
+                    action="iam.role_compatibility_check",
+                    resource_id=db_user.id,
+                    outcome="denied",
+                    detail=f"Unrecognized IAM role {assignment.role_name!r}.",
+                )
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail="User has an unrecognized role assignment.",
+                ) from exc
+            for part in re.split(r"[,;]", assignment.allowed_audiences or ""):
+                cleaned_part = part.strip().lower()
+                if cleaned_part:
+                    audiences_set.add(cleaned_part)
+
+        parsed_roles = frozenset(parsed_roles_set)
+        if not validate_compatible_roles(parsed_roles):
+            self._record_sec08_audit(
+                actor_id=db_user.id,
+                actor_role=",".join(sorted(r.value for r in parsed_roles)),
+                action="iam.role_compatibility_check",
+                resource_id=db_user.id,
+                outcome="denied",
+                detail="Incompatible or SoD-forbidden role combination.",
+            )
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Assigned roles violate RULE-11-04/05 compatibility matrix.",
+            )
+
+        audiences = frozenset(audiences_set) if audiences_set else frozenset({"reader"})
+        return AuthenticatedUser(
+            user_id=db_user.id,
+            email=db_user.email,
+            roles=parsed_roles,
+            company=db_user.company,
+            branch=db_user.branch,
+            allowed_audiences=audiences,
+        )
+
+    def _issue_jwt_for_user(
+        self, user: AuthenticatedUser, iso: dict[str, object]
+    ) -> TokenResponse:
+        self._acquire_session_slot(user)
         token = create_access_token(user)
         role_str = ",".join(sorted(r.value for r in user.roles))
         self._record_sec08_audit(
@@ -201,6 +487,39 @@ class IdentityService:
             token_type="bearer",
             expires_in_seconds=settings.JWT_ACCESS_TOKEN_EXPIRE_MINUTES * 60,
         )
+
+    def exchange_token(self, id_token: str) -> TokenResponse:
+        """Exchange a Gate G1 organizational assertion for an environment-bound JWT (SEC 01)."""
+        iso = settings.verify_sec06_test_prod_isolation()
+        cleaned = id_token.strip()
+        if cleaned.startswith(SSO_ASSERTION_PREFIX):
+            user = self._resolve_g1_prefix_user(cleaned)
+            return self._issue_jwt_for_user(user, iso)
+
+        self._record_sec08_audit(
+            actor_id="anonymous",
+            actor_role="unauthenticated",
+            action="iam.token_exchange",
+            resource_id="identity/token",
+            outcome="denied",
+            detail="Rejected assertion without valid SongNhat SSO prefix.",
+        )
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid organizational SSO assertion format (fail-closed SEC 01).",
+        )
+
+    async def exchange_token_async(
+        self, id_token: str, db: AsyncSession | None = None
+    ) -> TokenResponse:
+        """Exchange a Gate G1 prefix (dev/test) or signed OIDC JWT (DB-backed) for a CKPA JWT."""
+        iso = settings.verify_sec06_test_prod_isolation()
+        cleaned = id_token.strip()
+        if cleaned.startswith(SSO_ASSERTION_PREFIX):
+            user = self._resolve_g1_prefix_user(cleaned)
+        else:
+            user = await self._resolve_oidc_user(cleaned, db)
+        return self._issue_jwt_for_user(user, iso)
 
     def get_profile(self, user: AuthenticatedUser) -> UserProfileResponse:
         """Serialize effective organizational identity and least-privilege grants."""
@@ -246,7 +565,7 @@ class IdentityService:
         self, user: AuthenticatedUser
     ) -> IamEnvironmentStatusResponse:
         """Verify SEC 06 Test/Prod isolation, SEC 04 training lock, and 4-role IAM status."""
-        self._prune_expired_sessions()
+        active_sessions_count = self._get_active_sessions_count()
         iso = settings.verify_sec06_test_prod_isolation()
         role_str = ",".join(sorted(r.value for r in user.roles))
         self._record_sec08_audit(
@@ -273,7 +592,7 @@ class IdentityService:
             core_system_roles=sorted(SECTION2_CORE_SYSTEM_ROLES, key=lambda r: r.value),
             named_users_count=len(G1_NAMED_USERS_DIRECTORY),
             max_named_users=settings.PILOT_MAX_NAMED_USERS,
-            active_sessions_count=len(self._active_sessions),
+            active_sessions_count=active_sessions_count,
             max_concurrent_sessions=settings.PILOT_MAX_CONCURRENT_SESSIONS,
             audit_events_count=len(self._audit_events),
         )

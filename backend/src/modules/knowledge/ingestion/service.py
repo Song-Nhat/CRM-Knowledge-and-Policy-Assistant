@@ -343,6 +343,242 @@ class IngestionService:
         await db.commit()
         return report
 
+    async def process_staged_batch(
+        self,
+        db: AsyncSession,
+        batch_id: str,
+        *,
+        max_rows: int | None = None,
+        expected_source_type: str | None = None,
+        expected_batch_type: str | None = None,
+    ) -> dict[str, object]:
+        """Apply one previously validated batch atomically from its durable staged rows."""
+        batch = (
+            await db.execute(
+                select(ImportBatch).where(ImportBatch.id == batch_id).with_for_update()
+            )
+        ).scalar_one_or_none()
+        if batch is None:
+            return {
+                "batch_id": batch_id,
+                "status": "not_found",
+                "processed_rows": 0,
+                "quarantined_rows": 0,
+            }
+
+        manifest = await db.get(ImportManifest, batch_id)
+        if batch.status == "completed":
+            return {
+                "batch_id": batch_id,
+                "source_type": batch.source_type,
+                "batch_type": batch.batch_type,
+                "status": "already_completed",
+                "processed_rows": manifest.accepted_rows if manifest is not None else 0,
+                "quarantined_rows": manifest.quarantined_rows if manifest is not None else 0,
+            }
+        if batch.status == "rejected":
+            return {
+                "batch_id": batch_id,
+                "source_type": batch.source_type,
+                "batch_type": batch.batch_type,
+                "status": "already_rejected",
+                "processed_rows": 0,
+                "quarantined_rows": manifest.quarantined_rows if manifest is not None else 0,
+            }
+        if batch.status != "validated":
+            return {
+                "batch_id": batch_id,
+                "source_type": batch.source_type,
+                "batch_type": batch.batch_type,
+                "status": "not_ready",
+                "processed_rows": 0,
+                "quarantined_rows": manifest.quarantined_rows if manifest is not None else 0,
+            }
+        if expected_source_type is not None and batch.source_type != expected_source_type:
+            raise ValueError(
+                f"Import batch {batch_id} source_type is {batch.source_type!r}, "
+                f"not {expected_source_type!r}."
+            )
+        if expected_batch_type is not None and batch.batch_type != expected_batch_type:
+            raise ValueError(
+                f"Import batch {batch_id} batch_type is {batch.batch_type!r}, "
+                f"not {expected_batch_type!r}."
+            )
+        if manifest is None:
+            raise ValueError(f"Validated import batch {batch_id} has no manifest.")
+        if batch.source_type not in {"passages", "critical_fields"}:
+            raise ValueError(f"Unsupported staged import source_type: {batch.source_type}.")
+
+        accepted_records = (
+            await db.execute(
+                select(ImportRecord)
+                .where(ImportRecord.batch_id == batch_id)
+                .order_by(ImportRecord.row_number)
+            )
+        ).scalars().all()
+        quarantined_records = (
+            await db.execute(
+                select(QuarantineRow)
+                .where(QuarantineRow.batch_id == batch_id)
+                .order_by(QuarantineRow.row_number)
+            )
+        ).scalars().all()
+        quarantined_count = len(quarantined_records)
+        if (
+            manifest.accepted_rows != len(accepted_records)
+            or manifest.quarantined_rows != quarantined_count
+            or manifest.expected_rows != manifest.received_rows
+            or manifest.received_rows
+            != len(accepted_records) + quarantined_count + manifest.rejected_rows
+        ):
+            raise ValueError(f"Import batch {batch_id} does not reconcile with its manifest.")
+        if manifest.rejected_rows:
+            batch.status = "rejected"
+            return {
+                "batch_id": batch_id,
+                "source_type": batch.source_type,
+                "batch_type": batch.batch_type,
+                "status": "rejected",
+                "processed_rows": 0,
+                "quarantined_rows": quarantined_count,
+            }
+
+        row_cap = (
+            max_rows
+            if max_rows is not None
+            else settings.IMPORT_MAX_ROWS_PER_BATCH
+        )
+        if row_cap < 1:
+            raise ValueError("max_rows must be greater than zero.")
+        if manifest.received_rows > row_cap:
+            batch.status = "rejected"
+            return {
+                "batch_id": batch_id,
+                "source_type": batch.source_type,
+                "batch_type": batch.batch_type,
+                "status": "rejected_cap_exceeded",
+                "processed_rows": 0,
+                "quarantined_rows": quarantined_count,
+            }
+
+        newer_batch = (
+            await db.execute(
+                select(ImportBatch.id)
+                .where(
+                    ImportBatch.source_type == batch.source_type,
+                    ImportBatch.status == "completed",
+                    ImportBatch.batch_timestamp > batch.batch_timestamp,
+                )
+                .limit(1)
+            )
+        ).scalar_one_or_none()
+        if newer_batch is not None:
+            batch.status = "rejected"
+            return {
+                "batch_id": batch_id,
+                "source_type": batch.source_type,
+                "batch_type": batch.batch_type,
+                "status": "rejected_stale",
+                "processed_rows": 0,
+                "quarantined_rows": quarantined_count,
+            }
+
+        try:
+            batch_type = BatchType(batch.batch_type)
+        except ValueError as exc:
+            raise ValueError(f"Unsupported staged import batch_type: {batch.batch_type}.") from exc
+
+        accepted_rows = tuple(
+            (
+                record.row_number,
+                {
+                    str(key): value if value is None or isinstance(value, str) else str(value)
+                    for key, value in record.raw_payload.items()
+                },
+            )
+            for record in accepted_records
+        )
+        quarantined_rows = tuple(
+            (
+                record.row_number,
+                {
+                    str(key): value if value is None or isinstance(value, str) else str(value)
+                    for key, value in record.raw_payload.items()
+                },
+                QuarantineIssue(
+                    row_number=record.row_number,
+                    record_id=record.record_id,
+                    reason_code=record.reason_code,
+                    reason_detail=record.reason_detail,
+                ),
+            )
+            for record in quarantined_records
+        )
+        report = CsvValidationReport(
+            batch_type=batch_type,
+            source_type=batch.source_type,
+            expected_rows=manifest.expected_rows,
+            received_rows=manifest.received_rows,
+            accepted_rows=manifest.accepted_rows,
+            rejected_rows=manifest.rejected_rows,
+            quarantined_rows=manifest.quarantined_rows,
+            quarantine_issues=[issue for _, _, issue in quarantined_rows],
+            batch_id=batch_id,
+        )
+        validated = _ValidatedBatch(
+            report=report,
+            accepted_rows=accepted_rows,
+            quarantined_rows=quarantined_rows,
+        )
+        if accepted_rows:
+            try:
+                await self._check_corpus_ceiling(
+                    db,
+                    source_type=batch.source_type,
+                    batch_type=batch_type,
+                    validated=validated,
+                )
+            except CorpusCeilingExceeded as exc:
+                batch.status = "rejected"
+                return {
+                    "batch_id": batch_id,
+                    "source_type": batch.source_type,
+                    "batch_type": batch.batch_type,
+                    "status": "rejected_corpus_ceiling",
+                    "processed_rows": 0,
+                    "quarantined_rows": quarantined_count,
+                    "rejection_reason": str(exc),
+                }
+
+        applied_rows, changed_sources = await self._apply_authoritative_rows(
+            db,
+            source_type=batch.source_type,
+            batch_type=batch_type,
+            batch_id=batch_id,
+            batch_timestamp=self._as_utc(batch.batch_timestamp),
+            validated=validated,
+        )
+        for document_version_id, policy_version_id in changed_sources:
+            await self._change_impact.record_impact(
+                db,
+                event_type="source_updated",
+                source_type=f"ingestion_{batch.source_type}",
+                source_id=batch_id,
+                document_version_id=document_version_id,
+                policy_version_id=policy_version_id,
+                actor_id=batch.submitted_by,
+                reason="An accepted authoritative record changed in this import batch.",
+            )
+        batch.status = "completed"
+        return {
+            "batch_id": batch_id,
+            "source_type": batch.source_type,
+            "batch_type": batch.batch_type,
+            "status": "completed",
+            "processed_rows": applied_rows,
+            "quarantined_rows": quarantined_count,
+        }
+
     def _validate_batch(
         self,
         raw_bytes: bytes,

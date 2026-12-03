@@ -249,3 +249,64 @@ export interface ReferralItem {
   resolution_note?: string | null;
   created_at: string;
 }
+
+export interface FeedbackCandidateItem {
+  id: string;
+  task_id: string;
+  answer_package_id?: string | null;
+  reporter_id: string;
+  reason: FeedbackReason;
+  unanswered_topic?: string | null;
+  comment: string;
+  candidate_status: string;
+  auto_applied: boolean;
+  created_at: string;
+}
+
+export interface UnansweredTopicCount {
+  topic: string;
+  count: number;
+}
+
+export interface CostMeterSummary {
+  month_key: string;
+  total_packages: number;
+  package_quota: number;
+  total_llm_calls: number;
+  llm_call_quota: number;
+  total_input_tokens: number;
+  total_output_tokens: number;
+  hold_count: number;
+  error_count: number;
+}
+
+export interface OpenExportBundle {
+  format: string;
+  schema_version: string;
+  timezone: string;
+  included_datasets: string[];
+  record_counts: Record<string, number>;
+}
+
+export interface QuarantineItem {
+  id: number;
+  batch_id: string;
+  row_number: number;
+  record_id?: string | null;
+  reason_code: string;
+  reason_detail: string;
+  resolved: boolean;
+}
+
+export interface CsvValidationReport {
+  batch_type: "snapshot" | "delta";
+  source_type: string;
+  expected_rows: number;
+  received_rows: number;
+  accepted_rows: number;
+  rejected_rows: number;
+  quarantined_rows: number;
+  batch_id?: string | null;
+  imported_rows: number;
+  snapshot_age_seconds?: number | null;
+}

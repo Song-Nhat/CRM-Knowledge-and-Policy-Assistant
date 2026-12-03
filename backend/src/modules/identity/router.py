@@ -1,7 +1,9 @@
 """Identity & 4-Role IAM HTTP router (/api/v1/identity/*)."""
 
 from fastapi import APIRouter, Depends
+from sqlalchemy.ext.asyncio import AsyncSession
 
+from src.db import get_db
 from src.modules.identity.schemas import (
     IamEnvironmentStatusResponse,
     PermissionCheckRequest,
@@ -19,9 +21,12 @@ service = IdentityService()
 
 
 @router.post("/token", response_model=TokenResponse)
-async def issue_token(payload: TokenRequest) -> TokenResponse:
-    """Authenticate against Gate G1 20 named users directory and issue env-bound JWT."""
-    return service.exchange_token(payload.id_token)
+async def issue_token(
+    payload: TokenRequest,
+    db: AsyncSession = Depends(get_db),
+) -> TokenResponse:
+    """Authenticate Gate G1 prefix (dev/test) or signed OIDC JWT and issue env-bound JWT."""
+    return await service.exchange_token_async(payload.id_token, db=db)
 
 
 @router.post("/logout")

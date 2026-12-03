@@ -1,32 +1,129 @@
 """Celery ingestion & snapshot staleness check tasks (DAT 01, DAT 02, OPS 01)."""
 
+import asyncio
 import os
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
+from sqlalchemy import text
+from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+
 from src.celery_app import app
 
 VN_TZ = ZoneInfo("Asia/Ho_Chi_Minh")
+DEFAULT_DATABASE_URL = "postgresql+asyncpg://ckpa:ckpa_pass@localhost:5432/ckpa_db"
+
+
+def _load_ingestion_service():
+    try:
+        from src.modules.knowledge.ingestion.service import IngestionService
+    except ModuleNotFoundError as exc:
+        if exc.name is None or not exc.name.startswith("src.modules"):
+            raise
+        raise RuntimeError(
+            "The backend ingestion package is unavailable in this worker. "
+            "Set CKPA_BACKEND_ROOT to a mounted backend checkout."
+        ) from exc
+    return IngestionService
+
+
+def _session_factory(engine):
+    return async_sessionmaker(engine, expire_on_commit=False)
+
+
+async def _run_batch_import_async(
+    batch_id: str,
+    source_type: str,
+    batch_type: str,
+    database_url: str,
+    *,
+    max_rows: int | None = None,
+) -> dict[str, object]:
+    """Apply one validated staged CSV batch through the shared IngestionService."""
+    row_cap = (
+        max_rows
+        if max_rows is not None
+        else int(os.getenv("IMPORT_MAX_ROWS_PER_BATCH", "500"))
+    )
+    executed_at = datetime.now(VN_TZ).isoformat()
+    ingestion_service = _load_ingestion_service()()
+    engine = create_async_engine(database_url)
+    try:
+        async with _session_factory(engine)() as session, session.begin():
+            result = await ingestion_service.process_staged_batch(
+                session,
+                batch_id,
+                max_rows=row_cap,
+                expected_source_type=source_type,
+                expected_batch_type=batch_type,
+            )
+        result["executed_at"] = executed_at
+        return result
+    finally:
+        await engine.dispose()
+
+
+async def _check_staleness_async(
+    database_url: str,
+    threshold_hours: int,
+) -> dict[str, object]:
+    """Check age of latest non-rejected import batch against staleness threshold in VN time."""
+    now_vn = datetime.now(VN_TZ)
+    engine = create_async_engine(database_url)
+    try:
+        async with engine.begin() as connection:
+            row = (
+                await connection.execute(
+                    text(
+                        """
+                        SELECT MAX(batch_timestamp) AS latest_ts
+                        FROM import_batches
+                        WHERE status <> 'rejected'
+                        """
+                    )
+                )
+            ).mappings().first()
+    finally:
+        await engine.dispose()
+
+    latest_ts = row["latest_ts"] if row else None
+    if latest_ts is None:
+        last_successful_import_at: str | None = None
+        snapshot_age_hours: float | None = None
+        is_stale = True
+    else:
+        latest_vn = (
+            latest_ts.replace(tzinfo=VN_TZ)
+            if latest_ts.tzinfo is None
+            else latest_ts.astimezone(VN_TZ)
+        )
+        last_successful_import_at = latest_vn.isoformat()
+        age_hours = round((now_vn - latest_vn).total_seconds() / 3600.0, 2)
+        snapshot_age_hours = max(0.0, age_hours)
+        is_stale = snapshot_age_hours > float(threshold_hours)
+
+    return {
+        "checked_at": now_vn.isoformat(),
+        "last_successful_import_at": last_successful_import_at,
+        "snapshot_age_hours": snapshot_age_hours,
+        "staleness_threshold_hours": threshold_hours,
+        "is_stale": is_stale,
+        "status": "stale" if is_stale else "fresh",
+    }
 
 
 @app.task(name="src.tasks.import_task.run_batch_import")
 def run_batch_import(batch_id: str, source_type: str, batch_type: str) -> dict[str, object]:
     """Process a validated UTF-8 CSV batch idempotently inside Base Scope limits."""
-    return {
-        "batch_id": batch_id,
-        "source_type": source_type,
-        "batch_type": batch_type,
-        "status": "scheduled_scaffold",
-        "executed_at": datetime.now(VN_TZ).isoformat(),
-    }
+    database_url = os.getenv("DATABASE_URL", DEFAULT_DATABASE_URL)
+    return asyncio.run(
+        _run_batch_import_async(batch_id, source_type, batch_type, database_url)
+    )
 
 
 @app.task(name="src.tasks.import_task.check_staleness")
 def check_staleness() -> dict[str, object]:
     """Monitor corpus Snapshot Age against IMPORT_SNAPSHOT_STALENESS_HOURS (default 25h)."""
     threshold_hours = int(os.getenv("IMPORT_SNAPSHOT_STALENESS_HOURS", "25"))
-    return {
-        "checked_at": datetime.now(VN_TZ).isoformat(),
-        "staleness_threshold_hours": threshold_hours,
-        "status": "checked_scaffold",
-    }
+    database_url = os.getenv("DATABASE_URL", DEFAULT_DATABASE_URL)
+    return asyncio.run(_check_staleness_async(database_url, threshold_hours))
