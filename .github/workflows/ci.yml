@@ -392,6 +392,13 @@ jobs:
         id: build
         run: npm run build
 
+      - name: Install Playwright Chromium
+        run: npx playwright install --with-deps chromium
+
+      - name: Run Playwright E2E tests
+        id: e2e
+        run: npm run test:e2e
+
       - name: Write Frontend Summary
         if: always()
         run: |
@@ -404,8 +411,7 @@ jobs:
             echo "| ESLint (\`next lint\`) | ${{ steps.lint.outcome }} |"
             echo "| Route & Static Safety Contract | ${{ steps.safety.outcome }} |"
             echo "| Next.js Build (\`next build\`) | ${{ steps.build.outcome }} |"
-            echo ""
-            echo "> **Note:** Automated Jest/Playwright frontend test suites are not yet added to this repository."
+            echo "| Playwright E2E (\`npm run test:e2e\`) | ${{ steps.e2e.outcome }} |"
           } >> "$GITHUB_STEP_SUMMARY"
 
   csv-contract-check:

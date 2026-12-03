@@ -2,15 +2,13 @@
 
 /**
  * CKPA-91 · G2-AC01 · feat/CKPA-91-answer-pkg-o1-flag-fields
- * Chat (Workspace Nhân viên) — Tích hợp AnswerPackageRenderer + Non-streaming + STALE check
- *
- * Assignee: [S3] Phạm Lương Yến Nhi
+ * Chat (Workspace Nhân viên) — AnswerPackageRenderer + Non-streaming + STALE check
  */
 
-import Link from "next/link";
 import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
 
 import AnswerPackageRenderer from "../../components/AnswerPackageRenderer";
+import EvidenceDrawer from "../../components/EvidenceDrawer";
 import {
   ApiError,
   askFollowUpQuestion,
@@ -28,12 +26,109 @@ const STALE_POLL_INTERVAL_MS = 60_000;
 const DEFAULT_SCOPE =
   "company:SN;branch:all;role:sales;customer_category:all;product:all;transaction_scope:all";
 
+type ScopeDimKey =
+  | "company"
+  | "branch"
+  | "role"
+  | "customer_category"
+  | "product"
+  | "transaction_scope";
+
+const SCOPE_DIMENSIONS: {
+  key: ScopeDimKey;
+  label: string;
+  options: string[];
+  defaultValue: string;
+}[] = [
+  { key: "company", label: "Công ty", options: ["SN", "all"], defaultValue: "SN" },
+  { key: "branch", label: "Chi nhánh", options: ["all", "HCM", "HN", "DN"], defaultValue: "all" },
+  {
+    key: "role",
+    label: "Vai trò",
+    options: ["sales", "cs", "warranty", "manager", "all"],
+    defaultValue: "sales",
+  },
+  {
+    key: "customer_category",
+    label: "Nhóm KH",
+    options: ["all", "B2B", "B2C", "VIP"],
+    defaultValue: "all",
+  },
+  {
+    key: "product",
+    label: "Sản phẩm",
+    options: ["all", "software", "hardware", "service"],
+    defaultValue: "all",
+  },
+  {
+    key: "transaction_scope",
+    label: "Phạm vi GD",
+    options: ["all", "quote", "discount", "warranty", "data_export"],
+    defaultValue: "all",
+  },
+];
+
+function parseScope(scopeStr: string): Record<ScopeDimKey, string> {
+  const result = Object.fromEntries(
+    SCOPE_DIMENSIONS.map((d) => [d.key, d.defaultValue])
+  ) as Record<ScopeDimKey, string>;
+
+  for (const part of scopeStr.split(";")) {
+    const trimmed = part.trim();
+    if (!trimmed) continue;
+    const sepIdx = trimmed.indexOf(":");
+    if (sepIdx <= 0) continue;
+    const key = trimmed.slice(0, sepIdx).trim() as ScopeDimKey;
+    const val = trimmed.slice(sepIdx + 1).trim();
+    if (key in result && val) {
+      result[key] = val;
+    }
+  }
+  return result;
+}
+
+function buildScope(dims: Record<ScopeDimKey, string>): string {
+  return SCOPE_DIMENSIONS.map((d) => `${d.key}:${dims[d.key]}`).join(";");
+}
+
+function detectClientPii(text: string): string[] {
+  const hits: string[] = [];
+  if (/(?:\+84|0)(?:3|5|7|8|9)\d{8}\b/.test(text)) hits.push("SĐT");
+  if (/\b[\w.+-]+@[\w-]+\.[\w.-]+\b/.test(text)) hits.push("Email");
+  if (/\b\d{9}(?:\d{3})?\b/.test(text)) hits.push("CCCD/CMND");
+  return hits;
+}
+
+const SAMPLE_QUESTIONS: { label: string; query: string }[] = [
+  {
+    label: "Chiết khấu 12% B2B",
+    query: "Báo giá chiết khấu 12% cho khách B2B cần ai duyệt?",
+  },
+  {
+    label: "Bảo hành 7 ngày",
+    query: "Quy trình bảo hành đổi trả sản phẩm lỗi trong 7 ngày như thế nào?",
+  },
+  {
+    label: "Bảo mật TTKH",
+    query: "Nhân viên bán hàng cần lưu ý gì khi xử lý thông tin cá nhân khách hàng?",
+  },
+];
+
+const LOADING_STEPS = [
+  "1. Kiểm tra quyền & phạm vi",
+  "2. Truy xuất nguồn hiệu lực",
+  "3. Trích xuất trường trọng yếu",
+  "4. Kiểm chứng Answer Package",
+];
+
 export default function ChatWorkspacePage() {
   const [question, setQuestion] = useState("");
   const [taskId, setTaskId] = useState<string | undefined>(undefined);
   const [governingDate, setGoverningDate] = useState("");
   const [scope, setScope] = useState(DEFAULT_SCOPE);
+  const [showRawScope, setShowRawScope] = useState(false);
   const [allowFuture, setAllowFuture] = useState(false);
+  const [drawerPassageId, setDrawerPassageId] = useState<string | null>(null);
 
   const [answer, setAnswer] = useState<AnswerPackage | null>(null);
   const [loading, setLoading] = useState(false);
@@ -177,135 +272,209 @@ export default function ChatWorkspacePage() {
     setStatusNote(null);
   }
 
+  const isStatusError =
+    statusNote != null &&
+    (statusNote.includes("STALE") ||
+      statusNote.includes("Lỗi") ||
+      statusNote.startsWith("API ") ||
+      statusNote.includes("Không thể"));
+  const piiMatches = detectClientPii(question);
+  const scopeDims = parseScope(scope);
+
   return (
-    <main
-      style={{
-        display: "grid",
-        gridTemplateColumns: "380px 1fr",
-        gap: "1.5rem",
-        padding: "1.5rem",
-        fontFamily: "system-ui, sans-serif",
-        maxWidth: 1400,
-        margin: "0 auto",
-      }}
-    >
-      <aside>
-        <header
+    <div className="ckpa-split">
+      {/* Left: Query Composer */}
+      <aside className="ckpa-card" style={{ display: "grid", gap: 12 }}>
+        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+          <h1 style={{ fontSize: 15, fontWeight: 700, margin: 0 }}>Tra cứu chính sách</h1>
+          {taskId && (
+            <span className="ckpa-chip mono" style={{ fontSize: 11 }}>
+              {taskId}
+            </span>
+          )}
+        </div>
+
+        {/* SEC 02 PII Notice */}
+        <div
+          role="note"
           style={{
-            display: "flex",
-            justifyContent: "space-between",
-            alignItems: "center",
-            marginBottom: "1rem",
+            fontSize: 12,
+            color: "var(--warn-fg)",
+            background: "var(--warn-bg)",
+            border: "1px solid var(--warn-border)",
+            borderRadius: "var(--radius-sm)",
+            padding: "6px 10px",
           }}
         >
-          <h1 style={{ fontSize: "1.1rem", margin: 0 }}>Hỏi đáp Chính sách CRM</h1>
-          <Link href="/" style={{ fontSize: "0.82rem" }}>
-            Trang chủ
-          </Link>
-        </header>
+          <strong>SEC 02:</strong> Không nhập SĐT, email, CCCD/MST, STK ngân hàng vào câu hỏi.
+        </div>
 
-        <p
-          style={{
-            fontSize: "0.78rem",
-            color: "#b45309",
-            backgroundColor: "#fffbeb",
-            padding: "0.4rem 0.6rem",
-            borderRadius: 4,
-            border: "1px solid #fde68a",
-            margin: "0 0 0.75rem",
-          }}
-        >
-          <strong>SEC 02:</strong> Không nhập SĐT, email, CCCD/MST, STK ngân hàng hoặc dữ liệu
-          cá nhân khách hàng vào câu hỏi.
-        </p>
+        {/* 3 Sample Question Chips */}
+        <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
+          {SAMPLE_QUESTIONS.map((sample) => (
+            <button
+              key={sample.label}
+              type="button"
+              className="ckpa-chip"
+              onClick={() => setQuestion(sample.query)}
+              style={{ borderColor: "var(--border-subtle)" }}
+            >
+              {sample.label}
+            </button>
+          ))}
+        </div>
 
-        <form onSubmit={handleAsk} style={{ display: "grid", gap: "0.65rem" }}>
+        <form onSubmit={handleAsk} style={{ display: "grid", gap: 10 }}>
           <label style={LABEL_STYLE}>
-            Câu hỏi chính sách
+            <span style={{ display: "flex", justifyContent: "space-between" }}>
+              <span>Câu hỏi</span>
+              <span className="mono" style={{ color: "var(--text-muted)", fontWeight: 500 }}>
+                {question.length}/2000
+              </span>
+            </span>
             <textarea
-              rows={5}
+              className="ckpa-input"
+              rows={4}
               placeholder="Ví dụ: Báo giá chiết khấu 12% cho khách B2B cần ai duyệt?"
               value={question}
               onChange={(e) => setQuestion(e.target.value)}
-              style={{ ...INPUT_STYLE, resize: "vertical" }}
+              style={{ resize: "vertical" }}
               required
               maxLength={2000}
             />
-            <span style={{ fontSize: "0.72rem", color: "#94a3b8" }}>{question.length}/2000</span>
           </label>
 
-          <label style={LABEL_STYLE}>
-            Ngày chi phối (Asia/Ho_Chi_Minh — để trống = hôm nay)
-            <input
-              type="date"
-              value={governingDate}
-              onChange={(e) => setGoverningDate(e.target.value)}
-              style={INPUT_STYLE}
-            />
-          </label>
-
-          <label style={LABEL_STYLE}>
-            Phạm vi áp dụng (6 chiều DAT 04)
-            <input
-              type="text"
-              value={scope}
-              onChange={(e) => setScope(e.target.value)}
-              style={INPUT_STYLE}
-              placeholder={DEFAULT_SCOPE}
-            />
-            <span style={{ fontSize: "0.72rem", color: "#64748b" }}>
-              company · branch · role · customer_category · product · transaction_scope
-            </span>
-          </label>
-
-          <label style={{ fontSize: "0.82rem", display: "flex", alignItems: "center", gap: "0.4rem" }}>
-            <input
-              type="checkbox"
-              checked={allowFuture}
-              onChange={(e) => setAllowFuture(e.target.checked)}
-            />
-            Cho phép xem trước chính sách tương lai (chưa hiệu lực)
-          </label>
-
-          {taskId && (
-            <div style={{ fontSize: "0.78rem", color: "#64748b" }}>
-              Task hiện tại: <code>{taskId}</code>
+          {piiMatches.length > 0 && (
+            <div
+              role="alert"
+              data-testid="client-pii-warning"
+              style={{
+                fontSize: 12,
+                color: "var(--danger-fg)",
+                background: "var(--danger-bg)",
+                border: "1px solid var(--danger-border)",
+                borderRadius: "var(--radius-sm)",
+                padding: "6px 10px",
+              }}
+            >
+              Phát hiện dữ liệu nhạy cảm ({piiMatches.join(", ")}). Vui lòng ẩn danh trước khi gửi
+              (SEC 02).
             </div>
           )}
 
-          <div style={{ display: "grid", gap: "0.4rem" }}>
-            <button type="submit" disabled={loading} style={BTN_STYLE("#1d4ed8", "#fff")}>
-              {loading
-                ? "Đang kiểm tra quyền, trích dẫn & trường trọng yếu (Không Stream)..."
-                : "Tra cứu chính sách"}
+          <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8 }}>
+            <label style={LABEL_STYLE}>
+              <span>Ngày chi phối</span>
+              <input
+                className="ckpa-input"
+                type="date"
+                value={governingDate}
+                onChange={(e) => setGoverningDate(e.target.value)}
+              />
+            </label>
+
+            <label
+              style={{
+                ...LABEL_STYLE,
+                display: "flex",
+                flexDirection: "row",
+                alignItems: "center",
+                gap: 6,
+                alignSelf: "end",
+                paddingBottom: 8,
+                fontWeight: 500,
+              }}
+            >
+              <input
+                type="checkbox"
+                checked={allowFuture}
+                onChange={(e) => setAllowFuture(e.target.checked)}
+              />
+              <span>Xem trước tương lai</span>
+            </label>
+          </div>
+
+          <div style={{ display: "grid", gap: 6 }}>
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+              <span style={{ fontSize: 12.5, fontWeight: 600, color: "var(--text-secondary)" }}>
+                Phạm vi 6 chiều (DAT 04)
+              </span>
+              <button
+                type="button"
+                className="ckpa-chip"
+                onClick={() => setShowRawScope((prev) => !prev)}
+                style={{ cursor: "pointer", fontSize: 11 }}
+              >
+                {showRawScope ? "Bộ chọn" : "Chuỗi raw"}
+              </button>
+            </div>
+
+            {showRawScope ? (
+              <input
+                className="ckpa-input mono"
+                type="text"
+                value={scope}
+                onChange={(e) => setScope(e.target.value)}
+                placeholder={DEFAULT_SCOPE}
+                aria-label="Phạm vi 6 chiều (DAT 04)"
+                style={{ fontSize: 11.5 }}
+              />
+            ) : (
+              <div className="ckpa-scope-grid">
+                {SCOPE_DIMENSIONS.map((dim) => (
+                  <label key={dim.key} style={LABEL_STYLE}>
+                    <span style={{ fontSize: 11 }}>{dim.label}</span>
+                    <select
+                      className="ckpa-input"
+                      value={scopeDims[dim.key]}
+                      onChange={(e) =>
+                        setScope(buildScope({ ...scopeDims, [dim.key]: e.target.value }))
+                      }
+                      style={{ fontSize: 12, padding: "5px 8px" }}
+                    >
+                      {dim.options.map((opt) => (
+                        <option key={opt} value={opt}>
+                          {opt}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                ))}
+              </div>
+            )}
+          </div>
+
+          <div style={{ display: "grid", gap: 6, marginTop: 2 }}>
+            <button type="submit" disabled={loading} className="ckpa-btn ckpa-btn-primary">
+              {loading ? "Đang kiểm chứng..." : "Tra cứu chính sách"}
             </button>
 
             {answer && taskId && (
-              <>
+              <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 6 }}>
                 <button
                   type="button"
                   onClick={() => void runQuery("follow_up")}
                   disabled={loading}
-                  style={BTN_STYLE("#0369a1", "#fff")}
+                  className="ckpa-btn ckpa-btn-secondary"
                 >
-                  Hỏi tiếp theo (Follow-up · giữ Task ID)
+                  Hỏi tiếp
                 </button>
                 <button
                   type="button"
                   onClick={() => void runQuery("regenerate")}
                   disabled={loading}
-                  style={BTN_STYLE("#0f766e", "#fff")}
+                  className="ckpa-btn ckpa-btn-secondary"
                 >
-                  Tạo lại gói trả lời (Regenerate)
+                  Tạo lại
                 </button>
-              </>
+              </div>
             )}
 
             {answer && (
               <button
                 type="button"
                 onClick={handleNewQuestion}
-                style={BTN_STYLE("#e2e8f0", "#334155")}
+                className="ckpa-btn ckpa-btn-secondary"
               >
                 Câu hỏi mới
               </button>
@@ -313,16 +482,37 @@ export default function ChatWorkspacePage() {
           </div>
         </form>
 
+        {loading && (
+          <div
+            role="status"
+            style={{
+              padding: "8px 10px",
+              borderRadius: "var(--radius-sm)",
+              background: "var(--info-bg)",
+              border: "1px solid var(--info-border)",
+              color: "var(--info-fg)",
+              fontSize: 12,
+              display: "grid",
+              gap: 2,
+            }}
+          >
+            {LOADING_STEPS.map((step) => (
+              <div key={step}>{step}</div>
+            ))}
+          </div>
+        )}
+
         {statusNote && (
           <p
             role="status"
             style={{
-              marginTop: "0.75rem",
-              padding: "0.5rem 0.75rem",
-              backgroundColor: statusNote.includes("STALE") || statusNote.includes("Lỗi") ? "#fef2f2" : "#f0fdf4",
-              color: statusNote.includes("STALE") || statusNote.includes("Lỗi") ? "#991b1b" : "#166534",
-              borderRadius: 6,
-              fontSize: "0.85rem",
+              margin: 0,
+              padding: "8px 10px",
+              background: isStatusError ? "var(--danger-bg)" : "var(--ok-bg)",
+              border: `1px solid ${isStatusError ? "var(--danger-border)" : "var(--ok-border)"}`,
+              color: isStatusError ? "var(--danger-fg)" : "var(--ok-fg)",
+              borderRadius: "var(--radius-sm)",
+              fontSize: 12.5,
             }}
           >
             {statusNote}
@@ -331,44 +521,50 @@ export default function ChatWorkspacePage() {
 
         <p
           style={{
-            marginTop: "1rem",
-            fontSize: "0.72rem",
-            color: "#94a3b8",
-            borderTop: "1px solid #e2e8f0",
-            paddingTop: "0.75rem",
+            margin: 0,
+            paddingTop: 10,
+            borderTop: "1px solid var(--border-subtle)",
+            fontSize: 11.5,
+            color: "var(--text-muted)",
           }}
         >
-          <strong>KNW 02:</strong> Hướng dẫn nội bộ — nhân viên phải kiểm tra hoàn cảnh, nguồn
-          hiện hành và thẩm quyền trước khi hành động. Không thay thế phê duyệt hay thực thi.
+          <strong>KNW 02:</strong> Hướng dẫn nội bộ — kiểm tra nguồn hiệu hành và thẩm quyền trước
+          khi thực thi.
         </p>
       </aside>
 
-      <section>
-        <h2 style={{ fontSize: "1rem", margin: "0 0 0.75rem", color: "#334155" }}>
-          Answer Package 7 phần &amp; Trường Trọng yếu (G2-AC01)
-        </h2>
-
+      {/* Right: Answer Package */}
+      <section style={{ minWidth: 0 }}>
         {!answer ? (
           <div
+            className="ckpa-card"
             style={{
-              padding: "2rem",
-              border: "1px dashed #cbd5e1",
-              borderRadius: 8,
-              color: "#94a3b8",
+              borderStyle: "dashed",
+              borderColor: "var(--border-strong)",
+              background: "var(--bg-surface)",
+              padding: "40px 24px",
               textAlign: "center",
+              color: "var(--text-muted)",
             }}
           >
-            Nhập câu hỏi và nhấn Tra cứu để hiển thị Answer Package đầy đủ 7 phần.
+            Nhập câu hỏi hoặc chọn mẫu để hiển thị Answer Package 7 phần.
           </div>
         ) : (
           <AnswerPackageRenderer
             pkg={answer}
             onKNW01Flag={handleKNW01Flag}
             onReferral={handleReferral}
+            onOpenEvidence={(id) => setDrawerPassageId(id)}
           />
         )}
       </section>
-    </main>
+
+      <EvidenceDrawer
+        passageId={drawerPassageId}
+        allowHistorical={answer?.is_historical}
+        onClose={() => setDrawerPassageId(null)}
+      />
+    </div>
   );
 }
 
@@ -385,31 +581,8 @@ function detectPolicyFamily(pkg: AnswerPackage): PolicyFamily {
 
 const LABEL_STYLE: React.CSSProperties = {
   display: "grid",
-  gap: "0.25rem",
-  fontSize: "0.82rem",
+  gap: 4,
+  fontSize: 12.5,
   fontWeight: 600,
-  color: "#374151",
+  color: "var(--text-secondary)",
 };
-
-const INPUT_STYLE: React.CSSProperties = {
-  width: "100%",
-  padding: "0.4rem 0.5rem",
-  border: "1px solid #cbd5e1",
-  borderRadius: 4,
-  fontSize: "0.85rem",
-  boxSizing: "border-box",
-};
-
-function BTN_STYLE(bg: string, color: string): React.CSSProperties {
-  return {
-    padding: "0.5rem 1rem",
-    backgroundColor: bg,
-    color,
-    border: "none",
-    borderRadius: 6,
-    cursor: "pointer",
-    fontWeight: 600,
-    fontSize: "0.85rem",
-    width: "100%",
-  };
-}
