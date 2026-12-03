@@ -61,7 +61,9 @@ Tất cả lịch trình chạy theo múi giờ **`Asia/Ho_Chi_Minh`** (`app.con
 | `check_staleness` | Beat mỗi **`3600s` (`1h`)** | Kiểm tra độ tuổi bản chụp dữ liệu cuối cùng so với `IMPORT_SNAPSHOT_STALENESS_HOURS=25` (**cảnh báo `> 25h`** trên `/chat`, `/evidence`, `/admin`). |
 | `activate_scheduled_policies` | Beat mỗi **`60s`** | Quét các bản ghi `scheduled` có `effective_from <= now_vn` (`Asia/Ho_Chi_Minh`) để chuyển sang `effective` (`KNW 03`); cấm kích hoạt sớm trước giờ duyệt. |
 | `withdraw_and_purge_cache` | Sự kiện tức thời (on-demand) | Chạy ngay khi `Policy Owner` / `Administrator` gọi `POST /api/v1/admin/policies/{id}/withdraw`; `SCAN` và `DEL` toàn bộ khóa `ans:*{id}*`, `ret:*{id}*` trong Redis với hạn tối đa **`<= 300s` (`<= 5` phút)**. |
-| `run_batch_import` & `index_passages` | Khi Steward nạp CSV | Xử lý idempotent lô `<= 500` dòng trong `<= 30` phút (`OPS 01`) và cập nhật `Vector(1536)` trong `passage_embeddings`. |
+| `run_batch_import` & `index_passages` | Khi có batch `validated` được đưa vào worker / theo `document_version_id` | Xử lý idempotent lô `<= 500` dòng trong `<= 30` phút (`OPS 01`) và cập nhật `Vector(1536)` trong `passage_embeddings`. `index_passages` cần cấu hình embedding provider thực; `EMBEDDING_PROVIDER=local` chỉ dành cho test/dev và bị cấm ở production. |
+
+> **Ranh giới luồng import:** API CSV hiện vẫn áp dụng dữ liệu đồng bộ và lưu batch ở trạng thái `completed`; nó chưa enqueue `run_batch_import`. Worker import chỉ xử lý batch đã được staging với trạng thái `validated`. Khi triển khai worker import, cần mount mã nguồn `backend` và đặt `CKPA_BACKEND_ROOT` trỏ tới backend checkout.
 
 ### 2.1 KNW 03/04/07 — Workflow, Change Impact & Feedback
 - **Workflow KNW 03:** Bảy trạng thái chính thức là `draft → owner_reviewed → approved → scheduled → effective → superseded / withdrawn`; `quarantined` thuộc riêng DAT 02 và không phải trạng thái lifecycle. Lệnh chuyển sang `effective` bị từ chối nếu `effective_from` còn ở tương lai theo `Asia/Ho_Chi_Minh`; worker chỉ kích hoạt `scheduled` khi đã đến hạn.
