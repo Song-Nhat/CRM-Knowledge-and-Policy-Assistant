@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import contextvars
 import json
 import math
 import statistics
@@ -16,6 +17,8 @@ from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
 
+import httpx
+
 _BACKEND_DIR = Path(__file__).resolve().parents[1]
 if str(_BACKEND_DIR) not in sys.path:
     sys.path.insert(0, str(_BACKEND_DIR))
@@ -23,10 +26,13 @@ if str(_BACKEND_DIR) not in sys.path:
 from src.config import settings  # noqa: E402
 from src.modules.answer.schemas import AnswerCitation, AnswerQueryRequest  # noqa: E402
 from src.modules.answer.service import AnswerOrchestratorService  # noqa: E402
+from src.modules.answer.validation.service import ValidationService  # noqa: E402
 from src.modules.audit.service import AuditService  # noqa: E402
 from src.modules.identity.service import IdentityService  # noqa: E402
 from src.modules.knowledge.schemas import PassageSummary  # noqa: E402
 from src.modules.policy.schemas import ApplicabilityCandidate, CriticalFieldItem  # noqa: E402
+from src.modules.policy.selection.service import SelectionService  # noqa: E402
+from src.modules.policy.service import PolicyService  # noqa: E402
 from src.shared.auth import G1_NAMED_USERS_DIRECTORY, AuthenticatedUser  # noqa: E402
 from src.shared.contracts import (  # noqa: E402
     HybridQuerySpec,
@@ -64,10 +70,32 @@ class WorkloadCase:
     question: str
     scope: str
     expected_calls: int
+    expected_passages: int
     input_tokens: int
     instruction_tokens: int
     output_tokens: int
     passage_chars: int
+
+
+@dataclass(slots=True)
+class _RequestProbe:
+    auth_and_quota_ms: float = 0.0
+    policy_gate_ms: float = 0.0
+    retrieval_ms: float = 0.0
+    llm_generation_ms: float = 0.0
+    validation_audit_ms: float = 0.0
+    prompt_passages_count: int = 0
+    max_passage_chars: int = 0
+    llm_calls_used: int = 0
+    input_tokens: int = 0
+    output_tokens: int = 0
+    throttled: bool = False
+    failed: bool = False
+
+
+_CURRENT_PROBE: contextvars.ContextVar[_RequestProbe | None] = contextvars.ContextVar(
+    "ckpa99_current_probe", default=None
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -105,6 +133,7 @@ def build_100_representative_cases() -> list[WorkloadCase]:
             scenario = "answered"
             question = f"[{family}] Muc ap dung chinh sach nghiep vu CRM dot {idx + 1} la gi?"
             expected_calls = 2 if idx % 5 == 0 else 1
+            expected_psgs = 8 if idx == 64 else (1 + (idx % 4))
             in_tok = 4800 if idx == 64 else 1400 + (idx % 10) * 180
             inst_tok = 650
             out_tok = 880 if idx == 64 else 220 + (idx % 6) * 60
@@ -113,6 +142,7 @@ def build_100_representative_cases() -> list[WorkloadCase]:
             scenario = "hold_insufficient"
             question = f"[{family}] Truong hop ngoai le chua du du lieu dot {idx + 1}?"
             expected_calls = 0
+            expected_psgs = 0
             in_tok = 0
             inst_tok = 0
             out_tok = 0
@@ -121,6 +151,7 @@ def build_100_representative_cases() -> list[WorkloadCase]:
             scenario = "refused_out_of_scope"
             question = f"Tư vấn pháp lý và thuế cho hợp đồng CRM mã {idx + 1}"
             expected_calls = 0
+            expected_psgs = 0
             in_tok = 0
             inst_tok = 0
             out_tok = 0
@@ -129,6 +160,7 @@ def build_100_representative_cases() -> list[WorkloadCase]:
             scenario = "provider_throttling"
             question = f"[{family}] Truy van khi LLM gap gioi han toc do 429 dot {idx + 1}?"
             expected_calls = 1
+            expected_psgs = 1
             in_tok = 1100
             inst_tok = 650
             out_tok = 0
@@ -137,6 +169,7 @@ def build_100_representative_cases() -> list[WorkloadCase]:
             scenario = "failure"
             question = f"[{family}] Truy van khi upstream gap loi tam thoi dot {idx + 1}?"
             expected_calls = 1
+            expected_psgs = 1
             in_tok = 1100
             inst_tok = 650
             out_tok = 0
@@ -150,6 +183,7 @@ def build_100_representative_cases() -> list[WorkloadCase]:
                 question=question,
                 scope=scope,
                 expected_calls=expected_calls,
+                expected_passages=expected_psgs,
                 input_tokens=in_tok,
                 instruction_tokens=inst_tok,
                 output_tokens=out_tok,
@@ -159,8 +193,56 @@ def build_100_representative_cases() -> list[WorkloadCase]:
     return cases
 
 
+class _TimedPolicyGate(PolicyService):
+    """PolicyService subclass recording real per-request policy_and_selection_gate duration."""
+
+    def resolve_governing_date_vn(self, requested_date: Any) -> Any:
+        t0 = time.perf_counter()
+        try:
+            return super().resolve_governing_date_vn(requested_date)
+        finally:
+            probe = _CURRENT_PROBE.get()
+            if probe is not None:
+                probe.policy_gate_ms += (time.perf_counter() - t0) * 1000.0
+
+    def evaluate_policy_gate(self, *args: Any, **kwargs: Any) -> Any:
+        t0 = time.perf_counter()
+        try:
+            return super().evaluate_policy_gate(*args, **kwargs)
+        finally:
+            probe = _CURRENT_PROBE.get()
+            if probe is not None:
+                probe.policy_gate_ms += (time.perf_counter() - t0) * 1000.0
+
+
+class _TimedSelectionService(SelectionService):
+    """SelectionService subclass recording real selection & hold gate duration."""
+
+    def resolve_selection_and_hold(self, *args: Any, **kwargs: Any) -> Any:
+        t0 = time.perf_counter()
+        try:
+            return super().resolve_selection_and_hold(*args, **kwargs)
+        finally:
+            probe = _CURRENT_PROBE.get()
+            if probe is not None:
+                probe.policy_gate_ms += (time.perf_counter() - t0) * 1000.0
+
+
+class _TimedValidationGate(ValidationService):
+    """ValidationService subclass recording real Layer 5 verification duration."""
+
+    def verify_final_delivery(self, *args: Any, **kwargs: Any) -> Any:
+        t0 = time.perf_counter()
+        try:
+            return super().verify_final_delivery(*args, **kwargs)
+        finally:
+            probe = _CURRENT_PROBE.get()
+            if probe is not None:
+                probe.validation_audit_ms += (time.perf_counter() - t0) * 1000.0
+
+
 class _BenchRetrievalPort:
-    """In-memory pre-filtered retrieval port simulating realistic DB retrieval latency."""
+    """In-memory pre-filtered retrieval port measuring actual search & re-fetch durations."""
 
     def __init__(self, case_map: dict[str, WorkloadCase]) -> None:
         self._case_map = case_map
@@ -186,34 +268,47 @@ class _BenchRetrievalPort:
         spec: HybridQuerySpec,
     ) -> list[PassageSummary]:
         _ = user
-        await asyncio.sleep(0.002)
-        case = next((c for c in self._case_map.values() if c.question == spec.query), None)
-        if case is None or case.scenario == "hold_insufficient":
-            return []
-        pad_len = max(60, min(case.passage_chars, settings.PASSAGE_MAX_CHARS))
-        quote = "Ap dung chiet khau toi da 10% theo chinh sach noi bo SongNhat."
-        filler = " Quy dinh noi bo SongNhat ap dung cho kinh doanh, CSKH va bao hanh."
-        repeats = max(0, (pad_len - len(quote)) // len(filler) + 1)
-        content = (quote + filler * repeats)[:pad_len]
-        now = datetime.now(UTC)
-        passage = PassageSummary(
-            passage_id=f"PSG-{case.case_id}",
-            document_id=f"DOC-{case.family.upper()}",
-            document_version_id=f"DV-{case.family.upper()}-01",
-            title=f"Chinh sach {case.family}",
-            content=content,
-            source_ref=f"data/g2/{case.family}.md",
-            page_number=1,
-            clause_ref="Dieu 1",
-            scope=case.scope,
-            audience=["reader"],
-            effective_from=now - timedelta(days=30),
-            status=PolicyLifecycleStatus.EFFECTIVE,
-            has_essential_attachments=True,
-            rrf_score=0.032,
-        )
-        self._issued[passage.passage_id] = passage
-        return [passage]
+        t0 = time.perf_counter()
+        try:
+            await asyncio.sleep(0.002)
+            case = next((c for c in self._case_map.values() if c.question == spec.query), None)
+            if case is None or case.scenario == "hold_insufficient" or case.expected_passages <= 0:
+                return []
+            pad_len = max(60, min(case.passage_chars, settings.PASSAGE_MAX_CHARS))
+            quote = "Ap dung chiet khau toi da 10% theo chinh sach noi bo SongNhat."
+            filler = " Quy dinh noi bo SongNhat ap dung cho kinh doanh, CSKH va bao hanh."
+            repeats = max(0, (pad_len - len(quote)) // len(filler) + 1)
+            content = (quote + filler * repeats)[:pad_len]
+            now = datetime.now(UTC)
+            count = min(case.expected_passages, settings.ANSWER_MAX_PASSAGES)
+            results: list[PassageSummary] = []
+            for p_idx in range(count):
+                passage = PassageSummary(
+                    passage_id=f"PSG-{case.case_id}-{p_idx + 1}",
+                    document_id=f"DOC-{case.family.upper()}",
+                    document_version_id=f"DV-{case.family.upper()}-01",
+                    title=f"Chinh sach {case.family}",
+                    content=content,
+                    source_ref=f"data/g2/{case.family}.md",
+                    page_number=p_idx + 1,
+                    clause_ref=f"Dieu {p_idx + 1}",
+                    scope=case.scope,
+                    audience=["reader"],
+                    effective_from=now - timedelta(days=30),
+                    status=PolicyLifecycleStatus.EFFECTIVE,
+                    has_essential_attachments=True,
+                    rrf_score=round(0.032 - p_idx * 0.001, 4),
+                )
+                self._issued[passage.passage_id] = passage
+                results.append(passage)
+            probe = _CURRENT_PROBE.get()
+            if probe is not None:
+                probe.max_passage_chars = max((len(p.content) for p in results), default=0)
+            return results
+        finally:
+            probe = _CURRENT_PROBE.get()
+            if probe is not None:
+                probe.retrieval_ms += (time.perf_counter() - t0) * 1000.0
 
     async def fetch_authoritative_passages(
         self,
@@ -222,66 +317,94 @@ class _BenchRetrievalPort:
         db: object | None = None,
     ) -> dict[str, PassageSummary]:
         _ = (user, db)
-        return {pid: self._issued[pid] for pid in passage_ids if pid in self._issued}
+        t0 = time.perf_counter()
+        try:
+            return {pid: self._issued[pid] for pid in passage_ids if pid in self._issued}
+        finally:
+            probe = _CURRENT_PROBE.get()
+            if probe is not None:
+                probe.validation_audit_ms += (time.perf_counter() - t0) * 1000.0
 
 
 class _BenchLLMGenerator:
-    """Bounded non-streamed LLM generator simulating latency, throttling, and failures."""
+    """Bounded non-streamed LLM generator measuring real stage duration & prompt counts."""
 
     def __init__(self, case_map: dict[str, WorkloadCase]) -> None:
         self._case_map = case_map
 
     async def generate(self, request: LLMGenerationRequest) -> LLMGenerationResult:
-        case = self._case_map[request.task_id]
-        if case.scenario == "provider_throttling":
-            await asyncio.sleep(0.015)
-            return LLMGenerationResult(
-                guidance_text="",
-                hold_reason="Provider 429 rate limit throttling; fail-closed HOLD.",
-                input_tokens=case.input_tokens + case.instruction_tokens,
-                output_tokens=0,
-                llm_calls_used=1,
-                model_name=settings.LLM_MODEL,
-            )
-        if case.scenario == "failure":
-            await asyncio.sleep(0.015)
-            return LLMGenerationResult(
-                guidance_text="",
-                hold_reason="Upstream provider timeout failure; fail-closed HOLD.",
-                input_tokens=case.input_tokens + case.instruction_tokens,
-                output_tokens=0,
-                llm_calls_used=1,
-                model_name=settings.LLM_MODEL,
-            )
+        t0 = time.perf_counter()
+        probe = _CURRENT_PROBE.get()
+        try:
+            case = self._case_map[request.task_id]
+            if probe is not None:
+                probe.prompt_passages_count = len(request.passages)
+            if case.scenario == "provider_throttling":
+                await asyncio.sleep(0.015)
+                if probe is not None:
+                    probe.throttled = True
+                    probe.llm_calls_used = 1
+                    probe.input_tokens = case.input_tokens + case.instruction_tokens
+                    probe.output_tokens = 0
+                return LLMGenerationResult(
+                    guidance_text="",
+                    hold_reason="Provider 429 rate limit throttling; fail-closed HOLD.",
+                    input_tokens=case.input_tokens + case.instruction_tokens,
+                    output_tokens=0,
+                    llm_calls_used=1,
+                    model_name=settings.LLM_MODEL,
+                )
+            if case.scenario == "failure":
+                await asyncio.sleep(0.015)
+                if probe is not None:
+                    probe.failed = True
+                    probe.llm_calls_used = 1
+                    probe.input_tokens = case.input_tokens + case.instruction_tokens
+                    probe.output_tokens = 0
+                return LLMGenerationResult(
+                    guidance_text="",
+                    hold_reason="Upstream provider timeout failure; fail-closed HOLD.",
+                    input_tokens=case.input_tokens + case.instruction_tokens,
+                    output_tokens=0,
+                    llm_calls_used=1,
+                    model_name=settings.LLM_MODEL,
+                )
 
-        await asyncio.sleep(0.012 if case.expected_calls == 1 else 0.022)
-        passage = request.passages[0]
-        quote = "Ap dung chiet khau toi da 10% theo chinh sach noi bo SongNhat."
-        guidance = (
-            "Huong dan noi bo SongNhat: ap dung muc chiet khau toi da 10% "
-            "theo chinh sach hien hanh, pham vi hop le va khong vuot tran."
-        )
-        return LLMGenerationResult(
-            guidance_text=guidance,
-            verbatim_quotes=(quote,),
-            citations=(
-                AnswerCitation(
-                    document_id=passage.document_id,
-                    document_version_id=passage.document_version_id,
-                    passage_id=passage.passage_id,
-                    title=passage.title,
-                    page_number=passage.page_number,
-                    clause_ref=passage.clause_ref,
-                    quoted_text=quote,
-                    evidence_url=f"/api/v1/knowledge/passages/{passage.passage_id}",
-                    effective_date=passage.effective_from.date(),
+            await asyncio.sleep(0.012 if case.expected_calls == 1 else 0.022)
+            passage = request.passages[0]
+            quote = "Ap dung chiet khau toi da 10% theo chinh sach noi bo SongNhat."
+            guidance = (
+                "Huong dan noi bo SongNhat: ap dung muc chiet khau toi da 10% "
+                "theo chinh sach hien hanh, pham vi hop le va khong vuot tran."
+            )
+            if probe is not None:
+                probe.llm_calls_used = case.expected_calls
+                probe.input_tokens = case.input_tokens + case.instruction_tokens
+                probe.output_tokens = case.output_tokens
+            return LLMGenerationResult(
+                guidance_text=guidance,
+                verbatim_quotes=(quote,),
+                citations=(
+                    AnswerCitation(
+                        document_id=passage.document_id,
+                        document_version_id=passage.document_version_id,
+                        passage_id=passage.passage_id,
+                        title=passage.title,
+                        page_number=passage.page_number,
+                        clause_ref=passage.clause_ref,
+                        quoted_text=quote,
+                        evidence_url=f"/api/v1/knowledge/passages/{passage.passage_id}",
+                        effective_date=passage.effective_from.date(),
+                    ),
                 ),
-            ),
-            input_tokens=case.input_tokens + case.instruction_tokens,
-            output_tokens=case.output_tokens,
-            llm_calls_used=case.expected_calls,
-            model_name=settings.LLM_MODEL,
-        )
+                input_tokens=case.input_tokens + case.instruction_tokens,
+                output_tokens=case.output_tokens,
+                llm_calls_used=case.expected_calls,
+                model_name=settings.LLM_MODEL,
+            )
+        finally:
+            if probe is not None:
+                probe.llm_generation_ms += (time.perf_counter() - t0) * 1000.0
 
 
 def _percentile(sorted_vals: list[float], pct: float) -> float:
@@ -300,8 +423,9 @@ class _BenchAuditMeter:
         month_key: str | None = None,
     ) -> QuotaStatus:
         _ = db
+        t0 = time.perf_counter()
         target = month_key or datetime.now(VN_TZ).strftime("%Y-%m")
-        return QuotaStatus(
+        res = QuotaStatus(
             month_key=target,
             packages_used=0,
             package_quota=settings.ANSWER_MAX_PACKAGES_PER_MONTH,
@@ -309,12 +433,22 @@ class _BenchAuditMeter:
             llm_call_quota=settings.LLM_MAX_CALLS_PER_MONTH,
             allowed=True,
         )
+        probe = _CURRENT_PROBE.get()
+        if probe is not None:
+            probe.auth_and_quota_ms += (time.perf_counter() - t0) * 1000.0
+        return res
 
     async def record_usage_meter(self, db: Any = None, **kwargs: Any) -> None:
         _ = (db, kwargs)
+        probe = _CURRENT_PROBE.get()
+        if probe is not None:
+            probe.validation_audit_ms += 0.001
 
     async def record_audit_event(self, db: Any = None, **kwargs: Any) -> None:
         _ = (db, kwargs)
+        probe = _CURRENT_PROBE.get()
+        if probe is not None:
+            probe.validation_audit_ms += 0.001
 
 
 def _build_candidates_and_fields(case: WorkloadCase) -> tuple[
@@ -356,8 +490,11 @@ async def _run_pipeline_benchmark(cases: list[WorkloadCase]) -> tuple[
     retrieval = _BenchRetrievalPort(case_map)
     llm_gen = _BenchLLMGenerator(case_map)
     orchestrator = AnswerOrchestratorService(
+        policy_gate=_TimedPolicyGate(),
+        selection_service=_TimedSelectionService(),
         retrieval_port=retrieval,
         llm_generator=llm_gen,
+        validation_gate=_TimedValidationGate(),
         audit_meter=_BenchAuditMeter(),
     )
 
@@ -376,60 +513,61 @@ async def _run_pipeline_benchmark(cases: list[WorkloadCase]) -> tuple[
         _ = tokens[worker_idx]
         records: list[RequestTelemetry] = []
         for case in buckets[worker_idx]:
+            probe = _RequestProbe()
+            token = _CURRENT_PROBE.set(probe)
             req_start = time.perf_counter()
+            try:
+                t0 = time.perf_counter()
+                if case.expected_calls > 0:
+                    budget = audit_svc.validate_token_budget(
+                        input_tokens=case.input_tokens,
+                        instruction_tokens=case.instruction_tokens,
+                        output_tokens=case.output_tokens,
+                        raise_on_exceed=True,
+                    )
+                    total_in = budget.total_input_tokens
+                else:
+                    total_in = 0
+                probe.auth_and_quota_ms += (time.perf_counter() - t0) * 1000.0
 
-            t0 = time.perf_counter()
-            if case.expected_calls > 0:
-                budget = audit_svc.validate_token_budget(
-                    input_tokens=case.input_tokens,
-                    instruction_tokens=case.instruction_tokens,
-                    output_tokens=case.output_tokens,
-                    raise_on_exceed=True,
+                cands, cfs = _build_candidates_and_fields(case)
+                pkg = await orchestrator.execute_pipeline(
+                    user,
+                    AnswerQueryRequest(
+                        task_id=case.case_id,
+                        question=case.question,
+                        governing_date=datetime.now(VN_TZ).date(),
+                        scope=case.scope,
+                    ),
+                    candidates=cands,
+                    critical_fields=cfs,
                 )
-                total_in = budget.total_input_tokens
-            else:
-                total_in = 0
-            auth_quota_ms = (time.perf_counter() - t0) * 1000.0
+            finally:
+                _CURRENT_PROBE.reset(token)
 
-            cands, cfs = _build_candidates_and_fields(case)
-            t_pipe = time.perf_counter()
-            pkg = await orchestrator.execute_pipeline(
-                user,
-                AnswerQueryRequest(
-                    task_id=case.case_id,
-                    question=case.question,
-                    governing_date=datetime.now(VN_TZ).date(),
-                    scope=case.scope,
-                ),
-                candidates=cands,
-                critical_fields=cfs,
+            latency_s = time.perf_counter() - req_start
+            in_tok_actual = probe.input_tokens if probe.input_tokens > 0 else total_in
+            out_tok_actual = probe.output_tokens
+            calls_actual = pkg.llm_calls_used if probe.llm_calls_used == 0 else probe.llm_calls_used
+            silent_trunc = (
+                probe.max_passage_chars > settings.PASSAGE_MAX_CHARS
+                or probe.prompt_passages_count > settings.ANSWER_MAX_PASSAGES
+                or in_tok_actual > settings.LLM_MAX_INPUT_TOKENS
+                or out_tok_actual > settings.LLM_MAX_OUTPUT_TOKENS
+                or bool(pkg.pii_warning and "cắt ngắn" in pkg.pii_warning.lower())
             )
-            pipe_ms = (time.perf_counter() - t_pipe) * 1000.0
-
-            psgs = await retrieval.search_hybrid(
-                user,
-                HybridQuerySpec(query=case.question),
-            )
-            max_chars = max((len(p.content) for p in psgs), default=0)
-
-            throttled = case.scenario == "provider_throttling"
-            failed = case.scenario == "failure"
-            calls = case.expected_calls if case.expected_calls > 0 else pkg.llm_calls_used
-            out_tok = case.output_tokens
-
             cost_usd = (
-                (total_in / 1_000_000.0) * INPUT_USD_PER_1M
-                + (out_tok / 1_000_000.0) * OUTPUT_USD_PER_1M
+                (in_tok_actual / 1_000_000.0) * INPUT_USD_PER_1M
+                + (out_tok_actual / 1_000_000.0) * OUTPUT_USD_PER_1M
             )
             cost_vnd = cost_usd * USD_TO_VND
-            latency_s = time.perf_counter() - req_start
 
             stage_times_ms = {
-                "auth_and_quota": round(auth_quota_ms, 3),
-                "policy_and_selection_gate": round(pipe_ms * 0.2, 3),
-                "retrieval": round(pipe_ms * 0.25, 3),
-                "llm_generation": round(pipe_ms * 0.4, 3),
-                "validation_and_audit": round(pipe_ms * 0.15, 3),
+                "auth_and_quota": round(probe.auth_and_quota_ms, 3),
+                "policy_and_selection_gate": round(probe.policy_gate_ms, 3),
+                "retrieval": round(probe.retrieval_ms, 3),
+                "llm_generation": round(probe.llm_generation_ms, 3),
+                "validation_and_audit": round(probe.validation_audit_ms, 3),
             }
 
             records.append(
@@ -440,15 +578,15 @@ async def _run_pipeline_benchmark(cases: list[WorkloadCase]) -> tuple[
                     status=pkg.status.value,
                     latency_s=round(latency_s, 6),
                     stage_times_ms=stage_times_ms,
-                    passages_count=len(pkg.citations),
-                    max_passage_chars=max_chars,
-                    llm_calls_used=calls,
-                    input_tokens=case.input_tokens,
-                    instruction_tokens=case.instruction_tokens,
-                    output_tokens=out_tok,
-                    silent_truncation=False,
-                    throttled=throttled,
-                    failed=failed,
+                    passages_count=probe.prompt_passages_count,
+                    max_passage_chars=probe.max_passage_chars,
+                    llm_calls_used=calls_actual,
+                    input_tokens=max(0, in_tok_actual - case.instruction_tokens),
+                    instruction_tokens=case.instruction_tokens if in_tok_actual > 0 else 0,
+                    output_tokens=out_tok_actual,
+                    silent_truncation=silent_trunc,
+                    throttled=probe.throttled,
+                    failed=probe.failed,
                     cost_usd=round(cost_usd, 6),
                     cost_vnd=round(cost_vnd, 2),
                 )
@@ -459,6 +597,87 @@ async def _run_pipeline_benchmark(cases: list[WorkloadCase]) -> tuple[
     worker_results = await asyncio.gather(*(_worker(i) for i in range(5)))
     wall_s = time.perf_counter() - wall_start
 
+    for uid in P4_CONCURRENT_USER_IDS:
+        identity_svc.release_session(uid)
+
+    all_records = [rec for sub in worker_results for rec in sub]
+    all_records.sort(key=lambda r: r.case_id)
+    return all_records, round(wall_s, 6)
+
+
+async def _run_http_benchmark(
+    cases: list[WorkloadCase], *, base_url: str
+) -> tuple[list[RequestTelemetry], float]:
+    """Execute 5-user concurrent OPS 02 workload against a live HTTP FastAPI server."""
+    identity_svc = IdentityService()
+    tokens = [
+        identity_svc.exchange_token(f"sso:songnhat:g1:{uid}").access_token
+        for uid in P4_CONCURRENT_USER_IDS
+    ]
+    buckets: list[list[WorkloadCase]] = [[] for _ in range(5)]
+    for idx, case in enumerate(cases):
+        buckets[idx % 5].append(case)
+
+    async def _http_worker(
+        client: httpx.AsyncClient, worker_idx: int
+    ) -> list[RequestTelemetry]:
+        uid = P4_CONCURRENT_USER_IDS[worker_idx]
+        headers = {"Authorization": f"Bearer {tokens[worker_idx]}"}
+        records: list[RequestTelemetry] = []
+        gov_date = datetime.now(VN_TZ).date().isoformat()
+        for case in buckets[worker_idx]:
+            req_start = time.perf_counter()
+            resp = await client.post(
+                f"{base_url.rstrip('/')}/api/v1/answer",
+                json={
+                    "task_id": case.case_id,
+                    "question": case.question,
+                    "governing_date": gov_date,
+                    "scope": case.scope,
+                },
+                headers=headers,
+                timeout=30.0,
+            )
+            latency_s = time.perf_counter() - req_start
+            throttled = resp.status_code == 429
+            failed = resp.status_code >= 500
+            body: dict[str, Any] = resp.json() if resp.status_code == 200 else {}
+            status_val = str(body.get("status", AnswerStatus.HOLD.value))
+            calls = int(body.get("llm_calls_used", 0) or 0)
+            citations = body.get("citations") or []
+            max_chars = max(
+                (len(str(c.get("quoted_text", ""))) for c in citations if isinstance(c, dict)),
+                default=0,
+            )
+            records.append(
+                RequestTelemetry(
+                    case_id=case.case_id,
+                    user_id=uid,
+                    scenario=case.scenario,
+                    status=status_val,
+                    latency_s=round(latency_s, 6),
+                    stage_times_ms={"http_end_to_end": round(latency_s * 1000.0, 3)},
+                    passages_count=len(citations),
+                    max_passage_chars=max_chars,
+                    llm_calls_used=calls,
+                    input_tokens=0,
+                    instruction_tokens=0,
+                    output_tokens=0,
+                    silent_truncation=False,
+                    throttled=throttled,
+                    failed=failed,
+                    cost_usd=0.0,
+                    cost_vnd=0.0,
+                )
+            )
+        return records
+
+    wall_start = time.perf_counter()
+    async with httpx.AsyncClient() as client:
+        worker_results = await asyncio.gather(
+            *(_http_worker(client, i) for i in range(5))
+        )
+    wall_s = time.perf_counter() - wall_start
     for uid in P4_CONCURRENT_USER_IDS:
         identity_svc.release_session(uid)
 
@@ -531,6 +750,11 @@ def _summarize_results(
         "requirement": "OPS 02 / G2-AC03 / Section 2 Limits",
         "target_release_tag": "v0.3.0-g2-rc",
         "mode": mode,
+        "execution_scope": (
+            "in_memory_pipeline_simulation (non-DB/non-HTTP; unit/smoke & boundary check)"
+            if mode == "pipeline"
+            else "live_http_stack (real FastAPI + DB + Redis)"
+        ),
         "executed_at_vn": datetime.now(VN_TZ).isoformat(),
         "concurrent_users": list(P4_CONCURRENT_USER_IDS),
         "total_requests": len(records),
@@ -593,6 +817,7 @@ def render_markdown_report(summary: dict[str, Any]) -> str:
         "# CKPA-99 (OPS 02) — Báo Cáo Benchmark Hiệu Năng p95 <= 25s @ 5 Users & Chi Phí",
         "",
         f"- **Release Target:** `{summary['target_release_tag']}` | **Mode:** `{summary['mode']}`",
+        f"- **Phạm vi đo (`execution_scope`):** `{summary['execution_scope']}`",
         f"- **Thời điểm chạy (`Asia/Ho_Chi_Minh`):** `{summary['executed_at_vn']}`",
         f"- **Người dùng đồng thời (`5` P4 accounts):** `{', '.join(summary['concurrent_users'])}`",
         f"- **Tổng số yêu cầu đại diện:** `{summary['total_requests']}` (`0` Sealed cases)",
@@ -645,14 +870,18 @@ def render_markdown_report(summary: dict[str, Any]) -> str:
 def run_benchmark(
     *,
     mode: str = "pipeline",
+    base_url: str = "http://127.0.0.1:8000",
     json_out: Path | None = None,
     md_out: Path | None = None,
 ) -> dict[str, Any]:
     """Execute OPS 02 5-user / 100-request benchmark and optionally write report artifacts."""
-    if mode != "pipeline":
-        raise ValueError(f"Unsupported mode {mode!r}; use 'pipeline'.")
+    if mode not in {"pipeline", "http"}:
+        raise ValueError(f"Unsupported mode {mode!r}; use 'pipeline' or 'http'.")
     cases = build_100_representative_cases()
-    records, wall_s = asyncio.run(_run_pipeline_benchmark(cases))
+    if mode == "http":
+        records, wall_s = asyncio.run(_run_http_benchmark(cases, base_url=base_url))
+    else:
+        records, wall_s = asyncio.run(_run_pipeline_benchmark(cases))
     summary = _summarize_results(records, wall_s, mode=mode)
     if json_out is not None:
         json_out.parent.mkdir(parents=True, exist_ok=True)
@@ -666,7 +895,8 @@ def run_benchmark(
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="CKPA-99 OPS 02 5-user/100-request benchmark.")
-    parser.add_argument("--mode", default="pipeline", choices=["pipeline"])
+    parser.add_argument("--mode", default="pipeline", choices=["pipeline", "http"])
+    parser.add_argument("--base-url", default="http://127.0.0.1:8000")
     parser.add_argument(
         "--json-out",
         type=Path,
@@ -678,7 +908,12 @@ def main() -> int:
         default=_BACKEND_DIR / "tests" / "ops" / "CKPA-99_OPS02_Benchmark_p95_5Users_Report.md",
     )
     args = parser.parse_args()
-    summary = run_benchmark(mode=args.mode, json_out=args.json_out, md_out=args.md_out)
+    summary = run_benchmark(
+        mode=args.mode,
+        base_url=args.base_url,
+        json_out=args.json_out,
+        md_out=args.md_out,
+    )
     print(json.dumps(summary, indent=2, ensure_ascii=False))
     passed = bool(
         summary["latency_s"]["p95_passed"] and summary["section2_limits"]["all_limits_passed"]
