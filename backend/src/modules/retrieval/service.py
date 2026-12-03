@@ -1,7 +1,9 @@
 """Pre-filtered hybrid Vietnamese retrieval service (ANS 02, VN 01, SEC 01, KNW 03)."""
 
 import re
+import unicodedata
 from datetime import date, datetime
+from functools import lru_cache
 from zoneinfo import ZoneInfo
 
 from sqlalchemy import select
@@ -9,6 +11,7 @@ from sqlalchemy import select
 from src.config import settings
 from src.modules.knowledge.models import DocumentVersion, Passage
 from src.modules.knowledge.schemas import PassageSummary
+from src.modules.retrieval.cache import PermissionScopedRetrievalCache
 from src.modules.retrieval.models import (
     VIETNAMESE_CRM_SYNONYMS,
     VIETNAMESE_NEGATIONS,
@@ -55,6 +58,11 @@ _PATTERN_PRESERVED_NEG = re.compile(
 )
 
 
+@lru_cache(maxsize=4)
+def _get_tz(tz_name: str) -> ZoneInfo:
+    return ZoneInfo(tz_name)
+
+
 def _to_vn_date(dt: datetime | date, tz: ZoneInfo) -> date:
     """Convert datetime/date to VN calendar date, localizing naive datetimes to VN TZ."""
     if isinstance(dt, datetime):
@@ -66,9 +74,12 @@ def _to_vn_date(dt: datetime | date, tz: ZoneInfo) -> date:
 class RetrievalService:
     """Filters by permission/lifecycle before ranking and preserves Vietnamese negations."""
 
+    def __init__(self, cache: PermissionScopedRetrievalCache | None = None) -> None:
+        self._cache = cache
+
     def detect_preserved_negations(self, text: str) -> list[str]:
         """Detect and isolate all approved Vietnamese negation markers (ANS 02, ANS 07)."""
-        lowered = text.lower()
+        lowered = unicodedata.normalize("NFC", text).lower()
         # Map unaccented negations first using compiled O(1) pattern
         lowered = _PATTERN_NEG.sub(
             lambda m: UNACCENT_NEGATIONS_MAP[m.group(0).lower()],
@@ -80,7 +91,7 @@ class RetrievalService:
 
     def normalize_query_vi(self, query: str) -> tuple[str, list[str]]:
         """Normalize whitespace, map unaccented phrases, expand CRM synonyms, preserve negations."""
-        cleaned = re.sub(r"\s+", " ", query.strip())
+        cleaned = re.sub(r"\s+", " ", unicodedata.normalize("NFC", query).strip())
         normalized = cleaned.lower()
 
         # Step 1: Map common unaccented CRM terms to standard Vietnamese accented terms (VN 01)
@@ -142,7 +153,7 @@ class RetrievalService:
         limit = min(top_k or settings.ANSWER_MAX_PASSAGES, settings.ANSWER_MAX_PASSAGES)
         filtered: list[PassageSummary] = []
 
-        tz = ZoneInfo(settings.APP_TIMEZONE)
+        tz = _get_tz(settings.APP_TIMEZONE)
         target_date = governing_date
         if target_date is None:
             target_date = datetime.now(tz).date()
@@ -257,6 +268,58 @@ class RetrievalService:
             allow_future_preview=spec.allow_future_preview,
             top_k=spec.top_k,
         )
+
+    def search_prefiltered_candidates(
+        self,
+        user: AuthenticatedUser,
+        spec: HybridQuerySpec,
+        candidates: list[PassageSummary],
+    ) -> list[PassageSummary]:
+        """Pre-filter, rank deterministically via RRF, and optionally cache per-user hits."""
+        if self._cache is not None:
+            cached = self._cache.get(user, spec)
+            if cached is not None:
+                return cached
+
+        normalized, expanded = self.normalize_query_vi(spec.query)
+        version_set = set(spec.applicable_version_ids)
+        scoped_pool = [
+            p
+            for p in candidates
+            if not version_set or p.document_version_id in version_set
+        ]
+        # Pre-filter RBAC + 7 lifecycle states BEFORE ranking (never rank unauthorized text)
+        eligible = self.prefilter_passages(
+            user,
+            scoped_pool,
+            governing_date=spec.governing_date,
+            scope_filter=spec.scope_filter,
+            allow_historical=spec.allow_historical,
+            allow_future_preview=spec.allow_future_preview,
+            top_k=len(scoped_pool) or settings.ANSWER_MAX_PASSAGES,
+        )
+        if not eligible:
+            return []
+
+        query_terms = set(re.findall(r"[\w]+", normalized)) | {
+            t for term in expanded for t in re.findall(r"[\w]+", term.lower())
+        }
+        scored: list[tuple[float, PassageSummary]] = []
+        for idx, passage in enumerate(eligible, start=1):
+            haystack = unicodedata.normalize("NFC", f"{passage.title} {passage.content}").lower()
+            overlap = sum(1 for tok in query_terms if tok in haystack)
+            fts_rank = 1 if overlap > 0 else len(eligible)
+            # Combine lexical signal with stable order via deterministic RRF
+            rrf = self.compute_rrf_score(idx, fts_rank, None, k=60) + (overlap * 0.001)
+            scored.append((rrf, passage))
+
+        scored.sort(key=lambda item: item[0], reverse=True)
+        limit = min(spec.top_k or settings.ANSWER_MAX_PASSAGES, settings.ANSWER_MAX_PASSAGES)
+        ranked = [p for _, p in scored[:limit]]
+
+        if self._cache is not None:
+            self._cache.put(user, spec, ranked)
+        return ranked
 
     async def fetch_authoritative_passages(
         self,

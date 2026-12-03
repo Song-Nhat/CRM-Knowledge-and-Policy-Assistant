@@ -4,7 +4,7 @@ from datetime import datetime
 from zlib import crc32
 from zoneinfo import ZoneInfo
 
-from sqlalchemy import func, select, text
+from sqlalchemy import case, func, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.config import settings
@@ -54,25 +54,12 @@ class AuditService:
             func.coalesce(func.sum(UsageCostMeter.llm_calls), 0),
             func.coalesce(func.sum(UsageCostMeter.input_tokens), 0),
             func.coalesce(func.sum(UsageCostMeter.output_tokens), 0),
+            func.coalesce(func.sum(case((UsageCostMeter.is_hold.is_(True), 1), else_=0)), 0),
+            func.coalesce(func.sum(case((UsageCostMeter.is_error.is_(True), 1), else_=0)), 0),
         ).where(UsageCostMeter.month_key == target_month)
-        total_pkg, total_calls, total_in, total_out = (await db.execute(stmt)).one()
-
-        holds = (
-            await db.execute(
-                select(func.count(UsageCostMeter.id)).where(
-                    UsageCostMeter.month_key == target_month,
-                    UsageCostMeter.is_hold.is_(True),
-                )
-            )
-        ).scalar_one()
-        errors = (
-            await db.execute(
-                select(func.count(UsageCostMeter.id)).where(
-                    UsageCostMeter.month_key == target_month,
-                    UsageCostMeter.is_error.is_(True),
-                )
-            )
-        ).scalar_one()
+        total_pkg, total_calls, total_in, total_out, holds, errors = (
+            await db.execute(stmt)
+        ).one()
 
         return CostMeterSummaryResponse(
             month_key=target_month,
