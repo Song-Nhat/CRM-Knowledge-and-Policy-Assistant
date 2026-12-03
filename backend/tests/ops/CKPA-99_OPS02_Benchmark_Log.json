@@ -5,7 +5,7 @@
     "target_release_tag": "v0.3.0-g2-rc",
     "mode": "pipeline",
     "execution_scope": "in_memory_pipeline_simulation (non-DB/non-HTTP; unit/smoke & boundary check)",
-    "executed_at_vn": "2026-12-03T11:40:44.936694+07:00",
+    "executed_at_vn": "2026-12-03T11:58:30.903321+07:00",
     "concurrent_users": [
       "p4-staff-sales-01",
       "p4-staff-sales-02",
@@ -15,39 +15,39 @@
     ],
     "total_requests": 100,
     "sealed_cases_used": 0,
-    "wall_time_s": 0.809199,
-    "throughput_rps": 123.58,
+    "wall_time_s": 0.727224,
+    "throughput_rps": 137.51,
     "latency_s": {
-      "min": 0.000132,
-      "p50": 0.035308,
-      "p90": 0.051763,
-      "p95": 0.065135,
-      "p99": 0.101796,
-      "max": 0.105111,
-      "mean": 0.032619,
+      "min": 0.000237,
+      "p50": 0.034682,
+      "p90": 0.050039,
+      "p95": 0.055157,
+      "p99": 0.088719,
+      "max": 0.088874,
+      "mean": 0.03214,
       "sla_p95_max_s": 25.0,
       "p95_passed": true
     },
     "stage_times_ms": {
       "auth_and_quota": {
-        "mean_ms": 0.042,
-        "p95_ms": 0.094
+        "mean_ms": 0.063,
+        "p95_ms": 0.161
       },
       "policy_and_selection_gate": {
-        "mean_ms": 0.057,
-        "p95_ms": 0.093
+        "mean_ms": 0.195,
+        "p95_ms": 0.476
       },
       "retrieval": {
-        "mean_ms": 10.917,
-        "p95_ms": 29.542
+        "mean_ms": 8.934,
+        "p95_ms": 19.595
       },
       "llm_generation": {
-        "mean_ms": 17.301,
-        "p95_ms": 32.475
+        "mean_ms": 18.078,
+        "p95_ms": 32.551
       },
       "validation_and_audit": {
-        "mean_ms": 0.077,
-        "p95_ms": 0.18
+        "mean_ms": 0.097,
+        "p95_ms": 0.307
       }
     },
     "outcomes": {
@@ -88,13 +88,13 @@
       "user_id": "p4-staff-sales-01",
       "scenario": "answered",
       "status": "answered",
-      "latency_s": 0.047949,
+      "latency_s": 0.0363,
       "stage_times_ms": {
-        "auth_and_quota": 0.048,
-        "policy_and_selection_gate": 0.072,
-        "retrieval": 5.672,
-        "llm_generation": 25.284,
-        "validation_and_audit": 0.034
+        "auth_and_quota": 0.143,
+        "policy_and_selection_gate": 0.683,
+        "retrieval": 5.578,
+        "llm_generation": 25.87,
+        "validation_and_audit": 0.065
       },
       "passages_count": 1,
       "max_passage_chars": 450,
@@ -113,13 +113,13 @@
       "user_id": "p4-staff-sales-02",
       "scenario": "answered",
       "status": "answered",
-      "latency_s": 0.036358,
+      "latency_s": 0.032241,
       "stage_times_ms": {
-        "auth_and_quota": 0.023,
-        "policy_and_selection_gate": 0.024,
-        "retrieval": 12.184,
-        "llm_generation": 22.364,
-        "validation_and_audit": 0.216
+        "auth_and_quota": 0.062,
+        "policy_and_selection_gate": 0.178,
+        "retrieval": 8.039,
+        "llm_generation": 19.671,
+        "validation_and_audit": 0.259
       },
       "passages_count": 2,
       "max_passage_chars": 570,
@@ -138,13 +138,13 @@
       "user_id": "p4-staff-cs-01",
       "scenario": "answered",
       "status": "answered",
-      "latency_s": 0.036576,
+      "latency_s": 0.032497,
       "stage_times_ms": {
-        "auth_and_quota": 0.014,
-        "policy_and_selection_gate": 0.019,
-        "retrieval": 13.381,
-        "llm_generation": 20.563,
-        "validation_and_audit": 0.047
+        "auth_and_quota": 0.042,
+        "policy_and_selection_gate": 0.186,
+        "retrieval": 11.101,
+        "llm_generation": 16.077,
+        "validation_and_audit": 0.116
       },
       "passages_count": 3,
       "max_passage_chars": 690,
@@ -163,13 +163,13 @@
       "user_id": "p4-staff-warranty-01",
       "scenario": "answered",
       "status": "answered",
-      "latency_s": 0.036717,
+      "latency_s": 0.055157,
       "stage_times_ms": {
-        "auth_and_quota": 0.017,
-        "policy_and_selection_gate": 0.016,
-        "retrieval": 15.748,
-        "llm_generation": 18.761,
-        "validation_and_audit": 0.037
+        "auth_and_quota": 0.201,
+        "policy_and_selection_gate": 0.18,
+        "retrieval": 15.555,
+        "llm_generation": 29.583,
+        "validation_and_audit": 0.209
       },
       "passages_count": 4,
       "max_passage_chars": 810,
@@ -188,13 +188,13 @@
       "user_id": "p4-staff-warranty-02",
       "scenario": "answered",
       "status": "answered",
-      "latency_s": 0.036837,
+      "latency_s": 0.05511,
       "stage_times_ms": {
-        "auth_and_quota": 0.011,
-        "policy_and_selection_gate": 0.017,
-        "retrieval": 17.644,
-        "llm_generation": 17.627,
-        "validation_and_audit": 0.03
+        "auth_and_quota": 0.053,
+        "policy_and_selection_gate": 0.439,
+        "retrieval": 24.052,
+        "llm_generation": 25.188,
+        "validation_and_audit": 0.061
       },
       "passages_count": 1,
       "max_passage_chars": 930,
@@ -213,13 +213,13 @@
       "user_id": "p4-staff-sales-01",
       "scenario": "answered",
       "status": "answered",
-      "latency_s": 0.062652,
+      "latency_s": 0.051481,
       "stage_times_ms": {
-        "auth_and_quota": 0.016,
-        "policy_and_selection_gate": 0.022,
-        "retrieval": 34.382,
-        "llm_generation": 24.154,
-        "validation_and_audit": 0.143
+        "auth_and_quota": 0.048,
+        "policy_and_selection_gate": 0.199,
+        "retrieval": 17.538,
+        "llm_generation": 29.997,
+        "validation_and_audit": 0.062
       },
       "passages_count": 2,
       "max_passage_chars": 1050,
@@ -238,13 +238,13 @@
       "user_id": "p4-staff-sales-02",
       "scenario": "answered",
       "status": "answered",
-      "latency_s": 0.040341,
+      "latency_s": 0.025565,
       "stage_times_ms": {
-        "auth_and_quota": 0.033,
-        "policy_and_selection_gate": 0.033,
-        "retrieval": 15.613,
-        "llm_generation": 15.962,
-        "validation_and_audit": 0.15
+        "auth_and_quota": 0.055,
+        "policy_and_selection_gate": 0.205,
+        "retrieval": 3.15,
+        "llm_generation": 14.098,
+        "validation_and_audit": 0.09
       },
       "passages_count": 3,
       "max_passage_chars": 1170,
@@ -263,13 +263,13 @@
       "user_id": "p4-staff-cs-01",
       "scenario": "answered",
       "status": "answered",
-      "latency_s": 0.047088,
+      "latency_s": 0.052121,
       "stage_times_ms": {
-        "auth_and_quota": 0.016,
-        "policy_and_selection_gate": 0.019,
-        "retrieval": 23.178,
-        "llm_generation": 17.961,
-        "validation_and_audit": 0.057
+        "auth_and_quota": 0.498,
+        "policy_and_selection_gate": 0.208,
+        "retrieval": 9.315,
+        "llm_generation": 32.551,
+        "validation_and_audit": 0.063
       },
       "passages_count": 4,
       "max_passage_chars": 1290,
@@ -288,13 +288,13 @@
       "user_id": "p4-staff-warranty-01",
       "scenario": "answered",
       "status": "answered",
-      "latency_s": 0.047412,
+      "latency_s": 0.041914,
       "stage_times_ms": {
-        "auth_and_quota": 0.015,
-        "policy_and_selection_gate": 0.019,
-        "retrieval": 28.571,
-        "llm_generation": 17.375,
-        "validation_and_audit": 0.041
+        "auth_and_quota": 0.046,
+        "policy_and_selection_gate": 0.148,
+        "retrieval": 17.405,
+        "llm_generation": 21.275,
+        "validation_and_audit": 0.063
       },
       "passages_count": 1,
       "max_passage_chars": 450,
@@ -313,13 +313,13 @@
       "user_id": "p4-staff-warranty-02",
       "scenario": "answered",
       "status": "answered",
-      "latency_s": 0.051763,
+      "latency_s": 0.042292,
       "stage_times_ms": {
-        "auth_and_quota": 0.014,
-        "policy_and_selection_gate": 0.018,
-        "retrieval": 29.542,
-        "llm_generation": 17.348,
-        "validation_and_audit": 0.093
+        "auth_and_quota": 0.032,
+        "policy_and_selection_gate": 0.112,
+        "retrieval": 19.595,
+        "llm_generation": 19.322,
+        "validation_and_audit": 0.057
       },
       "passages_count": 2,
       "max_passage_chars": 570,
@@ -338,13 +338,13 @@
       "user_id": "p4-staff-sales-01",
       "scenario": "answered",
       "status": "answered",
-      "latency_s": 0.051398,
+      "latency_s": 0.034682,
       "stage_times_ms": {
-        "auth_and_quota": 0.164,
-        "policy_and_selection_gate": 0.105,
-        "retrieval": 14.209,
-        "llm_generation": 32.475,
-        "validation_and_audit": 0.047
+        "auth_and_quota": 0.035,
+        "policy_and_selection_gate": 0.117,
+        "retrieval": 8.335,
+        "llm_generation": 22.338,
+        "validation_and_audit": 0.201
       },
       "passages_count": 3,
       "max_passage_chars": 690,
@@ -363,13 +363,13 @@
       "user_id": "p4-staff-sales-02",
       "scenario": "answered",
       "status": "answered",
-      "latency_s": 0.025099,
+      "latency_s": 0.042307,
       "stage_times_ms": {
-        "auth_and_quota": 0.056,
-        "policy_and_selection_gate": 0.049,
-        "retrieval": 7.389,
-        "llm_generation": 12.774,
-        "validation_and_audit": 0.18
+        "auth_and_quota": 0.06,
+        "policy_and_selection_gate": 0.153,
+        "retrieval": 21.355,
+        "llm_generation": 15.031,
+        "validation_and_audit": 0.049
       },
       "passages_count": 4,
       "max_passage_chars": 810,
@@ -388,13 +388,13 @@
       "user_id": "p4-staff-cs-01",
       "scenario": "answered",
       "status": "answered",
-      "latency_s": 0.035748,
+      "latency_s": 0.033565,
       "stage_times_ms": {
-        "auth_and_quota": 0.189,
-        "policy_and_selection_gate": 0.04,
-        "retrieval": 5.636,
-        "llm_generation": 27.91,
-        "validation_and_audit": 0.079
+        "auth_and_quota": 0.034,
+        "policy_and_selection_gate": 0.167,
+        "retrieval": 4.041,
+        "llm_generation": 24.119,
+        "validation_and_audit": 0.109
       },
       "passages_count": 1,
       "max_passage_chars": 930,
@@ -413,13 +413,13 @@
       "user_id": "p4-staff-warranty-01",
       "scenario": "answered",
       "status": "answered",
-      "latency_s": 0.036952,
+      "latency_s": 0.028108,
       "stage_times_ms": {
-        "auth_and_quota": 0.018,
-        "policy_and_selection_gate": 0.021,
-        "retrieval": 6.744,
-        "llm_generation": 26.92,
-        "validation_and_audit": 0.061
+        "auth_and_quota": 0.059,
+        "policy_and_selection_gate": 0.156,
+        "retrieval": 6.444,
+        "llm_generation": 15.53,
+        "validation_and_audit": 0.105
       },
       "passages_count": 2,
       "max_passage_chars": 1050,
@@ -438,13 +438,13 @@
       "user_id": "p4-staff-warranty-02",
       "scenario": "answered",
       "status": "answered",
-      "latency_s": 0.032729,
+      "latency_s": 0.038972,
       "stage_times_ms": {
-        "auth_and_quota": 0.05,
-        "policy_and_selection_gate": 0.065,
-        "retrieval": 4.771,
-        "llm_generation": 24.059,
-        "validation_and_audit": 0.04
+        "auth_and_quota": 0.033,
+        "policy_and_selection_gate": 0.182,
+        "retrieval": 10.756,
+        "llm_generation": 20.92,
+        "validation_and_audit": 0.412
       },
       "passages_count": 3,
       "max_passage_chars": 1170,
@@ -463,13 +463,13 @@
       "user_id": "p4-staff-sales-01",
       "scenario": "answered",
       "status": "answered",
-      "latency_s": 0.039613,
+      "latency_s": 0.042868,
       "stage_times_ms": {
-        "auth_and_quota": 0.023,
-        "policy_and_selection_gate": 0.023,
-        "retrieval": 5.936,
-        "llm_generation": 24.274,
-        "validation_and_audit": 0.136
+        "auth_and_quota": 0.118,
+        "policy_and_selection_gate": 0.69,
+        "retrieval": 5.587,
+        "llm_generation": 26.388,
+        "validation_and_audit": 0.043
       },
       "passages_count": 4,
       "max_passage_chars": 1290,
@@ -488,13 +488,13 @@
       "user_id": "p4-staff-sales-02",
       "scenario": "answered",
       "status": "answered",
-      "latency_s": 0.035013,
+      "latency_s": 0.045201,
       "stage_times_ms": {
-        "auth_and_quota": 0.042,
-        "policy_and_selection_gate": 0.051,
-        "retrieval": 17.774,
-        "llm_generation": 15.4,
-        "validation_and_audit": 0.09
+        "auth_and_quota": 0.037,
+        "policy_and_selection_gate": 0.123,
+        "retrieval": 15.927,
+        "llm_generation": 26.51,
+        "validation_and_audit": 0.131
       },
       "passages_count": 1,
       "max_passage_chars": 450,
@@ -513,13 +513,13 @@
       "user_id": "p4-staff-cs-01",
       "scenario": "answered",
       "status": "answered",
-      "latency_s": 0.01891,
+      "latency_s": 0.02749,
       "stage_times_ms": {
         "auth_and_quota": 0.039,
-        "policy_and_selection_gate": 0.042,
-        "retrieval": 2.146,
-        "llm_generation": 13.874,
-        "validation_and_audit": 0.094
+        "policy_and_selection_gate": 0.104,
+        "retrieval": 3.428,
+        "llm_generation": 20.356,
+        "validation_and_audit": 0.057
       },
       "passages_count": 2,
       "max_passage_chars": 570,
@@ -538,13 +538,13 @@
       "user_id": "p4-staff-warranty-01",
       "scenario": "answered",
       "status": "answered",
-      "latency_s": 0.027324,
+      "latency_s": 0.03657,
       "stage_times_ms": {
-        "auth_and_quota": 0.029,
-        "policy_and_selection_gate": 0.032,
-        "retrieval": 2.586,
-        "llm_generation": 19.962,
-        "validation_and_audit": 0.059
+        "auth_and_quota": 0.361,
+        "policy_and_selection_gate": 0.226,
+        "retrieval": 11.774,
+        "llm_generation": 17.638,
+        "validation_and_audit": 0.186
       },
       "passages_count": 3,
       "max_passage_chars": 690,
@@ -563,13 +563,13 @@
       "user_id": "p4-staff-warranty-02",
       "scenario": "answered",
       "status": "answered",
-      "latency_s": 0.030232,
+      "latency_s": 0.025665,
       "stage_times_ms": {
-        "auth_and_quota": 0.018,
-        "policy_and_selection_gate": 0.024,
-        "retrieval": 7.027,
-        "llm_generation": 15.519,
-        "validation_and_audit": 0.034
+        "auth_and_quota": 0.066,
+        "policy_and_selection_gate": 0.251,
+        "retrieval": 7.724,
+        "llm_generation": 12.08,
+        "validation_and_audit": 0.04
       },
       "passages_count": 4,
       "max_passage_chars": 810,
@@ -588,13 +588,13 @@
       "user_id": "p4-staff-sales-01",
       "scenario": "answered",
       "status": "answered",
-      "latency_s": 0.040279,
+      "latency_s": 0.042158,
       "stage_times_ms": {
-        "auth_and_quota": 0.064,
-        "policy_and_selection_gate": 0.434,
-        "retrieval": 6.412,
-        "llm_generation": 30.299,
-        "validation_and_audit": 0.309
+        "auth_and_quota": 0.023,
+        "policy_and_selection_gate": 0.1,
+        "retrieval": 9.747,
+        "llm_generation": 29.703,
+        "validation_and_audit": 0.089
       },
       "passages_count": 1,
       "max_passage_chars": 930,
@@ -613,13 +613,13 @@
       "user_id": "p4-staff-sales-02",
       "scenario": "answered",
       "status": "answered",
-      "latency_s": 0.032449,
+      "latency_s": 0.032588,
       "stage_times_ms": {
-        "auth_and_quota": 0.093,
-        "policy_and_selection_gate": 0.074,
-        "retrieval": 8.624,
-        "llm_generation": 20.58,
-        "validation_and_audit": 0.085
+        "auth_and_quota": 0.062,
+        "policy_and_selection_gate": 0.123,
+        "retrieval": 5.824,
+        "llm_generation": 21.009,
+        "validation_and_audit": 0.084
       },
       "passages_count": 2,
       "max_passage_chars": 1050,
@@ -638,13 +638,13 @@
       "user_id": "p4-staff-cs-01",
       "scenario": "answered",
       "status": "answered",
-      "latency_s": 0.031429,
+      "latency_s": 0.032565,
       "stage_times_ms": {
-        "auth_and_quota": 0.036,
-        "policy_and_selection_gate": 0.037,
-        "retrieval": 10.292,
-        "llm_generation": 18.297,
-        "validation_and_audit": 0.06
+        "auth_and_quota": 0.03,
+        "policy_and_selection_gate": 0.086,
+        "retrieval": 10.526,
+        "llm_generation": 16.582,
+        "validation_and_audit": 0.369
       },
       "passages_count": 3,
       "max_passage_chars": 1170,
@@ -663,13 +663,13 @@
       "user_id": "p4-staff-warranty-01",
       "scenario": "answered",
       "status": "answered",
-      "latency_s": 0.022649,
+      "latency_s": 0.030857,
       "stage_times_ms": {
-        "auth_and_quota": 0.032,
-        "policy_and_selection_gate": 0.031,
-        "retrieval": 3.258,
-        "llm_generation": 13.383,
-        "validation_and_audit": 0.134
+        "auth_and_quota": 0.038,
+        "policy_and_selection_gate": 0.106,
+        "retrieval": 5.203,
+        "llm_generation": 20.251,
+        "validation_and_audit": 0.079
       },
       "passages_count": 4,
       "max_passage_chars": 1290,
@@ -688,13 +688,13 @@
       "user_id": "p4-staff-warranty-02",
       "scenario": "answered",
       "status": "answered",
-      "latency_s": 0.038058,
+      "latency_s": 0.030711,
       "stage_times_ms": {
-        "auth_and_quota": 0.016,
-        "policy_and_selection_gate": 0.019,
-        "retrieval": 14.667,
-        "llm_generation": 20.793,
-        "validation_and_audit": 0.128
+        "auth_and_quota": 0.022,
+        "policy_and_selection_gate": 0.075,
+        "retrieval": 11.659,
+        "llm_generation": 16.879,
+        "validation_and_audit": 0.065
       },
       "passages_count": 1,
       "max_passage_chars": 450,
@@ -713,13 +713,13 @@
       "user_id": "p4-staff-sales-01",
       "scenario": "answered",
       "status": "answered",
-      "latency_s": 0.035978,
+      "latency_s": 0.04376,
       "stage_times_ms": {
-        "auth_and_quota": 0.052,
-        "policy_and_selection_gate": 0.054,
-        "retrieval": 7.124,
-        "llm_generation": 25.187,
-        "validation_and_audit": 0.048
+        "auth_and_quota": 0.058,
+        "policy_and_selection_gate": 0.155,
+        "retrieval": 7.276,
+        "llm_generation": 33.313,
+        "validation_and_audit": 0.092
       },
       "passages_count": 2,
       "max_passage_chars": 570,
@@ -738,13 +738,13 @@
       "user_id": "p4-staff-sales-02",
       "scenario": "answered",
       "status": "answered",
-      "latency_s": 0.023717,
+      "latency_s": 0.028789,
       "stage_times_ms": {
-        "auth_and_quota": 0.046,
-        "policy_and_selection_gate": 0.055,
-        "retrieval": 2.486,
-        "llm_generation": 14.697,
-        "validation_and_audit": 0.06
+        "auth_and_quota": 0.042,
+        "policy_and_selection_gate": 0.138,
+        "retrieval": 4.028,
+        "llm_generation": 19.291,
+        "validation_and_audit": 0.08
       },
       "passages_count": 3,
       "max_passage_chars": 690,
@@ -763,13 +763,13 @@
       "user_id": "p4-staff-cs-01",
       "scenario": "answered",
       "status": "answered",
-      "latency_s": 0.041493,
+      "latency_s": 0.028443,
       "stage_times_ms": {
-        "auth_and_quota": 0.068,
-        "policy_and_selection_gate": 0.117,
-        "retrieval": 7.502,
-        "llm_generation": 24.546,
-        "validation_and_audit": 0.129
+        "auth_and_quota": 0.041,
+        "policy_and_selection_gate": 0.113,
+        "retrieval": 8.061,
+        "llm_generation": 14.048,
+        "validation_and_audit": 0.059
       },
       "passages_count": 4,
       "max_passage_chars": 810,
@@ -788,13 +788,13 @@
       "user_id": "p4-staff-warranty-01",
       "scenario": "answered",
       "status": "answered",
-      "latency_s": 0.041074,
+      "latency_s": 0.040873,
       "stage_times_ms": {
-        "auth_and_quota": 0.058,
-        "policy_and_selection_gate": 0.074,
-        "retrieval": 14.72,
-        "llm_generation": 22.62,
-        "validation_and_audit": 0.124
+        "auth_and_quota": 0.054,
+        "policy_and_selection_gate": 0.162,
+        "retrieval": 3.381,
+        "llm_generation": 34.747,
+        "validation_and_audit": 0.14
       },
       "passages_count": 1,
       "max_passage_chars": 930,
@@ -813,13 +813,13 @@
       "user_id": "p4-staff-warranty-02",
       "scenario": "answered",
       "status": "answered",
-      "latency_s": 0.023197,
+      "latency_s": 0.041156,
       "stage_times_ms": {
-        "auth_and_quota": 0.074,
-        "policy_and_selection_gate": 0.093,
-        "retrieval": 2.525,
-        "llm_generation": 14.375,
-        "validation_and_audit": 0.088
+        "auth_and_quota": 0.036,
+        "policy_and_selection_gate": 0.123,
+        "retrieval": 4.598,
+        "llm_generation": 30.384,
+        "validation_and_audit": 0.052
       },
       "passages_count": 2,
       "max_passage_chars": 1050,
@@ -838,13 +838,13 @@
       "user_id": "p4-staff-sales-01",
       "scenario": "answered",
       "status": "answered",
-      "latency_s": 0.050051,
+      "latency_s": 0.04769,
       "stage_times_ms": {
-        "auth_and_quota": 0.023,
-        "policy_and_selection_gate": 0.029,
-        "retrieval": 21.437,
-        "llm_generation": 22.663,
-        "validation_and_audit": 0.084
+        "auth_and_quota": 0.094,
+        "policy_and_selection_gate": 0.287,
+        "retrieval": 10.912,
+        "llm_generation": 28.498,
+        "validation_and_audit": 0.08
       },
       "passages_count": 3,
       "max_passage_chars": 1170,
@@ -863,13 +863,13 @@
       "user_id": "p4-staff-sales-02",
       "scenario": "answered",
       "status": "answered",
-      "latency_s": 0.039247,
+      "latency_s": 0.050039,
       "stage_times_ms": {
-        "auth_and_quota": 0.031,
-        "policy_and_selection_gate": 0.038,
-        "retrieval": 7.594,
-        "llm_generation": 21.153,
-        "validation_and_audit": 0.071
+        "auth_and_quota": 0.034,
+        "policy_and_selection_gate": 0.113,
+        "retrieval": 9.074,
+        "llm_generation": 26.039,
+        "validation_and_audit": 0.13
       },
       "passages_count": 4,
       "max_passage_chars": 1290,
@@ -888,13 +888,13 @@
       "user_id": "p4-staff-cs-01",
       "scenario": "answered",
       "status": "answered",
-      "latency_s": 0.035741,
+      "latency_s": 0.051947,
       "stage_times_ms": {
-        "auth_and_quota": 0.063,
-        "policy_and_selection_gate": 0.076,
-        "retrieval": 11.279,
-        "llm_generation": 22.197,
-        "validation_and_audit": 0.094
+        "auth_and_quota": 0.029,
+        "policy_and_selection_gate": 0.107,
+        "retrieval": 22.969,
+        "llm_generation": 24.581,
+        "validation_and_audit": 0.307
       },
       "passages_count": 1,
       "max_passage_chars": 450,
@@ -913,13 +913,13 @@
       "user_id": "p4-staff-warranty-01",
       "scenario": "answered",
       "status": "answered",
-      "latency_s": 0.035469,
+      "latency_s": 0.038149,
       "stage_times_ms": {
-        "auth_and_quota": 0.049,
-        "policy_and_selection_gate": 0.064,
-        "retrieval": 11.869,
-        "llm_generation": 21.163,
-        "validation_and_audit": 0.069
+        "auth_and_quota": 0.042,
+        "policy_and_selection_gate": 0.244,
+        "retrieval": 9.506,
+        "llm_generation": 23.54,
+        "validation_and_audit": 0.086
       },
       "passages_count": 2,
       "max_passage_chars": 570,
@@ -938,13 +938,13 @@
       "user_id": "p4-staff-warranty-02",
       "scenario": "answered",
       "status": "answered",
-      "latency_s": 0.035308,
+      "latency_s": 0.042496,
       "stage_times_ms": {
-        "auth_and_quota": 0.047,
-        "policy_and_selection_gate": 0.065,
-        "retrieval": 12.863,
-        "llm_generation": 17.408,
-        "validation_and_audit": 0.066
+        "auth_and_quota": 0.027,
+        "policy_and_selection_gate": 0.086,
+        "retrieval": 14.462,
+        "llm_generation": 22.154,
+        "validation_and_audit": 0.068
       },
       "passages_count": 3,
       "max_passage_chars": 690,
@@ -963,13 +963,13 @@
       "user_id": "p4-staff-sales-01",
       "scenario": "answered",
       "status": "answered",
-      "latency_s": 0.065135,
+      "latency_s": 0.042795,
       "stage_times_ms": {
-        "auth_and_quota": 0.045,
-        "policy_and_selection_gate": 0.063,
-        "retrieval": 31.801,
-        "llm_generation": 28.905,
-        "validation_and_audit": 0.072
+        "auth_and_quota": 0.032,
+        "policy_and_selection_gate": 0.113,
+        "retrieval": 7.704,
+        "llm_generation": 28.632,
+        "validation_and_audit": 0.078
       },
       "passages_count": 4,
       "max_passage_chars": 810,
@@ -988,13 +988,13 @@
       "user_id": "p4-staff-sales-02",
       "scenario": "answered",
       "status": "answered",
-      "latency_s": 0.034768,
+      "latency_s": 0.038519,
       "stage_times_ms": {
-        "auth_and_quota": 0.039,
-        "policy_and_selection_gate": 0.04,
-        "retrieval": 9.881,
-        "llm_generation": 20.058,
-        "validation_and_audit": 0.069
+        "auth_and_quota": 0.092,
+        "policy_and_selection_gate": 0.633,
+        "retrieval": 10.469,
+        "llm_generation": 22.1,
+        "validation_and_audit": 0.224
       },
       "passages_count": 1,
       "max_passage_chars": 930,
@@ -1013,13 +1013,13 @@
       "user_id": "p4-staff-cs-01",
       "scenario": "answered",
       "status": "answered",
-      "latency_s": 0.038634,
+      "latency_s": 0.037208,
       "stage_times_ms": {
-        "auth_and_quota": 0.054,
-        "policy_and_selection_gate": 0.065,
-        "retrieval": 6.577,
-        "llm_generation": 28.403,
-        "validation_and_audit": 0.108
+        "auth_and_quota": 0.101,
+        "policy_and_selection_gate": 0.365,
+        "retrieval": 12.394,
+        "llm_generation": 18.194,
+        "validation_and_audit": 0.092
       },
       "passages_count": 2,
       "max_passage_chars": 1050,
@@ -1038,13 +1038,13 @@
       "user_id": "p4-staff-warranty-01",
       "scenario": "answered",
       "status": "answered",
-      "latency_s": 0.047125,
+      "latency_s": 0.024828,
       "stage_times_ms": {
-        "auth_and_quota": 0.037,
-        "policy_and_selection_gate": 0.049,
-        "retrieval": 8.882,
-        "llm_generation": 33.441,
-        "validation_and_audit": 0.085
+        "auth_and_quota": 0.046,
+        "policy_and_selection_gate": 0.146,
+        "retrieval": 5.364,
+        "llm_generation": 12.736,
+        "validation_and_audit": 0.056
       },
       "passages_count": 3,
       "max_passage_chars": 1170,
@@ -1063,13 +1063,13 @@
       "user_id": "p4-staff-warranty-02",
       "scenario": "answered",
       "status": "answered",
-      "latency_s": 0.047096,
+      "latency_s": 0.039381,
       "stage_times_ms": {
-        "auth_and_quota": 0.036,
-        "policy_and_selection_gate": 0.05,
-        "retrieval": 12.494,
-        "llm_generation": 28.811,
-        "validation_and_audit": 0.055
+        "auth_and_quota": 0.033,
+        "policy_and_selection_gate": 0.101,
+        "retrieval": 6.558,
+        "llm_generation": 23.062,
+        "validation_and_audit": 0.09
       },
       "passages_count": 4,
       "max_passage_chars": 1290,
@@ -1088,13 +1088,13 @@
       "user_id": "p4-staff-sales-01",
       "scenario": "answered",
       "status": "answered",
-      "latency_s": 0.039018,
+      "latency_s": 0.048849,
       "stage_times_ms": {
         "auth_and_quota": 0.035,
-        "policy_and_selection_gate": 0.041,
-        "retrieval": 4.425,
-        "llm_generation": 31.197,
-        "validation_and_audit": 0.085
+        "policy_and_selection_gate": 0.11,
+        "retrieval": 18.243,
+        "llm_generation": 27.755,
+        "validation_and_audit": 0.043
       },
       "passages_count": 1,
       "max_passage_chars": 450,
@@ -1113,13 +1113,13 @@
       "user_id": "p4-staff-sales-02",
       "scenario": "answered",
       "status": "answered",
-      "latency_s": 0.048463,
+      "latency_s": 0.023338,
       "stage_times_ms": {
-        "auth_and_quota": 0.038,
-        "policy_and_selection_gate": 0.043,
-        "retrieval": 19.027,
-        "llm_generation": 26.069,
-        "validation_and_audit": 0.12
+        "auth_and_quota": 0.051,
+        "policy_and_selection_gate": 0.114,
+        "retrieval": 2.368,
+        "llm_generation": 16.758,
+        "validation_and_audit": 0.077
       },
       "passages_count": 2,
       "max_passage_chars": 570,
@@ -1138,13 +1138,13 @@
       "user_id": "p4-staff-cs-01",
       "scenario": "answered",
       "status": "answered",
-      "latency_s": 0.030896,
+      "latency_s": 0.023523,
       "stage_times_ms": {
-        "auth_and_quota": 0.054,
-        "policy_and_selection_gate": 0.055,
-        "retrieval": 9.856,
-        "llm_generation": 14.805,
-        "validation_and_audit": 0.093
+        "auth_and_quota": 0.036,
+        "policy_and_selection_gate": 0.127,
+        "retrieval": 5.004,
+        "llm_generation": 14.226,
+        "validation_and_audit": 0.464
       },
       "passages_count": 3,
       "max_passage_chars": 690,
@@ -1163,13 +1163,13 @@
       "user_id": "p4-staff-warranty-01",
       "scenario": "answered",
       "status": "answered",
-      "latency_s": 0.058905,
+      "latency_s": 0.041335,
       "stage_times_ms": {
-        "auth_and_quota": 0.045,
-        "policy_and_selection_gate": 0.057,
-        "retrieval": 6.536,
-        "llm_generation": 43.239,
-        "validation_and_audit": 0.092
+        "auth_and_quota": 0.029,
+        "policy_and_selection_gate": 0.109,
+        "retrieval": 13.261,
+        "llm_generation": 21.546,
+        "validation_and_audit": 0.086
       },
       "passages_count": 4,
       "max_passage_chars": 810,
@@ -1188,13 +1188,13 @@
       "user_id": "p4-staff-warranty-02",
       "scenario": "answered",
       "status": "answered",
-      "latency_s": 0.060538,
+      "latency_s": 0.022821,
       "stage_times_ms": {
-        "auth_and_quota": 0.028,
-        "policy_and_selection_gate": 0.038,
-        "retrieval": 14.641,
-        "llm_generation": 40.29,
-        "validation_and_audit": 0.682
+        "auth_and_quota": 0.045,
+        "policy_and_selection_gate": 0.374,
+        "retrieval": 2.506,
+        "llm_generation": 16.724,
+        "validation_and_audit": 0.055
       },
       "passages_count": 1,
       "max_passage_chars": 930,
@@ -1213,13 +1213,13 @@
       "user_id": "p4-staff-sales-01",
       "scenario": "answered",
       "status": "answered",
-      "latency_s": 0.038283,
+      "latency_s": 0.047637,
       "stage_times_ms": {
-        "auth_and_quota": 0.054,
-        "policy_and_selection_gate": 0.593,
-        "retrieval": 8.788,
-        "llm_generation": 23.533,
-        "validation_and_audit": 0.039
+        "auth_and_quota": 0.022,
+        "policy_and_selection_gate": 0.077,
+        "retrieval": 11.024,
+        "llm_generation": 32.452,
+        "validation_and_audit": 0.095
       },
       "passages_count": 2,
       "max_passage_chars": 1050,
@@ -1238,12 +1238,12 @@
       "user_id": "p4-staff-sales-02",
       "scenario": "answered",
       "status": "answered",
-      "latency_s": 0.041726,
+      "latency_s": 0.039227,
       "stage_times_ms": {
-        "auth_and_quota": 0.07,
-        "policy_and_selection_gate": 0.08,
-        "retrieval": 15.862,
-        "llm_generation": 16.426,
+        "auth_and_quota": 0.035,
+        "policy_and_selection_gate": 0.192,
+        "retrieval": 4.558,
+        "llm_generation": 27.898,
         "validation_and_audit": 0.091
       },
       "passages_count": 3,
@@ -1263,13 +1263,13 @@
       "user_id": "p4-staff-cs-01",
       "scenario": "answered",
       "status": "answered",
-      "latency_s": 0.055413,
+      "latency_s": 0.045378,
       "stage_times_ms": {
-        "auth_and_quota": 0.051,
-        "policy_and_selection_gate": 0.064,
-        "retrieval": 23.514,
-        "llm_generation": 21.954,
-        "validation_and_audit": 0.116
+        "auth_and_quota": 0.058,
+        "policy_and_selection_gate": 0.232,
+        "retrieval": 9.325,
+        "llm_generation": 26.531,
+        "validation_and_audit": 0.087
       },
       "passages_count": 4,
       "max_passage_chars": 1290,
@@ -1288,13 +1288,13 @@
       "user_id": "p4-staff-warranty-01",
       "scenario": "answered",
       "status": "answered",
-      "latency_s": 0.024455,
+      "latency_s": 0.035675,
       "stage_times_ms": {
-        "auth_and_quota": 0.094,
-        "policy_and_selection_gate": 0.089,
-        "retrieval": 2.673,
-        "llm_generation": 17.609,
-        "validation_and_audit": 0.112
+        "auth_and_quota": 0.161,
+        "policy_and_selection_gate": 0.153,
+        "retrieval": 13.911,
+        "llm_generation": 16.993,
+        "validation_and_audit": 0.061
       },
       "passages_count": 1,
       "max_passage_chars": 450,
@@ -1313,13 +1313,13 @@
       "user_id": "p4-staff-warranty-02",
       "scenario": "answered",
       "status": "answered",
-      "latency_s": 0.027359,
+      "latency_s": 0.047839,
       "stage_times_ms": {
-        "auth_and_quota": 0.059,
-        "policy_and_selection_gate": 0.072,
-        "retrieval": 4.569,
-        "llm_generation": 17.002,
-        "validation_and_audit": 0.068
+        "auth_and_quota": 0.029,
+        "policy_and_selection_gate": 0.105,
+        "retrieval": 20.282,
+        "llm_generation": 23.058,
+        "validation_and_audit": 0.066
       },
       "passages_count": 2,
       "max_passage_chars": 570,
@@ -1338,13 +1338,13 @@
       "user_id": "p4-staff-sales-01",
       "scenario": "answered",
       "status": "answered",
-      "latency_s": 0.105111,
+      "latency_s": 0.084269,
       "stage_times_ms": {
-        "auth_and_quota": 0.02,
-        "policy_and_selection_gate": 0.028,
-        "retrieval": 75.149,
-        "llm_generation": 25.775,
-        "validation_and_audit": 0.108
+        "auth_and_quota": 0.068,
+        "policy_and_selection_gate": 0.187,
+        "retrieval": 7.858,
+        "llm_generation": 69.642,
+        "validation_and_audit": 0.054
       },
       "passages_count": 3,
       "max_passage_chars": 690,
@@ -1363,13 +1363,13 @@
       "user_id": "p4-staff-sales-02",
       "scenario": "answered",
       "status": "answered",
-      "latency_s": 0.029924,
+      "latency_s": 0.031285,
       "stage_times_ms": {
-        "auth_and_quota": 0.046,
-        "policy_and_selection_gate": 0.063,
-        "retrieval": 9.02,
-        "llm_generation": 15.457,
-        "validation_and_audit": 0.067
+        "auth_and_quota": 0.051,
+        "policy_and_selection_gate": 0.145,
+        "retrieval": 7.596,
+        "llm_generation": 17.713,
+        "validation_and_audit": 0.077
       },
       "passages_count": 4,
       "max_passage_chars": 810,
@@ -1388,13 +1388,13 @@
       "user_id": "p4-staff-cs-01",
       "scenario": "answered",
       "status": "answered",
-      "latency_s": 0.026925,
+      "latency_s": 0.024937,
       "stage_times_ms": {
-        "auth_and_quota": 0.065,
-        "policy_and_selection_gate": 0.076,
-        "retrieval": 7.751,
-        "llm_generation": 16.465,
-        "validation_and_audit": 0.069
+        "auth_and_quota": 0.046,
+        "policy_and_selection_gate": 0.15,
+        "retrieval": 5.578,
+        "llm_generation": 15.667,
+        "validation_and_audit": 0.082
       },
       "passages_count": 1,
       "max_passage_chars": 930,
@@ -1413,13 +1413,13 @@
       "user_id": "p4-staff-warranty-01",
       "scenario": "answered",
       "status": "answered",
-      "latency_s": 0.020803,
+      "latency_s": 0.03543,
       "stage_times_ms": {
-        "auth_and_quota": 0.129,
-        "policy_and_selection_gate": 0.067,
-        "retrieval": 3.551,
-        "llm_generation": 12.53,
-        "validation_and_audit": 0.041
+        "auth_and_quota": 0.034,
+        "policy_and_selection_gate": 0.1,
+        "retrieval": 8.897,
+        "llm_generation": 21.766,
+        "validation_and_audit": 0.061
       },
       "passages_count": 2,
       "max_passage_chars": 1050,
@@ -1438,13 +1438,13 @@
       "user_id": "p4-staff-warranty-02",
       "scenario": "answered",
       "status": "answered",
-      "latency_s": 0.036125,
+      "latency_s": 0.027223,
       "stage_times_ms": {
-        "auth_and_quota": 0.036,
-        "policy_and_selection_gate": 0.043,
-        "retrieval": 6.614,
-        "llm_generation": 21.59,
-        "validation_and_audit": 0.905
+        "auth_and_quota": 0.034,
+        "policy_and_selection_gate": 0.102,
+        "retrieval": 3.466,
+        "llm_generation": 14.625,
+        "validation_and_audit": 0.768
       },
       "passages_count": 3,
       "max_passage_chars": 1170,
@@ -1463,13 +1463,13 @@
       "user_id": "p4-staff-sales-01",
       "scenario": "answered",
       "status": "answered",
-      "latency_s": 0.047253,
+      "latency_s": 0.037864,
       "stage_times_ms": {
-        "auth_and_quota": 0.048,
-        "policy_and_selection_gate": 0.06,
-        "retrieval": 2.81,
-        "llm_generation": 34.515,
-        "validation_and_audit": 0.208
+        "auth_and_quota": 0.031,
+        "policy_and_selection_gate": 0.102,
+        "retrieval": 3.505,
+        "llm_generation": 22.298,
+        "validation_and_audit": 0.151
       },
       "passages_count": 4,
       "max_passage_chars": 1290,
@@ -1488,13 +1488,13 @@
       "user_id": "p4-staff-sales-02",
       "scenario": "answered",
       "status": "answered",
-      "latency_s": 0.033697,
+      "latency_s": 0.03133,
       "stage_times_ms": {
-        "auth_and_quota": 0.028,
-        "policy_and_selection_gate": 0.032,
-        "retrieval": 10.076,
-        "llm_generation": 21.697,
-        "validation_and_audit": 0.091
+        "auth_and_quota": 0.042,
+        "policy_and_selection_gate": 0.476,
+        "retrieval": 13.801,
+        "llm_generation": 14.664,
+        "validation_and_audit": 0.09
       },
       "passages_count": 1,
       "max_passage_chars": 450,
@@ -1513,13 +1513,13 @@
       "user_id": "p4-staff-cs-01",
       "scenario": "answered",
       "status": "answered",
-      "latency_s": 0.037641,
+      "latency_s": 0.03941,
       "stage_times_ms": {
-        "auth_and_quota": 0.034,
-        "policy_and_selection_gate": 0.04,
-        "retrieval": 11.295,
-        "llm_generation": 23.74,
-        "validation_and_audit": 0.076
+        "auth_and_quota": 0.057,
+        "policy_and_selection_gate": 0.269,
+        "retrieval": 14.251,
+        "llm_generation": 19.221,
+        "validation_and_audit": 0.156
       },
       "passages_count": 2,
       "max_passage_chars": 570,
@@ -1538,13 +1538,13 @@
       "user_id": "p4-staff-warranty-01",
       "scenario": "answered",
       "status": "answered",
-      "latency_s": 0.037695,
+      "latency_s": 0.027828,
       "stage_times_ms": {
-        "auth_and_quota": 0.022,
-        "policy_and_selection_gate": 0.029,
-        "retrieval": 13.407,
-        "llm_generation": 18.543,
-        "validation_and_audit": 0.045
+        "auth_and_quota": 0.04,
+        "policy_and_selection_gate": 0.104,
+        "retrieval": 5.9,
+        "llm_generation": 17.418,
+        "validation_and_audit": 0.09
       },
       "passages_count": 3,
       "max_passage_chars": 690,
@@ -1563,13 +1563,13 @@
       "user_id": "p4-staff-warranty-02",
       "scenario": "answered",
       "status": "answered",
-      "latency_s": 0.039463,
+      "latency_s": 0.035975,
       "stage_times_ms": {
-        "auth_and_quota": 0.082,
-        "policy_and_selection_gate": 0.086,
-        "retrieval": 2.488,
-        "llm_generation": 30.827,
-        "validation_and_audit": 0.065
+        "auth_and_quota": 0.124,
+        "policy_and_selection_gate": 0.449,
+        "retrieval": 5.047,
+        "llm_generation": 22.437,
+        "validation_and_audit": 0.13
       },
       "passages_count": 4,
       "max_passage_chars": 810,
@@ -1588,13 +1588,13 @@
       "user_id": "p4-staff-sales-01",
       "scenario": "answered",
       "status": "answered",
-      "latency_s": 0.04626,
+      "latency_s": 0.04593,
       "stage_times_ms": {
-        "auth_and_quota": 0.096,
-        "policy_and_selection_gate": 0.109,
-        "retrieval": 14.449,
-        "llm_generation": 25.931,
-        "validation_and_audit": 0.063
+        "auth_and_quota": 0.065,
+        "policy_and_selection_gate": 0.205,
+        "retrieval": 12.122,
+        "llm_generation": 26.838,
+        "validation_and_audit": 1.136
       },
       "passages_count": 1,
       "max_passage_chars": 930,
@@ -1613,13 +1613,13 @@
       "user_id": "p4-staff-sales-02",
       "scenario": "answered",
       "status": "answered",
-      "latency_s": 0.038858,
+      "latency_s": 0.03952,
       "stage_times_ms": {
-        "auth_and_quota": 0.052,
-        "policy_and_selection_gate": 0.071,
-        "retrieval": 7.168,
-        "llm_generation": 28.202,
-        "validation_and_audit": 0.041
+        "auth_and_quota": 0.074,
+        "policy_and_selection_gate": 0.324,
+        "retrieval": 9.523,
+        "llm_generation": 24.071,
+        "validation_and_audit": 0.148
       },
       "passages_count": 2,
       "max_passage_chars": 1050,
@@ -1638,13 +1638,13 @@
       "user_id": "p4-staff-cs-01",
       "scenario": "answered",
       "status": "answered",
-      "latency_s": 0.035095,
+      "latency_s": 0.088719,
       "stage_times_ms": {
-        "auth_and_quota": 0.038,
-        "policy_and_selection_gate": 0.045,
-        "retrieval": 4.325,
-        "llm_generation": 22.479,
-        "validation_and_audit": 0.172
+        "auth_and_quota": 0.109,
+        "policy_and_selection_gate": 0.18,
+        "retrieval": 8.196,
+        "llm_generation": 73.434,
+        "validation_and_audit": 0.096
       },
       "passages_count": 3,
       "max_passage_chars": 1170,
@@ -1663,13 +1663,13 @@
       "user_id": "p4-staff-warranty-01",
       "scenario": "answered",
       "status": "answered",
-      "latency_s": 0.101796,
+      "latency_s": 0.081873,
       "stage_times_ms": {
-        "auth_and_quota": 0.06,
-        "policy_and_selection_gate": 0.069,
-        "retrieval": 11.33,
-        "llm_generation": 80.284,
-        "validation_and_audit": 0.062
+        "auth_and_quota": 0.05,
+        "policy_and_selection_gate": 0.151,
+        "retrieval": 13.428,
+        "llm_generation": 60.626,
+        "validation_and_audit": 0.071
       },
       "passages_count": 4,
       "max_passage_chars": 1290,
@@ -1688,13 +1688,13 @@
       "user_id": "p4-staff-warranty-02",
       "scenario": "answered",
       "status": "answered",
-      "latency_s": 0.081747,
+      "latency_s": 0.088874,
       "stage_times_ms": {
-        "auth_and_quota": 0.036,
-        "policy_and_selection_gate": 0.043,
-        "retrieval": 13.2,
-        "llm_generation": 14.993,
-        "validation_and_audit": 0.122
+        "auth_and_quota": 0.048,
+        "policy_and_selection_gate": 0.157,
+        "retrieval": 8.633,
+        "llm_generation": 22.194,
+        "validation_and_audit": 0.126
       },
       "passages_count": 8,
       "max_passage_chars": 5950,
@@ -1713,11 +1713,11 @@
       "user_id": "p4-staff-sales-01",
       "scenario": "hold_insufficient",
       "status": "hold",
-      "latency_s": 0.014888,
+      "latency_s": 0.006005,
       "stage_times_ms": {
-        "auth_and_quota": 0.024,
-        "policy_and_selection_gate": 0.028,
-        "retrieval": 14.491,
+        "auth_and_quota": 0.082,
+        "policy_and_selection_gate": 0.393,
+        "retrieval": 2.316,
         "llm_generation": 0.0,
         "validation_and_audit": 0.002
       },
@@ -1738,11 +1738,11 @@
       "user_id": "p4-staff-sales-02",
       "scenario": "hold_insufficient",
       "status": "hold",
-      "latency_s": 0.075233,
+      "latency_s": 0.059431,
       "stage_times_ms": {
-        "auth_and_quota": 0.014,
-        "policy_and_selection_gate": 0.029,
-        "retrieval": 65.782,
+        "auth_and_quota": 0.035,
+        "policy_and_selection_gate": 0.113,
+        "retrieval": 58.947,
         "llm_generation": 0.0,
         "validation_and_audit": 0.002
       },
@@ -1763,11 +1763,11 @@
       "user_id": "p4-staff-cs-01",
       "scenario": "hold_insufficient",
       "status": "hold",
-      "latency_s": 0.067893,
+      "latency_s": 0.004025,
       "stage_times_ms": {
-        "auth_and_quota": 0.049,
-        "policy_and_selection_gate": 0.079,
-        "retrieval": 67.254,
+        "auth_and_quota": 0.051,
+        "policy_and_selection_gate": 0.261,
+        "retrieval": 3.179,
         "llm_generation": 0.0,
         "validation_and_audit": 0.002
       },
@@ -1788,11 +1788,11 @@
       "user_id": "p4-staff-warranty-01",
       "scenario": "hold_insufficient",
       "status": "hold",
-      "latency_s": 0.009751,
+      "latency_s": 0.003426,
       "stage_times_ms": {
-        "auth_and_quota": 0.023,
-        "policy_and_selection_gate": 0.031,
-        "retrieval": 9.348,
+        "auth_and_quota": 0.022,
+        "policy_and_selection_gate": 0.107,
+        "retrieval": 3.066,
         "llm_generation": 0.0,
         "validation_and_audit": 0.002
       },
@@ -1813,11 +1813,11 @@
       "user_id": "p4-staff-warranty-02",
       "scenario": "hold_insufficient",
       "status": "hold",
-      "latency_s": 0.010591,
+      "latency_s": 0.008408,
       "stage_times_ms": {
-        "auth_and_quota": 0.033,
-        "policy_and_selection_gate": 0.061,
-        "retrieval": 10.044,
+        "auth_and_quota": 0.03,
+        "policy_and_selection_gate": 0.337,
+        "retrieval": 7.364,
         "llm_generation": 0.0,
         "validation_and_audit": 0.002
       },
@@ -1838,11 +1838,11 @@
       "user_id": "p4-staff-sales-01",
       "scenario": "hold_insufficient",
       "status": "hold",
-      "latency_s": 0.015738,
+      "latency_s": 0.013354,
       "stage_times_ms": {
-        "auth_and_quota": 0.028,
-        "policy_and_selection_gate": 0.038,
-        "retrieval": 15.31,
+        "auth_and_quota": 0.033,
+        "policy_and_selection_gate": 0.301,
+        "retrieval": 12.224,
         "llm_generation": 0.0,
         "validation_and_audit": 0.002
       },
@@ -1863,11 +1863,11 @@
       "user_id": "p4-staff-sales-02",
       "scenario": "hold_insufficient",
       "status": "hold",
-      "latency_s": 0.005,
+      "latency_s": 0.003571,
       "stage_times_ms": {
-        "auth_and_quota": 0.033,
-        "policy_and_selection_gate": 0.045,
-        "retrieval": 4.622,
+        "auth_and_quota": 0.025,
+        "policy_and_selection_gate": 0.122,
+        "retrieval": 3.175,
         "llm_generation": 0.0,
         "validation_and_audit": 0.002
       },
@@ -1888,11 +1888,11 @@
       "user_id": "p4-staff-cs-01",
       "scenario": "hold_insufficient",
       "status": "hold",
-      "latency_s": 0.010109,
+      "latency_s": 0.013798,
       "stage_times_ms": {
-        "auth_and_quota": 0.013,
-        "policy_and_selection_gate": 0.024,
-        "retrieval": 9.844,
+        "auth_and_quota": 0.035,
+        "policy_and_selection_gate": 0.145,
+        "retrieval": 13.221,
         "llm_generation": 0.0,
         "validation_and_audit": 0.002
       },
@@ -1913,11 +1913,11 @@
       "user_id": "p4-staff-warranty-01",
       "scenario": "hold_insufficient",
       "status": "hold",
-      "latency_s": 0.0031,
+      "latency_s": 0.015997,
       "stage_times_ms": {
-        "auth_and_quota": 0.049,
-        "policy_and_selection_gate": 0.087,
-        "retrieval": 2.474,
+        "auth_and_quota": 0.139,
+        "policy_and_selection_gate": 0.364,
+        "retrieval": 15.154,
         "llm_generation": 0.0,
         "validation_and_audit": 0.002
       },
@@ -1938,11 +1938,11 @@
       "user_id": "p4-staff-warranty-02",
       "scenario": "hold_insufficient",
       "status": "hold",
-      "latency_s": 0.005202,
+      "latency_s": 0.008821,
       "stage_times_ms": {
-        "auth_and_quota": 0.157,
-        "policy_and_selection_gate": 0.057,
-        "retrieval": 4.567,
+        "auth_and_quota": 0.047,
+        "policy_and_selection_gate": 0.259,
+        "retrieval": 7.948,
         "llm_generation": 0.0,
         "validation_and_audit": 0.002
       },
@@ -1963,11 +1963,11 @@
       "user_id": "p4-staff-sales-01",
       "scenario": "hold_insufficient",
       "status": "hold",
-      "latency_s": 0.015651,
+      "latency_s": 0.006664,
       "stage_times_ms": {
-        "auth_and_quota": 0.031,
-        "policy_and_selection_gate": 0.046,
-        "retrieval": 15.18,
+        "auth_and_quota": 0.06,
+        "policy_and_selection_gate": 0.281,
+        "retrieval": 5.553,
         "llm_generation": 0.0,
         "validation_and_audit": 0.002
       },
@@ -1988,11 +1988,11 @@
       "user_id": "p4-staff-sales-02",
       "scenario": "hold_insufficient",
       "status": "hold",
-      "latency_s": 0.010416,
+      "latency_s": 0.014818,
       "stage_times_ms": {
-        "auth_and_quota": 0.032,
-        "policy_and_selection_gate": 0.066,
-        "retrieval": 9.83,
+        "auth_and_quota": 0.021,
+        "policy_and_selection_gate": 0.113,
+        "retrieval": 14.297,
         "llm_generation": 0.0,
         "validation_and_audit": 0.002
       },
@@ -2013,11 +2013,11 @@
       "user_id": "p4-staff-cs-01",
       "scenario": "hold_insufficient",
       "status": "hold",
-      "latency_s": 0.002969,
+      "latency_s": 0.00479,
       "stage_times_ms": {
-        "auth_and_quota": 0.028,
-        "policy_and_selection_gate": 0.056,
-        "retrieval": 2.496,
+        "auth_and_quota": 0.055,
+        "policy_and_selection_gate": 0.687,
+        "retrieval": 3.485,
         "llm_generation": 0.0,
         "validation_and_audit": 0.002
       },
@@ -2038,11 +2038,11 @@
       "user_id": "p4-staff-warranty-01",
       "scenario": "hold_insufficient",
       "status": "hold",
-      "latency_s": 0.005119,
+      "latency_s": 0.007188,
       "stage_times_ms": {
-        "auth_and_quota": 0.026,
-        "policy_and_selection_gate": 0.076,
-        "retrieval": 4.63,
+        "auth_and_quota": 0.029,
+        "policy_and_selection_gate": 0.159,
+        "retrieval": 6.634,
         "llm_generation": 0.0,
         "validation_and_audit": 0.002
       },
@@ -2063,11 +2063,11 @@
       "user_id": "p4-staff-warranty-02",
       "scenario": "hold_insufficient",
       "status": "hold",
-      "latency_s": 0.004311,
+      "latency_s": 0.011082,
       "stage_times_ms": {
-        "auth_and_quota": 0.037,
-        "policy_and_selection_gate": 0.065,
-        "retrieval": 3.748,
+        "auth_and_quota": 0.041,
+        "policy_and_selection_gate": 0.139,
+        "retrieval": 10.494,
         "llm_generation": 0.0,
         "validation_and_audit": 0.002
       },
@@ -2088,10 +2088,10 @@
       "user_id": "p4-staff-sales-01",
       "scenario": "refused_out_of_scope",
       "status": "refused_out_of_scope",
-      "latency_s": 0.000217,
+      "latency_s": 0.000816,
       "stage_times_ms": {
         "auth_and_quota": 0.0,
-        "policy_and_selection_gate": 0.005,
+        "policy_and_selection_gate": 0.018,
         "retrieval": 0.0,
         "llm_generation": 0.0,
         "validation_and_audit": 0.002
@@ -2113,10 +2113,10 @@
       "user_id": "p4-staff-sales-02",
       "scenario": "refused_out_of_scope",
       "status": "refused_out_of_scope",
-      "latency_s": 0.00032,
+      "latency_s": 0.000514,
       "stage_times_ms": {
-        "auth_and_quota": 0.0,
-        "policy_and_selection_gate": 0.006,
+        "auth_and_quota": 0.001,
+        "policy_and_selection_gate": 0.013,
         "retrieval": 0.0,
         "llm_generation": 0.0,
         "validation_and_audit": 0.002
@@ -2138,10 +2138,10 @@
       "user_id": "p4-staff-cs-01",
       "scenario": "refused_out_of_scope",
       "status": "refused_out_of_scope",
-      "latency_s": 0.000225,
+      "latency_s": 0.000277,
       "stage_times_ms": {
         "auth_and_quota": 0.0,
-        "policy_and_selection_gate": 0.005,
+        "policy_and_selection_gate": 0.006,
         "retrieval": 0.0,
         "llm_generation": 0.0,
         "validation_and_audit": 0.002
@@ -2163,10 +2163,10 @@
       "user_id": "p4-staff-warranty-01",
       "scenario": "refused_out_of_scope",
       "status": "refused_out_of_scope",
-      "latency_s": 0.000228,
+      "latency_s": 0.000317,
       "stage_times_ms": {
-        "auth_and_quota": 0.0,
-        "policy_and_selection_gate": 0.005,
+        "auth_and_quota": 0.001,
+        "policy_and_selection_gate": 0.009,
         "retrieval": 0.0,
         "llm_generation": 0.0,
         "validation_and_audit": 0.002
@@ -2188,10 +2188,10 @@
       "user_id": "p4-staff-warranty-02",
       "scenario": "refused_out_of_scope",
       "status": "refused_out_of_scope",
-      "latency_s": 0.000251,
+      "latency_s": 0.000391,
       "stage_times_ms": {
         "auth_and_quota": 0.0,
-        "policy_and_selection_gate": 0.006,
+        "policy_and_selection_gate": 0.005,
         "retrieval": 0.0,
         "llm_generation": 0.0,
         "validation_and_audit": 0.002
@@ -2213,10 +2213,10 @@
       "user_id": "p4-staff-sales-01",
       "scenario": "refused_out_of_scope",
       "status": "refused_out_of_scope",
-      "latency_s": 0.000132,
+      "latency_s": 0.00031,
       "stage_times_ms": {
-        "auth_and_quota": 0.0,
-        "policy_and_selection_gate": 0.002,
+        "auth_and_quota": 0.001,
+        "policy_and_selection_gate": 0.009,
         "retrieval": 0.0,
         "llm_generation": 0.0,
         "validation_and_audit": 0.002
@@ -2238,10 +2238,10 @@
       "user_id": "p4-staff-sales-02",
       "scenario": "refused_out_of_scope",
       "status": "refused_out_of_scope",
-      "latency_s": 0.000227,
+      "latency_s": 0.000329,
       "stage_times_ms": {
-        "auth_and_quota": 0.0,
-        "policy_and_selection_gate": 0.005,
+        "auth_and_quota": 0.001,
+        "policy_and_selection_gate": 0.009,
         "retrieval": 0.0,
         "llm_generation": 0.0,
         "validation_and_audit": 0.002
@@ -2263,7 +2263,7 @@
       "user_id": "p4-staff-cs-01",
       "scenario": "refused_out_of_scope",
       "status": "refused_out_of_scope",
-      "latency_s": 0.000213,
+      "latency_s": 0.000237,
       "stage_times_ms": {
         "auth_and_quota": 0.0,
         "policy_and_selection_gate": 0.005,
@@ -2288,10 +2288,10 @@
       "user_id": "p4-staff-warranty-01",
       "scenario": "refused_out_of_scope",
       "status": "refused_out_of_scope",
-      "latency_s": 0.000212,
+      "latency_s": 0.000298,
       "stage_times_ms": {
         "auth_and_quota": 0.0,
-        "policy_and_selection_gate": 0.005,
+        "policy_and_selection_gate": 0.007,
         "retrieval": 0.0,
         "llm_generation": 0.0,
         "validation_and_audit": 0.002
@@ -2313,10 +2313,10 @@
       "user_id": "p4-staff-warranty-02",
       "scenario": "refused_out_of_scope",
       "status": "refused_out_of_scope",
-      "latency_s": 0.000229,
+      "latency_s": 0.000776,
       "stage_times_ms": {
-        "auth_and_quota": 0.0,
-        "policy_and_selection_gate": 0.005,
+        "auth_and_quota": 0.001,
+        "policy_and_selection_gate": 0.025,
         "retrieval": 0.0,
         "llm_generation": 0.0,
         "validation_and_audit": 0.002
@@ -2338,13 +2338,13 @@
       "user_id": "p4-staff-sales-01",
       "scenario": "provider_throttling",
       "status": "hold",
-      "latency_s": 0.046664,
+      "latency_s": 0.044842,
       "stage_times_ms": {
-        "auth_and_quota": 0.043,
-        "policy_and_selection_gate": 0.043,
-        "retrieval": 15.336,
-        "llm_generation": 29.119,
-        "validation_and_audit": 0.035
+        "auth_and_quota": 0.068,
+        "policy_and_selection_gate": 0.204,
+        "retrieval": 13.095,
+        "llm_generation": 29.434,
+        "validation_and_audit": 0.029
       },
       "passages_count": 1,
       "max_passage_chars": 500,
@@ -2363,13 +2363,13 @@
       "user_id": "p4-staff-sales-02",
       "scenario": "provider_throttling",
       "status": "hold",
-      "latency_s": 0.026638,
+      "latency_s": 0.037501,
       "stage_times_ms": {
-        "auth_and_quota": 0.044,
-        "policy_and_selection_gate": 0.056,
-        "retrieval": 2.446,
-        "llm_generation": 20.937,
-        "validation_and_audit": 0.047
+        "auth_and_quota": 0.061,
+        "policy_and_selection_gate": 0.177,
+        "retrieval": 4.067,
+        "llm_generation": 29.531,
+        "validation_and_audit": 0.065
       },
       "passages_count": 1,
       "max_passage_chars": 500,
@@ -2388,13 +2388,13 @@
       "user_id": "p4-staff-cs-01",
       "scenario": "provider_throttling",
       "status": "hold",
-      "latency_s": 0.024972,
+      "latency_s": 0.035607,
       "stage_times_ms": {
-        "auth_and_quota": 0.041,
-        "policy_and_selection_gate": 0.054,
-        "retrieval": 4.645,
-        "llm_generation": 17.278,
-        "validation_and_audit": 0.03
+        "auth_and_quota": 0.295,
+        "policy_and_selection_gate": 0.563,
+        "retrieval": 6.513,
+        "llm_generation": 23.96,
+        "validation_and_audit": 0.041
       },
       "passages_count": 1,
       "max_passage_chars": 500,
@@ -2413,12 +2413,12 @@
       "user_id": "p4-staff-warranty-01",
       "scenario": "provider_throttling",
       "status": "hold",
-      "latency_s": 0.022967,
+      "latency_s": 0.031227,
       "stage_times_ms": {
-        "auth_and_quota": 0.042,
-        "policy_and_selection_gate": 0.054,
-        "retrieval": 3.894,
-        "llm_generation": 15.917,
+        "auth_and_quota": 0.056,
+        "policy_and_selection_gate": 0.458,
+        "retrieval": 5.201,
+        "llm_generation": 20.708,
         "validation_and_audit": 0.048
       },
       "passages_count": 1,
@@ -2438,13 +2438,13 @@
       "user_id": "p4-staff-warranty-02",
       "scenario": "provider_throttling",
       "status": "hold",
-      "latency_s": 0.027105,
+      "latency_s": 0.03866,
       "stage_times_ms": {
-        "auth_and_quota": 0.049,
-        "policy_and_selection_gate": 0.059,
-        "retrieval": 3.613,
-        "llm_generation": 20.336,
-        "validation_and_audit": 0.041
+        "auth_and_quota": 0.157,
+        "policy_and_selection_gate": 0.237,
+        "retrieval": 9.121,
+        "llm_generation": 24.769,
+        "validation_and_audit": 0.062
       },
       "passages_count": 1,
       "max_passage_chars": 500,
@@ -2463,13 +2463,13 @@
       "user_id": "p4-staff-sales-01",
       "scenario": "failure",
       "status": "hold",
-      "latency_s": 0.045973,
+      "latency_s": 0.047347,
       "stage_times_ms": {
-        "auth_and_quota": 0.046,
-        "policy_and_selection_gate": 0.048,
-        "retrieval": 15.88,
-        "llm_generation": 27.613,
-        "validation_and_audit": 0.027
+        "auth_and_quota": 0.038,
+        "policy_and_selection_gate": 0.299,
+        "retrieval": 15.686,
+        "llm_generation": 28.304,
+        "validation_and_audit": 0.03
       },
       "passages_count": 1,
       "max_passage_chars": 500,
@@ -2488,13 +2488,13 @@
       "user_id": "p4-staff-sales-02",
       "scenario": "failure",
       "status": "hold",
-      "latency_s": 0.035991,
+      "latency_s": 0.033801,
       "stage_times_ms": {
-        "auth_and_quota": 0.054,
-        "policy_and_selection_gate": 0.065,
-        "retrieval": 3.672,
-        "llm_generation": 28.289,
-        "validation_and_audit": 0.048
+        "auth_and_quota": 0.082,
+        "policy_and_selection_gate": 0.246,
+        "retrieval": 6.577,
+        "llm_generation": 21.413,
+        "validation_and_audit": 0.236
       },
       "passages_count": 1,
       "max_passage_chars": 500,
@@ -2513,13 +2513,13 @@
       "user_id": "p4-staff-cs-01",
       "scenario": "failure",
       "status": "hold",
-      "latency_s": 0.035575,
+      "latency_s": 0.032965,
       "stage_times_ms": {
-        "auth_and_quota": 0.037,
-        "policy_and_selection_gate": 0.052,
-        "retrieval": 6.616,
-        "llm_generation": 25.264,
-        "validation_and_audit": 0.03
+        "auth_and_quota": 0.058,
+        "policy_and_selection_gate": 0.202,
+        "retrieval": 10.79,
+        "llm_generation": 16.21,
+        "validation_and_audit": 0.017
       },
       "passages_count": 1,
       "max_passage_chars": 500,
@@ -2538,13 +2538,13 @@
       "user_id": "p4-staff-warranty-01",
       "scenario": "failure",
       "status": "hold",
-      "latency_s": 0.033221,
+      "latency_s": 0.046572,
       "stage_times_ms": {
-        "auth_and_quota": 0.063,
-        "policy_and_selection_gate": 0.074,
-        "retrieval": 7.887,
-        "llm_generation": 21.568,
-        "validation_and_audit": 0.027
+        "auth_and_quota": 0.254,
+        "policy_and_selection_gate": 0.253,
+        "retrieval": 14.497,
+        "llm_generation": 22.951,
+        "validation_and_audit": 0.061
       },
       "passages_count": 1,
       "max_passage_chars": 500,
@@ -2563,13 +2563,13 @@
       "user_id": "p4-staff-warranty-02",
       "scenario": "failure",
       "status": "hold",
-      "latency_s": 0.025544,
+      "latency_s": 0.038656,
       "stage_times_ms": {
-        "auth_and_quota": 0.067,
-        "policy_and_selection_gate": 0.087,
-        "retrieval": 3.152,
-        "llm_generation": 19.123,
-        "validation_and_audit": 0.053
+        "auth_and_quota": 0.159,
+        "policy_and_selection_gate": 0.228,
+        "retrieval": 6.079,
+        "llm_generation": 23.68,
+        "validation_and_audit": 0.025
       },
       "passages_count": 1,
       "max_passage_chars": 500,
