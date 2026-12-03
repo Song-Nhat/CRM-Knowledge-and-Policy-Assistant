@@ -121,9 +121,8 @@ async def download_approved_manual_csv_fallback(
     ),
     current_user: AuthenticatedUser = Depends(get_current_user),
 ) -> Response:
-    """Serve approved non-Sealed manual CSV fallback fixture (text/csv) in isolated-test."""
-    _ = current_user
-    filename, raw_bytes = service.load_approved_manual_csv(dataset)
+    """Serve RBAC- and lifecycle-filtered manual CSV fallback fixture in isolated-test."""
+    filename, raw_bytes = service.load_approved_manual_csv(dataset, user=current_user)
     return Response(
         content=raw_bytes,
         media_type="text/csv; charset=utf-8",

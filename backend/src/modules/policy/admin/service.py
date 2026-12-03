@@ -1,5 +1,8 @@
 """Admin lifecycle approval, instant withdrawal, and Base Scope ops service."""
 
+import asyncio
+import csv
+import io
 import json
 import logging
 import time
@@ -489,12 +492,13 @@ class AdminService:
                 broker=settings.CELERY_BROKER_URL,
                 backend=settings.CELERY_RESULT_BACKEND,
             )
-            async_result = purge_app.send_task(
+            async_result = await asyncio.to_thread(
+                purge_app.send_task,
                 "src.tasks.index_task.withdraw_and_purge_cache",
                 args=(policy_version_id, document_version_id),
             )
             try:
-                task_payload = async_result.get(timeout=5.0)
+                task_payload = await asyncio.to_thread(async_result.get, timeout=5.0)
                 if isinstance(task_payload, dict):
                     raw_elapsed = task_payload.get("elapsed_seconds")
                     return {
@@ -519,7 +523,11 @@ class AdminService:
                 extra={"policy_version_id": policy_version_id},
             )
             try:
-                return self._direct_redis_purge_fallback(policy_version_id, document_version_id)
+                return await asyncio.to_thread(
+                    self._direct_redis_purge_fallback,
+                    policy_version_id,
+                    document_version_id,
+                )
             except redis.RedisError as redis_exc:
                 self._emergency_disabled = True
                 self._emergency_disable_reason = (
@@ -530,9 +538,46 @@ class AdminService:
                 ) from redis_exc
 
     @staticmethod
-    def load_approved_manual_csv(dataset: str) -> tuple[str, bytes]:
-        """Load an approved non-Sealed, 0%-PII manual fallback CSV for isolated-test."""
-        if settings.APP_ENV.strip().lower() == "production":
+    def _filter_manual_csv_for_user(
+        raw_bytes: bytes, user: AuthenticatedUser | None
+    ) -> bytes:
+        """Filter CSV rows by allowed_audiences and enforce status=effective for READER."""
+        if user is None:
+            return raw_bytes
+        text_content = raw_bytes.decode("utf-8-sig")
+        reader = csv.DictReader(io.StringIO(text_content))
+        if not reader.fieldnames:
+            return raw_bytes
+
+        allowed_audiences = {a.strip().lower() for a in user.allowed_audiences if a.strip()}
+        allowed_audiences |= {r.value.lower() for r in user.roles}
+        is_privileged = bool(
+            user.roles & {UserRole.POLICY_OWNER, UserRole.STEWARD, UserRole.ADMINISTRATOR}
+        )
+
+        out = io.StringIO()
+        writer = csv.DictWriter(out, fieldnames=reader.fieldnames, lineterminator="\n")
+        writer.writeheader()
+        for row in reader:
+            raw_aud = (row.get("audience") or "").strip()
+            if raw_aud:
+                row_audiences = {a.strip().lower() for a in raw_aud.split(",") if a.strip()}
+                if row_audiences and not (row_audiences & allowed_audiences):
+                    continue
+            if not is_privileged:
+                row_status = (row.get("status") or "").strip().lower()
+                if row_status != PolicyLifecycleStatus.EFFECTIVE.value:
+                    continue
+            writer.writerow(row)
+        return out.getvalue().encode("utf-8")
+
+    @staticmethod
+    def load_approved_manual_csv(
+        dataset: str, *, user: AuthenticatedUser | None = None
+    ) -> tuple[str, bytes]:
+        """Load an approved non-Sealed, RBAC-filtered manual fallback CSV for isolated-test."""
+        allowed_envs = {"test", "local", "development", "isolated-test"}
+        if settings.APP_ENV.strip().lower() not in allowed_envs:
             raise AccessDenied("Isolated-test manual CSV fixture endpoint is disabled in prod.")
         resolved_file = Path(__file__).resolve()
         search_roots = (resolved_file.parents[4], resolved_file.parents[5])
@@ -556,7 +601,10 @@ class AdminService:
                 if "sealed" in str(path).lower():
                     raise AccessDenied("Chinese Wall violation: sealed fixtures are forbidden.")
                 if path.is_file():
-                    return path.name, path.read_bytes()
+                    filtered = AdminService._filter_manual_csv_for_user(
+                        path.read_bytes(), user
+                    )
+                    return path.name, filtered
         raise PolicyNotFound(f"Approved manual CSV fixture for {dataset!r} not found.")
 
     async def set_emergency_disable(
