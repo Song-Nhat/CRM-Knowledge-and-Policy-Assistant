@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from datetime import UTC, datetime
 from typing import Any
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 import pytest
 from fastapi.testclient import TestClient
@@ -15,12 +15,14 @@ from sqlalchemy.pool import StaticPool
 from src.db import Base, get_db
 from src.main import app
 from src.modules.answer.models import AnswerCitationRecord, AnswerPackageRecord
+from src.modules.answer.schemas import AnswerCitation
 from src.modules.audit.models import AuditLog, UsageCostMeter
 from src.modules.knowledge.change_impact import ChangeImpactService
 from src.modules.knowledge.ingestion.service import IngestionService
 from src.modules.knowledge.models import ChangeImpactReport, Document, DocumentVersion, Passage
 from src.modules.policy.models import CriticalField, Policy, PolicyVersion
 from src.shared.auth import AuthenticatedUser, create_access_token
+from src.shared.contracts import LLMGenerationResult
 from src.shared.enums import UserRole
 from src.shared.exceptions import SourceConflict
 
@@ -235,10 +237,45 @@ async def test_post_answer_persists_record_and_withdraw_marks_it_stale() -> None
             yield _AsyncSessionAdapter(session)
 
     app.dependency_overrides[get_db] = _override_get_db
+    mock_llm_result = LLMGenerationResult(
+        guidance_text=(
+            "Theo chính sách chiết khấu hiện hành, mức chiết khấu tối đa cho đơn hàng "
+            "tiêu chuẩn là 10% và cần Trưởng phòng Kinh doanh phê duyệt."
+        ),
+        verbatim_quotes=(
+            "Mức chiết khấu tối đa cho đơn hàng tiêu chuẩn là 10% do Trưởng phòng duyệt.",
+        ),
+        citations=(
+            AnswerCitation(
+                document_id="DOC-007",
+                document_version_id="DOC-007:VER-001",
+                passage_id="PAS-070",
+                title="Chính sách chiết khấu hiện hành",
+                page_number=1,
+                clause_ref="Điều 1",
+                quoted_text=(
+                    "Mức chiết khấu tối đa cho đơn hàng tiêu chuẩn là 10% "
+                    "do Trưởng phòng duyệt."
+                ),
+                evidence_url="/api/v1/knowledge/passages/PAS-070",
+                effective_date=now.date(),
+            ),
+        ),
+        input_tokens=120,
+        output_tokens=60,
+        llm_calls_used=1,
+        model_name="test-model",
+    )
     try:
-        with patch(
-            "src.modules.policy.admin.router.service.is_emergency_disabled",
-            return_value=False,
+        with (
+            patch(
+                "src.modules.policy.admin.router.service.is_emergency_disabled",
+                return_value=False,
+            ),
+            patch(
+                "src.modules.answer.router.service._llm_generator.generate",
+                new=AsyncMock(return_value=mock_llm_result),
+            ),
         ):
             client = TestClient(app)
             resp = client.post(
