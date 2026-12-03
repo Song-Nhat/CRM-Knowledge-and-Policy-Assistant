@@ -11,6 +11,7 @@ from src.modules.answer.models import AnswerCitationRecord, AnswerPackageRecord
 from src.modules.answer.schemas import AnswerCitation, AnswerPackage
 from src.modules.answer.service import AnswerOrchestratorService
 from src.modules.collaboration.feedback.models import FeedbackCandidate
+from src.modules.collaboration.feedback.schemas import FeedbackCreateRequest
 from src.modules.collaboration.feedback.service import FeedbackService
 from src.modules.knowledge.change_impact import ChangeImpactService
 from src.modules.knowledge.models import ChangeImpactReport
@@ -33,6 +34,12 @@ class _SessionAdapter:
 
     def add(self, entity: object) -> None:
         self.session.add(entity)
+
+    async def commit(self) -> None:
+        self.session.commit()
+
+    async def refresh(self, entity: object) -> None:
+        self.session.refresh(entity)
 
 
 def _create_session(tables: list[object]) -> tuple[object, Session]:
@@ -323,6 +330,40 @@ async def test_unanswered_topic_counts_are_suppressed_until_k_five_and_redact_pi
         assert topics[0].count == 5
         assert "staff@example.com" not in topics[0].topic
         assert "[redacted_email]" in topics[0].topic
+    finally:
+        session.close()
+        engine.dispose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reason", list(FeedbackReason))
+async def test_feedback_reasons_are_queued_without_auto_application(
+    reason: FeedbackReason,
+) -> None:
+    engine, session = _create_session([FeedbackCandidate.__table__])
+    try:
+        user = AuthenticatedUser(
+            user_id="STEWARD-94",
+            email="steward@example.test",
+            roles=frozenset({UserRole.STEWARD}),
+            allowed_audiences=frozenset({"reader", "steward"}),
+        )
+        item = await FeedbackService().submit_feedback(
+            _SessionAdapter(session),
+            user,
+            FeedbackCreateRequest(
+                task_id="TASK-FEEDBACK-94",
+                reason=reason,
+                comment="Review this source feedback.",
+            ),
+        )
+
+        assert item.reason == reason
+        assert item.candidate_status == "feedback_candidate"
+        assert item.auto_applied is False
+        stored = session.get(FeedbackCandidate, item.id)
+        assert stored is not None
+        assert stored.auto_applied is False
     finally:
         session.close()
         engine.dispose()
