@@ -16,7 +16,7 @@ import redis
 from celery import Celery
 from celery.exceptions import CeleryError
 from kombu.exceptions import KombuError
-from sqlalchemy import delete, or_, select, text, update
+from sqlalchemy import delete, func, or_, select, text, update
 from sqlalchemy.engine import CursorResult
 from sqlalchemy.exc import OperationalError, SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -80,8 +80,6 @@ class AdminService:
     def __init__(self) -> None:
         self._emergency_disabled: bool = False
         self._emergency_disable_reason: str | None = None
-        self._uptime_total_probes: int = 0
-        self._uptime_healthy_probes: int = 0
         self._change_impact = ChangeImpactService()
 
     @staticmethod
@@ -670,8 +668,8 @@ class AdminService:
             "cache_key": settings.EMERGENCY_DISABLE_CACHE_KEY,
             "redis_persisted": redis_persisted,
             "fallback_mode": payload["fallback_mode"],
-            "manual_search_endpoint": "/api/v1/knowledge/search",
-            "referral_endpoint": "/api/v1/referrals",
+            "manual_search_endpoint": "/api/v1/retrieval/search",
+            "referral_endpoint": "/api/v1/referral",
             "elapsed_seconds": elapsed_seconds,
             "within_5s_sla": elapsed_seconds < 5.0,
             "updated_at_vn": now_vn_iso,
@@ -698,8 +696,8 @@ class AdminService:
                         "fallback_mode": (
                             "manual_search_and_referral" if disabled else "normal"
                         ),
-                        "manual_search_endpoint": "/api/v1/knowledge/search",
-                        "referral_endpoint": "/api/v1/referrals",
+                        "manual_search_endpoint": "/api/v1/retrieval/search",
+                        "referral_endpoint": "/api/v1/referral",
                         "source": "redis",
                     }
                 except json.JSONDecodeError:
@@ -710,8 +708,8 @@ class AdminService:
                         "fallback_mode": (
                             "manual_search_and_referral" if disabled else "normal"
                         ),
-                        "manual_search_endpoint": "/api/v1/knowledge/search",
-                        "referral_endpoint": "/api/v1/referrals",
+                        "manual_search_endpoint": "/api/v1/retrieval/search",
+                        "referral_endpoint": "/api/v1/referral",
                         "source": "redis_raw",
                     }
         except redis.RedisError:
@@ -723,8 +721,8 @@ class AdminService:
             "fallback_mode": (
                 "manual_search_and_referral" if self._emergency_disabled else "normal"
             ),
-            "manual_search_endpoint": "/api/v1/knowledge/search",
-            "referral_endpoint": "/api/v1/referrals",
+            "manual_search_endpoint": "/api/v1/retrieval/search",
+            "referral_endpoint": "/api/v1/referral",
             "source": "memory_fallback",
         }
 
@@ -778,37 +776,44 @@ class AdminService:
             redis_ok = False
 
         healthy = db_ok and redis_ok
-        total_probes = self._uptime_total_probes
-        healthy_probes = self._uptime_healthy_probes
+        total_probes = 0
+        healthy_probes = 0
+        redis_counts_available = False
+        day_key = f"ckpa:ops06:uptime:{current_vn.strftime('%Y-%m-%d')}"
 
         try:
             if redis_client is not None and redis_ok:
-                day_key = f"ckpa:ops06:uptime:{current_vn.strftime('%Y-%m-%d')}"
-                if record_sample and in_window:
-                    total_probes = int(redis_client.hincrby(day_key, "total", 1))
-                    if healthy:
-                        healthy_probes = int(redis_client.hincrby(day_key, "healthy", 1))
-                    else:
-                        healthy_probes = int(redis_client.hget(day_key, "healthy") or 0)
-                else:
-                    raw_total = redis_client.hget(day_key, "total")
-                    raw_healthy = redis_client.hget(day_key, "healthy")
-                    if raw_total is not None:
-                        total_probes = int(raw_total)
-                        healthy_probes = int(raw_healthy or 0)
-                    elif record_sample and in_window:
-                        total_probes += 1
+                try:
+                    if record_sample and in_window:
+                        total_probes = int(redis_client.hincrby(day_key, "total", 1))
                         if healthy:
-                            healthy_probes += 1
-            elif record_sample and in_window:
-                self._uptime_total_probes += 1
-                if healthy:
-                    self._uptime_healthy_probes += 1
-                total_probes = self._uptime_total_probes
-                healthy_probes = self._uptime_healthy_probes
+                            healthy_probes = int(redis_client.hincrby(day_key, "healthy", 1))
+                        else:
+                            healthy_probes = int(redis_client.hget(day_key, "healthy") or 0)
+                    else:
+                        raw_total = redis_client.hget(day_key, "total")
+                        raw_healthy = redis_client.hget(day_key, "healthy")
+                        total_probes = int(raw_total or 0)
+                        healthy_probes = int(raw_healthy or 0)
+                    redis_counts_available = True
+                except redis.RedisError as exc:
+                    redis_ok = False
+                    healthy = False
+                    logging.getLogger(__name__).warning(
+                        "ops06_uptime_redis_counter_unavailable_using_database",
+                        exc_info=exc,
+                    )
         finally:
             if redis_client is not None:
                 redis_client.close()
+
+        if not redis_counts_available:
+            total_probes, healthy_probes = await self._read_database_uptime_counts(
+                db,
+                day_key,
+                record_sample=record_sample and in_window,
+                healthy=healthy,
+            )
 
         uptime_pct = (
             round((healthy_probes / total_probes) * 100.0, 3)
@@ -831,3 +836,56 @@ class AdminService:
             sla_met=sla_met,
             checked_at_vn=current_vn.isoformat(),
         )
+
+    @staticmethod
+    async def _read_database_uptime_counts(
+        db: AsyncSession | None,
+        day_key: str,
+        *,
+        record_sample: bool,
+        healthy: bool,
+    ) -> tuple[int, int]:
+        """Persist uptime samples to audit storage when Redis counters are unavailable."""
+        if db is None:
+            raise AuthorityUnavailable(
+                "OPS 06 fail-closed: neither Redis counters nor a database session is available."
+            )
+
+        try:
+            if record_sample:
+                db.add(
+                    AuditLog(
+                        actor_id="system:ops06",
+                        actor_role="system",
+                        action="ops06.uptime_probe",
+                        resource_type="runtime_health",
+                        resource_id=day_key,
+                        outcome="healthy" if healthy else "unhealthy",
+                        metadata_json={"source": "database_fallback"},
+                    )
+                )
+                await db.flush()
+
+            total_result = await db.execute(
+                select(func.count(AuditLog.id)).where(
+                    AuditLog.action == "ops06.uptime_probe",
+                    AuditLog.resource_id == day_key,
+                )
+            )
+            healthy_result = await db.execute(
+                select(func.count(AuditLog.id)).where(
+                    AuditLog.action == "ops06.uptime_probe",
+                    AuditLog.resource_id == day_key,
+                    AuditLog.outcome == "healthy",
+                )
+            )
+            total_probes = int(total_result.scalar_one())
+            healthy_probes = int(healthy_result.scalar_one())
+            if record_sample:
+                await db.commit()
+            return total_probes, healthy_probes
+        except SQLAlchemyError as exc:
+            raise AuthorityUnavailable(
+                "OPS 06 fail-closed: unable to read or persist uptime counters "
+                "in Redis or database."
+            ) from exc
