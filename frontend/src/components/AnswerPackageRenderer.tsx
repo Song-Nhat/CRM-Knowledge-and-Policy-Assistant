@@ -7,7 +7,7 @@
  */
 
 import Link from "next/link";
-import { useState } from "react";
+import { memo, useState } from "react";
 
 import type {
   AnswerCitation,
@@ -39,8 +39,23 @@ const MAX_CITATIONS = 8;
 const MAX_CRITICAL_FIELDS = 8;
 const MAX_FIELD_CHARS = 6000;
 
+function normalizeVi(text: string): string {
+  return text.normalize("NFC");
+}
 function countWords(text: string): number {
-  return text.trim().split(/\s+/).filter(Boolean).length;
+  return normalizeVi(text).trim().split(/\s+/).filter(Boolean).length;
+}
+
+const REFERRAL_TARGET_LABELS: Record<string, string> = {
+  policy_owner: "Chủ sở hữu chính sách (policy_owner)",
+  steward: "Quản lý tri thức / Steward (steward)",
+  administrator: "Quản trị viên hệ thống (administrator)",
+  referral_handler: "Đầu mối xử lý chuyển tuyến (referral_handler)",
+};
+
+function formatReferralTarget(target?: string | null): string {
+  if (!target) return "Không cần chuyển tuyến (đủ căn cứ)";
+  return REFERRAL_TARGET_LABELS[target] ?? target;
 }
 
 function parseScopeDimensions(pkg: AnswerPackage): Record<string, string> {
@@ -356,7 +371,8 @@ function Part2Scope({ pkg }: { pkg: AnswerPackage }) {
                 color: pkg.snapshot_age_hours > 25 ? "var(--danger-fg)" : "var(--ok-fg)",
               }}
             >
-              Snapshot {pkg.snapshot_age_hours}h
+              Độ tuổi dữ liệu {pkg.snapshot_age_hours}h
+              {pkg.snapshot_age_hours > 25 && " (>25h)"}
             </span>
           )}
         </div>
@@ -405,18 +421,30 @@ function Part2Scope({ pkg }: { pkg: AnswerPackage }) {
 // Part 3: Diễn giải tiếng Việt & Nguyên văn
 // ---------------------------------------------------------------------------
 function Part3Guidance({ pkg }: { pkg: AnswerPackage }) {
+  const normalizedGuidance = normalizeVi(pkg.guidance_text);
   const wordCount =
     pkg.guidance_word_count != null && pkg.guidance_word_count > 0
       ? pkg.guidance_word_count
-      : countWords(pkg.guidance_text);
+      : countWords(normalizedGuidance);
   const isPositiveAnswer =
     pkg.status === "answered" || pkg.status === "answered_with_conditions";
   const inRecommendedRange = wordCount >= 100 && wordCount <= 250;
 
   return (
     <section className="ckpa-card" style={{ display: "grid", gap: 10 }}>
-      <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
-        <span style={PART_TAG_STYLE}>3 · Diễn giải (VN 01)</span>
+      <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
+        <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+          <span style={PART_TAG_STYLE}>3 · Diễn giải của AI (VN 01)</span>
+          <span
+            className="ckpa-pill"
+            style={{
+              background: isPositiveAnswer ? "var(--ok-bg)" : "var(--warn-bg)",
+              color: isPositiveAnswer ? "var(--ok-fg)" : "var(--warn-fg)",
+            }}
+          >
+            {isPositiveAnswer ? "Diễn giải trên nguồn đã kiểm chứng" : "Thông báo trạng thái / HOLD"}
+          </span>
+        </div>
         <span
           data-testid="guidance-word-count"
           className="ckpa-chip mono"
@@ -432,6 +460,7 @@ function Part3Guidance({ pkg }: { pkg: AnswerPackage }) {
       </div>
 
       <div
+        data-testid="ai-guidance-box"
         style={{
           background: isPositiveAnswer ? "var(--ok-bg)" : "var(--warn-bg)",
           border: `1px solid ${isPositiveAnswer ? "var(--ok-border)" : "var(--warn-border)"}`,
@@ -442,13 +471,13 @@ function Part3Guidance({ pkg }: { pkg: AnswerPackage }) {
           fontSize: 13.5,
         }}
       >
-        {pkg.guidance_text}
+        {normalizedGuidance}
       </div>
 
       {pkg.verbatim_quotes.length > 0 && (
-        <div style={{ display: "grid", gap: 6 }}>
+        <div data-testid="verbatim-quotes-box" style={{ display: "grid", gap: 6 }}>
           <div style={{ fontSize: 12, fontWeight: 600, color: "var(--text-muted)" }}>
-            Nguyên văn điều khoản
+            Trích dẫn nguyên văn từ nguồn (không chỉnh sửa câu chữ)
           </div>
           {pkg.verbatim_quotes.map((q, i) => (
             <blockquote
@@ -461,9 +490,10 @@ function Part3Guidance({ pkg }: { pkg: AnswerPackage }) {
                 color: "var(--text-secondary)",
                 fontSize: 12.5,
                 fontStyle: "italic",
+                whiteSpace: "pre-wrap",
               }}
             >
-              {q}
+              {normalizeVi(q)}
             </blockquote>
           ))}
         </div>
@@ -475,13 +505,18 @@ function Part3Guidance({ pkg }: { pkg: AnswerPackage }) {
 // ---------------------------------------------------------------------------
 // Part 4: Trích dẫn nguồn
 // ---------------------------------------------------------------------------
-function CitationCard({
+const CitationCard = memo(function CitationCard({
   cit,
+  isHistorical,
   onOpenEvidence,
 }: {
   cit: AnswerCitation;
+  isHistorical?: boolean;
   onOpenEvidence?: (passageId: string) => void;
 }) {
+  const viewerHref = `/evidence?passage_id=${encodeURIComponent(cit.passage_id)}${
+    isHistorical ? "&allow_historical=true" : ""
+  }`;
   return (
     <article
       style={{
@@ -495,7 +530,7 @@ function CitationCard({
       }}
     >
       <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-        <strong style={{ fontSize: 13 }}>{cit.title}</strong>
+        <strong style={{ fontSize: 13 }}>{normalizeVi(cit.title)}</strong>
         <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
           {onOpenEvidence && (
             <button
@@ -509,7 +544,7 @@ function CitationCard({
             </button>
           )}
           <Link
-            href={`/evidence?passage_id=${encodeURIComponent(cit.passage_id)}`}
+            href={viewerHref}
             style={{ color: "var(--accent-primary)", fontWeight: 600, fontSize: 12 }}
           >
             Evidence Viewer →
@@ -522,36 +557,61 @@ function CitationCard({
         <span className="ckpa-chip mono">{cit.passage_id}</span>
         <span className="ckpa-chip mono">v:{cit.document_version_id}</span>
         <span className="ckpa-chip mono">
-          {cit.clause_ref} · tr.{cit.page_number}
+          {normalizeVi(cit.clause_ref)} · tr.{cit.page_number}
         </span>
-        <span className="ckpa-chip">HL: {cit.effective_date ?? "Theo ngày chi phối"}</span>
-        <span className="ckpa-chip">Owner: {cit.owner ?? "Policy Owner"}</span>
+        <span className="ckpa-chip">Ngày áp dụng: {cit.effective_date ?? "Theo ngày chi phối"}</span>
+        <span className="ckpa-chip">
+          Chủ chính sách: {cit.owner ? normalizeVi(cit.owner) : "Chủ sở hữu chính sách"}
+        </span>
       </div>
 
       {cit.quoted_text && (
-        <blockquote
-          style={{
-            margin: 0,
-            padding: "6px 10px",
-            borderLeft: "3px solid var(--accent-primary)",
-            background: "var(--accent-soft)",
-            fontStyle: "italic",
-            fontSize: 12.5,
-            color: "var(--text-primary)",
-          }}
-        >
-          {cit.quoted_text}
-        </blockquote>
+        <div style={{ display: "grid", gap: 3 }}>
+          <span style={{ fontSize: 11, fontWeight: 600, color: "var(--accent-primary)" }}>
+            Trích dẫn nguyên văn từ nguồn:
+          </span>
+          <blockquote
+            style={{
+              margin: 0,
+              padding: "6px 10px",
+              borderLeft: "3px solid var(--accent-primary)",
+              background: "var(--accent-soft)",
+              fontStyle: "italic",
+              fontSize: 12.5,
+              color: "var(--text-primary)",
+              whiteSpace: "pre-wrap",
+            }}
+          >
+            {normalizeVi(cit.quoted_text)}
+          </blockquote>
+        </div>
       )}
     </article>
   );
+});
+
+function getEmptyCitationMessage(status: AnswerPackage["status"]): string {
+  if (status === "stale") {
+    return "Trích dẫn đã bị ẩn vì nguồn chính sách liên quan vừa bị thu hồi hoặc hết hiệu lực (STALE).";
+  }
+  if (status === "refused_out_of_scope") {
+    return "Không áp dụng trích dẫn do yêu cầu nằm ngoài phạm vi hỗ trợ.";
+  }
+  if (status === "hold" || status === "hold_and_refer" || status === "clarification_required") {
+    return "Không tìm thấy căn cứ chính sách hiệu lực phù hợp cho phạm vi/ngày đã chọn — không tạo trích dẫn hoặc đường link giả.";
+  }
+  return "Chưa có trích dẫn được xác minh.";
 }
 
 function Part4Citations({
   citations,
+  status,
+  isHistorical,
   onOpenEvidence,
 }: {
   citations: AnswerCitation[];
+  status: AnswerPackage["status"];
+  isHistorical: boolean;
   onOpenEvidence?: (passageId: string) => void;
 }) {
   const shown = citations.slice(0, MAX_CITATIONS);
@@ -560,7 +620,7 @@ function Part4Citations({
   return (
     <section className="ckpa-card" style={{ display: "grid", gap: 10 }}>
       <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-        <span style={PART_TAG_STYLE}>4 · Trích dẫn nguồn</span>
+        <span style={PART_TAG_STYLE}>4 · Nguồn tham khảo &amp; Trích dẫn nguyên văn</span>
         <span className="ckpa-chip mono">
           {shown.length}/{MAX_CITATIONS}
         </span>
@@ -571,8 +631,8 @@ function Part4Citations({
         </div>
       )}
       {shown.length === 0 ? (
-        <p style={{ color: "var(--text-muted)", margin: 0, fontSize: 12.5 }}>
-          Chưa có trích dẫn được xác minh.
+        <p data-testid="no-citations-notice" style={{ color: "var(--text-muted)", margin: 0, fontSize: 12.5 }}>
+          {getEmptyCitationMessage(status)}
         </p>
       ) : (
         <div style={{ display: "grid", gap: 8 }}>
@@ -580,6 +640,7 @@ function Part4Citations({
             <CitationCard
               key={`${cit.passage_id}-${cit.document_version_id}`}
               cit={cit}
+              isHistorical={isHistorical}
               onOpenEvidence={onOpenEvidence}
             />
           ))}
@@ -697,20 +758,46 @@ function Part5CriticalFields({
 // ---------------------------------------------------------------------------
 // Part 6: Missing Facts + Referral Route + Hold Reason + Uncertainty
 // ---------------------------------------------------------------------------
+function resolveDefaultConfidenceNote(pkg: AnswerPackage): string {
+  const displayKey = resolveDisplayStatus(pkg);
+  if (displayKey === "stale") {
+    return "Không còn hiệu lực — nguồn chính sách đã bị thu hồi hoặc thay thế.";
+  }
+  if (displayKey === "refused_out_of_scope") {
+    return "Ngoài phạm vi hỗ trợ — vui lòng chuyển bộ phận/chủ sở hữu chuyên trách.";
+  }
+  if (
+    displayKey === "hold" ||
+    displayKey === "hold_and_refer" ||
+    displayKey === "clarification_required" ||
+    displayKey === "referred"
+  ) {
+    return "Chưa đủ chắc chắn — hệ thống tạm giữ kết luận và không suy đoán khi thiếu căn cứ.";
+  }
+  if (displayKey === "answered_with_conditions") {
+    return "Trung bình / Có điều kiện — cần đối chiếu thêm ngoại lệ hoặc thông tin bổ sung.";
+  }
+  return "Cao — đã đối soát nguồn hiệu lực và trường trọng yếu.";
+}
+
 function Part6MissingAndRouting({ pkg }: { pkg: AnswerPackage }) {
+  const confidenceText = pkg.uncertainty_note
+    ? normalizeVi(pkg.uncertainty_note)
+    : resolveDefaultConfidenceNote(pkg);
+
   return (
     <section className="ckpa-card" style={{ display: "grid", gap: 8 }}>
-      <span style={PART_TAG_STYLE}>6 · Thiếu sót, Chuyển tuyến &amp; Độ chắc chắn</span>
+      <span style={PART_TAG_STYLE}>6 · Thông tin cần bổ sung, Chuyển tuyến &amp; Mức độ chắc chắn</span>
 
       <div style={{ fontSize: 12.5 }}>
-        <strong style={{ color: "var(--warn-fg)" }}>Missing Facts:</strong>{" "}
+        <strong style={{ color: "var(--warn-fg)" }}>Thông tin cần bổ sung:</strong>{" "}
         {pkg.missing_facts.length === 0 ? (
           <span style={{ color: "var(--text-muted)" }}>Không có</span>
         ) : (
           <ul style={{ paddingLeft: 18, margin: "4px 0 0", display: "grid", gap: 2 }}>
             {pkg.missing_facts.map((fact, i) => (
               <li key={i} style={{ color: "var(--warn-fg)" }}>
-                {fact}
+                {normalizeVi(fact)}
               </li>
             ))}
           </ul>
@@ -726,19 +813,20 @@ function Part6MissingAndRouting({ pkg }: { pkg: AnswerPackage }) {
           fontSize: 12.5,
         }}
       >
-        <strong>Referral Route:</strong>{" "}
+        <strong>Tuyến chuyển xử lý:</strong>{" "}
         <span className="mono" style={{ color: "var(--info-fg)", fontWeight: 600 }}>
-          {pkg.referral_target ?? "Không cần chuyển tuyến"}
+          {formatReferralTarget(pkg.referral_target)}
         </span>
       </div>
 
       {pkg.hold_reason && (
         <div style={ALERT_STYLE("warning")} role="note">
-          <strong>HOLD:</strong> {pkg.hold_reason}
+          <strong>Lý do tạm giữ (HOLD):</strong> {normalizeVi(pkg.hold_reason)}
         </div>
       )}
 
       <div
+        data-testid="confidence-note"
         style={{
           padding: "7px 10px",
           background: "var(--warn-bg)",
@@ -748,8 +836,7 @@ function Part6MissingAndRouting({ pkg }: { pkg: AnswerPackage }) {
           color: "var(--text-primary)",
         }}
       >
-        <strong>Uncertainty:</strong>{" "}
-        {pkg.uncertainty_note ?? "Thấp — đã đối soát nguồn hiệu lực."}
+        <strong>Mức độ chắc chắn:</strong> {confidenceText}
       </div>
     </section>
   );
@@ -925,7 +1012,7 @@ export interface AnswerPackageRendererProps {
   showO1?: boolean;
 }
 
-export default function AnswerPackageRenderer({
+const AnswerPackageRenderer = memo(function AnswerPackageRenderer({
   pkg,
   onKNW01Flag,
   onReferral,
@@ -940,7 +1027,12 @@ export default function AnswerPackageRenderer({
       <O1RecordPanel o1Enabled={o1Enabled} o1Record={pkg.o1_record} />
       <Part2Scope pkg={pkg} />
       <Part3Guidance pkg={pkg} />
-      <Part4Citations citations={pkg.citations} onOpenEvidence={onOpenEvidence} />
+      <Part4Citations
+        citations={pkg.citations}
+        status={pkg.status}
+        isHistorical={pkg.is_historical}
+        onOpenEvidence={onOpenEvidence}
+      />
       <Part5CriticalFields
         fields={pkg.critical_fields}
         capWarning={pkg.critical_field_cap_warning}
@@ -961,7 +1053,7 @@ export default function AnswerPackageRenderer({
           <section className="ckpa-card" style={{ display: "grid", gap: 8 }}>
             <span style={PART_TAG_STYLE}>Chuyển xử lý · KNW 05</span>
             <button type="button" onClick={onReferral} className="ckpa-btn ckpa-btn-primary">
-              Chuyển {pkg.referral_target ?? "policy_owner"}
+              Chuyển {formatReferralTarget(pkg.referral_target ?? "policy_owner")}
             </button>
           </section>
         )}
@@ -970,7 +1062,9 @@ export default function AnswerPackageRenderer({
       <Part7Disclaimer warning={pkg.internal_use_warning} />
     </article>
   );
-}
+});
+
+export default AnswerPackageRenderer;
 
 // ---------------------------------------------------------------------------
 // Style helpers

@@ -2,6 +2,7 @@
 
 from datetime import date, datetime
 from decimal import Decimal, InvalidOperation
+from functools import lru_cache
 from zoneinfo import ZoneInfo
 
 from sqlalchemy import select
@@ -35,6 +36,11 @@ _PRIVILEGED_POLICY_ROLES: frozenset[UserRole] = frozenset(
 )
 
 
+@lru_cache(maxsize=4)
+def _get_tz(tz_name: str) -> ZoneInfo:
+    return ZoneInfo(tz_name)
+
+
 class PolicyService:
     """Enforces VN governing-date logic, conflict hold, and typed critical field arithmetic."""
 
@@ -42,7 +48,7 @@ class PolicyService:
         self, requested_date: date | None
     ) -> tuple[date, bool, bool]:
         """Resolve effective calendar date in Asia/Ho_Chi_Minh and historical/future flags."""
-        today_vn = datetime.now(ZoneInfo(settings.APP_TIMEZONE)).date()
+        today_vn = datetime.now(_get_tz(settings.APP_TIMEZONE)).date()
         target = requested_date or today_vn
         return target, target < today_vn, target > today_vn
 
@@ -54,7 +60,7 @@ class PolicyService:
         allow_future_preview: bool = False,
     ) -> ApplicabilityResult:
         """Select applicable versions without inferring implicit contract override precedence."""
-        tz = ZoneInfo(settings.APP_TIMEZONE)
+        tz = _get_tz(settings.APP_TIMEZONE)
         gov_date, is_historical, is_future = self.resolve_governing_date_vn(requested_date)
         future_preview = is_future and allow_future_preview
         eligible: list[ApplicabilityCandidate] = []
@@ -107,7 +113,7 @@ class PolicyService:
     ) -> PolicyGateDecision:
         """Evaluate Layer 2 deterministic applicability, conflict hold, and critical fields."""
         if requested_date is None:
-            today_vn = datetime.now(ZoneInfo(settings.APP_TIMEZONE)).date()
+            today_vn = datetime.now(_get_tz(settings.APP_TIMEZONE)).date()
             return PolicyGateDecision(
                 governing_date=today_vn,
                 timezone=settings.APP_TIMEZONE,

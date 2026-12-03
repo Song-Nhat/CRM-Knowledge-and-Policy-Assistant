@@ -247,7 +247,7 @@ export default function EvidenceViewerPage() {
                   color: "var(--text-primary)",
                 }}
               >
-                {passage.content}
+                {passage.content.normalize("NFC")}
               </blockquote>
             </section>
 
@@ -295,6 +295,20 @@ export default function EvidenceViewerPage() {
                     <dt style={{ color: "var(--text-muted)" }}>Chủ sở hữu</dt>
                     <dd style={{ margin: 0 }}>
                       {lineage.owner} · <code>{lineage.authority_tier}</code> ({lineage.policy_family})
+                    </dd>
+                  </>
+                )}
+                {snapshotAge?.snapshot_age_hours != null && (
+                  <>
+                    <dt style={{ color: "var(--text-muted)" }}>Độ tuổi bản dữ liệu</dt>
+                    <dd
+                      style={{
+                        margin: 0,
+                        color: snapshotAge.is_stale ? "var(--danger-fg)" : "var(--ok-fg)",
+                      }}
+                    >
+                      {snapshotAge.snapshot_age_hours} giờ
+                      {snapshotAge.is_stale && " (Cảnh báo cũ)"}
                     </dd>
                   </>
                 )}
