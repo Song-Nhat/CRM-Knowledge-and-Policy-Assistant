@@ -6,12 +6,29 @@ from datetime import datetime
 from zoneinfo import ZoneInfo
 
 from sqlalchemy import text
-from sqlalchemy.ext.asyncio import create_async_engine
+from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from src.celery_app import app
 
 VN_TZ = ZoneInfo("Asia/Ho_Chi_Minh")
 DEFAULT_DATABASE_URL = "postgresql+asyncpg://ckpa:ckpa_pass@localhost:5432/ckpa_db"
+
+
+def _load_ingestion_service():
+    try:
+        from src.modules.knowledge.ingestion.service import IngestionService
+    except ModuleNotFoundError as exc:
+        if exc.name is None or not exc.name.startswith("src.modules"):
+            raise
+        raise RuntimeError(
+            "The backend ingestion package is unavailable in this worker. "
+            "Set CKPA_BACKEND_ROOT to a mounted backend checkout."
+        ) from exc
+    return IngestionService
+
+
+def _session_factory(engine):
+    return async_sessionmaker(engine, expire_on_commit=False)
 
 
 async def _run_batch_import_async(
@@ -22,137 +39,26 @@ async def _run_batch_import_async(
     *,
     max_rows: int | None = None,
 ) -> dict[str, object]:
-    """Process staged import_records for batch_id idempotently within Base Scope row limits."""
+    """Apply one validated staged CSV batch through the shared IngestionService."""
     row_cap = (
         max_rows
         if max_rows is not None
         else int(os.getenv("IMPORT_MAX_ROWS_PER_BATCH", "500"))
     )
     executed_at = datetime.now(VN_TZ).isoformat()
+    ingestion_service = _load_ingestion_service()()
     engine = create_async_engine(database_url)
     try:
-        async with engine.begin() as connection:
-            batch = (
-                await connection.execute(
-                    text(
-                        """
-                        SELECT id, source_type, batch_type, status
-                        FROM import_batches
-                        WHERE id = :batch_id
-                        FOR UPDATE
-                        """
-                    ),
-                    {"batch_id": batch_id},
-                )
-            ).mappings().first()
-
-            if batch is None:
-                return {
-                    "batch_id": batch_id,
-                    "source_type": source_type,
-                    "batch_type": batch_type,
-                    "status": "not_found",
-                    "processed_rows": 0,
-                    "quarantined_rows": 0,
-                    "executed_at": executed_at,
-                }
-
-            manifest = (
-                await connection.execute(
-                    text(
-                        """
-                        SELECT expected_rows, received_rows, accepted_rows,
-                               rejected_rows, quarantined_rows
-                        FROM import_manifests
-                        WHERE batch_id = :batch_id
-                        """
-                    ),
-                    {"batch_id": batch_id},
-                )
-            ).mappings().first()
-
-            resolved_source_type = str(batch["source_type"] or source_type)
-            resolved_batch_type = str(batch["batch_type"] or batch_type)
-            quarantined_rows = int(manifest["quarantined_rows"]) if manifest else 0
-
-            if batch["status"] == "completed":
-                return {
-                    "batch_id": batch_id,
-                    "source_type": resolved_source_type,
-                    "batch_type": resolved_batch_type,
-                    "status": "already_completed",
-                    "processed_rows": int(manifest["accepted_rows"]) if manifest else 0,
-                    "quarantined_rows": quarantined_rows,
-                    "executed_at": executed_at,
-                }
-
-            if batch["status"] == "rejected":
-                return {
-                    "batch_id": batch_id,
-                    "source_type": resolved_source_type,
-                    "batch_type": resolved_batch_type,
-                    "status": "already_rejected",
-                    "processed_rows": 0,
-                    "quarantined_rows": quarantined_rows,
-                    "executed_at": executed_at,
-                }
-
-            records = (
-                await connection.execute(
-                    text(
-                        """
-                        SELECT id, record_id, row_number
-                        FROM import_records
-                        WHERE batch_id = :batch_id
-                        ORDER BY row_number ASC
-                        """
-                    ),
-                    {"batch_id": batch_id},
-                )
-            ).mappings().all()
-
-            staged_count = len(records)
-            received_rows = int(manifest["received_rows"]) if manifest else staged_count
-            if staged_count > row_cap or received_rows > row_cap:
-                await connection.execute(
-                    text(
-                        """
-                        UPDATE import_batches
-                        SET status = 'rejected', updated_at = now()
-                        WHERE id = :batch_id
-                        """
-                    ),
-                    {"batch_id": batch_id},
-                )
-                return {
-                    "batch_id": batch_id,
-                    "source_type": resolved_source_type,
-                    "batch_type": resolved_batch_type,
-                    "status": "rejected_cap_exceeded",
-                    "processed_rows": 0,
-                    "quarantined_rows": quarantined_rows,
-                    "executed_at": executed_at,
-                }
-
-            await connection.execute(
-                text(
-                    """
-                    UPDATE import_batches
-                    SET status = 'completed', updated_at = now()
-                    WHERE id = :batch_id
-                    """
-                ),
-                {"batch_id": batch_id},
+        async with _session_factory(engine)() as session, session.begin():
+            result = await ingestion_service.process_staged_batch(
+                session,
+                batch_id,
+                max_rows=row_cap,
+                expected_source_type=source_type,
+                expected_batch_type=batch_type,
             )
-            return {
-                "batch_id": batch_id,
-                "source_type": resolved_source_type,
-                "batch_type": resolved_batch_type,
-                "status": "completed",
-                "processed_rows": staged_count,
-                "quarantined_rows": quarantined_rows,
-                "executed_at": executed_at,
-            }
+        result["executed_at"] = executed_at
+        return result
     finally:
         await engine.dispose()
 

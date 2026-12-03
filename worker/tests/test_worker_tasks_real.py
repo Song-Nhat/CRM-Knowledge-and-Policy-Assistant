@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import math
 from datetime import datetime, timedelta
+from typing import Self
+from urllib.request import Request
 from zoneinfo import ZoneInfo
 
 import pytest
@@ -58,50 +60,18 @@ class _FakeIndexConnection:
     ) -> _FakeResult:
         sql = str(statement)
         params = parameters or {}
-        if "FROM passages" in sql:
-            assert "is_tombstoned = FALSE" in sql
-            assert "status <> 'withdrawn'" in sql
-            return _FakeResult(self.passages)
+        if "DELETE FROM passage_embeddings" in sql:
+            return _FakeResult(rowcount=0)
         if "INSERT INTO passage_embeddings" in sql:
             assert "CAST(:vec AS vector)" in sql
             assert "ON CONFLICT (passage_id) DO UPDATE" in sql
+            assert params["dv_id"] == "DVER-001"
             self.upserts.append(dict(params))
             return _FakeResult()
-        return _FakeResult()
-
-
-class _FakeImportConnection:
-    def __init__(
-        self,
-        *,
-        batch: dict[str, object] | None,
-        manifest: dict[str, object] | None = None,
-        records: list[dict[str, object]] | None = None,
-    ) -> None:
-        self.batch = batch
-        self.manifest = manifest
-        self.records = records or []
-        self.updated_statuses: list[str] = []
-
-    async def execute(
-        self,
-        statement: object,
-        parameters: dict[str, object] | None = None,
-    ) -> _FakeResult:
-        sql = str(statement)
-        _ = parameters
-        if "FROM import_batches" in sql:
-            return _FakeResult([self.batch] if self.batch is not None else [])
-        if "FROM import_manifests" in sql:
-            return _FakeResult([self.manifest] if self.manifest is not None else [])
-        if "FROM import_records" in sql:
-            return _FakeResult(self.records)
-        if "UPDATE import_batches" in sql:
-            if "SET status = 'completed'" in sql:
-                self.updated_statuses.append("completed")
-            elif "SET status = 'rejected'" in sql:
-                self.updated_statuses.append("rejected")
-            return _FakeResult()
+        if "SELECT id, title, content" in sql:
+            assert "is_tombstoned = FALSE" in sql
+            assert "status NOT IN ('withdrawn', 'quarantined')" in sql
+            return _FakeResult(self.passages)
         return _FakeResult()
 
 
@@ -119,6 +89,59 @@ class _FakeStalenessConnection:
         assert "MAX(batch_timestamp)" in sql
         assert "status <> 'rejected'" in sql
         return _FakeResult([{"latest_ts": self.latest_ts}])
+
+
+class _FakeSession:
+    async def __aenter__(self) -> Self:
+        return self
+
+    async def __aexit__(self, *args: object) -> None:
+        _ = args
+
+    def begin(self) -> _FakeSession:
+        return self
+
+
+class _FakeSessionFactory:
+    def __init__(self) -> None:
+        self.session = _FakeSession()
+
+    def __call__(self) -> _FakeSession:
+        return self.session
+
+
+def _mock_import_task(
+    monkeypatch: pytest.MonkeyPatch,
+    result: dict[str, object],
+) -> tuple[_FakeEngine, list[dict[str, object]]]:
+    calls: list[dict[str, object]] = []
+
+    class _FakeIngestionService:
+        async def process_staged_batch(
+            self,
+            session: object,
+            batch_id: str,
+            *,
+            max_rows: int,
+            expected_source_type: str,
+            expected_batch_type: str,
+        ) -> dict[str, object]:
+            _ = session
+            calls.append(
+                {
+                    "batch_id": batch_id,
+                    "max_rows": max_rows,
+                    "expected_source_type": expected_source_type,
+                    "expected_batch_type": expected_batch_type,
+                }
+            )
+            return result
+
+    engine = _FakeEngine(None)
+    monkeypatch.setattr(import_task, "_load_ingestion_service", lambda: _FakeIngestionService)
+    monkeypatch.setattr(import_task, "create_async_engine", lambda _: engine)
+    monkeypatch.setattr(import_task, "_session_factory", lambda _: _FakeSessionFactory())
+    return engine, calls
 
 
 def test_local_deterministic_embedding_is_unit_normalized_1536_dim(
@@ -139,6 +162,68 @@ def test_local_deterministic_embedding_is_unit_normalized_1536_dim(
     assert vec_a != vec_c
     norm = math.sqrt(sum(v * v for v in vec_a))
     assert math.isclose(norm, 1.0, rel_tol=1e-6, abs_tol=1e-6)
+
+
+def test_index_requires_a_configured_provider_outside_explicit_local_mode(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("EMBEDDING_PROVIDER", raising=False)
+    monkeypatch.delenv("EMBEDDING_API_KEY", raising=False)
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    monkeypatch.delenv("LLM_API_KEY", raising=False)
+    with pytest.raises(RuntimeError, match="requires EMBEDDING_API_KEY"):
+        index_task._generate_embeddings(["A synthetic non-sealed policy."], dim=8)
+
+
+def test_remote_embedding_requests_are_batched_and_restored_to_input_order(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import json
+
+    class _FakeResponse:
+        def __init__(self, content: bytes) -> None:
+            self.content = content
+
+        def __enter__(self) -> Self:
+            return self
+
+        def __exit__(self, *args: object) -> None:
+            _ = args
+
+        def read(self) -> bytes:
+            return self.content
+
+    request_sizes: list[int] = []
+
+    def fake_urlopen(request: Request, timeout: int) -> _FakeResponse:
+        _ = timeout
+        body = json.loads(request.data.decode("utf-8"))
+        request_sizes.append(len(body["input"]))
+        data = [
+            {"index": index, "embedding": [float(index), 0.0, 1.0]}
+            for index in reversed(range(len(body["input"])))
+        ]
+        return _FakeResponse(json.dumps({"data": data}).encode("utf-8"))
+
+    monkeypatch.setenv("EMBEDDING_API_KEY", "unit-test-key")
+    monkeypatch.setenv("EMBEDDING_BATCH_SIZE", "2")
+    monkeypatch.delenv("EMBEDDING_PROVIDER", raising=False)
+    monkeypatch.setattr(index_task.urllib.request, "urlopen", fake_urlopen)
+
+    vectors, model = index_task._generate_embeddings(
+        ["input one", "input two", "input three", "input four", "input five"],
+        dim=3,
+    )
+
+    assert model == "text-embedding-3-small"
+    assert request_sizes == [2, 2, 1]
+    assert vectors == [
+        [0.0, 0.0, 1.0],
+        [1.0, 0.0, 1.0],
+        [0.0, 0.0, 1.0],
+        [1.0, 0.0, 1.0],
+        [0.0, 0.0, 1.0],
+    ]
 
 
 @pytest.mark.asyncio
@@ -176,33 +261,50 @@ async def test_index_passages_upserts_1536_dim_pgvector_embeddings(
 
 
 @pytest.mark.asyncio
+async def test_index_empty_version_does_not_require_embedding_provider(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    for variable in (
+        "EMBEDDING_PROVIDER",
+        "EMBEDDING_API_KEY",
+        "OPENAI_API_KEY",
+        "LLM_API_KEY",
+    ):
+        monkeypatch.delenv(variable, raising=False)
+
+    connection = _FakeIndexConnection([])
+    engine = _FakeEngine(connection)
+    monkeypatch.setattr(index_task, "create_async_engine", lambda _: engine)
+
+    result = await index_task._index_passages_async(
+        "DVER-EMPTY",
+        "postgresql+asyncpg://unit-test",
+    )
+
+    assert engine.disposed is True
+    assert result["status"] == "indexed"
+    assert result["indexed_count"] == 0
+    assert result["embedding_model"] is None
+
+
+@pytest.mark.asyncio
 async def test_run_batch_import_processes_staged_records_and_marks_completed(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    connection = _FakeImportConnection(
-        batch={
-            "id": "BATCH-001",
-            "source_type": "policy_passage",
-            "batch_type": "daily_delta",
-            "status": "validated",
-        },
-        manifest={
-            "expected_rows": 3,
-            "received_rows": 3,
-            "accepted_rows": 2,
-            "rejected_rows": 0,
+    engine, calls = _mock_import_task(
+        monkeypatch,
+        {
+            "batch_id": "BATCH-001",
+            "source_type": "passages",
+            "batch_type": "delta",
+            "status": "completed",
+            "processed_rows": 2,
             "quarantined_rows": 1,
         },
-        records=[
-            {"id": 1, "record_id": "REC-1", "row_number": 1},
-            {"id": 2, "record_id": "REC-2", "row_number": 2},
-        ],
     )
-    engine = _FakeEngine(connection)
-    monkeypatch.setattr(import_task, "create_async_engine", lambda _: engine)
 
     result = await import_task._run_batch_import_async(
-        "BATCH-001", "policy_passage", "daily_delta", "postgresql+asyncpg://unit-test"
+        "BATCH-001", "passages", "delta", "postgresql+asyncpg://unit-test"
     )
 
     assert engine.disposed is True
@@ -210,70 +312,66 @@ async def test_run_batch_import_processes_staged_records_and_marks_completed(
     assert result["status"] == "completed"
     assert result["processed_rows"] == 2
     assert result["quarantined_rows"] == 1
-    assert connection.updated_statuses == ["completed"]
+    assert calls == [
+        {
+            "batch_id": "BATCH-001",
+            "max_rows": 500,
+            "expected_source_type": "passages",
+            "expected_batch_type": "delta",
+        }
+    ]
 
 
 @pytest.mark.asyncio
 async def test_run_batch_import_is_idempotent_when_already_completed(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    connection = _FakeImportConnection(
-        batch={
-            "id": "BATCH-DONE",
-            "source_type": "policy_passage",
+    engine, calls = _mock_import_task(
+        monkeypatch,
+        {
+            "batch_id": "BATCH-DONE",
+            "source_type": "passages",
             "batch_type": "full_snapshot",
-            "status": "completed",
-        },
-        manifest={
-            "expected_rows": 10,
-            "received_rows": 10,
-            "accepted_rows": 9,
-            "rejected_rows": 0,
+            "status": "already_completed",
+            "processed_rows": 9,
             "quarantined_rows": 1,
         },
     )
-    engine = _FakeEngine(connection)
-    monkeypatch.setattr(import_task, "create_async_engine", lambda _: engine)
 
     result = await import_task._run_batch_import_async(
-        "BATCH-DONE", "policy_passage", "full_snapshot", "postgresql+asyncpg://unit-test"
+        "BATCH-DONE", "passages", "full_snapshot", "postgresql+asyncpg://unit-test"
     )
 
+    assert engine.disposed is True
     assert result["status"] == "already_completed"
     assert result["processed_rows"] == 9
     assert result["quarantined_rows"] == 1
-    assert connection.updated_statuses == []
+    assert calls[0]["batch_id"] == "BATCH-DONE"
 
 
 @pytest.mark.asyncio
 async def test_run_batch_import_does_not_flip_already_rejected_batch(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    connection = _FakeImportConnection(
-        batch={
-            "id": "BATCH-REJ",
-            "source_type": "policy_passage",
-            "batch_type": "daily_delta",
-            "status": "rejected",
-        },
-        manifest={
-            "expected_rows": 5,
-            "received_rows": 5,
-            "accepted_rows": 0,
-            "rejected_rows": 5,
+    engine, _ = _mock_import_task(
+        monkeypatch,
+        {
+            "batch_id": "BATCH-REJ",
+            "source_type": "passages",
+            "batch_type": "delta",
+            "status": "already_rejected",
+            "processed_rows": 0,
             "quarantined_rows": 0,
         },
     )
-    engine = _FakeEngine(connection)
-    monkeypatch.setattr(import_task, "create_async_engine", lambda _: engine)
 
     result = await import_task._run_batch_import_async(
-        "BATCH-REJ", "policy_passage", "daily_delta", "postgresql+asyncpg://unit-test"
+        "BATCH-REJ", "passages", "delta", "postgresql+asyncpg://unit-test"
     )
 
     assert result["status"] == "already_rejected"
     assert result["processed_rows"] == 0
-    assert connection.updated_statuses == []
+    assert engine.disposed is True
 
 
 @pytest.mark.asyncio
@@ -281,51 +379,50 @@ async def test_run_batch_import_rejects_when_500_row_cap_exceeded(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setenv("IMPORT_MAX_ROWS_PER_BATCH", "500")
-    records = [{"id": i, "record_id": f"REC-{i}", "row_number": i} for i in range(1, 502)]
-    connection = _FakeImportConnection(
-        batch={
-            "id": "BATCH-BIG",
-            "source_type": "policy_passage",
+    engine, calls = _mock_import_task(
+        monkeypatch,
+        {
+            "batch_id": "BATCH-BIG",
+            "source_type": "passages",
             "batch_type": "full_snapshot",
-            "status": "validated",
-        },
-        manifest={
-            "expected_rows": 501,
-            "received_rows": 501,
-            "accepted_rows": 501,
-            "rejected_rows": 0,
+            "status": "rejected_cap_exceeded",
+            "processed_rows": 0,
             "quarantined_rows": 0,
         },
-        records=records,
     )
-    engine = _FakeEngine(connection)
-    monkeypatch.setattr(import_task, "create_async_engine", lambda _: engine)
 
     result = await import_task._run_batch_import_async(
-        "BATCH-BIG", "policy_passage", "full_snapshot", "postgresql+asyncpg://unit-test"
+        "BATCH-BIG", "passages", "full_snapshot", "postgresql+asyncpg://unit-test"
     )
 
     assert result["status"] == "rejected_cap_exceeded"
     assert result["processed_rows"] == 0
-    assert connection.updated_statuses == ["rejected"]
+    assert calls[0]["max_rows"] == 500
+    assert engine.disposed is True
 
 
 @pytest.mark.asyncio
 async def test_run_batch_import_handles_missing_batch(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    connection = _FakeImportConnection(batch=None)
-    engine = _FakeEngine(connection)
-    monkeypatch.setattr(import_task, "create_async_engine", lambda _: engine)
+    engine, _ = _mock_import_task(
+        monkeypatch,
+        {
+            "batch_id": "BATCH-MISSING",
+            "status": "not_found",
+            "processed_rows": 0,
+            "quarantined_rows": 0,
+        },
+    )
 
     result = await import_task._run_batch_import_async(
-        "BATCH-MISSING", "policy_passage", "daily_delta", "postgresql+asyncpg://unit-test"
+        "BATCH-MISSING", "passages", "delta", "postgresql+asyncpg://unit-test"
     )
 
     assert result["status"] == "not_found"
     assert result["processed_rows"] == 0
     assert result["quarantined_rows"] == 0
-    assert connection.updated_statuses == []
+    assert engine.disposed is True
 
 
 @pytest.mark.parametrize(
