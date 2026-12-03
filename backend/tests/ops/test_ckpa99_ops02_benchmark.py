@@ -41,13 +41,14 @@ def test_ckpa99_ops02_benchmark_p95_limits_and_cost_reporting(tmp_path: Path) ->
     assert summary["latency_s"]["p95_passed"] is True
 
     limits = summary["section2_limits"]
-    assert limits["max_passages_observed"] <= 8
+    assert limits["max_passages_observed"] == 8
     assert limits["max_passage_chars_observed"] <= 6000
     assert limits["max_calls_per_pkg_observed"] <= 2
     assert limits["max_input_tokens_observed"] <= 6000
     assert limits["max_output_tokens_observed"] <= 900
     assert limits["silent_truncation_count"] == 0
     assert limits["all_limits_passed"] is True
+    assert "in_memory_pipeline_simulation" in summary["execution_scope"]
 
     outcomes = summary["outcomes"]
     assert outcomes["answered"] == 65
@@ -71,4 +72,14 @@ def test_ckpa99_ops02_benchmark_p95_limits_and_cost_reporting(tmp_path: Path) ->
     assert md_out.exists()
     parsed = json.loads(json_out.read_text(encoding="utf-8"))
     assert len(parsed["requests"]) == 100
-    assert "CKPA-99 (OPS 02)" in md_out.read_text(encoding="utf-8")
+    for req in parsed["requests"]:
+        if req["scenario"] == "refused_out_of_scope":
+            assert req["stage_times_ms"]["retrieval"] == 0.0
+            assert req["stage_times_ms"]["llm_generation"] == 0.0
+            assert req["llm_calls_used"] == 0
+        elif req["scenario"] == "hold_insufficient":
+            assert req["stage_times_ms"]["llm_generation"] == 0.0
+            assert req["llm_calls_used"] == 0
+    md_text = md_out.read_text(encoding="utf-8")
+    assert "CKPA-99 (OPS 02)" in md_text
+    assert "in_memory_pipeline_simulation" in md_text
