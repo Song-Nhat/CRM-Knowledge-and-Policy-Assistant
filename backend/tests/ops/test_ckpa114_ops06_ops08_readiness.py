@@ -14,12 +14,14 @@ if str(_BACKEND_DIR) not in sys.path:
 
 from scripts.verify_ckpa114_ops06_ops08_readiness import (  # noqa: E402
     TARGET_SUPERVISED_TAG,
+    _evaluate_ops06_sla_with_exclusions,
+    _inspect_celery_beat_ops06_schedule,
     run_readiness_check,
 )
 
 
 def test_ckpa114_local_readiness_verifies_ops08_1k_2k_hold_and_ops06_probe(tmp_path: Path) -> None:
-    """Verify OPS 08 (1k/2k, 6k/900, HOLD on cap) & OPS 06 (60s Beat, >=99.5% VN) smoke checks."""
+    """Verify OPS 08 (1k/2k distinct caps, 6k/900, HOLD) & OPS 06 (60s AST, >=99.5% VN)."""
     json_out = tmp_path / "ckpa114_log.json"
     md_out = tmp_path / "ckpa114_report.md"
 
@@ -35,10 +37,21 @@ def test_ckpa114_local_readiness_verifies_ops08_1k_2k_hold_and_ops06_probe(tmp_p
     checks = {c["check_id"]: c for c in summary["checks"]}
     pkg_metrics = checks["ops08_monthly_1000_package_cap"]["metrics"]
     assert pkg_metrics["orchestrator_status_on_cap"] == "hold"
-    assert checks["ops08_monthly_2000_call_cap"]["metrics"]["llm_calls_used_at_cap"] == 2000
+    assert "quota" in pkg_metrics["orchestrator_hold_reason"].lower()
+
+    call_metrics = checks["ops08_monthly_2000_call_cap"]["metrics"]
+    assert call_metrics["packages_used_at_call_cap"] == 501
+    assert call_metrics["llm_calls_used_at_cap"] == 2000
+    assert "llm call cap exceeded" in call_metrics["blocked_2001_reason"].lower()
+    assert "per-package llm call cap exceeded" in call_metrics["blocked_3_calls_reason"].lower()
+
     tok_metrics = checks["ops08_token_budget_and_atomic_lock"]["metrics"]
     assert tok_metrics["postgres_for_update_lock"] is True
-    assert checks["ops06_uptime_probe_60s_and_sla_995"]["metrics"]["probe_interval_seconds"] == 60.0
+
+    ops06_metrics = checks["ops06_uptime_probe_60s_and_sla_995"]["metrics"]
+    assert ops06_metrics["probe_interval_seconds"] == 60.0
+    assert ops06_metrics["sla_with_planned_maintenance_exclusion"]["uptime_percent"] == 99.623
+    assert ops06_metrics["sla_zero_effective_probes_fail_closed"]["sla_met"] is False
 
     assert json_out.exists()
     assert md_out.exists()
@@ -49,10 +62,58 @@ def test_ckpa114_local_readiness_verifies_ops08_1k_2k_hold_and_ops06_probe(tmp_p
     assert "v0.3.0-g2-supervised" in md_text
 
 
-def test_ckpa114_http_mode_verifies_live_endpoints_logout_and_failure_handling(
+def test_ckpa114_ast_beat_inspector_and_sla_formula_reject_false_positives(
     tmp_path: Path,
 ) -> None:
-    """Verify --mode http calls token, ops-summary, cost-meter, uptime-probe, and logout."""
+    """Verify AST inspector catches wrong interval/missing file and SLA formula fails closed."""
+    fake_probe = tmp_path / "ops06_uptime_probe.py"
+    fake_probe.write_text("print('ok')\n", encoding="utf-8")
+
+    # Missing celery file should report probe_script_exists=True accurately
+    ok_missing, info_missing = _inspect_celery_beat_ops06_schedule(
+        celery_file=tmp_path / "missing_celery.py",
+        probe_script=fake_probe,
+    )
+    assert ok_missing is False
+    assert info_missing["celery_file_exists"] is False
+    assert info_missing["probe_script_exists"] is True
+
+    # Another task has 60.0, but probe-ops06-uptime was altered to 3600.0 -> MUST FAIL
+    altered_celery = tmp_path / "celery_app.py"
+    altered_celery.write_text(
+        'app.conf.timezone = "Asia/Ho_Chi_Minh"\n'
+        "app.conf.enable_utc = False\n"
+        "app.conf.beat_schedule = {\n"
+        '    "activate-scheduled-policies": {"task": "x", "schedule": 60.0},\n'
+        '    "probe-ops06-uptime": {\n'
+        '        "task": "src.tasks.index_task.probe_ops06_uptime",\n'
+        '        "schedule": 3600.0,\n'
+        "    },\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    ok_altered, info_altered = _inspect_celery_beat_ops06_schedule(
+        celery_file=altered_celery,
+        probe_script=fake_probe,
+    )
+    assert ok_altered is False
+    assert info_altered["probe_interval_seconds"] == 3600.0
+
+    # SLA formula: 0 effective probes must fail closed (never 100.0%)
+    zero_res = _evaluate_ops06_sla_with_exclusions(
+        total_probes=10,
+        planned_maintenance_probes=10,
+        unplanned_outage_probes=0,
+        provider_impact_probes=0,
+    )
+    assert zero_res["uptime_percent"] == 0.0
+    assert zero_res["sla_met"] is False
+
+
+def test_ckpa114_http_mode_verifies_live_endpoints_tokens_and_edge_cases(
+    tmp_path: Path,
+) -> None:
+    """Verify --mode http handles token mint/logout, --access-token, missing token, and 503."""
     called_paths: list[str] = []
 
     def _ok_handler(request: httpx.Request) -> httpx.Response:
@@ -60,7 +121,7 @@ def test_ckpa114_http_mode_verifies_live_endpoints_logout_and_failure_handling(
         if request.url.path == "/api/v1/identity/token":
             return httpx.Response(200, json={"access_token": "jwt-admin-s5"})
         if request.url.path == "/api/v1/admin/ops-summary":
-            assert request.headers.get("authorization") == "Bearer jwt-admin-s5"
+            assert request.headers.get("authorization", "").startswith("Bearer ")
             return httpx.Response(
                 200,
                 json={"timezone": "Asia/Ho_Chi_Minh", "answer_streaming_enabled": False},
@@ -103,6 +164,35 @@ def test_ckpa114_http_mode_verifies_live_endpoints_logout_and_failure_handling(
         "/api/v1/identity/logout",
     ]
 
+    # Pre-issued --access-token (for staging/prod) must skip /identity/token and /identity/logout
+    called_paths.clear()
+    ext_summary = run_readiness_check(
+        mode="http",
+        base_url="http://staging.local:8000",
+        access_token="preissued-oidc-jwt",
+        transport=httpx.MockTransport(_ok_handler),
+    )
+    assert ext_summary["all_passed"] is True
+    assert called_paths == [
+        "/api/v1/admin/ops-summary",
+        "/api/v1/audit/cost-meter",
+        "/api/v1/admin/uptime-probe",
+    ]
+
+    # Missing access_token in 200 response must fail cleanly without crashing
+    def _bad_token_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/v1/identity/token":
+            return httpx.Response(200, json={"access_token": None})
+        return httpx.Response(503)
+
+    bad_tok_summary = run_readiness_check(
+        mode="http",
+        base_url="http://isolated-test.local:8000",
+        transport=httpx.MockTransport(_bad_token_handler),
+    )
+    assert bad_tok_summary["all_passed"] is False
+
+    # HTTP 503 outage must fail cleanly and still call logout
     def _fail_handler(request: httpx.Request) -> httpx.Response:
         if request.url.path == "/api/v1/identity/token":
             return httpx.Response(200, json={"access_token": "jwt-admin-s5"})
