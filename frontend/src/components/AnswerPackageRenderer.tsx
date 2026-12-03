@@ -20,7 +20,7 @@
  */
 
 import Link from "next/link";
-import { useState } from "react";
+import { memo, useState } from "react";
 
 import type {
   AnswerCitation,
@@ -60,8 +60,24 @@ const MAX_FIELD_CHARS = 6000;
 // Helpers (deterministic, zero silent truncation)
 // ---------------------------------------------------------------------------
 
+function normalizeVi(text: string): string {
+  return text.normalize("NFC");
+}
+
 function countWords(text: string): number {
-  return text.trim().split(/\s+/).filter(Boolean).length;
+  return normalizeVi(text).trim().split(/\s+/).filter(Boolean).length;
+}
+
+const REFERRAL_TARGET_LABELS: Record<string, string> = {
+  policy_owner: "Chủ sở hữu chính sách (policy_owner)",
+  steward: "Quản lý tri thức / Steward (steward)",
+  administrator: "Quản trị viên hệ thống (administrator)",
+  referral_handler: "Đầu mối xử lý chuyển tuyến (referral_handler)",
+};
+
+function formatReferralTarget(target?: string | null): string {
+  if (!target) return "Không cần chuyển tuyến (đủ căn cứ)";
+  return REFERRAL_TARGET_LABELS[target] ?? target;
 }
 
 function parseScopeDimensions(pkg: AnswerPackage): Record<string, string> {
@@ -292,7 +308,7 @@ function Part2Scope({ pkg }: { pkg: AnswerPackage }) {
 
         {pkg.snapshot_age_hours != null && (
           <>
-            <dt>Snapshot Age</dt>
+            <dt>Độ tuổi bản dữ liệu (Snapshot Age)</dt>
             <dd style={{ color: pkg.snapshot_age_hours > 25 ? "#991b1b" : "#166534" }}>
               {pkg.snapshot_age_hours} giờ
               {pkg.snapshot_age_hours > 25 && " (Cảnh báo > 25 giờ)"}
@@ -339,21 +355,28 @@ function Part2Scope({ pkg }: { pkg: AnswerPackage }) {
 // Part 3: Giải thích tiếng Việt (100–250 từ) + Nguyên văn
 // ---------------------------------------------------------------------------
 function Part3Guidance({ pkg }: { pkg: AnswerPackage }) {
+  const normalizedGuidance = normalizeVi(pkg.guidance_text);
   const wordCount =
     pkg.guidance_word_count != null && pkg.guidance_word_count > 0
       ? pkg.guidance_word_count
-      : countWords(pkg.guidance_text);
+      : countWords(normalizedGuidance);
   const isPositiveAnswer =
     pkg.status === "answered" || pkg.status === "answered_with_conditions";
   const inRecommendedRange = wordCount >= 100 && wordCount <= 250;
 
   return (
     <section style={SECTION_STYLE}>
-      <h3 style={SECTION_TITLE_STYLE}>
-        Phần 3 · Diễn giải tiếng Việt (mục tiêu 100–250 từ) &amp; Nguyên văn
-      </h3>
+      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: "0.4rem", borderBottom: "1px solid #e2e8f0", paddingBottom: "0.4rem" }}>
+        <h3 style={{ ...SECTION_TITLE_STYLE, borderBottom: "none", paddingBottom: 0 }}>
+          Phần 3 · Nội dung giải thích của AI (100–250 từ) &amp; Trích dẫn nguyên văn
+        </h3>
+        <span style={BADGE_STYLE(isPositiveAnswer ? "#dcfce7" : "#fef3c7", isPositiveAnswer ? "#166534" : "#92400e")}>
+          {isPositiveAnswer ? "Diễn giải của AI trên nguồn đã kiểm chứng" : "Thông báo trạng thái / HOLD"}
+        </span>
+      </div>
 
       <div
+        data-testid="ai-guidance-box"
         style={{
           backgroundColor: isPositiveAnswer ? "#f0fdf4" : "#fffbeb",
           border: `1px solid ${isPositiveAnswer ? "#86efac" : "#fbbf24"}`,
@@ -363,7 +386,7 @@ function Part3Guidance({ pkg }: { pkg: AnswerPackage }) {
           whiteSpace: "pre-wrap",
         }}
       >
-        {pkg.guidance_text}
+        {normalizedGuidance}
       </div>
 
       <div
@@ -375,14 +398,15 @@ function Part3Guidance({ pkg }: { pkg: AnswerPackage }) {
       >
         Độ dài diễn giải: <strong>{wordCount}</strong> từ tiếng Việt (chuẩn thông thường:
         100–250 từ)
+        {isPositiveAnswer && inRecommendedRange && " — Đạt chuẩn 100–250 từ"}
         {isPositiveAnswer && wordCount < 100 && " — Ngắn hơn 100 từ"}
         {isPositiveAnswer && wordCount > 250 && " — Vượt 250 từ"}
       </div>
 
       {pkg.verbatim_quotes.length > 0 && (
-        <div>
-          <h4 style={{ margin: "0.5rem 0 0.35rem", fontSize: "0.88rem" }}>
-            Nguyên văn điều khoản tách biệt
+        <div data-testid="verbatim-quotes-box">
+          <h4 style={{ margin: "0.5rem 0 0.35rem", fontSize: "0.88rem", color: "#1e3a8a" }}>
+            Trích dẫn nguyên văn từ nguồn (không chỉnh sửa câu chữ)
           </h4>
           <ul style={{ paddingLeft: "1.25rem", margin: 0, display: "grid", gap: "0.5rem" }}>
             {pkg.verbatim_quotes.map((q, i) => (
@@ -390,13 +414,15 @@ function Part3Guidance({ pkg }: { pkg: AnswerPackage }) {
                 <blockquote
                   style={{
                     margin: 0,
-                    paddingLeft: "0.75rem",
-                    borderLeft: "3px solid #94a3b8",
+                    padding: "0.4rem 0.75rem",
+                    borderLeft: "3px solid #3b82f6",
+                    backgroundColor: "#f8fafc",
                     color: "#1e293b",
                     fontStyle: "italic",
+                    whiteSpace: "pre-wrap",
                   }}
                 >
-                  {q}
+                  {normalizeVi(q)}
                 </blockquote>
               </li>
             ))}
@@ -410,7 +436,16 @@ function Part3Guidance({ pkg }: { pkg: AnswerPackage }) {
 // ---------------------------------------------------------------------------
 // Part 4: Hộp nguyên văn trích dẫn (mã, phiên bản, ngày hiệu lực, chủ sở hữu, link gốc)
 // ---------------------------------------------------------------------------
-function CitationCard({ cit }: { cit: AnswerCitation }) {
+const CitationCard = memo(function CitationCard({
+  cit,
+  isHistorical,
+}: {
+  cit: AnswerCitation;
+  isHistorical?: boolean;
+}) {
+  const viewerHref = `/evidence?passage_id=${encodeURIComponent(cit.passage_id)}${
+    isHistorical ? "&allow_historical=true" : ""
+  }`;
   return (
     <article
       style={{
@@ -424,7 +459,7 @@ function CitationCard({ cit }: { cit: AnswerCitation }) {
       }}
     >
       <div>
-        <strong>{cit.title}</strong>
+        <strong>{normalizeVi(cit.title)}</strong>
       </div>
       <dl style={{ ...DL_STYLE, fontSize: "0.8rem" }}>
         <dt>Mã tài liệu / đoạn</dt>
@@ -435,20 +470,17 @@ function CitationCard({ cit }: { cit: AnswerCitation }) {
         <dd>
           <code>{cit.document_version_id}</code>
         </dd>
-        <dt>Ngày hiệu lực</dt>
+        <dt>Ngày áp dụng</dt>
         <dd>{cit.effective_date ?? "Theo ngày chi phối"}</dd>
-        <dt>Chủ sở hữu</dt>
-        <dd>{cit.owner ?? "Policy Owner"}</dd>
+        <dt>Chủ chính sách</dt>
+        <dd>{cit.owner ? normalizeVi(cit.owner) : "Chủ sở hữu chính sách"}</dd>
         <dt>Điều khoản / Trang</dt>
         <dd>
-          {cit.clause_ref} (trang {cit.page_number})
+          {normalizeVi(cit.clause_ref)} (trang {cit.page_number})
         </dd>
-        <dt>Link gốc</dt>
+        <dt>Link tài liệu gốc</dt>
         <dd style={{ display: "flex", gap: "0.75rem", flexWrap: "wrap" }}>
-          <Link
-            href={`/evidence?passage_id=${encodeURIComponent(cit.passage_id)}`}
-            style={{ color: "#2563eb", fontWeight: 600 }}
-          >
+          <Link href={viewerHref} style={{ color: "#2563eb", fontWeight: 600 }}>
             Mở Evidence Viewer →
           </Link>
           {cit.evidence_url && (
@@ -457,31 +489,58 @@ function CitationCard({ cit }: { cit: AnswerCitation }) {
         </dd>
       </dl>
       {cit.quoted_text && (
-        <blockquote
-          style={{
-            margin: "0.25rem 0 0",
-            padding: "0.5rem 0.75rem",
-            borderLeft: "3px solid #3b82f6",
-            backgroundColor: "#eff6ff",
-            fontStyle: "italic",
-            fontSize: "0.82rem",
-          }}
-        >
-          {cit.quoted_text}
-        </blockquote>
+        <div>
+          <div style={{ fontSize: "0.74rem", fontWeight: 600, color: "#1d4ed8", marginTop: "0.2rem" }}>
+            Trích dẫn nguyên văn từ nguồn:
+          </div>
+          <blockquote
+            style={{
+              margin: "0.2rem 0 0",
+              padding: "0.5rem 0.75rem",
+              borderLeft: "3px solid #3b82f6",
+              backgroundColor: "#eff6ff",
+              fontStyle: "italic",
+              fontSize: "0.82rem",
+              whiteSpace: "pre-wrap",
+            }}
+          >
+            {normalizeVi(cit.quoted_text)}
+          </blockquote>
+        </div>
       )}
     </article>
   );
+});
+
+function getEmptyCitationMessage(status: AnswerPackage["status"]): string {
+  if (status === "stale") {
+    return "Trích dẫn đã bị ẩn vì nguồn chính sách liên quan vừa bị thu hồi hoặc hết hiệu lực (STALE).";
+  }
+  if (status === "refused_out_of_scope") {
+    return "Không áp dụng trích dẫn do yêu cầu nằm ngoài phạm vi hỗ trợ.";
+  }
+  if (status === "hold" || status === "hold_and_refer" || status === "clarification_required") {
+    return "Không tìm thấy căn cứ chính sách hiệu lực phù hợp cho phạm vi/ngày đã chọn — không tạo trích dẫn hoặc đường link giả.";
+  }
+  return "Chưa có trích dẫn được xác minh.";
 }
 
-function Part4Citations({ citations }: { citations: AnswerCitation[] }) {
+function Part4Citations({
+  citations,
+  status,
+  isHistorical,
+}: {
+  citations: AnswerCitation[];
+  status: AnswerPackage["status"];
+  isHistorical: boolean;
+}) {
   const shown = citations.slice(0, MAX_CITATIONS);
   const overflow = citations.length > MAX_CITATIONS;
 
   return (
     <section style={SECTION_STYLE}>
       <h3 style={SECTION_TITLE_STYLE}>
-        Phần 4 · Hộp nguyên văn trích dẫn ({shown.length}/{MAX_CITATIONS} đoạn tối đa)
+        Phần 4 · Nguồn tham khảo &amp; Trích dẫn nguyên văn ({shown.length}/{MAX_CITATIONS} đoạn tối đa)
       </h3>
       {overflow && (
         <div role="alert" style={ALERT_STYLE("warning")}>
@@ -489,11 +548,17 @@ function Part4Citations({ citations }: { citations: AnswerCitation[] }) {
         </div>
       )}
       {shown.length === 0 ? (
-        <p style={{ color: "#94a3b8", margin: 0 }}>Chưa có trích dẫn được xác minh.</p>
+        <p data-testid="no-citations-notice" style={{ color: "#64748b", margin: 0, fontSize: "0.85rem" }}>
+          {getEmptyCitationMessage(status)}
+        </p>
       ) : (
         <div style={{ display: "grid", gap: "0.75rem" }}>
           {shown.map((cit) => (
-            <CitationCard key={`${cit.passage_id}-${cit.document_version_id}`} cit={cit} />
+            <CitationCard
+              key={`${cit.passage_id}-${cit.document_version_id}`}
+              cit={cit}
+              isHistorical={isHistorical}
+            />
           ))}
         </div>
       )}
@@ -610,16 +675,42 @@ function Part5CriticalFields({
 // ---------------------------------------------------------------------------
 // Part 6: Missing Facts + Referral Route + Hold Reason + Uncertainty
 // ---------------------------------------------------------------------------
+function resolveDefaultConfidenceNote(pkg: AnswerPackage): string {
+  const displayKey = resolveDisplayStatus(pkg);
+  if (displayKey === "stale") {
+    return "Không còn hiệu lực — nguồn chính sách đã bị thu hồi hoặc thay thế.";
+  }
+  if (displayKey === "refused_out_of_scope") {
+    return "Ngoài phạm vi hỗ trợ — vui lòng chuyển bộ phận/chủ sở hữu chuyên trách.";
+  }
+  if (
+    displayKey === "hold" ||
+    displayKey === "hold_and_refer" ||
+    displayKey === "clarification_required" ||
+    displayKey === "referred"
+  ) {
+    return "Chưa đủ chắc chắn — hệ thống tạm giữ kết luận và không suy đoán khi thiếu căn cứ.";
+  }
+  if (displayKey === "answered_with_conditions") {
+    return "Trung bình / Có điều kiện — cần đối chiếu thêm ngoại lệ hoặc thông tin bổ sung.";
+  }
+  return "Cao — đã đối soát nguồn hiệu lực và trường trọng yếu.";
+}
+
 function Part6MissingAndRouting({ pkg }: { pkg: AnswerPackage }) {
+  const confidenceText = pkg.uncertainty_note
+    ? normalizeVi(pkg.uncertainty_note)
+    : resolveDefaultConfidenceNote(pkg);
+
   return (
     <section style={SECTION_STYLE}>
       <h3 style={SECTION_TITLE_STYLE}>
-        Phần 6 · Thông tin còn thiếu, Tuyến chuyển xử lý &amp; Độ không chắc chắn
+        Phần 6 · Thông tin cần bổ sung, Tuyến chuyển xử lý &amp; Mức độ chắc chắn
       </h3>
 
       <div>
         <strong style={{ fontSize: "0.84rem", color: "#b45309" }}>
-          Thông tin còn thiếu (Missing Facts):
+          Thông tin cần bổ sung:
         </strong>
         {pkg.missing_facts.length === 0 ? (
           <span style={{ fontSize: "0.84rem", color: "#64748b", marginLeft: "0.4rem" }}>
@@ -629,7 +720,7 @@ function Part6MissingAndRouting({ pkg }: { pkg: AnswerPackage }) {
           <ul style={{ paddingLeft: "1.25rem", margin: "0.3rem 0 0", display: "grid", gap: "0.25rem" }}>
             {pkg.missing_facts.map((fact, i) => (
               <li key={i} style={{ color: "#7c2d12", fontSize: "0.85rem" }}>
-                {fact}
+                {normalizeVi(fact)}
               </li>
             ))}
           </ul>
@@ -645,19 +736,20 @@ function Part6MissingAndRouting({ pkg }: { pkg: AnswerPackage }) {
           fontSize: "0.85rem",
         }}
       >
-        <strong>Tuyến chuyển xử lý (Referral Route):</strong>{" "}
+        <strong>Tuyến chuyển xử lý:</strong>{" "}
         <span style={{ color: "#1d4ed8" }}>
-          {pkg.referral_target ?? "Không cần chuyển tuyến (đủ căn cứ)"}
+          {formatReferralTarget(pkg.referral_target)}
         </span>
       </div>
 
       {pkg.hold_reason && (
         <div style={ALERT_STYLE("warning")} role="note">
-          <strong>Lý do HOLD:</strong> {pkg.hold_reason}
+          <strong>Lý do tạm giữ (HOLD):</strong> {normalizeVi(pkg.hold_reason)}
         </div>
       )}
 
       <div
+        data-testid="confidence-note"
         style={{
           padding: "0.55rem 0.85rem",
           backgroundColor: "#fffbeb",
@@ -666,8 +758,7 @@ function Part6MissingAndRouting({ pkg }: { pkg: AnswerPackage }) {
           fontSize: "0.85rem",
         }}
       >
-        <strong>Mức độ không chắc chắn (Uncertainty):</strong>{" "}
-        {pkg.uncertainty_note ?? "Thấp — đã đối soát nguồn hiệu lực và trường trọng yếu."}
+        <strong>Mức độ chắc chắn:</strong> {confidenceText}
       </div>
     </section>
   );
@@ -833,7 +924,7 @@ export interface AnswerPackageRendererProps {
   showO1?: boolean;
 }
 
-export default function AnswerPackageRenderer({
+const AnswerPackageRenderer = memo(function AnswerPackageRenderer({
   pkg,
   onKNW01Flag,
   onReferral,
@@ -847,7 +938,11 @@ export default function AnswerPackageRenderer({
       <O1RecordPanel o1Enabled={o1Enabled} o1Record={pkg.o1_record} />
       <Part2Scope pkg={pkg} />
       <Part3Guidance pkg={pkg} />
-      <Part4Citations citations={pkg.citations} />
+      <Part4Citations
+        citations={pkg.citations}
+        status={pkg.status}
+        isHistorical={pkg.is_historical}
+      />
       <Part5CriticalFields
         fields={pkg.critical_fields}
         capWarning={pkg.critical_field_cap_warning}
@@ -859,7 +954,7 @@ export default function AnswerPackageRenderer({
         <section style={SECTION_STYLE}>
           <h3 style={SECTION_TITLE_STYLE}>Chuyển xử lý nội bộ (Local Referral · KNW 05)</h3>
           <button type="button" onClick={onReferral} style={BTN_STYLE("#2563eb", "#fff")}>
-            Chuyển Policy Owner ({pkg.referral_target ?? "policy_owner"})
+            Chuyển {formatReferralTarget(pkg.referral_target ?? "policy_owner")}
           </button>
         </section>
       )}
@@ -867,7 +962,9 @@ export default function AnswerPackageRenderer({
       <Part7Disclaimer warning={pkg.internal_use_warning} />
     </article>
   );
-}
+});
+
+export default AnswerPackageRenderer;
 
 // ---------------------------------------------------------------------------
 // Style constants

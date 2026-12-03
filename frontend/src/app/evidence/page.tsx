@@ -279,7 +279,7 @@ export default function EvidenceViewerPage() {
               )}
               {snapshotAge?.snapshot_age_hours != null && (
                 <>
-                  <dt>Snapshot Age</dt>
+                  <dt>Độ tuổi bản dữ liệu (Snapshot Age)</dt>
                   <dd style={{ color: snapshotAge.is_stale ? "#991b1b" : "#166534" }}>
                     {snapshotAge.snapshot_age_hours} giờ
                     {snapshotAge.is_stale && " (Cảnh báo cũ)"}
@@ -290,7 +290,7 @@ export default function EvidenceViewerPage() {
           </section>
 
           <section style={SECTION_STYLE}>
-            <h2 style={H2_STYLE}>Nội dung trích đoạn</h2>
+            <h2 style={H2_STYLE}>Nội dung trích đoạn nguyên văn</h2>
             <blockquote
               style={{
                 margin: 0,
@@ -302,7 +302,7 @@ export default function EvidenceViewerPage() {
                 fontSize: "0.9rem",
               }}
             >
-              {passage.content}
+              {passage.content.normalize("NFC")}
             </blockquote>
           </section>
 

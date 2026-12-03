@@ -38,6 +38,7 @@ export default function ChatWorkspacePage() {
   const [answer, setAnswer] = useState<AnswerPackage | null>(null);
   const [loading, setLoading] = useState(false);
   const [statusNote, setStatusNote] = useState<string | null>(null);
+  const [lastLatencyMs, setLastLatencyMs] = useState<number | null>(null);
 
   const pollRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const answerRef = useRef<AnswerPackage | null>(null);
@@ -111,6 +112,7 @@ export default function ChatWorkspacePage() {
     if (!question.trim()) return;
     setLoading(true);
     setStatusNote(null);
+    const startedAt = performance.now();
     const payload = {
       question,
       task_id: mode === "ask" ? undefined : taskId,
@@ -125,9 +127,11 @@ export default function ChatWorkspacePage() {
           : mode === "regenerate"
           ? await regenerateAnswerPackage(payload)
           : await askPolicyQuestion(payload);
+      setLastLatencyMs(Math.round(performance.now() - startedAt));
       setAnswer(pkg);
       setTaskId(pkg.task_id);
     } catch (err) {
+      setLastLatencyMs(Math.round(performance.now() - startedAt));
       setStatusNote(
         err instanceof Error ? err.message : "Không thể kết nối máy chủ kiểm chứng."
       );
@@ -141,33 +145,35 @@ export default function ChatWorkspacePage() {
     void runQuery("ask");
   }
 
-  async function handleReferral() {
-    if (!answer) return;
-    const policyFamily = detectPolicyFamily(answer);
+  const handleReferral = useCallback(async () => {
+    const current = answerRef.current;
+    if (!current) return;
+    const policyFamily = detectPolicyFamily(current);
     try {
       const ticket = await createLocalReferral({
-        task_id: answer.task_id,
-        answer_package_id: answer.answer_id,
-        target_owner: answer.referral_target ?? "policy_owner",
+        task_id: current.task_id,
+        answer_package_id: current.answer_id,
+        target_owner: current.referral_target ?? "policy_owner",
         policy_family: policyFamily,
-        question_summary: answer.original_question.slice(0, 200),
+        question_summary: current.original_question.slice(0, 200),
       });
       setStatusNote(`Đã tạo phiếu chuyển xử lý nội bộ: ${ticket.id}`);
     } catch (err) {
       setStatusNote(err instanceof Error ? err.message : "Lỗi tạo phiếu chuyển xử lý.");
     }
-  }
+  }, []);
 
-  async function handleKNW01Flag(reason: FeedbackReason, comment: string) {
-    if (!answer) return;
+  const handleKNW01Flag = useCallback(async (reason: FeedbackReason, comment: string) => {
+    const current = answerRef.current;
+    if (!current) return;
     await submitKNW01Flag({
-      task_id: answer.task_id,
-      answer_package_id: answer.answer_id,
+      task_id: current.task_id,
+      answer_package_id: current.answer_id,
       reason,
       comment,
     });
     setStatusNote("Đã gửi phản hồi KNW 01 vào hàng đợi Steward.");
-  }
+  }, []);
 
   function handleNewQuestion() {
     if (pollRef.current) clearInterval(pollRef.current);
@@ -175,6 +181,7 @@ export default function ChatWorkspacePage() {
     setTaskId(undefined);
     setQuestion("");
     setStatusNote(null);
+    setLastLatencyMs(null);
   }
 
   return (
@@ -344,9 +351,35 @@ export default function ChatWorkspacePage() {
       </aside>
 
       <section>
-        <h2 style={{ fontSize: "1rem", margin: "0 0 0.75rem", color: "#334155" }}>
-          Answer Package 7 phần &amp; Trường Trọng yếu (G2-AC01)
-        </h2>
+        <div
+          style={{
+            display: "flex",
+            justifyContent: "space-between",
+            alignItems: "center",
+            flexWrap: "wrap",
+            gap: "0.5rem",
+            marginBottom: "0.75rem",
+          }}
+        >
+          <h2 style={{ fontSize: "1rem", margin: 0, color: "#334155" }}>
+            Answer Package 7 phần &amp; Trường Trọng yếu (G2-AC01)
+          </h2>
+          {lastLatencyMs !== null && (
+            <span
+              data-testid="workspace-latency-badge"
+              style={{
+                fontSize: "0.78rem",
+                fontWeight: 600,
+                padding: "0.2rem 0.6rem",
+                borderRadius: "9999px",
+                backgroundColor: lastLatencyMs <= 25_000 ? "#dcfce7" : "#fee2e2",
+                color: lastLatencyMs <= 25_000 ? "#166534" : "#991b1b",
+              }}
+            >
+              Thời gian xử lý: {(lastLatencyMs / 1000).toFixed(2)}s (ngưỡng OPS 02 ≤ 25s)
+            </span>
+          )}
+        </div>
 
         {!answer ? (
           <div
