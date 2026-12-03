@@ -218,10 +218,10 @@ class _TimedPolicyGate(PolicyService):
 class _TimedSelectionService(SelectionService):
     """SelectionService subclass recording real selection & hold gate duration."""
 
-    def resolve_selection_and_hold(self, *args: Any, **kwargs: Any) -> Any:
+    def run_selection(self, *args: Any, **kwargs: Any) -> Any:
         t0 = time.perf_counter()
         try:
-            return super().resolve_selection_and_hold(*args, **kwargs)
+            return super().run_selection(*args, **kwargs)
         finally:
             probe = _CURRENT_PROBE.get()
             if probe is not None:
@@ -297,7 +297,6 @@ class _BenchRetrievalPort:
                     effective_from=now - timedelta(days=30),
                     status=PolicyLifecycleStatus.EFFECTIVE,
                     has_essential_attachments=True,
-                    rrf_score=round(0.032 - p_idx * 0.001, 4),
                 )
                 self._issued[passage.passage_id] = passage
                 results.append(passage)
@@ -606,42 +605,53 @@ async def _run_pipeline_benchmark(cases: list[WorkloadCase]) -> tuple[
 
 
 async def _run_http_benchmark(
-    cases: list[WorkloadCase], *, base_url: str
+    cases: list[WorkloadCase],
+    *,
+    base_url: str,
+    transport: httpx.AsyncBaseTransport | None = None,
 ) -> tuple[list[RequestTelemetry], float]:
     """Execute 5-user concurrent OPS 02 workload against a live HTTP FastAPI server."""
-    identity_svc = IdentityService()
-    tokens = [
-        identity_svc.exchange_token(f"sso:songnhat:g1:{uid}").access_token
-        for uid in P4_CONCURRENT_USER_IDS
-    ]
+    root_url = base_url.rstrip("/")
     buckets: list[list[WorkloadCase]] = [[] for _ in range(5)]
     for idx, case in enumerate(cases):
         buckets[idx % 5].append(case)
 
     async def _http_worker(
-        client: httpx.AsyncClient, worker_idx: int
+        client: httpx.AsyncClient,
+        worker_idx: int,
+        access_token: str,
     ) -> list[RequestTelemetry]:
         uid = P4_CONCURRENT_USER_IDS[worker_idx]
-        headers = {"Authorization": f"Bearer {tokens[worker_idx]}"}
+        headers = {"Authorization": f"Bearer {access_token}"}
         records: list[RequestTelemetry] = []
         gov_date = datetime.now(VN_TZ).date().isoformat()
         for case in buckets[worker_idx]:
             req_start = time.perf_counter()
-            resp = await client.post(
-                f"{base_url.rstrip('/')}/api/v1/answer",
-                json={
-                    "task_id": case.case_id,
-                    "question": case.question,
-                    "governing_date": gov_date,
-                    "scope": case.scope,
-                },
-                headers=headers,
-                timeout=30.0,
-            )
+            throttled = False
+            failed = False
+            body: dict[str, Any] = {}
+            try:
+                resp = await client.post(
+                    f"{root_url}/api/v1/answer",
+                    json={
+                        "task_id": case.case_id,
+                        "question": case.question,
+                        "governing_date": gov_date,
+                        "scope": case.scope,
+                    },
+                    headers=headers,
+                    timeout=30.0,
+                )
+                throttled = resp.status_code == 429
+                failed = resp.status_code >= 500
+                if resp.status_code == 200:
+                    parsed = resp.json()
+                    if isinstance(parsed, dict):
+                        body = parsed
+            except (httpx.HTTPError, ValueError):
+                failed = True
+
             latency_s = time.perf_counter() - req_start
-            throttled = resp.status_code == 429
-            failed = resp.status_code >= 500
-            body: dict[str, Any] = resp.json() if resp.status_code == 200 else {}
             status_val = str(body.get("status", AnswerStatus.HOLD.value))
             calls = int(body.get("llm_calls_used", 0) or 0)
             citations = body.get("citations") or []
@@ -672,14 +682,33 @@ async def _run_http_benchmark(
             )
         return records
 
-    wall_start = time.perf_counter()
-    async with httpx.AsyncClient() as client:
-        worker_results = await asyncio.gather(
-            *(_http_worker(client, i) for i in range(5))
-        )
-    wall_s = time.perf_counter() - wall_start
-    for uid in P4_CONCURRENT_USER_IDS:
-        identity_svc.release_session(uid)
+    tokens: list[str] = []
+    async with httpx.AsyncClient(transport=transport) as client:
+        try:
+            for uid in P4_CONCURRENT_USER_IDS:
+                tok_resp = await client.post(
+                    f"{root_url}/api/v1/identity/token",
+                    json={"id_token": f"sso:songnhat:g1:{uid}"},
+                    timeout=15.0,
+                )
+                tok_resp.raise_for_status()
+                tokens.append(str(tok_resp.json()["access_token"]))
+
+            wall_start = time.perf_counter()
+            worker_results = await asyncio.gather(
+                *(_http_worker(client, i, tokens[i]) for i in range(5))
+            )
+            wall_s = time.perf_counter() - wall_start
+        finally:
+            for tok in tokens:
+                try:
+                    await client.post(
+                        f"{root_url}/api/v1/identity/logout",
+                        headers={"Authorization": f"Bearer {tok}"},
+                        timeout=10.0,
+                    )
+                except httpx.HTTPError:
+                    pass
 
     all_records = [rec for sub in worker_results for rec in sub]
     all_records.sort(key=lambda r: r.case_id)
@@ -694,16 +723,12 @@ def _summarize_results(
     latencies = sorted(r.latency_s for r in records)
     p95_s = round(_percentile(latencies, 95.0), 6)
 
-    stage_names = (
-        "auth_and_quota",
-        "policy_and_selection_gate",
-        "retrieval",
-        "llm_generation",
-        "validation_and_audit",
+    stage_names = list(
+        dict.fromkeys(sname for r in records for sname in r.stage_times_ms)
     )
     stage_summary: dict[str, dict[str, float]] = {}
     for sname in stage_names:
-        vals = sorted(r.stage_times_ms[sname] for r in records)
+        vals = sorted(r.stage_times_ms.get(sname, 0.0) for r in records)
         stage_summary[sname] = {
             "mean_ms": round(statistics.mean(vals), 3),
             "p95_ms": round(_percentile(vals, 95.0), 3),
@@ -873,13 +898,16 @@ def run_benchmark(
     base_url: str = "http://127.0.0.1:8000",
     json_out: Path | None = None,
     md_out: Path | None = None,
+    transport: httpx.AsyncBaseTransport | None = None,
 ) -> dict[str, Any]:
     """Execute OPS 02 5-user / 100-request benchmark and optionally write report artifacts."""
     if mode not in {"pipeline", "http"}:
         raise ValueError(f"Unsupported mode {mode!r}; use 'pipeline' or 'http'.")
     cases = build_100_representative_cases()
     if mode == "http":
-        records, wall_s = asyncio.run(_run_http_benchmark(cases, base_url=base_url))
+        records, wall_s = asyncio.run(
+            _run_http_benchmark(cases, base_url=base_url, transport=transport)
+        )
     else:
         records, wall_s = asyncio.run(_run_pipeline_benchmark(cases))
     summary = _summarize_results(records, wall_s, mode=mode)
