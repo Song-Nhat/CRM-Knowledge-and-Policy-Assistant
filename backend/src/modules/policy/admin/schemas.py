@@ -29,13 +29,18 @@ class InstantWithdrawalRequest(BaseModel):
 
 
 class InstantWithdrawalResponse(BaseModel):
-    """Result after synchronous DB withdrawal & cache invalidation scheduling."""
+    """Result after synchronous DB withdrawal & cache invalidation with live telemetry."""
 
     policy_version_id: str
     status: PolicyLifecycleStatus = PolicyLifecycleStatus.WITHDRAWN
     stale_answers_marked: int
     cache_purge_deadline_seconds: int
     change_impact_report_id: str
+    cache_purge_duration_seconds: float | None = None
+    cache_purge_completed_at: str | None = None
+    worker_duration_seconds: float | None = None
+    end_to_end_duration_seconds: float | None = None
+    cache_purge_source: str | None = None
 
 
 class EmergencyDisableRequest(BaseModel):

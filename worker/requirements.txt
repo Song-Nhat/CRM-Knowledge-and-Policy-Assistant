@@ -1,4 +1,6 @@
 celery>=5.4
+packaging>=24.0
+psycopg[binary]>=3.1
 redis>=5.0
 sqlalchemy[asyncio]>=2.0
 asyncpg>=0.29

@@ -1,15 +1,20 @@
 """Admin lifecycle approval, instant withdrawal, and Base Scope ops service."""
 
+import asyncio
+import csv
+import io
 import json
 import logging
 import time
 from datetime import UTC, datetime
 from datetime import time as dt_time
+from pathlib import Path
 from typing import Any, cast
 from zoneinfo import ZoneInfo
 
 import redis
 from celery import Celery
+from celery.exceptions import CeleryError
 from kombu.exceptions import KombuError
 from sqlalchemy import delete, or_, select, text, update
 from sqlalchemy.engine import CursorResult
@@ -213,6 +218,7 @@ class AdminService:
         cache_purger: CachePurgePort | None = None,
     ) -> InstantWithdrawalResponse:
         """Update authoritative DB to withdrawn first, invalidate answers, and trigger purge."""
+        e2e_start = time.perf_counter()
         version = await db.get(PolicyVersion, policy_version_id)
         if version is None:
             raise PolicyNotFound(f"Policy version {policy_version_id} was not found.")
@@ -249,8 +255,18 @@ class AdminService:
             )
         )
         await db.commit()
-        await self._trigger_cache_purge(
+        purge_telemetry = await self._trigger_cache_purge(
             policy_version_id, version.document_version_id, cache_purger
+        )
+        e2e_duration = round(time.perf_counter() - e2e_start, 6)
+        raw_worker_dur = purge_telemetry.get("worker_duration_seconds")
+        worker_dur = float(raw_worker_dur) if isinstance(raw_worker_dur, int | float) else None
+        raw_completed = purge_telemetry.get("completed_at")
+        completed_at = str(raw_completed) if raw_completed is not None else None
+        raw_source = purge_telemetry.get("source")
+        source = str(raw_source) if raw_source is not None else None
+        purge_dur = worker_dur if worker_dur is not None else (
+            e2e_duration if completed_at is not None else None
         )
 
         return InstantWithdrawalResponse(
@@ -259,6 +275,11 @@ class AdminService:
             stale_answers_marked=impact_report.stale_answers_marked,
             cache_purge_deadline_seconds=settings.CACHE_WITHDRAWAL_MAX_SECONDS,
             change_impact_report_id=impact_report.id,
+            cache_purge_duration_seconds=purge_dur,
+            cache_purge_completed_at=completed_at,
+            worker_duration_seconds=worker_dur,
+            end_to_end_duration_seconds=e2e_duration,
+            cache_purge_source=source,
         )
 
     async def list_change_impacts(
@@ -418,8 +439,9 @@ class AdminService:
     @staticmethod
     def _direct_redis_purge_fallback(
         policy_version_id: str, document_version_id: str
-    ) -> int:
+    ) -> dict[str, object]:
         """Fail-closed synchronous Redis reverse-index purge when Celery broker is down."""
+        started = time.perf_counter()
         index_sets = [
             f"policy_cache_keys:{policy_version_id}",
             f"search_index_keys:{policy_version_id}",
@@ -438,7 +460,12 @@ class AdminService:
             now_vn = datetime.now(ZoneInfo(settings.APP_TIMEZONE)).isoformat()
             client.set(f"ckpa:withdrawn:pv:{policy_version_id}", now_vn)
             client.set(f"ckpa:withdrawn:dv:{document_version_id}", now_vn)
-            return purged
+            return {
+                "purged_keys": purged,
+                "worker_duration_seconds": round(time.perf_counter() - started, 6),
+                "completed_at": now_vn,
+                "source": "direct_redis_fallback",
+            }
         finally:
             client.close()
 
@@ -447,20 +474,48 @@ class AdminService:
         policy_version_id: str,
         document_version_id: str,
         cache_purger: CachePurgePort | None,
-    ) -> None:
+    ) -> dict[str, object]:
         if cache_purger is not None:
-            await cache_purger.purge_policy_caches(policy_version_id, document_version_id)
-            return
+            started = time.perf_counter()
+            purged = await cache_purger.purge_policy_caches(
+                policy_version_id, document_version_id
+            )
+            return {
+                "purged_keys": purged,
+                "worker_duration_seconds": round(time.perf_counter() - started, 6),
+                "completed_at": datetime.now(ZoneInfo(settings.APP_TIMEZONE)).isoformat(),
+                "source": "custom_purger",
+            }
         try:
             purge_app = Celery(
                 "ckpa-withdrawal-purge",
                 broker=settings.CELERY_BROKER_URL,
                 backend=settings.CELERY_RESULT_BACKEND,
             )
-            purge_app.send_task(
+            async_result = await asyncio.to_thread(
+                purge_app.send_task,
                 "src.tasks.index_task.withdraw_and_purge_cache",
                 args=(policy_version_id, document_version_id),
             )
+            try:
+                task_payload = await asyncio.to_thread(async_result.get, timeout=5.0)
+                if isinstance(task_payload, dict):
+                    raw_elapsed = task_payload.get("elapsed_seconds")
+                    return {
+                        "purged_keys": task_payload.get("purged_keys", 0),
+                        "worker_duration_seconds": (
+                            float(raw_elapsed) if isinstance(raw_elapsed, int | float) else None
+                        ),
+                        "completed_at": task_payload.get("completed_at_vn"),
+                        "source": "celery_worker",
+                    }
+            except (CeleryError, TimeoutError) as wait_exc:
+                logging.getLogger(__name__).warning(
+                    "withdrawal_cache_purge_worker_result_unavailable",
+                    exc_info=wait_exc,
+                    extra={"policy_version_id": policy_version_id},
+                )
+            return {"source": "celery_queued_no_worker_reply"}
         except KombuError as exc:
             logging.getLogger(__name__).warning(
                 "withdrawal_cache_purge_enqueue_failed_attempting_direct_redis",
@@ -468,7 +523,11 @@ class AdminService:
                 extra={"policy_version_id": policy_version_id},
             )
             try:
-                self._direct_redis_purge_fallback(policy_version_id, document_version_id)
+                return await asyncio.to_thread(
+                    self._direct_redis_purge_fallback,
+                    policy_version_id,
+                    document_version_id,
+                )
             except redis.RedisError as redis_exc:
                 self._emergency_disabled = True
                 self._emergency_disable_reason = (
@@ -477,6 +536,76 @@ class AdminService:
                 raise AuthorityUnavailable(
                     "OPS 05 fail-closed: unable to purge withdrawn policy caches."
                 ) from redis_exc
+
+    @staticmethod
+    def _filter_manual_csv_for_user(
+        raw_bytes: bytes, user: AuthenticatedUser | None
+    ) -> bytes:
+        """Filter CSV rows by allowed_audiences and enforce status=effective for READER."""
+        if user is None:
+            return raw_bytes
+        text_content = raw_bytes.decode("utf-8-sig")
+        reader = csv.DictReader(io.StringIO(text_content))
+        if not reader.fieldnames:
+            return raw_bytes
+
+        allowed_audiences = {a.strip().lower() for a in user.allowed_audiences if a.strip()}
+        allowed_audiences |= {r.value.lower() for r in user.roles}
+        is_privileged = bool(
+            user.roles & {UserRole.POLICY_OWNER, UserRole.STEWARD, UserRole.ADMINISTRATOR}
+        )
+
+        out = io.StringIO()
+        writer = csv.DictWriter(out, fieldnames=reader.fieldnames, lineterminator="\n")
+        writer.writeheader()
+        for row in reader:
+            raw_aud = (row.get("audience") or "").strip()
+            if raw_aud:
+                row_audiences = {a.strip().lower() for a in raw_aud.split(",") if a.strip()}
+                if row_audiences and not (row_audiences & allowed_audiences):
+                    continue
+            if not is_privileged:
+                row_status = (row.get("status") or "").strip().lower()
+                if row_status != PolicyLifecycleStatus.EFFECTIVE.value:
+                    continue
+            writer.writerow(row)
+        return out.getvalue().encode("utf-8")
+
+    @staticmethod
+    def load_approved_manual_csv(
+        dataset: str, *, user: AuthenticatedUser | None = None
+    ) -> tuple[str, bytes]:
+        """Load an approved non-Sealed, RBAC-filtered manual fallback CSV for isolated-test."""
+        allowed_envs = {"test", "local", "development", "isolated-test"}
+        if settings.APP_ENV.strip().lower() not in allowed_envs:
+            raise AccessDenied("Isolated-test manual CSV fixture endpoint is disabled in prod.")
+        resolved_file = Path(__file__).resolve()
+        search_roots = (resolved_file.parents[4], resolved_file.parents[5])
+        rel_candidates: dict[str, tuple[Path, ...]] = {
+            "passages": (
+                Path("data/g1/full/Policy_Corpus_G1_Full.csv"),
+                Path("data/templates/passages_template.csv"),
+            ),
+            "critical_fields": (
+                Path("data/g1/full/Critical_Fields_G1_Full.csv"),
+                Path("data/templates/critical_fields_template.csv"),
+            ),
+            "passages_template": (Path("data/templates/passages_template.csv"),),
+            "critical_fields_template": (
+                Path("data/templates/critical_fields_template.csv"),
+            ),
+        }
+        for root in search_roots:
+            for rel_path in rel_candidates.get(dataset, ()):
+                path = root / rel_path
+                if "sealed" in str(path).lower():
+                    raise AccessDenied("Chinese Wall violation: sealed fixtures are forbidden.")
+                if path.is_file():
+                    filtered = AdminService._filter_manual_csv_for_user(
+                        path.read_bytes(), user
+                    )
+                    return path.name, filtered
+        raise PolicyNotFound(f"Approved manual CSV fixture for {dataset!r} not found.")
 
     async def set_emergency_disable(
         self,
