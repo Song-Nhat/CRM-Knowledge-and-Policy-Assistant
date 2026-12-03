@@ -108,8 +108,13 @@ def _generate_embeddings(
     """Generate semantic embeddings in bounded batches; local vectors require explicit opt-in."""
     provider = os.getenv("EMBEDDING_PROVIDER", "").strip().lower()
     if provider == "local":
-        if os.getenv("APP_ENV", "development").strip().lower() == "production":
-            raise RuntimeError("The deterministic local embedding provider is forbidden in production.")
+        allowed_local_envs = {"test", "local", "development", "isolated-test"}
+        app_env = os.getenv("APP_ENV", "development").strip().lower()
+        if app_env not in allowed_local_envs:
+            raise RuntimeError(
+                "The deterministic local embedding provider is allowed only in "
+                f"{', '.join(sorted(allowed_local_envs))}; APP_ENV={app_env!r}."
+            )
         return (
             [_local_embedding(text_value, dim=dim) for text_value in text_values],
             f"local-deterministic-sha256-{dim}",
@@ -160,6 +165,7 @@ def _generate_embeddings(
             raw_vector = item.get("embedding")
             if (
                 not isinstance(index, int)
+                or isinstance(index, bool)
                 or index < 0
                 or index >= len(batch)
                 or not isinstance(raw_vector, list)

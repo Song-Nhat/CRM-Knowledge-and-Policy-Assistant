@@ -144,9 +144,12 @@ def _mock_import_task(
     return engine, calls
 
 
+@pytest.mark.parametrize("app_env", ["test", "local", "development", "isolated-test"])
 def test_local_deterministic_embedding_is_unit_normalized_1536_dim(
     monkeypatch: pytest.MonkeyPatch,
+    app_env: str,
 ) -> None:
+    monkeypatch.setenv("APP_ENV", app_env)
     monkeypatch.delenv("OPENAI_API_KEY", raising=False)
     monkeypatch.delenv("LLM_API_KEY", raising=False)
     monkeypatch.setenv("EMBEDDING_PROVIDER", "local")
@@ -162,6 +165,17 @@ def test_local_deterministic_embedding_is_unit_normalized_1536_dim(
     assert vec_a != vec_c
     norm = math.sqrt(sum(v * v for v in vec_a))
     assert math.isclose(norm, 1.0, rel_tol=1e-6, abs_tol=1e-6)
+
+
+@pytest.mark.parametrize("app_env", ["production", "staging", "ci"])
+def test_local_embedding_provider_is_restricted_to_explicit_nonproduction_envs(
+    monkeypatch: pytest.MonkeyPatch,
+    app_env: str,
+) -> None:
+    monkeypatch.setenv("APP_ENV", app_env)
+    monkeypatch.setenv("EMBEDDING_PROVIDER", "local")
+    with pytest.raises(RuntimeError, match="allowed only in"):
+        index_task._generate_embeddings(["A synthetic non-sealed policy."], dim=8)
 
 
 def test_index_requires_a_configured_provider_outside_explicit_local_mode(
@@ -224,6 +238,40 @@ def test_remote_embedding_requests_are_batched_and_restored_to_input_order(
         [1.0, 0.0, 1.0],
         [0.0, 0.0, 1.0],
     ]
+
+
+def test_remote_embedding_response_rejects_boolean_indices(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import json
+
+    class _FakeResponse:
+        def __enter__(self) -> Self:
+            return self
+
+        def __exit__(self, *args: object) -> None:
+            _ = args
+
+        def read(self) -> bytes:
+            return json.dumps(
+                {
+                    "data": [
+                        {"index": False, "embedding": [1.0, 0.0]},
+                        {"index": True, "embedding": [0.0, 1.0]},
+                    ]
+                }
+            ).encode("utf-8")
+
+    monkeypatch.setenv("EMBEDDING_API_KEY", "unit-test-key")
+    monkeypatch.delenv("EMBEDDING_PROVIDER", raising=False)
+    monkeypatch.setattr(
+        index_task.urllib.request,
+        "urlopen",
+        lambda request, timeout: _FakeResponse(),
+    )
+
+    with pytest.raises(ValueError, match="response shape was invalid"):
+        index_task._generate_embeddings(["input one", "input two"], dim=2)
 
 
 @pytest.mark.asyncio

@@ -466,7 +466,7 @@ class IngestionService:
                 select(ImportBatch.id)
                 .where(
                     ImportBatch.source_type == batch.source_type,
-                    ImportBatch.status != "rejected",
+                    ImportBatch.status == "completed",
                     ImportBatch.batch_timestamp > batch.batch_timestamp,
                 )
                 .limit(1)
@@ -531,12 +531,24 @@ class IngestionService:
             quarantined_rows=quarantined_rows,
         )
         if accepted_rows:
-            await self._check_corpus_ceiling(
-                db,
-                source_type=batch.source_type,
-                batch_type=batch_type,
-                validated=validated,
-            )
+            try:
+                await self._check_corpus_ceiling(
+                    db,
+                    source_type=batch.source_type,
+                    batch_type=batch_type,
+                    validated=validated,
+                )
+            except CorpusCeilingExceeded as exc:
+                batch.status = "rejected"
+                return {
+                    "batch_id": batch_id,
+                    "source_type": batch.source_type,
+                    "batch_type": batch.batch_type,
+                    "status": "rejected_corpus_ceiling",
+                    "processed_rows": 0,
+                    "quarantined_rows": quarantined_count,
+                    "rejection_reason": str(exc),
+                }
 
         applied_rows, changed_sources = await self._apply_authoritative_rows(
             db,
