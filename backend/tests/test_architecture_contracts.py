@@ -857,3 +857,201 @@ def test_answer_router_wires_real_llm_gateway() -> None:
     from src.modules.answer.router import service as answer_router_service
 
     assert isinstance(answer_router_service._llm_generator, OpenAICompatibleGateway)
+
+
+async def test_openai_compatible_gateway_grounds_citations_and_rejects_fabricated_ids() -> None:
+    """Issue #66: gateway must map citations from request.passages and drop fabricated IDs."""
+    passage = _sample_passage().model_copy(update={"passage_id": "PAS-GW-01"})
+    sample_req = LLMGenerationRequest(
+        task_id="TASK-GW-66",
+        question="Chiết khấu tối đa bao nhiêu?",
+        system_prompt="You are a policy assistant.",
+        user_prompt_envelope="<retrieved_passages/>",
+        governing_date=date(2026, 11, 18),
+        passages=(passage,),
+    )
+
+    def _handler(_req: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "model": "gpt-4o-mini",
+                "usage": {"prompt_tokens": 50, "completion_tokens": 20},
+                "choices": [
+                    {
+                        "message": {
+                            "content": json.dumps(
+                                {
+                                    "guidance_text": "Chiết khấu tối đa 10% do QLBH phê duyệt.",
+                                    "verbatim_quotes": [passage.content],
+                                    "citations": [
+                                        {
+                                            "passage_id": "PAS-FABRICATED-999",
+                                            "quoted_text": "Bịa đặt.",
+                                        },
+                                        {
+                                            "passage_id": passage.passage_id,
+                                            "quoted_text": passage.content,
+                                        },
+                                    ],
+                                    "missing_facts": [],
+                                }
+                            )
+                        }
+                    }
+                ],
+            },
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(_handler)) as client:
+        res = await OpenAICompatibleGateway(
+            base_url="https://llm.test/v1", api_key="test-key", client=client
+        ).generate(sample_req)
+
+    assert res.hold_reason is None
+    assert len(res.citations) == 1
+    assert res.citations[0].passage_id == passage.passage_id
+    assert res.citations[0].document_id == passage.document_id
+    assert res.citations[0].document_version_id == passage.document_version_id
+    assert res.citations[0].quoted_text == passage.content
+
+
+async def test_orchestrator_with_openai_gateway_answers_and_marks_stale_on_withdraw() -> None:
+    """Issue #66 E2E: gateway + orchestrator persists citations so withdraw marks stale >= 1."""
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import Session
+
+    from src.db import Base
+    from src.modules.answer.models import AnswerCitationRecord, AnswerPackageRecord
+    from src.modules.audit.models import AuditLog, UsageCostMeter
+    from src.modules.knowledge.change_impact import ChangeImpactService
+    from src.modules.knowledge.models import ChangeImpactReport
+
+    class _SessionAdapter:
+        def __init__(self, session: Session) -> None:
+            self.session = session
+
+        async def get(self, entity: type, identity: str):
+            return self.session.get(entity, identity)
+
+        async def execute(self, statement):
+            return self.session.execute(statement)
+
+        def add(self, entity: object) -> None:
+            self.session.add(entity)
+
+        async def flush(self) -> None:
+            self.session.flush()
+
+        async def commit(self) -> None:
+            self.session.commit()
+
+    passage = _sample_passage().model_copy(update={"passage_id": "PAS-E2E-66"})
+
+    class _RetrievalPort:
+        def compute_rrf_score(self, v, f, t=None, *, k=60) -> float:
+            _ = v, f, t, k
+            return 0.0
+
+        async def search_hybrid(self, user, spec) -> list[PassageSummary]:
+            _ = user, spec
+            return [passage]
+
+        async def fetch_authoritative_passages(
+            self, user, passage_ids, db=None
+        ) -> dict[str, PassageSummary]:
+            _ = user, db
+            return {passage.passage_id: passage} if passage.passage_id in passage_ids else {}
+
+    def _llm_handler(_req: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "model": "gpt-4o-mini",
+                "usage": {"prompt_tokens": 100, "completion_tokens": 60},
+                "choices": [
+                    {
+                        "message": {
+                            "content": json.dumps(
+                                {
+                                    "guidance_text": (
+                                        "Căn cứ chính sách nội bộ, chiết khấu tối đa 10% "
+                                        "cần Quản lý bán hàng phê duyệt."
+                                    ),
+                                    "verbatim_quotes": [passage.content],
+                                    "cited_passage_ids": [passage.passage_id],
+                                    "missing_facts": [],
+                                }
+                            )
+                        }
+                    }
+                ],
+            },
+        )
+
+    engine = create_engine("sqlite+pysqlite:///:memory:")
+    Base.metadata.create_all(
+        engine,
+        tables=[
+            AnswerPackageRecord.__table__,
+            AnswerCitationRecord.__table__,
+            ChangeImpactReport.__table__,
+            UsageCostMeter.__table__,
+            AuditLog.__table__,
+        ],
+    )
+    with Session(engine) as session:
+        db = _SessionAdapter(session)
+        user = AuthenticatedUser(
+            user_id="p4-tra-my",
+            email="tra.my@songnhat.vn",
+            roles=frozenset({UserRole.READER}),
+            allowed_audiences=frozenset({"reader"}),
+        )
+        candidate = ApplicabilityCandidate(
+            version_id=passage.document_version_id,
+            authority_tier=AuthorityTier.POLICY,
+            status=PolicyLifecycleStatus.EFFECTIVE,
+            effective_from=datetime.now(ZoneInfo("Asia/Ho_Chi_Minh")) - timedelta(days=5),
+            scope="company:SN",
+        )
+        async with httpx.AsyncClient(transport=httpx.MockTransport(_llm_handler)) as client:
+            gateway = OpenAICompatibleGateway(
+                base_url="https://llm.test/v1", api_key="test-key", client=client
+            )
+            orch = AnswerOrchestratorService(
+                retrieval_port=_RetrievalPort(),
+                llm_generator=gateway,
+            )
+            pkg = await orch.execute_pipeline(
+                user,
+                AnswerQueryRequest(
+                    task_id="TASK-E2E-66",
+                    question="Chiết khấu tối đa bao nhiêu?",
+                    scope="company:SN",
+                ),
+                db=cast(AsyncSession, db),
+                candidates=[candidate],
+            )
+        session.flush()
+
+        assert pkg.status == AnswerStatus.ANSWERED
+        assert len(pkg.citations) == 1
+        assert pkg.citations[0].passage_id == passage.passage_id
+
+        impact = await ChangeImpactService().record_impact(
+            cast(AsyncSession, db),
+            event_type="withdrawn",
+            source_type="policy_lifecycle",
+            source_id="PV-66",
+            document_version_id=passage.document_version_id,
+            policy_version_id=None,
+            actor_id="p2-huu-tai",
+            reason="Policy withdrawn in Issue #66 regression test.",
+        )
+        session.flush()
+
+        assert impact.stale_answers_marked >= 1
+        stored = session.get(AnswerPackageRecord, pkg.answer_id)
+        assert stored is not None and stored.is_stale is True
+    engine.dispose()
