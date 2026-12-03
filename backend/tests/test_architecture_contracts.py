@@ -850,3 +850,10 @@ async def test_openai_compatible_gateway_fails_closed_on_transport_and_malformed
     assert res_u.hold_reason is None
     assert res_u.input_tokens == 0
     assert res_u.output_tokens == 0
+
+
+def test_answer_router_wires_real_llm_gateway() -> None:
+    """CKPA-101: live answer router must wire OpenAICompatibleGateway, never None."""
+    from src.modules.answer.router import service as answer_router_service
+
+    assert isinstance(answer_router_service._llm_generator, OpenAICompatibleGateway)
