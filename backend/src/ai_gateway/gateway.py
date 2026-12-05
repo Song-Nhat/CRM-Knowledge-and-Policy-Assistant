@@ -120,9 +120,21 @@ class OpenAICompatibleGateway:
             )
         )
 
+        system_prompt = request.system_prompt
+        # Providers such as OpenAI/Groq reject response_format={"type":"json_object"}
+        # with HTTP 400 unless "json" appears in messages.
+        if (
+            "json" not in system_prompt.lower()
+            and "json" not in request.user_prompt_envelope.lower()
+        ):
+            system_prompt = (
+                f"{system_prompt.rstrip()}\n\n"
+                "Trả về duy nhất một đối tượng JSON hợp lệ (valid JSON object)."
+            )
+
         # shortcut: approximate Vietnamese char-to-token ratio (~2 chars/token),
         # upgrade to tokenizer-based counting when exact per-model budgets are required.
-        max_envelope_chars = max(0, effective_max_input * 2 - len(request.system_prompt))
+        max_envelope_chars = max(0, effective_max_input * 2 - len(system_prompt))
         bounded_envelope = request.user_prompt_envelope[:max_envelope_chars]
 
         payload: dict[str, Any] = {
@@ -132,7 +144,7 @@ class OpenAICompatibleGateway:
             "max_tokens": effective_max_output,
             "response_format": {"type": "json_object"},
             "messages": [
-                {"role": "system", "content": request.system_prompt},
+                {"role": "system", "content": system_prompt},
                 {"role": "user", "content": bounded_envelope},
             ],
         }
