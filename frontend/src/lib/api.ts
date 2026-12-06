@@ -16,10 +16,16 @@ import type {
   LifecycleTransitionResponse,
   OpenExportBundle,
   PassageSummary,
+  PilotArm,
+  PilotEffortCreateRequest,
+  PilotEffortListResponse,
+  PilotEffortLogItem,
+  PilotEffortOutcome,
   PolicyFamily,
   PolicyLifecycleStatus,
   QuarantineItem,
   ReferralItem,
+  RetrievalSearchRequest,
   SnapshotAgeResponse,
   UnansweredTopicCount,
 } from "../types/answer";
@@ -391,16 +397,43 @@ export async function getPassageById(
   return requestJson<PassageSummary>(`/knowledge/passages/${encodeURIComponent(passageId)}${qs}`);
 }
 
-/** Search curated knowledge passages for direct lookup in the Evidence Viewer. */
+export interface SearchPassagesOptions {
+  topK?: number;
+  statuses?: PolicyLifecycleStatus[];
+  governingDate?: string;
+  scopeFilter?: string;
+  allowHistorical?: boolean;
+  allowFuturePreview?: boolean;
+}
+
+/** Search curated knowledge passages for direct lookup in the Evidence Viewer (supports 7-state filtering). */
 export async function searchPassages(
   query: string,
-  topK = 8
+  topKOrOptions: number | SearchPassagesOptions = 8,
+  statuses?: PolicyLifecycleStatus[]
 ): Promise<{ passages: PassageSummary[]; total_candidates_filtered: number }> {
+  const opts: SearchPassagesOptions =
+    typeof topKOrOptions === "number"
+      ? { topK: topKOrOptions, statuses }
+      : { ...topKOrOptions, statuses: topKOrOptions.statuses ?? statuses };
+
+  const body: RetrievalSearchRequest = {
+    query,
+    top_k: opts.topK ?? 8,
+    ...(opts.statuses && opts.statuses.length > 0 ? { statuses: opts.statuses } : {}),
+    ...(opts.governingDate ? { governing_date: opts.governingDate } : {}),
+    ...(opts.scopeFilter ? { scope_filter: opts.scopeFilter } : {}),
+    ...(opts.allowHistorical !== undefined ? { allow_historical: opts.allowHistorical } : {}),
+    ...(opts.allowFuturePreview !== undefined
+      ? { allow_future_preview: opts.allowFuturePreview }
+      : {}),
+  };
+
   return requestJson<{ passages: PassageSummary[]; total_candidates_filtered: number }>(
     "/retrieval/search",
     {
       method: "POST",
-      body: JSON.stringify({ query, top_k: topK }),
+      body: JSON.stringify(body),
     }
   );
 }
@@ -504,4 +537,62 @@ export async function importCsvBatch(params: {
     throw new ApiError(response.status, `API ${response.status}: ${text}`);
   }
   return (await response.json()) as CsvValidationReport;
+}
+
+export interface PilotEffortFilterParams {
+  date_from?: string;
+  date_to?: string;
+  outcome?: PilotEffortOutcome;
+  pilot_arm?: PilotArm;
+  limit?: number;
+}
+
+function buildEffortQueryString(params?: PilotEffortFilterParams): string {
+  if (!params) return "";
+  const qs = new URLSearchParams();
+  if (params.date_from?.trim()) qs.set("date_from", params.date_from.trim());
+  if (params.date_to?.trim()) qs.set("date_to", params.date_to.trim());
+  if (params.outcome) qs.set("outcome", params.outcome);
+  if (params.pilot_arm) qs.set("pilot_arm", params.pilot_arm);
+  if (typeof params.limit === "number") qs.set("limit", String(params.limit));
+  const serialized = qs.toString();
+  return serialized ? `?${serialized}` : "";
+}
+
+/** Log pilot lookup/verify/rework effort for a single policy lookup case. */
+export async function createPilotEffortLog(
+  payload: PilotEffortCreateRequest
+): Promise<PilotEffortLogItem> {
+  return requestJson<PilotEffortLogItem>("/audit/effort-logs", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+/** List pilot effort logs and aggregated KPI summary. */
+export async function listPilotEffortLogs(
+  params?: PilotEffortFilterParams
+): Promise<PilotEffortListResponse> {
+  const qs = buildEffortQueryString(params);
+  return requestJson<PilotEffortListResponse>(`/audit/effort-logs${qs}`);
+}
+
+/** Download pilot effort logs as UTF-8 CSV using the active Bearer token. */
+export async function downloadPilotEffortCsv(
+  params?: Omit<PilotEffortFilterParams, "limit">
+): Promise<Blob> {
+  const qs = buildEffortQueryString(params);
+  const token = getStoredAccessToken();
+  const response = await fetch(`${API_BASE}/api/v1/audit/effort-logs/export.csv${qs}`, {
+    method: "GET",
+    headers: token ? { Authorization: `Bearer ${token}` } : undefined,
+  });
+  if (response.status === 401) {
+    clearStoredAuth();
+  }
+  if (!response.ok) {
+    const text = await response.text();
+    throw new ApiError(response.status, `API ${response.status}: ${text}`);
+  }
+  return await response.blob();
 }

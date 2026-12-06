@@ -1,0 +1,237 @@
+"use client";
+
+import { useEffect, useState } from "react";
+
+import { createPilotEffortLog, formatApiError } from "../lib/api";
+import { detectSuspectedPii, formatDurationMmSs } from "../lib/format";
+import styles from "../styles/Workspace.module.css";
+import type { PilotArm, PilotEffortLogItem, PilotEffortOutcome } from "../types/answer";
+import { StatusBadge } from "./ui/StatusBadge";
+import { useToast } from "./ui/ToastProvider";
+
+const MAX_EFFORT_SECONDS = 7200;
+
+const OUTCOME_LABELS: Record<PilotEffortOutcome, string> = {
+  resolved: "Giải quyết được",
+  needs_referral: "Cần chuyển Referral",
+  manual_lookup_needed: "Phải tra tay thêm",
+  unused_or_abandoned: "Chưa sử dụng",
+};
+
+export interface EffortBarProps {
+  taskId: string;
+  answerPackageId?: string | null;
+  lookupSeconds: number;
+  verifySeconds: number;
+  logged?: boolean;
+  pilotArm?: PilotArm;
+  onLogged?: (item: PilotEffortLogItem) => void;
+  onResetCase?: () => void;
+}
+
+function clampSeconds(value: number): number {
+  if (!Number.isFinite(value)) return 0;
+  return Math.min(MAX_EFFORT_SECONDS, Math.max(0, Math.round(value)));
+}
+
+/** Compact pilot effort logging bar docked under the /chat answer workspace. */
+export function EffortBar({
+  taskId,
+  answerPackageId = null,
+  lookupSeconds,
+  verifySeconds,
+  logged = false,
+  pilotArm = "arm_b_ckpa",
+  onLogged,
+  onResetCase,
+}: EffortBarProps) {
+  const { showToast } = useToast();
+  const [extrasOpen, setExtrasOpen] = useState(false);
+  const [reworkMinutes, setReworkMinutes] = useState("");
+  const [note, setNote] = useState("");
+  const [submitting, setSubmitting] = useState<PilotEffortOutcome | null>(null);
+  const [savedLog, setSavedLog] = useState<PilotEffortLogItem | null>(null);
+
+  useEffect(() => {
+    setSavedLog(null);
+    setExtrasOpen(false);
+    setReworkMinutes("");
+    setNote("");
+    setSubmitting(null);
+  }, [taskId]);
+
+  const piiHits = note.trim() ? detectSuspectedPii(note) : [];
+  const hasPii = piiHits.length > 0;
+  const totalSeconds = clampSeconds(lookupSeconds) + clampSeconds(verifySeconds);
+  const isSaved = Boolean(savedLog) || logged;
+
+  async function handleSubmit(outcome: PilotEffortOutcome) {
+    if (submitting || isSaved || hasPii) return;
+
+    const parsedMinutes = reworkMinutes.trim() ? Number(reworkMinutes.trim()) : 0;
+    const manualReworkSeconds =
+      Number.isFinite(parsedMinutes) && parsedMinutes > 0
+        ? clampSeconds(parsedMinutes * 60)
+        : 0;
+
+    setSubmitting(outcome);
+    try {
+      const saved = await createPilotEffortLog({
+        task_id: taskId,
+        answer_package_id: answerPackageId,
+        pilot_arm: pilotArm,
+        outcome,
+        lookup_seconds: clampSeconds(lookupSeconds),
+        verify_seconds: clampSeconds(verifySeconds),
+        manual_rework_seconds: manualReworkSeconds,
+        note: note.trim() || null,
+      });
+      setSavedLog(saved);
+      onLogged?.(saved);
+      showToast({
+        tone: "success",
+        message: `Đã ghi nhận ca (${OUTCOME_LABELS[outcome]}) · ${formatDurationMmSs(saved.total_seconds)}.`,
+      });
+    } catch (err) {
+      showToast({
+        tone: "error",
+        message: formatApiError(err, "Không thể ghi nhận thời lượng ca tra cứu."),
+      });
+    } finally {
+      setSubmitting(null);
+    }
+  }
+
+  if (isSaved) {
+    const displaySeconds = savedLog?.total_seconds ?? totalSeconds;
+    return (
+      <section className={styles.effortSaved} aria-label="Kết quả ghi nhận ca tra cứu" data-testid="effort-bar-saved">
+        <div style={{ display: "flex", alignItems: "center", flexWrap: "wrap", gap: 8 }}>
+          <svg
+            width="16"
+            height="16"
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            strokeWidth="2.3"
+            strokeLinecap="round"
+            strokeLinejoin="round"
+            aria-hidden="true"
+          >
+            <circle cx="12" cy="12" r="10" />
+            <path d="m9 12 2 2 4-4" />
+          </svg>
+          <span className="mono">
+            Đã ghi nhận ca · {formatDurationMmSs(displaySeconds)}
+          </span>
+          {savedLog && (
+            <StatusBadge tone="ok" label={OUTCOME_LABELS[savedLog.outcome]} dot={false} />
+          )}
+        </div>
+        {onResetCase && (
+          <button
+            type="button"
+            onClick={onResetCase}
+            className="ckpa-btn ckpa-btn-secondary ckpa-btn-sm"
+          >
+            Ca mới
+          </button>
+        )}
+      </section>
+    );
+  }
+
+  return (
+    <section className={styles.effortBar} aria-label="Ghi nhận thời lượng ca tra cứu" data-testid="effort-bar">
+      <div className={styles.effortTop}>
+        <div style={{ display: "grid", gap: 2 }}>
+          <div className={styles.effortTimer}>
+            <span className={styles.effortTimerDot} aria-hidden="true" />
+            <span className="mono">
+              Đang tính giờ ca tra cứu · {formatDurationMmSs(totalSeconds)}
+            </span>
+          </div>
+          <span className={`${styles.effortMeta} mono`}>
+            Tra cứu {formatDurationMmSs(lookupSeconds)} · Đối chiếu {formatDurationMmSs(verifySeconds)}
+          </span>
+        </div>
+
+        <button
+          type="button"
+          onClick={() => setExtrasOpen((open) => !open)}
+          aria-expanded={extrasOpen}
+          className={styles.effortExtraToggle}
+        >
+          {extrasOpen ? "Ẩn ghi chú" : "Thêm thời gian tra tay / ghi chú"}
+        </button>
+      </div>
+
+      <div className={styles.effortActions}>
+        <button
+          type="button"
+          onClick={() => void handleSubmit("resolved")}
+          disabled={Boolean(submitting) || hasPii}
+          className={`${styles.effortBtn} ${styles.effortBtnOk}`}
+        >
+          {submitting === "resolved" ? "Đang lưu..." : "Giải quyết được"}
+        </button>
+        <button
+          type="button"
+          onClick={() => void handleSubmit("needs_referral")}
+          disabled={Boolean(submitting) || hasPii}
+          className={`${styles.effortBtn} ${styles.effortBtnWarn}`}
+        >
+          {submitting === "needs_referral" ? "Đang lưu..." : "Cần chuyển Referral"}
+        </button>
+        <button
+          type="button"
+          onClick={() => void handleSubmit("manual_lookup_needed")}
+          disabled={Boolean(submitting) || hasPii}
+          className={styles.effortBtn}
+        >
+          {submitting === "manual_lookup_needed" ? "Đang lưu..." : "Phải tra tay thêm"}
+        </button>
+      </div>
+
+      {extrasOpen && (
+        <div className={styles.effortExtraPanel}>
+          <label className={styles.effortField}>
+            <span>Phút tra tay thêm</span>
+            <input
+              type="number"
+              min={0}
+              max={120}
+              step={0.5}
+              inputMode="decimal"
+              value={reworkMinutes}
+              onChange={(event) => setReworkMinutes(event.target.value)}
+              placeholder="0"
+              disabled={Boolean(submitting)}
+              className="ckpa-input"
+            />
+          </label>
+          <label className={styles.effortField}>
+            <span>Ghi chú ngắn (tối đa 300 ký tự)</span>
+            <input
+              type="text"
+              maxLength={300}
+              value={note}
+              onChange={(event) => setNote(event.target.value)}
+              placeholder="Ví dụ: Đã đối chiếu lại điều khoản ngoại lệ..."
+              disabled={Boolean(submitting)}
+              className="ckpa-input"
+            />
+          </label>
+          {hasPii && (
+            <div role="alert" className={styles.effortPiiAlert} data-testid="effort-pii-warning">
+              Phát hiện thông tin nhạy cảm ({piiHits.join(", ")}) trong ghi chú. Vui lòng xóa SĐT,
+              email hoặc số CCCD/MST trước khi lưu.
+            </div>
+          )}
+        </div>
+      )}
+    </section>
+  );
+}
+
+export default EffortBar;
