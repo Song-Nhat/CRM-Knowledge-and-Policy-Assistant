@@ -1,25 +1,89 @@
 """Restricted audit logging, OPS 06/08 atomic usage metering, and open exit export service."""
 
-from datetime import datetime
+import csv
+import io
+import uuid
+from datetime import UTC, date, datetime
+from typing import cast
 from zlib import crc32
 from zoneinfo import ZoneInfo
 
+from fastapi import HTTPException, status
 from sqlalchemy import case, func, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.config import settings
-from src.modules.audit.models import AuditLog, UsageCostMeter
+from src.modules.audit.models import AuditLog, PilotEffortLog, UsageCostMeter
 from src.modules.audit.schemas import (
     AuditLogResponse,
     CostMeterSummaryResponse,
     OpenExportResponse,
+    PilotArm,
+    PilotEffortCreateRequest,
+    PilotEffortListResponse,
+    PilotEffortLogItem,
+    PilotEffortOutcome,
+    PilotEffortSummary,
     TokenBudgetCheckResponse,
 )
 from src.modules.collaboration.referral.models import LocalReferral
 from src.modules.knowledge.models import Passage
 from src.modules.policy.models import CriticalField
+from src.shared.auth import AuthenticatedUser
 from src.shared.contracts import QuotaStatus
+from src.shared.enums import UserRole
 from src.shared.exceptions import QuotaExceeded
+from src.shared.pii_guard import scan_query_for_pii
+
+EFFORT_LOG_PRIVILEGED_ROLES: frozenset[UserRole] = frozenset(
+    {
+        UserRole.ADMINISTRATOR,
+        UserRole.POLICY_OWNER,
+        UserRole.STEWARD,
+        UserRole.PRIVACY_SECURITY_OWNER,
+        UserRole.INDEPENDENT_EVALUATOR,
+    }
+)
+_PILOT_EFFORT_OUTCOMES: tuple[PilotEffortOutcome, ...] = (
+    "resolved",
+    "needs_referral",
+    "manual_lookup_needed",
+    "unused_or_abandoned",
+)
+_CSV_FORMULA_PREFIXES: tuple[str, ...] = ("=", "+", "-", "@", "\t", "\r")
+_EFFORT_CSV_HEADERS: tuple[str, ...] = (
+    "id",
+    "task_id",
+    "answer_package_id",
+    "actor_id",
+    "pilot_arm",
+    "outcome",
+    "lookup_seconds",
+    "verify_seconds",
+    "manual_rework_seconds",
+    "total_seconds",
+    "is_lost_effort",
+    "note",
+    "created_at_vn",
+)
+
+
+def _to_app_tz(dt: datetime) -> datetime:
+    """Convert naive (assumed UTC) or aware DB timestamps to configured VN timezone."""
+    aware = dt.replace(tzinfo=UTC) if dt.tzinfo is None else dt
+    return aware.astimezone(ZoneInfo(settings.APP_TIMEZONE))
+
+
+def _sanitize_csv_cell(value: str | None) -> str:
+    """Neutralize spreadsheet formula prefixes (=, +, -, @, tab, CR) for safe Excel opening."""
+    if value is None:
+        return ""
+    stripped = value.lstrip(" \t\r\n")
+    if value.startswith(_CSV_FORMULA_PREFIXES) or (
+        stripped and stripped[0] in ("=", "+", "-", "@")
+    ):
+        return f"'{value}"
+    return value
 
 
 class AuditService:
@@ -487,3 +551,194 @@ class AuditService:
             )
         )
         await db.commit()
+
+    @staticmethod
+    def _effort_row_to_item(row: PilotEffortLog) -> PilotEffortLogItem:
+        return PilotEffortLogItem(
+            id=row.id,
+            task_id=row.task_id,
+            answer_package_id=row.answer_package_id,
+            actor_id=row.actor_id,
+            pilot_arm=cast(PilotArm, row.pilot_arm),
+            outcome=cast(PilotEffortOutcome, row.outcome),
+            lookup_seconds=row.lookup_seconds,
+            verify_seconds=row.verify_seconds,
+            manual_rework_seconds=row.manual_rework_seconds,
+            total_seconds=row.total_seconds,
+            is_lost_effort=row.is_lost_effort,
+            note=row.note,
+            created_at=_to_app_tz(row.created_at),
+        )
+
+    async def create_pilot_effort_log(
+        self,
+        db: AsyncSession,
+        user: AuthenticatedUser,
+        payload: PilotEffortCreateRequest,
+    ) -> PilotEffortLogItem:
+        """Persist a Gate G3 pilot effort record after SoD and SEC 02 PII validation."""
+        if user.roles == {UserRole.INDEPENDENT_EVALUATOR}:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Independent evaluator cannot submit pilot effort logs (SoD RULE-11-05).",
+            )
+        task_id = payload.task_id.strip()
+        if not task_id:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail="task_id không được để trống.",
+            )
+        if payload.note and scan_query_for_pii(payload.note).has_suspected_pii:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail=(
+                    "Không được nhập thông tin cá nhân khách hàng "
+                    "(SĐT, email, CCCD/MST) vào ghi chú đo nỗ lực (SEC 02)."
+                ),
+            )
+
+        total_seconds = (
+            payload.lookup_seconds + payload.verify_seconds + payload.manual_rework_seconds
+        )
+        is_lost_effort = (payload.outcome != "resolved") or (payload.manual_rework_seconds > 0)
+        row = PilotEffortLog(
+            id=f"EFF-{uuid.uuid4().hex[:10].upper()}",
+            task_id=task_id,
+            answer_package_id=payload.answer_package_id,
+            actor_id=user.user_id,
+            pilot_arm=payload.pilot_arm,
+            outcome=payload.outcome,
+            lookup_seconds=payload.lookup_seconds,
+            verify_seconds=payload.verify_seconds,
+            manual_rework_seconds=payload.manual_rework_seconds,
+            total_seconds=total_seconds,
+            is_lost_effort=is_lost_effort,
+            note=payload.note,
+        )
+        db.add(row)
+        await db.commit()
+        await db.refresh(row)
+        return self._effort_row_to_item(row)
+
+    async def _query_pilot_effort_rows(
+        self,
+        db: AsyncSession,
+        user: AuthenticatedUser,
+        *,
+        date_from: date | None = None,
+        date_to: date | None = None,
+        outcome: PilotEffortOutcome | None = None,
+        pilot_arm: PilotArm | None = None,
+    ) -> list[PilotEffortLog]:
+        stmt = select(PilotEffortLog)
+        if not (user.roles & EFFORT_LOG_PRIVILEGED_ROLES):
+            stmt = stmt.where(PilotEffortLog.actor_id == user.user_id)
+        if outcome is not None:
+            stmt = stmt.where(PilotEffortLog.outcome == outcome)
+        if pilot_arm is not None:
+            stmt = stmt.where(PilotEffortLog.pilot_arm == pilot_arm)
+        stmt = stmt.order_by(PilotEffortLog.created_at.desc(), PilotEffortLog.id.desc())
+        rows = list((await db.execute(stmt)).scalars().all())
+        if date_from is None and date_to is None:
+            return rows
+        matched: list[PilotEffortLog] = []
+        for row in rows:
+            vn_day = _to_app_tz(row.created_at).date()
+            if date_from is not None and vn_day < date_from:
+                continue
+            if date_to is not None and vn_day > date_to:
+                continue
+            matched.append(row)
+        return matched
+
+    async def list_pilot_effort_logs(
+        self,
+        db: AsyncSession,
+        user: AuthenticatedUser,
+        *,
+        date_from: date | None = None,
+        date_to: date | None = None,
+        outcome: PilotEffortOutcome | None = None,
+        pilot_arm: PilotArm | None = None,
+        limit: int = 200,
+    ) -> PilotEffortListResponse:
+        """Return Gate G3 effort summary over all matched rows plus newest-first items[:limit]."""
+        rows = await self._query_pilot_effort_rows(
+            db,
+            user,
+            date_from=date_from,
+            date_to=date_to,
+            outcome=outcome,
+            pilot_arm=pilot_arm,
+        )
+        total_logs = len(rows)
+        distinct_tasks = len({r.task_id for r in rows})
+        resolved_count = sum(1 for r in rows if r.outcome == "resolved")
+        lost_effort_count = sum(1 for r in rows if r.is_lost_effort)
+        total_lost_seconds = sum(
+            r.total_seconds if r.outcome != "resolved" else r.manual_rework_seconds
+            for r in rows
+        )
+        by_outcome: dict[str, int] = {key: 0 for key in _PILOT_EFFORT_OUTCOMES}
+        for row in rows:
+            by_outcome[row.outcome] = by_outcome.get(row.outcome, 0) + 1
+
+        summary = PilotEffortSummary(
+            distinct_tasks=distinct_tasks,
+            total_logs=total_logs,
+            avg_total_seconds=(
+                round(sum(r.total_seconds for r in rows) / total_logs, 2) if total_logs else 0.0
+            ),
+            resolved_count=resolved_count,
+            resolved_rate=round(resolved_count / total_logs, 4) if total_logs else 0.0,
+            lost_effort_count=lost_effort_count,
+            total_lost_seconds=total_lost_seconds,
+            by_outcome=by_outcome,
+        )
+        return PilotEffortListResponse(
+            timezone=settings.APP_TIMEZONE,
+            summary=summary,
+            items=[self._effort_row_to_item(r) for r in rows[:limit]],
+        )
+
+    async def export_pilot_effort_csv(
+        self,
+        db: AsyncSession,
+        user: AuthenticatedUser,
+        *,
+        date_from: date | None = None,
+        date_to: date | None = None,
+        outcome: PilotEffortOutcome | None = None,
+        pilot_arm: PilotArm | None = None,
+    ) -> bytes:
+        """Serialize matched pilot effort logs to UTF-8 RFC 4180 CSV with formula neutralization."""
+        rows = await self._query_pilot_effort_rows(
+            db,
+            user,
+            date_from=date_from,
+            date_to=date_to,
+            outcome=outcome,
+            pilot_arm=pilot_arm,
+        )
+        buf = io.StringIO(newline="")
+        writer = csv.writer(buf, lineterminator="\n")
+        writer.writerow(_EFFORT_CSV_HEADERS)
+        for r in rows:
+            writer.writerow(
+                [
+                    r.id,
+                    _sanitize_csv_cell(r.task_id),
+                    _sanitize_csv_cell(r.answer_package_id),
+                    _sanitize_csv_cell(r.actor_id),
+                    r.pilot_arm,
+                    r.outcome,
+                    r.lookup_seconds,
+                    r.verify_seconds,
+                    r.manual_rework_seconds,
+                    r.total_seconds,
+                    str(r.is_lost_effort).lower(),
+                    _sanitize_csv_cell(r.note),
+                    _to_app_tz(r.created_at).isoformat(),
+                ]
+            )
+        return buf.getvalue().encode("utf-8")
