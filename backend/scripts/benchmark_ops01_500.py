@@ -7,18 +7,23 @@ import asyncio
 import csv
 import hashlib
 import io
+import math
 import os
+import struct
 import time
-from dataclasses import dataclass
+from collections.abc import Sequence
+from dataclasses import asdict, dataclass
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
 
-from sqlalchemy import create_engine, func, select, text
+from sqlalchemy import create_engine, delete, func, select, text
+from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 from sqlalchemy.orm import Session
 
+from src.config import settings
 from src.db import Base
 from src.modules.answer.models import AnswerCitationRecord, AnswerPackageRecord
 from src.modules.knowledge.ingestion.models import (
@@ -32,7 +37,13 @@ from src.modules.knowledge.ingestion.service import (
     IngestionService,
     StaleBatchRejected,
 )
-from src.modules.knowledge.models import ChangeImpactReport, Document, DocumentVersion, Passage
+from src.modules.knowledge.models import (
+    ChangeImpactReport,
+    Document,
+    DocumentVersion,
+    Passage,
+    PassageEmbedding,
+)
 from src.shared.enums import BatchType
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -91,6 +102,87 @@ class Ops01BenchmarkResult:
     lkg_checksum_mismatch_preserved: bool
     idempotent_zero_duplicates: bool
     batch_id: str
+    indexing_mode: str
+    indexed_passages: int
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize benchmark result including indexing_mode for JSON/report consumers."""
+        return asdict(self)
+
+
+def _local_embedding(text_value: str, *, dim: int = 1536) -> list[float]:
+    """Generate a deterministic unit-normalized embedding matching worker index_task."""
+    normalized = " ".join(text_value.strip().lower().split())
+    seed = normalized.encode("utf-8")
+    digest = hashlib.sha256(seed).digest()
+    values: list[float] = []
+    while len(values) < dim:
+        for chunk in struct.unpack(">8I", digest):
+            values.append((chunk / 2147483647.5) - 1.0)
+            if len(values) == dim:
+                break
+        digest = hashlib.sha256(digest + seed).digest()
+
+    norm = math.sqrt(sum(v * v for v in values))
+    if norm == 0.0:
+        values[0] = 1.0
+        norm = 1.0
+    return [v / norm for v in values]
+
+
+async def _index_active_passages(
+    db: Any,
+    active_passages: Sequence[Passage],
+    *,
+    is_postgres: bool,
+    batch_size: int = 100,
+) -> tuple[str, int]:
+    """Upsert real pgvector PassageEmbedding rows on PostgreSQL; SHA-256 fallback on SQLite."""
+    if is_postgres:
+        dim = settings.EMBEDDING_DIM
+        embedding_model = f"local-deterministic-sha256-{dim}"
+        await db.execute(
+            delete(PassageEmbedding).where(
+                PassageEmbedding.passage_id.in_(
+                    select(Passage.id).where(Passage.is_tombstoned.is_(True))
+                )
+            )
+        )
+        for offset in range(0, len(active_passages), batch_size):
+            batch = active_passages[offset : offset + batch_size]
+            rows = [
+                {
+                    "passage_id": p.id,
+                    "embedding_model": embedding_model,
+                    "embedding": _local_embedding(f"{p.title}\n{p.content}".strip(), dim=dim),
+                }
+                for p in batch
+            ]
+            stmt = pg_insert(PassageEmbedding).values(rows)
+            stmt = stmt.on_conflict_do_update(
+                index_elements=[PassageEmbedding.passage_id],
+                set_={
+                    "embedding_model": stmt.excluded.embedding_model,
+                    "embedding": stmt.excluded.embedding,
+                    "updated_at": func.now(),
+                },
+            )
+            await db.execute(stmt)
+        await db.commit()
+        emb_count_res = await db.execute(select(func.count()).select_from(PassageEmbedding))
+        indexed_count = int(emb_count_res.scalar_one())
+        if indexed_count != len(active_passages):
+            raise RuntimeError(
+                f"OPS 01 pgvector index mismatch: {indexed_count} != {len(active_passages)}"
+            )
+        return "pgvector_upsert", indexed_count
+
+    indexed_hashes = [
+        hashlib.sha256(f"{p.id}:{p.content}".encode()).hexdigest() for p in active_passages
+    ]
+    if len(indexed_hashes) != len(active_passages):
+        raise RuntimeError("OPS 01 SQLite hash fallback count mismatch.")
+    return "sqlite_hash_fallback", len(indexed_hashes)
 
 
 def _read_csv(raw_bytes: bytes) -> tuple[list[str], list[dict[str, str]]]:
@@ -265,11 +357,13 @@ async def _execute_benchmark_with_db(
     active_result = await db.execute(
         select(Passage).where(Passage.is_tombstoned.is_(False))
     )
-    active_passages = active_result.scalars().all()
-    indexed_hashes = [
-        hashlib.sha256(f"{p.id}:{p.content}".encode()).hexdigest() for p in active_passages
-    ]
-    assert len(indexed_hashes) == len(active_passages)
+    active_passages = list(active_result.scalars().all())
+    is_postgres = backend_engine.lower().startswith("postgresql")
+    indexing_mode, indexed_passages = await _index_active_passages(
+        db,
+        active_passages,
+        is_postgres=is_postgres,
+    )
     t2 = time.perf_counter()
 
     # Stage 3: Reconciliation, LKG & Fault Injection checks
@@ -376,6 +470,8 @@ async def _execute_benchmark_with_db(
         lkg_checksum_mismatch_preserved=lkg_checksum_mismatch_ok,
         idempotent_zero_duplicates=idempotent_ok,
         batch_id=report_500.batch_id or "",
+        indexing_mode=indexing_mode,
+        indexed_passages=indexed_passages,
     )
 
 
@@ -396,6 +492,7 @@ async def run_ops01_benchmark(database_url: str | None = None) -> Ops01Benchmark
     run_tag = f"ckpa60-{int(time.time() * 1000)}"
 
     if database_url and database_url.startswith("postgresql"):
+        pg_tables = [*tables, PassageEmbedding.__table__]
         async_engine = create_async_engine(database_url)
         try:
             print(
@@ -404,9 +501,9 @@ async def run_ops01_benchmark(database_url: str | None = None) -> Ops01Benchmark
             )
             async with async_engine.begin() as conn:
                 await conn.execute(text("CREATE EXTENSION IF NOT EXISTS vector"))
-                await conn.run_sync(Base.metadata.create_all, tables=tables)
+                await conn.run_sync(Base.metadata.create_all, tables=pg_tables)
                 await conn.execute(text("SET LOCAL lock_timeout = '5s'"))
-                table_names = ", ".join(table.name for table in tables)
+                table_names = ", ".join(table.name for table in pg_tables)
                 await conn.execute(text(f"TRUNCATE TABLE {table_names} RESTART IDENTITY CASCADE"))
             session_factory: async_sessionmaker[AsyncSession] = async_sessionmaker(
                 async_engine, expire_on_commit=False, autoflush=False
@@ -433,12 +530,20 @@ async def run_ops01_benchmark(database_url: str | None = None) -> Ops01Benchmark
 
 def write_markdown_report(result: Ops01BenchmarkResult, output_path: Path = REPORT_PATH) -> Path:
     """Write the OPS 01 benchmark, LKG & checksum fault injection report to Markdown."""
+    stage2_label = (
+        f"2. Lập chỉ mục (`pgvector_upsert` {settings.EMBEDDING_DIM}-dim, "
+        f"{result.indexed_passages} passages)"
+        if result.indexing_mode == "pgvector_upsert"
+        else f"2. Lập chỉ mục (`sqlite_hash_fallback` smoke, {result.indexed_passages} passages)"
+    )
     lines = [
         "# CKPA-60: Báo cáo & Log Benchmark Hiệu năng OPS 01 (500 dòng <= 30p & LKG)",
         "",
         f"- **Thời điểm chạy (`Asia/Ho_Chi_Minh`):** `{result.run_at_vn}`",
         "- **Người thực hiện:** `[S5]` Nguyễn Ngọc Duy *(phối hợp `[S2]` Quốc Hưng)*",
         f"- **Database Engine:** `{result.backend_engine}` (`APP_ENV=test`, `SEC 06`)",
+        f"- **Indexing Mode:** `{result.indexing_mode}` "
+        f"(`{result.indexed_passages}` active passages)",
         f"- **Baseline LKG đầu vào (`CKPA-58`):** `{result.baseline_rows}` dòng "
         "(`data/g1/full/Policy_Corpus_G1_Full.csv`)",
         f"- **Batch ID (500-row OPS 01):** `{result.batch_id}`",
@@ -449,7 +554,7 @@ def write_markdown_report(result: Ops01BenchmarkResult, output_path: Path = REPO
         "|---|---:|---:|:---:|",
         f"| 1. Nạp, Validate CSV, Staging & Đối soát | `{result.ingest_seconds:.4f}s` | "
         f"`{result.ingest_seconds / 60:.6f}p` | PASS |",
-        f"| 2. Lập chỉ mục (`index_passages` hash/metadata) | `{result.index_seconds:.4f}s` | "
+        f"| {stage2_label} | `{result.index_seconds:.4f}s` | "
         f"`{result.index_seconds / 60:.6f}p` | PASS |",
         f"| 3. Kiểm định LKG, Checksum Fault & Idempotency | `{result.reconcile_seconds:.4f}s` | "
         f"`{result.reconcile_seconds / 60:.6f}p` | PASS |",

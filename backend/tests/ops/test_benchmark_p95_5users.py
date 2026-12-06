@@ -117,11 +117,45 @@ def test_ckpa99_ops02_benchmark_http_mode_token_logout_and_summary(tmp_path: Pat
                 return httpx.Response(
                     200,
                     json={"status": "refused_out_of_scope", "llm_calls_used": 0, "citations": []},
+                    headers={
+                        "X-CKPA-Input-Tokens": "0",
+                        "X-CKPA-Output-Tokens": "0",
+                        "X-CKPA-Stage-Timings-Ms": json.dumps(
+                            {
+                                "layer1_guard_quota_ms": 1.2,
+                                "layer2_policy_gate_ms": 0.4,
+                                "layer3_retrieval_ms": 0.0,
+                                "layer4_prompt_build_ms": 0.0,
+                                "layer4_llm_ms": 0.0,
+                                "layer5_validation_ms": 0.0,
+                                "layer5_persist_audit_ms": 0.4,
+                                "total_ms": 2.0,
+                            }
+                        ),
+                        "X-CKPA-Silent-Truncation": "false",
+                    },
                 )
             if idx >= 65:
                 return httpx.Response(
                     200,
                     json={"status": "hold", "llm_calls_used": 0, "citations": []},
+                    headers={
+                        "X-CKPA-Input-Tokens": "0",
+                        "X-CKPA-Output-Tokens": "0",
+                        "X-CKPA-Stage-Timings-Ms": json.dumps(
+                            {
+                                "layer1_guard_quota_ms": 1.5,
+                                "layer2_policy_gate_ms": 0.8,
+                                "layer3_retrieval_ms": 3.1,
+                                "layer4_prompt_build_ms": 0.0,
+                                "layer4_llm_ms": 0.0,
+                                "layer5_validation_ms": 0.0,
+                                "layer5_persist_audit_ms": 0.6,
+                                "total_ms": 6.0,
+                            }
+                        ),
+                        "X-CKPA-Silent-Truncation": "false",
+                    },
                 )
             return httpx.Response(
                 200,
@@ -129,6 +163,23 @@ def test_ckpa99_ops02_benchmark_http_mode_token_logout_and_summary(tmp_path: Pat
                     "status": "answered",
                     "llm_calls_used": 1,
                     "citations": [{"quoted_text": "Chiet khau toi da 10%."}],
+                },
+                headers={
+                    "X-CKPA-Input-Tokens": "1850",
+                    "X-CKPA-Output-Tokens": "320",
+                    "X-CKPA-Stage-Timings-Ms": json.dumps(
+                        {
+                            "layer1_guard_quota_ms": 1.4,
+                            "layer2_policy_gate_ms": 1.0,
+                            "layer3_retrieval_ms": 6.8,
+                            "layer4_prompt_build_ms": 0.5,
+                            "layer4_llm_ms": 14.5,
+                            "layer5_validation_ms": 1.1,
+                            "layer5_persist_audit_ms": 0.6,
+                            "total_ms": 25.9,
+                        }
+                    ),
+                    "X-CKPA-Silent-Truncation": "false",
                 },
             )
         return httpx.Response(404)
@@ -148,7 +199,22 @@ def test_ckpa99_ops02_benchmark_http_mode_token_logout_and_summary(tmp_path: Pat
     assert answer_calls == 100
     assert summary["mode"] == "http"
     assert "live_http_stack" in summary["execution_scope"]
-    assert set(summary["stage_times_ms"].keys()) == {"http_end_to_end"}
+    assert {
+        "http_end_to_end",
+        "layer1_guard_quota_ms",
+        "layer4_llm_ms",
+        "total_ms",
+    } <= set(summary["stage_times_ms"].keys())
+    assert summary["stage_times_ms"]["layer4_llm_ms"]["p95_ms"] == 14.5
+    assert summary["stage_times_ms"]["total_ms"]["p95_ms"] == 25.9
+    assert summary["cost"]["total_input_tokens_incl_instructions"] > 0
+    assert summary["cost"]["total_output_tokens"] > 0
+    assert summary["cost"]["estimated_cost_usd"] > 0.0
+    assert summary["cost"]["estimated_cost_vnd"] > 0.0
+    assert summary["section2_limits"]["telemetry_complete"] is True
+    # 5 simulated 503 upstream failures must prevent an OPS 02 PASS verdict in live HTTP mode.
+    assert summary["section2_limits"]["all_limits_passed"] is False
+    assert summary["ops02_passed"] is False
     assert summary["outcomes"] == {
         "answered": 65,
         "holds": 25,
@@ -159,3 +225,112 @@ def test_ckpa99_ops02_benchmark_http_mode_token_logout_and_summary(tmp_path: Pat
     assert json_out.exists()
     assert md_out.exists()
     assert "live_http_stack" in md_out.read_text(encoding="utf-8")
+
+
+def test_ckpa99_ops02_benchmark_http_mode_passes_clean_telemetry_run(tmp_path: Path) -> None:
+    """Verify HTTP mode passes when all responses succeed with valid X-CKPA telemetry headers."""
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/v1/identity/token":
+            body = json.loads(request.content.decode("utf-8"))
+            return httpx.Response(200, json={"access_token": f"jwt-for-{body['id_token']}"})
+        if request.url.path == "/api/v1/identity/logout":
+            return httpx.Response(200, json={"status": "logged_out"})
+        if request.url.path == "/api/v1/answer":
+            return httpx.Response(
+                200,
+                json={
+                    "status": "answered",
+                    "llm_calls_used": 1,
+                    "citations": [{"quoted_text": "Chiet khau toi da 10%."}],
+                },
+                headers={
+                    "X-CKPA-Input-Tokens": "1600",
+                    "X-CKPA-Output-Tokens": "280",
+                    "X-CKPA-Stage-Timings-Ms": json.dumps(
+                        {
+                            "layer1_guard_quota_ms": 1.1,
+                            "layer4_llm_ms": 12.0,
+                            "total_ms": 18.5,
+                        }
+                    ),
+                    "X-CKPA-Silent-Truncation": "false",
+                },
+            )
+        return httpx.Response(404)
+
+    summary = run_benchmark(
+        mode="http",
+        base_url="http://isolated-test.local:8000",
+        json_out=tmp_path / "ckpa99_clean_http.json",
+        md_out=tmp_path / "ckpa99_clean_http.md",
+        transport=httpx.MockTransport(_handler),
+    )
+
+    assert summary["outcomes"]["failures"] == 0
+    assert summary["section2_limits"]["telemetry_complete"] is True
+    assert summary["section2_limits"]["all_limits_passed"] is True
+    assert summary["ops02_passed"] is True
+
+
+def test_ckpa99_ops02_benchmark_http_mode_fails_when_token_headers_omitted(tmp_path: Path) -> None:
+    """Verify HTTP mode cannot pass OPS 02 when LLM calls occur without token telemetry headers."""
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/v1/identity/token":
+            body = json.loads(request.content.decode("utf-8"))
+            return httpx.Response(200, json={"access_token": f"jwt-for-{body['id_token']}"})
+        if request.url.path == "/api/v1/identity/logout":
+            return httpx.Response(200, json={"status": "logged_out"})
+        if request.url.path == "/api/v1/answer":
+            return httpx.Response(
+                200,
+                json={
+                    "status": "answered",
+                    "llm_calls_used": 1,
+                    "citations": [{"quoted_text": "Chiet khau toi da 10%."}],
+                },
+            )
+        return httpx.Response(404)
+
+    summary = run_benchmark(
+        mode="http",
+        base_url="http://isolated-test.local:8000",
+        json_out=tmp_path / "ckpa99_missing_tel.json",
+        md_out=tmp_path / "ckpa99_missing_tel.md",
+        transport=httpx.MockTransport(_handler),
+    )
+
+    assert summary["cost"]["total_llm_calls"] == 100
+    assert summary["cost"]["total_input_tokens_incl_instructions"] == 0
+    assert summary["cost"]["total_output_tokens"] == 0
+    assert summary["section2_limits"]["telemetry_complete"] is False
+    assert summary["section2_limits"]["all_limits_passed"] is False
+    assert summary["ops02_passed"] is False
+
+
+def test_ckpa99_ops02_benchmark_http_mode_fails_on_401_and_404_responses(tmp_path: Path) -> None:
+    """Verify HTTP 401/404 responses count as failures and fail OPS 02 (never disguised HOLD)."""
+    for status_code in (401, 404):
+
+        def _handler(request: httpx.Request, code: int = status_code) -> httpx.Response:
+            if request.url.path == "/api/v1/identity/token":
+                body = json.loads(request.content.decode("utf-8"))
+                return httpx.Response(200, json={"access_token": f"jwt-for-{body['id_token']}"})
+            if request.url.path == "/api/v1/identity/logout":
+                return httpx.Response(200, json={"status": "logged_out"})
+            if request.url.path == "/api/v1/answer":
+                return httpx.Response(code, json={"detail": f"HTTP {code}"})
+            return httpx.Response(404)
+
+        summary = run_benchmark(
+            mode="http",
+            base_url="http://isolated-test.local:8000",
+            json_out=tmp_path / f"ckpa99_http_{status_code}.json",
+            md_out=tmp_path / f"ckpa99_http_{status_code}.md",
+            transport=httpx.MockTransport(_handler),
+        )
+
+        assert summary["outcomes"]["failures"] == 100
+        assert summary["section2_limits"]["all_limits_passed"] is False
+        assert summary["ops02_passed"] is False
