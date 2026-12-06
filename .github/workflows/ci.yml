@@ -288,6 +288,15 @@ jobs:
           --health-interval 10s
           --health-timeout 5s
           --health-retries 5
+      redis:
+        image: redis:7-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -324,6 +333,7 @@ jobs:
         working-directory: worker
         env:
           DATABASE_URL: postgresql+asyncpg://ckpa:ckpa_pass@localhost:5432/ckpa_db
+          REDIS_URL: redis://localhost:6379/0
           PYTHONPATH: worker
         run: pytest -q tests
 

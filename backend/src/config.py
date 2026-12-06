@@ -1,3 +1,5 @@
+from urllib.parse import urlparse
+
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -105,7 +107,8 @@ class Settings(BaseSettings):
 
         db_lower = self.DATABASE_URL.lower()
         storage_lower = self.IMPORT_OUTPUT_DIR.lower()
-        if not self.ISOLATED_VPC_NETWORK.strip() or "prod" in self.ISOLATED_VPC_NETWORK.lower():
+        vpc_norm = self.ISOLATED_VPC_NETWORK.strip()
+        if not vpc_norm or (env_norm != "production" and "prod" in vpc_norm.lower()):
             raise ValueError("SEC 06 violation: VPC network must be isolated from production.")
 
         if env_norm in {"production", "staging"}:
@@ -116,12 +119,35 @@ class Settings(BaseSettings):
                 raise ValueError(
                     f"SEC 06 violation: {env_norm} environment cannot use default/weak secret key."
                 )
-        if env_norm == "production":
             if "ckpa_pass@" in db_lower or "localhost" in db_lower or "ckpa_test" in db_lower:
                 raise ValueError(
-                    "SEC 06 violation: production environment cannot connect to dev/test database."
+                    f"SEC 06 violation: {env_norm} environment cannot connect to dev/test database."
                 )
-        else:
+            if not urlparse(self.REDIS_URL).password:
+                raise ValueError(
+                    f"SEC 06 violation: {env_norm} environment requires authenticated REDIS_URL."
+                )
+            for field_name, celery_url in (
+                ("CELERY_BROKER_URL", self.CELERY_BROKER_URL),
+                ("CELERY_RESULT_BACKEND", self.CELERY_RESULT_BACKEND),
+            ):
+                parsed_celery = urlparse(celery_url)
+                if (
+                    parsed_celery.scheme.lower() in {"redis", "rediss"}
+                    and not parsed_celery.password
+                ):
+                    raise ValueError(
+                        f"SEC 06 violation: {env_norm} environment requires "
+                        f"authenticated {field_name}."
+                    )
+            for origin in self.CORS_ORIGINS:
+                origin_norm = origin.strip().lower()
+                if "*" in origin_norm or "localhost" in origin_norm or "127.0.0.1" in origin_norm:
+                    raise ValueError(
+                        f"SEC 06 violation: {env_norm} environment cannot allow "
+                        f"CORS origin {origin!r}."
+                    )
+        if env_norm != "production":
             for prod_host in self.PROD_DATABASE_HOST_DENYLIST:
                 if prod_host.lower() in db_lower:
                     raise ValueError(

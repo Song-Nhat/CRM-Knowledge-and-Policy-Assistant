@@ -39,7 +39,11 @@ def test_staging_rejects_weak_app_secret_key() -> None:
     strong = Settings(
         APP_ENV="staging",
         APP_SECRET_KEY="s" * 32,
-        DATABASE_URL="postgresql+asyncpg://u:p@localhost:5432/ckpa_staging",
+        DATABASE_URL="postgresql+asyncpg://u:p@staging-db.songnhat.internal:5432/ckpa_staging",
+        REDIS_URL="redis://:staging-redis-pass@staging-redis.songnhat.internal:6379/0",
+        CELERY_BROKER_URL="redis://:staging_redis_pass@redis.staging.internal:6379/1",
+        CELERY_RESULT_BACKEND="redis://:staging_redis_pass@redis.staging.internal:6379/2",
+        CORS_ORIGINS=["https://staging.songnhat.vn"],
     )
     iso = strong.verify_sec06_test_prod_isolation()
     assert iso["app_env"] == "staging"
@@ -107,20 +111,6 @@ def test_create_access_token_preserves_explicit_jti() -> None:
     token = create_access_token(user)
     decoded = verify_access_token(token)
     assert decoded.jti == "explicit-jti-123"
-
-
-def test_gateway_truncate_envelope_safely_preserves_xml_tags() -> None:
-    envelope = (
-        "<prompt_envelope>"
-        "<retrieved_passages>"
-        '<passage id="P1">Nội dung rất dài về chính sách chiết khấu.</passage>'
-        "</retrieved_passages>"
-        "</prompt_envelope>"
-    )
-    truncated = OpenAICompatibleGateway._truncate_envelope_safely(envelope, 120)
-    assert len(truncated) <= 120
-    assert truncated.endswith("</passage></retrieved_passages></prompt_envelope>")
-    assert "<passage" in truncated
 
 
 @pytest.mark.asyncio

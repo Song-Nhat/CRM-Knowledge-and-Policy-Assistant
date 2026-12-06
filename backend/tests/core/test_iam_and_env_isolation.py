@@ -317,6 +317,14 @@ def test_g1_sub01_logout_releases_session_slot_and_sealed100_denies_admin(
         "DATABASE_URL",
         "postgresql+asyncpg://u:strong@db.internal:5432/ckpa_prod",
     )
+    monkeypatch.setattr(settings, "REDIS_URL", "redis://:prod-redis-secret@redis.internal:6379/0")
+    monkeypatch.setattr(
+        settings, "CELERY_BROKER_URL", "redis://:prod-redis-secret@redis.internal:6379/1"
+    )
+    monkeypatch.setattr(
+        settings, "CELERY_RESULT_BACKEND", "redis://:prod-redis-secret@redis.internal:6379/2"
+    )
+    monkeypatch.setattr(settings, "CORS_ORIGINS", ["https://crm.songnhat.vn"])
     with pytest.raises(Exception) as exc_info:
         identity_service.exchange_token(f"{SSO_ASSERTION_PREFIX}s5-ngoc-duy")
     assert "Static G1 SSO assertion prefix is forbidden in production." in str(exc_info.value)
@@ -475,6 +483,14 @@ async def test_ckpa114_oidc_signed_id_token_db_backed_login_succeeds_in_producti
         "DATABASE_URL",
         "postgresql+asyncpg://u:strong@db.internal:5432/ckpa_prod",
     )
+    monkeypatch.setattr(settings, "REDIS_URL", "redis://:prod-redis-secret@redis.internal:6379/0")
+    monkeypatch.setattr(
+        settings, "CELERY_BROKER_URL", "redis://:prod-redis-secret@redis.internal:6379/1"
+    )
+    monkeypatch.setattr(
+        settings, "CELERY_RESULT_BACKEND", "redis://:prod-redis-secret@redis.internal:6379/2"
+    )
+    monkeypatch.setattr(settings, "CORS_ORIGINS", ["https://crm.songnhat.vn"])
     monkeypatch.setattr(settings, "OIDC_SHARED_SECRET", oidc_secret)
     monkeypatch.setattr(settings, "OIDC_ISSUER", "https://sso.songnhat.vn")
     monkeypatch.setattr(settings, "OIDC_AUDIENCE", "ckpa-api")
@@ -552,6 +568,14 @@ async def test_ckpa114_production_fails_closed_503_when_redis_unavailable(
         "DATABASE_URL",
         "postgresql+asyncpg://u:strong@db.internal:5432/ckpa_prod",
     )
+    monkeypatch.setattr(settings, "REDIS_URL", "redis://:prod-redis-secret@redis.internal:6379/0")
+    monkeypatch.setattr(
+        settings, "CELERY_BROKER_URL", "redis://:prod-redis-secret@redis.internal:6379/1"
+    )
+    monkeypatch.setattr(
+        settings, "CELERY_RESULT_BACKEND", "redis://:prod-redis-secret@redis.internal:6379/2"
+    )
+    monkeypatch.setattr(settings, "CORS_ORIGINS", ["https://crm.songnhat.vn"])
     monkeypatch.setattr(settings, "OIDC_SHARED_SECRET", oidc_secret)
     monkeypatch.setattr(settings, "OIDC_ISSUER", "")
     monkeypatch.setattr(settings, "OIDC_AUDIENCE", "")
