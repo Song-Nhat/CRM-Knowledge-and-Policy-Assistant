@@ -57,7 +57,7 @@ from src.shared.enums import (
 from src.shared.exceptions import PolicyWithdrawn
 
 VN_TZ = ZoneInfo("Asia/Ho_Chi_Minh")
-REPO_ROOT = Path(__file__).resolve().parents[2]
+REPO_ROOT = Path(__file__).resolve().parents[3]
 FAMILY1 = REPO_ROOT / "data" / "g1" / "family1"
 
 
@@ -188,7 +188,7 @@ class TestOPS01IndependentRegression:
     @pytest.mark.asyncio
     async def test_ops01_500_row_reconciliation_sla_and_lkg_fault_injection(self) -> None:
         """500-row batch satisfies Expected = Accepted + Quarantined, SLA << 30m, 100% LKG."""
-        backend_root = str(Path(__file__).resolve().parents[1])
+        backend_root = str(Path(__file__).resolve().parents[2])
         if backend_root not in sys.path:
             sys.path.insert(0, backend_root)
 

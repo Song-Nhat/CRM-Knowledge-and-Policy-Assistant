@@ -18,7 +18,7 @@ from src.modules.knowledge.schemas import PassageSummary
 from src.shared.auth import AuthenticatedUser
 from src.shared.enums import PolicyLifecycleStatus, UserRole
 
-REPO_ROOT = Path(__file__).resolve().parents[2]
+REPO_ROOT = Path(__file__).resolve().parents[3]
 DATASET_PATH = REPO_ROOT / "data" / "eval" / "60_dev_tasks_nonleaking_clean_pii.csv"
 DICTIONARY_PATH = REPO_ROOT / "data" / "eval" / "vn01_crm_dictionary.json"
 

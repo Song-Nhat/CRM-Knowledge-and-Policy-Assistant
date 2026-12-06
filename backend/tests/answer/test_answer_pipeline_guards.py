@@ -29,7 +29,7 @@ from src.shared.enums import (
 )
 from src.shared.injection_guard import UntrustedSource, scan_for_injection
 
-_REPO_ROOT = Path(__file__).resolve().parents[2]
+_REPO_ROOT = Path(__file__).resolve().parents[3]
 _G1_CORPUS_CSV = _REPO_ROOT / "data" / "g1" / "full" / "Policy_Corpus_G1_Full.csv"
 
 

@@ -44,7 +44,7 @@ from src.shared.enums import (
     UserRole,
 )
 
-REPO_ROOT = Path(__file__).resolve().parents[2]
+REPO_ROOT = Path(__file__).resolve().parents[3]
 VN_TZ = ZoneInfo("Asia/Ho_Chi_Minh")
 
 

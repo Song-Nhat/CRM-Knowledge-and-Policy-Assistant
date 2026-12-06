@@ -36,7 +36,7 @@ from src.shared.enums import (
 )
 from src.shared.exceptions import AccessDenied
 
-REPO_ROOT = Path(__file__).resolve().parents[2]
+REPO_ROOT = Path(__file__).resolve().parents[3]
 
 
 def test_all_12_routers_mounted_and_health_contract() -> None:
