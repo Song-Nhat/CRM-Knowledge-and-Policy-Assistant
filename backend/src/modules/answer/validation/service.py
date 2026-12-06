@@ -1,6 +1,7 @@
 """Post-generation citation, permission, and authoritative withdrawal guard (KNW 04)."""
 
 import re
+from decimal import Decimal, InvalidOperation
 
 from src.config import settings
 from src.modules.answer.schemas import AnswerPackage
@@ -31,13 +32,79 @@ _EMERGENCY_DISABLE_GUIDANCE_VI = (
 )
 
 
+_VN_SCALE_FACTORS: dict[str, Decimal] = {
+    "tỷ": Decimal("1000000000"),
+    "tỉ": Decimal("1000000000"),
+    "triệu": Decimal("1000000"),
+    "nghìn": Decimal("1000"),
+    "ngàn": Decimal("1000"),
+}
+_VN_SCALE_RE = re.compile(
+    r"(?<![\d.,])(\d+(?:[.,]\d{1,2})?)\s*(tỷ|tỉ|triệu|nghìn|ngàn)(?!\w)",
+    re.IGNORECASE | re.UNICODE,
+)
+_THOUSANDS_GROUP_RE = re.compile(r"(?<=\d)[.,_](?=\d{3}(?:[.,_]\d{3})*(?!\d))")
+_DECIMAL_COMMA_RE = re.compile(r"(?<=\d),(?=\d{1,2}(?!\d))")
+_CLAUSE_CODE_RE = re.compile(r"[A-Z]{2,}-\d+-[A-Z0-9]+", re.IGNORECASE)
+
+
+def _format_scaled_decimal(value: Decimal) -> str:
+    if value == value.to_integral_value():
+        return str(int(value))
+    return format(value.normalize(), "f").rstrip("0").rstrip(".")
+
+
+def _normalize_numeric_text(text: str) -> str:
+    """Normalize Vietnamese scale units and grouped separators while preserving word boundaries."""
+    lowered = text.lower()
+    ungrouped = _THOUSANDS_GROUP_RE.sub("", lowered)
+
+    def _replace_scale(match: re.Match[str]) -> str:
+        raw_num = match.group(1).replace(",", ".")
+        unit = match.group(2).lower()
+        try:
+            scaled = Decimal(raw_num) * _VN_SCALE_FACTORS[unit]
+        except InvalidOperation:
+            return match.group(0)
+        return _format_scaled_decimal(scaled)
+
+    expanded = _VN_SCALE_RE.sub(_replace_scale, ungrouped)
+    decimal_norm = _DECIMAL_COMMA_RE.sub(".", expanded)
+    return re.sub(r"\s+", " ", decimal_norm).strip()
+
+
 def _normalize_numeric_token(text: str) -> str:
-    return re.sub(r"[.,_\s]", "", text.lower())
+    return _normalize_numeric_text(text).rstrip("%").strip()
 
 
 def _contains_numeric_token(normalized_text: str, norm_val: str) -> bool:
     """Match a normalized numeric token only on non-digit boundaries (prevents '5' in '15'/'50')."""
     return bool(re.search(rf"(?<!\d){re.escape(norm_val)}(?!\d)", normalized_text))
+
+
+def _clause_ref_matches(cf_source_clause: str, cited_clause_refs: set[str]) -> bool:
+    """Match a critical field's source_clause against cited passage clause_ref values."""
+    norm_src = cf_source_clause.strip().lower()
+    if not norm_src or not cited_clause_refs:
+        return False
+    src_prefix = re.split(r"[,(]", norm_src, maxsplit=1)[0].strip()
+    src_codes = {m.upper() for m in _CLAUSE_CODE_RE.findall(cf_source_clause)}
+
+    for ref in cited_clause_refs:
+        norm_ref = ref.strip().lower()
+        if not norm_ref:
+            continue
+        if norm_ref == norm_src or norm_ref in norm_src or norm_src in norm_ref:
+            return True
+        ref_prefix = re.split(r"[,(]", norm_ref, maxsplit=1)[0].strip()
+        if len(ref_prefix) >= 3 and ref_prefix in norm_src:
+            return True
+        if len(src_prefix) >= 3 and src_prefix in norm_ref:
+            return True
+        ref_codes = {m.upper() for m in _CLAUSE_CODE_RE.findall(ref)}
+        if src_codes and ref_codes and (src_codes & ref_codes):
+            return True
+    return False
 
 
 _UNPUBLISHED_VALIDATION_STATUSES: frozenset[PolicyLifecycleStatus] = frozenset(
@@ -124,13 +191,17 @@ class ValidationService:
         self,
         guidance_text: str,
         critical_fields: list[CriticalFieldItem],
+        *,
+        cited_clause_refs: set[str] | None = None,
+        cited_document_version_ids: set[str] | None = None,
     ) -> tuple[str, ...]:
         """Verify deterministic critical fields are active and reflected in guidance."""
         if not critical_fields:
             return ()
 
         errors: list[str] = []
-        normalized_guidance = _normalize_numeric_token(guidance_text)
+        normalized_guidance = _normalize_numeric_text(guidance_text)
+        lowered_guidance = guidance_text.lower()
 
         for cf in critical_fields:
             if cf.status in (
@@ -144,6 +215,19 @@ class ValidationService:
                     f"Critical field {cf.field_id} ({cf.field_name}) is {cf.status.value}."
                 )
                 continue
+
+            if cited_clause_refs and cf.source_clause.strip():
+                version_matches = (
+                    cited_document_version_ids is None
+                    or cf.document_version_id in cited_document_version_ids
+                )
+                clause_matches = version_matches and _clause_ref_matches(
+                    cf.source_clause, cited_clause_refs
+                )
+                field_name_norm = cf.field_name.strip().lower()
+                name_referenced = bool(field_name_norm) and field_name_norm in lowered_guidance
+                if not (clause_matches or name_referenced):
+                    continue
 
             if not guidance_text.strip():
                 errors.append(
@@ -179,6 +263,17 @@ class ValidationService:
                     ):
                         errors.append(
                             f"Critical field {cf.field_name} range '{raw_val}' "
+                            "missing or altered in guidance."
+                        )
+                elif ";" in raw_val:
+                    parts = [part.strip() for part in raw_val.split(";") if part.strip()]
+                    norm_parts = [_normalize_numeric_token(p) for p in parts]
+                    if not norm_parts or any(
+                        not p or not _contains_numeric_token(normalized_guidance, p)
+                        for p in norm_parts
+                    ):
+                        errors.append(
+                            f"Critical field {cf.field_name} values '{raw_val}' "
                             "missing or altered in guidance."
                         )
                 else:
@@ -290,8 +385,13 @@ class ValidationService:
                     guidance_text=_FAIL_CLOSED_HOLD_GUIDANCE_VI,
                 )
 
+        cited_clause_refs = {c.clause_ref for c in package.citations if c.clause_ref}
+        cited_document_version_ids = {c.document_version_id for c in package.citations}
         cf_errors = self.verify_critical_fields_integrity(
-            package.guidance_text, package.critical_fields
+            package.guidance_text,
+            package.critical_fields,
+            cited_clause_refs=cited_clause_refs,
+            cited_document_version_ids=cited_document_version_ids,
         )
         if cf_errors:
             return self._fail_closed_package(

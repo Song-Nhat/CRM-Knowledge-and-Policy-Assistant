@@ -1,5 +1,6 @@
 """Policy applicability, authority matrix, and deterministic threshold logic (DAT 03-06)."""
 
+import re
 from datetime import date, datetime
 from decimal import Decimal, InvalidOperation
 from functools import lru_cache
@@ -9,6 +10,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.config import settings
+from src.modules.knowledge.models import Document, DocumentVersion
 from src.modules.policy.models import AuthorityEntry, CriticalField, PolicyVersion
 from src.modules.policy.schemas import (
     ApplicabilityCandidate,
@@ -35,6 +37,47 @@ _PRIVILEGED_POLICY_ROLES: frozenset[UserRole] = frozenset(
     }
 )
 
+_SCOPE_6DIM_KEYS: frozenset[str] = frozenset(
+    {"company", "branch", "role", "customer_category", "product", "transaction_scope"}
+)
+_SCOPE_KEY_ALIASES: dict[str, str] = {"customer_group": "customer_category"}
+_SCOPE_WILDCARDS: frozenset[str] = frozenset({"", "unspecified", "all", "*", "any", "tất cả"})
+
+
+def _parse_scope_6dim(scope_str: str | None) -> dict[str, str]:
+    """Parse non-wildcard 6D scope dimensions from a semicolon-delimited scope string."""
+    if not scope_str:
+        return {}
+    dims: dict[str, str] = {}
+    for token in scope_str.split(";"):
+        part = token.strip()
+        if not part:
+            continue
+        sep = ":" if ":" in part else ("=" if "=" in part else None)
+        if sep is None:
+            continue
+        raw_key, raw_val = part.split(sep, maxsplit=1)
+        key = _SCOPE_KEY_ALIASES.get(raw_key.strip().lower(), raw_key.strip().lower())
+        val = raw_val.strip().lower()
+        if key in _SCOPE_6DIM_KEYS and val not in _SCOPE_WILDCARDS:
+            dims[key] = val
+    return dims
+
+
+def _candidate_matches_scope_filter(candidate_scope: str, request_dims: dict[str, str]) -> bool:
+    """Return True when candidate scope matches every non-wildcard requested 6D dimension."""
+    if not request_dims:
+        return True
+    cand_dims = _parse_scope_6dim(candidate_scope)
+    for key, req_val in request_dims.items():
+        cand_val = cand_dims.get(key)
+        if cand_val is None:
+            continue
+        cand_tokens = {t.strip() for t in re.split(r"[,/|]", cand_val) if t.strip()}
+        if req_val not in cand_tokens:
+            return False
+    return True
+
 
 @lru_cache(maxsize=4)
 def _get_tz(tz_name: str) -> ZoneInfo:
@@ -58,11 +101,13 @@ class PolicyService:
         *,
         requested_date: date | None = None,
         allow_future_preview: bool = False,
+        scope_filter: str | None = None,
     ) -> ApplicabilityResult:
         """Select applicable versions without inferring implicit contract override precedence."""
         tz = _get_tz(settings.APP_TIMEZONE)
         gov_date, is_historical, is_future = self.resolve_governing_date_vn(requested_date)
         future_preview = is_future and allow_future_preview
+        request_dims = _parse_scope_6dim(scope_filter)
         eligible: list[ApplicabilityCandidate] = []
 
         for c in candidates:
@@ -76,7 +121,8 @@ class PolicyService:
             eff_from = self._to_vn_date(c.effective_from, tz)
             eff_to = self._to_vn_date(c.effective_to, tz) if c.effective_to else None
             if eff_from <= gov_date and (eff_to is None or gov_date <= eff_to):
-                eligible.append(c)
+                if _candidate_matches_scope_filter(c.scope, request_dims):
+                    eligible.append(c)
 
         tiers = {c.authority_tier for c in eligible if c.authority_tier != AuthorityTier.STAFF_NOTE}
         non_note = [c for c in eligible if c.authority_tier != AuthorityTier.STAFF_NOTE]
@@ -110,6 +156,7 @@ class PolicyService:
         critical_fields: list[CriticalFieldItem] | None = None,
         snapshot_age_hours: float | None = None,
         is_snapshot_stale: bool = False,
+        scope_filter: str | None = None,
     ) -> PolicyGateDecision:
         """Evaluate Layer 2 deterministic applicability, conflict hold, and critical fields."""
         if requested_date is None:
@@ -135,6 +182,7 @@ class PolicyService:
             candidates,
             requested_date=requested_date,
             allow_future_preview=allow_future_preview,
+            scope_filter=scope_filter,
         )
         applicable_ids = tuple(applicability.applicable_version_ids)
         applicable_set = set(applicable_ids)
@@ -334,46 +382,67 @@ class PolicyService:
             )
         ).scalars().all()
 
+        all_policy_version_rows: list[tuple[PolicyVersion, AuthorityTier]] = []
         if matched_versions:
             policy_ids = {pv.policy_id for pv in matched_versions}
-            all_policy_versions = (
+            raw_rows = (
                 await db.execute(
-                    select(PolicyVersion).where(
+                    select(PolicyVersion, Document.authority_tier)
+                    .outerjoin(
+                        DocumentVersion,
+                        PolicyVersion.document_version_id == DocumentVersion.id,
+                    )
+                    .outerjoin(Document, DocumentVersion.document_id == Document.id)
+                    .where(
                         PolicyVersion.policy_id.in_(policy_ids),
                         PolicyVersion.status != PolicyLifecycleStatus.WITHDRAWN.value,
                     )
                 )
-            ).scalars().all()
-        else:
-            all_policy_versions = []
+            ).all()
+            for row in raw_rows:
+                if isinstance(row, tuple) or (
+                    hasattr(row, "__len__") and hasattr(row, "__getitem__") and len(row) == 2
+                ):
+                    pv_obj, raw_tier = row[0], row[1]
+                    try:
+                        tier = (
+                            raw_tier
+                            if isinstance(raw_tier, AuthorityTier)
+                            else AuthorityTier(raw_tier)
+                        )
+                    except (ValueError, TypeError):
+                        tier = AuthorityTier.POLICY
+                else:
+                    pv_obj, tier = row, AuthorityTier.POLICY
+                all_policy_version_rows.append((pv_obj, tier))
 
         is_reader_only = not bool(user.roles & _PRIVILEGED_POLICY_ROLES)
         allowed_reader_statuses = {PolicyLifecycleStatus.EFFECTIVE.value}
         if allow_historical:
             allowed_reader_statuses.add(PolicyLifecycleStatus.SUPERSEDED.value)
 
-        visible_pvs: list[PolicyVersion] = []
-        for pv in all_policy_versions:
+        visible_pvs: list[tuple[PolicyVersion, AuthorityTier]] = []
+        for pv, tier in all_policy_version_rows:
             audiences = [a.strip() for a in pv.audience.split(",") if a.strip()]
             if not check_policy_audience(user, audiences):
                 continue
             if is_reader_only and pv.status not in allowed_reader_statuses:
                 continue
-            visible_pvs.append(pv)
+            visible_pvs.append((pv, tier))
 
         candidates = [
             ApplicabilityCandidate(
                 version_id=pv.document_version_id,
-                authority_tier=AuthorityTier.POLICY,
+                authority_tier=tier,
                 status=PolicyLifecycleStatus(pv.status),
                 effective_from=pv.effective_from,
                 effective_to=pv.effective_to,
                 scope=pv.scope,
             )
-            for pv in visible_pvs
+            for pv, tier in visible_pvs
         ]
 
-        visible_pv_ids = [pv.id for pv in visible_pvs]
+        visible_pv_ids = [pv.id for pv, _ in visible_pvs]
         critical_fields: list[CriticalFieldItem] = []
         if visible_pv_ids:
             cf_rows = (

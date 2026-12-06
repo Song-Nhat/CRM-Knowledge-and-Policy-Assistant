@@ -207,8 +207,8 @@ def test_ckpa98_p4_live_answer_endpoint_switches_to_manual_fallback_under_5s() -
             body = ans_resp.json()
             assert body["status"] == "hold"
             assert "Emergency Disable" in (body["hold_reason"] or "")
-            assert "/api/v1/knowledge/search" in body["guidance_text"]
-            assert "/api/v1/referrals" in body["guidance_text"]
+            assert "/api/v1/retrieval/search" in body["guidance_text"]
+            assert "/api/v1/referral" in body["guidance_text"]
 
             # Cleanly reset state
             client.post(
