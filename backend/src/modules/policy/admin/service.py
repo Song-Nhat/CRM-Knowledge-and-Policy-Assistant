@@ -640,6 +640,7 @@ class AdminService:
             finally:
                 client.close()
 
+        redis_error: redis.RedisError | None = None
         try:
             await asyncio.to_thread(_write_emergency_disable_redis)
             redis_persisted = True
@@ -648,6 +649,7 @@ class AdminService:
                 raise AuthorityUnavailable(
                     "OPS 05 fail-closed: cannot clear emergency disable while Redis is unavailable."
                 ) from exc
+            redis_error = exc
 
         self._emergency_disabled = disabled
         self._emergency_disable_reason = reason
@@ -669,6 +671,15 @@ class AdminService:
                 )
             )
             await db.commit()
+
+        if (
+            redis_error is not None
+            and disabled
+            and settings.APP_ENV.strip().lower() in {"production", "staging"}
+        ):
+            raise AuthorityUnavailable(
+                "OPS 05 fail-closed: unable to persist emergency disable to Redis."
+            ) from redis_error
 
         elapsed_seconds = round(time.perf_counter() - started, 6)
         return {

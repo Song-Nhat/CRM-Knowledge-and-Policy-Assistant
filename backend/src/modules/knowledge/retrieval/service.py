@@ -1,5 +1,7 @@
 """Pre-filtered hybrid Vietnamese retrieval service (ANS 02, VN 01, SEC 01, KNW 03)."""
 
+import asyncio
+import logging
 import math
 import re
 import unicodedata
@@ -26,6 +28,8 @@ from src.shared.auth import AuthenticatedUser, check_policy_audience
 from src.shared.contracts import HybridQuerySpec
 from src.shared.enums import PolicyLifecycleStatus
 from src.shared.scope import scope_matches_filter
+
+logger = logging.getLogger(__name__)
 
 UNACCENT_NEGATIONS_MAP: dict[str, str] = {
     "khong duoc": "không được",
@@ -180,6 +184,15 @@ class RetrievalService:
 
             # 3. Maximum character bounding (SRS limit <= 6000 chars)
             if len(p.content) > settings.PASSAGE_MAX_CHARS:
+                logger.warning(
+                    "passage_exceeds_max_chars_excluded",
+                    extra={
+                        "passage_id": p.passage_id,
+                        "document_version_id": p.document_version_id,
+                        "content_length": len(p.content),
+                        "max_chars": settings.PASSAGE_MAX_CHARS,
+                    },
+                )
                 continue
 
             # 4. Scope matching (dimension-aware with 'all' wildcard for 6-dim scopes)
@@ -281,13 +294,12 @@ class RetrievalService:
                 top_k=spec.top_k,
             )
 
-        cache: PermissionScopedRetrievalCache | None = self._cache
-        if cache is None and settings.APP_ENV.strip().lower() not in {"staging", "production"}:
-            cache = get_shared_retrieval_cache()
-        if cache is not None:
-            cached = cache.get(user, spec)
-            if cached is not None:
-                return cached
+        cache: PermissionScopedRetrievalCache = (
+            self._cache if self._cache is not None else get_shared_retrieval_cache()
+        )
+        cached = await asyncio.to_thread(cache.get, user, spec)
+        if cached is not None:
+            return cached
 
         stmt = (
             select(Passage, DocumentVersion)
@@ -437,8 +449,7 @@ class RetrievalService:
         )
         limit = min(spec.top_k or settings.ANSWER_MAX_PASSAGES, settings.ANSWER_MAX_PASSAGES)
         result = ranked[:limit]
-        if cache is not None:
-            cache.put(user, spec, result)
+        await asyncio.to_thread(cache.put, user, spec, result)
         return result
 
     def search_prefiltered_candidates(

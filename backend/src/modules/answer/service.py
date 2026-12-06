@@ -5,6 +5,7 @@ import inspect
 import re
 import time
 import uuid
+from collections.abc import Awaitable, Callable
 from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import date
@@ -117,7 +118,7 @@ def parse_scope_dimensions_6dim(scope_str: str) -> dict[str, str]:
 
 @dataclass(frozen=True, slots=True)
 class PipelineStageTimings:
-    """Measured per-stage durations (ms) for OPS 02 latency diagnostics."""
+    """Measured per-stage durations (ms) and token usage for OPS 02/06 telemetry."""
 
     layer1_guard_quota_ms: float = 0.0
     layer2_policy_gate_ms: float = 0.0
@@ -127,6 +128,21 @@ class PipelineStageTimings:
     layer5_validation_ms: float = 0.0
     layer5_persist_audit_ms: float = 0.0
     total_ms: float = 0.0
+    input_tokens: int = 0
+    output_tokens: int = 0
+
+    def as_dict(self) -> dict[str, float]:
+        """Return stage duration timings (ms) as a JSON-serializable dict."""
+        return {
+            "layer1_guard_quota_ms": self.layer1_guard_quota_ms,
+            "layer2_policy_gate_ms": self.layer2_policy_gate_ms,
+            "layer3_retrieval_ms": self.layer3_retrieval_ms,
+            "layer4_prompt_build_ms": self.layer4_prompt_build_ms,
+            "layer4_llm_ms": self.layer4_llm_ms,
+            "layer5_validation_ms": self.layer5_validation_ms,
+            "layer5_persist_audit_ms": self.layer5_persist_audit_ms,
+            "total_ms": self.total_ms,
+        }
 
 
 _LAST_STAGE_TIMINGS: ContextVar[PipelineStageTimings | None] = ContextVar(
@@ -412,6 +428,7 @@ class AnswerOrchestratorService:
         candidates: list[ApplicabilityCandidate] | None = None,
         critical_fields: list[CriticalFieldItem] | None = None,
         emergency_disabled: bool = False,
+        emergency_disable_checker: Callable[[], Awaitable[bool]] | None = None,
         is_regenerate: bool = False,
     ) -> AnswerPackage:
         """Execute 5-layer Modular Monolith + Deterministic Policy Gate + Constrained RAG flow."""
@@ -422,6 +439,7 @@ class AnswerOrchestratorService:
             candidates=candidates,
             critical_fields=critical_fields,
             emergency_disabled=emergency_disabled,
+            emergency_disable_checker=emergency_disable_checker,
             is_regenerate=is_regenerate,
         )
         return pkg
@@ -435,6 +453,7 @@ class AnswerOrchestratorService:
         candidates: list[ApplicabilityCandidate] | None = None,
         critical_fields: list[CriticalFieldItem] | None = None,
         emergency_disabled: bool = False,
+        emergency_disable_checker: Callable[[], Awaitable[bool]] | None = None,
         is_regenerate: bool = False,
     ) -> tuple[AnswerPackage, PipelineStageTimings]:
         """Execute 5-layer flow and return (AnswerPackage, PipelineStageTimings) [CKPA-105]."""
@@ -446,6 +465,8 @@ class AnswerOrchestratorService:
         t_l4_llm = 0.0
         t_l5_val = 0.0
         t_l5_persist = 0.0
+        in_tokens = 0
+        out_tokens = 0
 
         def _finish(
             pkg_out: AnswerPackage,
@@ -459,6 +480,8 @@ class AnswerOrchestratorService:
                 layer5_validation_ms=round(t_l5_val, 3),
                 layer5_persist_audit_ms=round(t_l5_persist, 3),
                 total_ms=round((time.perf_counter() - t_start) * 1000.0, 3),
+                input_tokens=in_tokens,
+                output_tokens=out_tokens,
             )
             _LAST_STAGE_TIMINGS.set(timings)
             return pkg_out, timings
@@ -910,6 +933,8 @@ class AnswerOrchestratorService:
         t4l_s = time.perf_counter()
         gen_res = await self._llm_generator.generate(gen_req)
         t_l4_llm = (time.perf_counter() - t4l_s) * 1000.0
+        in_tokens = gen_res.input_tokens
+        out_tokens = gen_res.output_tokens
 
         # --- CKPA-97 / SEC 05 / SC-09: Final Non-Streaming Gate ---
         # LLM output đã được buffer hoàn toàn ở server (không stream). Kiểm tra leak TRƯỚC
@@ -1041,6 +1066,8 @@ class AnswerOrchestratorService:
         authoritative_passages = await self._retrieval_port.fetch_authoritative_passages(
             user, passage_ids, db
         )
+        if not emergency_disabled and emergency_disable_checker is not None:
+            emergency_disabled = bool(await emergency_disable_checker())
         verified = self._validation_gate.verify_final_delivery(
             user,
             candidate_pkg,
@@ -1134,8 +1161,6 @@ class AnswerOrchestratorService:
         output_tokens: int = 0,
         is_error: bool = False,
     ) -> AnswerPackage:
-        if db is not None:
-            await self._persist_answer_package(db, user, package)
         is_hold = package.status in {
             AnswerStatus.HOLD,
             AnswerStatus.HOLD_AND_REFER,
@@ -1164,8 +1189,13 @@ class AnswerOrchestratorService:
             if (
                 quota_status is not None
                 and not getattr(quota_status, "allowed", True)
-                and package.status == AnswerStatus.ANSWERED
+                and package.status
+                in {AnswerStatus.ANSWERED, AnswerStatus.ANSWERED_WITH_CONDITIONS}
             ):
+                hold_guidance = (
+                    "Đã đạt giới hạn định mức sử dụng hàng tháng; "
+                    "hệ thống tạm dừng an toàn."
+                )
                 package = package.model_copy(
                     update={
                         "status": AnswerStatus.HOLD,
@@ -1175,14 +1205,15 @@ class AnswerOrchestratorService:
                         ),
                         "citations": [],
                         "verbatim_quotes": [],
-                        "guidance_text": (
-                            "Đã đạt giới hạn định mức sử dụng hàng tháng; "
-                            "hệ thống tạm dừng an toàn."
-                        ),
+                        "guidance_text": hold_guidance,
+                        "guidance_word_count": count_vietnamese_words(hold_guidance),
+                        "referral_target": package.referral_target or "policy_owner",
                     }
                 )
-                await self._persist_answer_package(db, user, package)
+            await self._persist_answer_package(db, user, package)
         else:
+            if db is not None:
+                await self._persist_answer_package(db, user, package)
             await self._audit_meter.record_usage_meter(
                 db,
                 task_id=package.task_id,

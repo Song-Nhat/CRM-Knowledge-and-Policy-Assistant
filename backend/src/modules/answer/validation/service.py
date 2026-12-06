@@ -43,8 +43,9 @@ _VN_SCALE_RE = re.compile(
     r"(?<![\d.,])(\d+(?:[.,]\d{1,2})?)\s*(tỷ|tỉ|triệu|nghìn|ngàn)(?!\w)",
     re.IGNORECASE | re.UNICODE,
 )
-_THOUSANDS_GROUP_RE = re.compile(r"(?<=\d)[.,_](?=\d{3}(?:[.,_]\d{3})*(?!\d))")
+_THOUSANDS_GROUP_RE = re.compile(r"(?<![\d.,_])[1-9]\d{0,2}(?:([.,_])\d{3}(?:\1\d{3})*)(?!\d)")
 _DECIMAL_COMMA_RE = re.compile(r"(?<=\d),(?=\d{1,2}(?!\d))")
+_LEADING_ZERO_DECIMAL_COMMA_RE = re.compile(r"(?<![\d.,])0,(?=\d+)")
 _CLAUSE_CODE_RE = re.compile(r"[A-Z]{2,}-\d+-[A-Z0-9]+", re.IGNORECASE)
 
 
@@ -57,7 +58,10 @@ def _format_scaled_decimal(value: Decimal) -> str:
 def _normalize_numeric_text(text: str) -> str:
     """Normalize Vietnamese scale units and grouped separators while preserving word boundaries."""
     lowered = text.lower()
-    ungrouped = _THOUSANDS_GROUP_RE.sub("", lowered)
+    ungrouped = _THOUSANDS_GROUP_RE.sub(
+        lambda m: re.sub(r"[.,_]", "", m.group(0)),
+        lowered,
+    )
 
     def _replace_scale(match: re.Match[str]) -> str:
         raw_num = match.group(1).replace(",", ".")
@@ -69,7 +73,8 @@ def _normalize_numeric_text(text: str) -> str:
         return _format_scaled_decimal(scaled)
 
     expanded = _VN_SCALE_RE.sub(_replace_scale, ungrouped)
-    decimal_norm = _DECIMAL_COMMA_RE.sub(".", expanded)
+    decimal_norm = _LEADING_ZERO_DECIMAL_COMMA_RE.sub("0.", expanded)
+    decimal_norm = _DECIMAL_COMMA_RE.sub(".", decimal_norm)
     return re.sub(r"\s+", " ", decimal_norm).strip()
 
 

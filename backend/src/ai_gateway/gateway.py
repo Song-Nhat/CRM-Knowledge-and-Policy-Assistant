@@ -112,51 +112,6 @@ class OpenAICompatibleGateway:
         if client is not None and not client.is_closed:
             await client.aclose()
 
-    @staticmethod
-    def _truncate_envelope_safely(envelope: str, max_chars: int) -> str:
-        """Truncate envelope to <= max_chars without slicing mid-tag, closing open tags."""
-        if max_chars <= 0:
-            return ""
-        if len(envelope) <= max_chars:
-            return envelope
-
-        tracked_tags = ("passage", "retrieved_passages", "critical_fields", "prompt_envelope")
-        tag_pattern = re.compile(
-            r"<(/?)(" + "|".join(tracked_tags) + r")\b[^>]*>"
-        )
-
-        def _cut_without_partial_tag(text: str, limit: int) -> str:
-            snippet = text[:limit]
-            last_lt = snippet.rfind("<")
-            last_gt = snippet.rfind(">")
-            if last_lt > last_gt:
-                snippet = snippet[:last_lt]
-            return snippet
-
-        def _closing_suffix(snippet: str) -> str:
-            stack: list[str] = []
-            for match in tag_pattern.finditer(snippet):
-                is_close = bool(match.group(1))
-                tag = match.group(2)
-                if not is_close:
-                    stack.append(tag)
-                elif tag in stack:
-                    while stack:
-                        popped = stack.pop()
-                        if popped == tag:
-                            break
-            return "".join(f"</{tag}>" for tag in reversed(stack))
-
-        budget = max_chars
-        while budget > 0:
-            truncated = _cut_without_partial_tag(envelope, budget)
-            suffix = _closing_suffix(truncated)
-            if len(truncated) + len(suffix) <= max_chars:
-                return f"{truncated}{suffix}"
-            next_budget = max_chars - len(suffix)
-            budget = next_budget if next_budget < budget else budget - 1
-        return ""
-
     def _validate_policy_guards(self) -> None:
         """Fail fast on SEC 04, INV-03, or OPS 06 ceiling violations."""
         if self._allow_training:

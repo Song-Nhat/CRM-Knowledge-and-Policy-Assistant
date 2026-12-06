@@ -56,6 +56,10 @@ def scope_matches_filter(candidate_scope: str, scope_filter: str) -> bool:
         return True
 
     cand_dims = parse_scope_6dim(candidate_scope)
+    if not cand_dims:
+        if ":" not in clean_candidate and "=" not in clean_candidate:
+            return all(any(v in clean_candidate for v in vals) for vals in req_dims.values())
+        return True
     for key, req_vals in req_dims.items():
         cand_vals = cand_dims.get(key)
         if cand_vals is None:
