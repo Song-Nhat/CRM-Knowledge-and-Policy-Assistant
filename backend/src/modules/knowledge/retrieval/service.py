@@ -127,6 +127,41 @@ class RetrievalService:
             "preserved_negations": negations,
         }
 
+    @staticmethod
+    def _parse_scope_dims(raw_scope: str) -> dict[str, str]:
+        dims: dict[str, str] = {}
+        for part in raw_scope.split(";"):
+            if ":" not in part:
+                continue
+            k, v = part.split(":", 1)
+            key = k.strip().lower()
+            val = v.strip().lower()
+            if key == "customer_category":
+                key = "customer_group"
+            if key == "company" and val == "songnhat":
+                val = "sn"
+            if key:
+                dims[key] = val
+        return dims
+
+    @classmethod
+    def _scope_matches(cls, passage_scope: str, scope_filter: str) -> bool:
+        clean_filter = scope_filter.strip().lower()
+        clean_passage = passage_scope.strip().lower()
+        if not clean_filter or clean_filter == "all" or clean_passage == "all":
+            return True
+        if ":" in clean_filter and ":" in clean_passage:
+            req_dims = cls._parse_scope_dims(clean_filter)
+            p_dims = cls._parse_scope_dims(clean_passage)
+            for key, req_val in req_dims.items():
+                if req_val in {"", "all", "*"}:
+                    continue
+                p_val = p_dims.get(key)
+                if p_val and p_val not in {"", "all", "*"} and p_val != req_val:
+                    return False
+            return True
+        return clean_filter in clean_passage
+
     def prefilter_passages(
         self,
         user: AuthenticatedUser,
@@ -172,12 +207,9 @@ class RetrievalService:
             if len(p.content) > settings.PASSAGE_MAX_CHARS:
                 continue
 
-            # 4. Scope matching (if provided)
-            if scope_filter:
-                clean_scope_filter = scope_filter.strip().lower()
-                clean_p_scope = p.scope.strip().lower()
-                if clean_scope_filter not in clean_p_scope and clean_p_scope != "all":
-                    continue
+            # 4. Scope matching (dimension-aware with 'all' wildcard for 6-dim scopes)
+            if scope_filter and not self._scope_matches(p.scope, scope_filter):
+                continue
 
             # 5. Strict 7-State Policy Lifecycle Filtering (KNW 03)
             # 5a. Withdrawn or tombstoned is STRICT FAIL-CLOSED
@@ -267,6 +299,7 @@ class RetrievalService:
                 user,
                 [],
                 governing_date=spec.governing_date,
+                scope_filter=spec.scope_filter,
                 allow_historical=spec.allow_historical,
                 allow_future_preview=spec.allow_future_preview,
                 top_k=spec.top_k,
@@ -283,10 +316,13 @@ class RetrievalService:
             .where(
                 Passage.is_tombstoned.is_(False),
                 Passage.status != PolicyLifecycleStatus.WITHDRAWN.value,
+                DocumentVersion.status != PolicyLifecycleStatus.WITHDRAWN.value,
             )
         )
         if spec.applicable_version_ids:
             stmt = stmt.where(Passage.document_version_id.in_(spec.applicable_version_ids))
+        else:
+            stmt = stmt.limit(settings.CORPUS_MAX_PASSAGES)
 
         rows = (await db.execute(stmt)).all()  # type: ignore[attr-defined]
         raw_candidates: list[PassageSummary] = [
@@ -317,6 +353,7 @@ class RetrievalService:
             user,
             raw_candidates,
             governing_date=spec.governing_date,
+            scope_filter=spec.scope_filter,
             allow_historical=spec.allow_historical,
             allow_future_preview=spec.allow_future_preview,
             enforce_limit=False,
@@ -368,7 +405,7 @@ class RetrievalService:
             scope_filter=spec.scope_filter,
             allow_historical=spec.allow_historical,
             allow_future_preview=spec.allow_future_preview,
-            top_k=len(scoped_pool) or settings.ANSWER_MAX_PASSAGES,
+            enforce_limit=False,
         )
         if not eligible:
             return []
