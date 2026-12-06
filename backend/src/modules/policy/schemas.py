@@ -56,6 +56,7 @@ class ApplicabilityCandidate(BaseModel):
     """Minimal version candidate evaluated for governing-date and conflict rules."""
 
     version_id: str
+    policy_id: str | None = None
     authority_tier: AuthorityTier
     status: PolicyLifecycleStatus
     effective_from: datetime

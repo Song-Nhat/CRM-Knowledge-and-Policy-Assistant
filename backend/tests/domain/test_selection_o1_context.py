@@ -462,7 +462,7 @@ class TestReal60DevTasksSelectionLatency:
 
     def test_full_60_dev_tasks_latency_under_50ms(self) -> None:
         """Confirm that 60 DEV tasks evaluate through Selection in < 50ms (avg < 0.5ms/task)."""
-        base_dir = Path(__file__).resolve().parents[2]
+        base_dir = Path(__file__).resolve().parents[3]
         dataset_path = base_dir / "data" / "eval" / "60_dev_tasks_nonleaking_clean_pii.csv"
         assert dataset_path.is_file(), f"Dataset not found at {dataset_path}"
 

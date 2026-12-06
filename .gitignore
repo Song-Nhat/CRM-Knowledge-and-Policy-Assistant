@@ -69,3 +69,9 @@ docs/work-packages/
 
 # Local orchestration state
 .orchestrator/
+
+# Celery Beat & local runtime state
+celerybeat-schedule*
+celerybeat.pid
+dump.rdb
+npm-debug.log*

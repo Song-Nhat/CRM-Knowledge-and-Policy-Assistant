@@ -9,6 +9,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.config import settings
+from src.modules.knowledge.models import Document, DocumentVersion
 from src.modules.policy.models import AuthorityEntry, CriticalField, PolicyVersion
 from src.modules.policy.schemas import (
     ApplicabilityCandidate,
@@ -26,6 +27,7 @@ from src.shared.enums import (
     PolicyLifecycleStatus,
     UserRole,
 )
+from src.shared.scope import scope_matches_filter
 
 _PRIVILEGED_POLICY_ROLES: frozenset[UserRole] = frozenset(
     {
@@ -44,6 +46,13 @@ def _get_tz(tz_name: str) -> ZoneInfo:
 class PolicyService:
     """Enforces VN governing-date logic, conflict hold, and typed critical field arithmetic."""
 
+    @staticmethod
+    def _candidate_matches_scope_filter(candidate_scope: str, scope_filter: str | None) -> bool:
+        """Return True when candidate scope matches every non-wildcard requested 6D dimension."""
+        if not scope_filter:
+            return True
+        return scope_matches_filter(candidate_scope, scope_filter)
+
     def resolve_governing_date_vn(
         self, requested_date: date | None
     ) -> tuple[date, bool, bool]:
@@ -58,6 +67,7 @@ class PolicyService:
         *,
         requested_date: date | None = None,
         allow_future_preview: bool = False,
+        scope_filter: str | None = None,
     ) -> ApplicabilityResult:
         """Select applicable versions without inferring implicit contract override precedence."""
         tz = _get_tz(settings.APP_TIMEZONE)
@@ -76,11 +86,15 @@ class PolicyService:
             eff_from = self._to_vn_date(c.effective_from, tz)
             eff_to = self._to_vn_date(c.effective_to, tz) if c.effective_to else None
             if eff_from <= gov_date and (eff_to is None or gov_date <= eff_to):
-                eligible.append(c)
+                if self._candidate_matches_scope_filter(c.scope, scope_filter):
+                    eligible.append(c)
 
         tiers = {c.authority_tier for c in eligible if c.authority_tier != AuthorityTier.STAFF_NOTE}
         non_note = [c for c in eligible if c.authority_tier != AuthorityTier.STAFF_NOTE]
-        multiple_same_scope = len(non_note) > 1
+        by_policy: dict[str, list[ApplicabilityCandidate]] = {}
+        for c in non_note:
+            by_policy.setdefault(c.policy_id or "__default__", []).append(c)
+        multiple_same_scope = any(len(group) > 1 for group in by_policy.values())
         contract_vs_policy = (
             AuthorityTier.CUSTOMER_CONTRACT in tiers and AuthorityTier.POLICY in tiers
         )
@@ -110,6 +124,7 @@ class PolicyService:
         critical_fields: list[CriticalFieldItem] | None = None,
         snapshot_age_hours: float | None = None,
         is_snapshot_stale: bool = False,
+        scope_filter: str | None = None,
     ) -> PolicyGateDecision:
         """Evaluate Layer 2 deterministic applicability, conflict hold, and critical fields."""
         if requested_date is None:
@@ -135,6 +150,7 @@ class PolicyService:
             candidates,
             requested_date=requested_date,
             allow_future_preview=allow_future_preview,
+            scope_filter=scope_filter,
         )
         applicable_ids = tuple(applicability.applicable_version_ids)
         applicable_set = set(applicable_ids)
@@ -286,31 +302,32 @@ class PolicyService:
                 continue
             visible_rows.append(r)
 
-        return [
-            CriticalFieldItem(
-                field_id=r.id,
-                policy_id=r.policy_id,
-                policy_version_id=r.policy_version_id,
-                document_version_id=r.document_version_id,
-                field_name=r.field_name,
-                field_type=CriticalFieldType(r.field_type),
-                operator=ComparisonOperator(r.operator),
-                value=r.value,
-                unit=r.unit,
-                currency=r.currency,
-                approval_role=r.approval_role,
-                time_limit=r.time_limit,
-                exception_condition=r.exception_condition,
-                required_documents=(
-                    [d.strip() for d in r.required_documents.split(";") if d.strip()]
-                    if r.required_documents
-                    else []
-                ),
-                source_clause=r.source_clause,
-                status=PolicyLifecycleStatus(r.status),
-            )
-            for r in visible_rows
-        ]
+        return [self._to_critical_field_item(r) for r in visible_rows]
+
+    @staticmethod
+    def _to_critical_field_item(r: CriticalField) -> CriticalFieldItem:
+        return CriticalFieldItem(
+            field_id=r.id,
+            policy_id=r.policy_id,
+            policy_version_id=r.policy_version_id,
+            document_version_id=r.document_version_id,
+            field_name=r.field_name,
+            field_type=CriticalFieldType(r.field_type),
+            operator=ComparisonOperator(r.operator),
+            value=r.value,
+            unit=r.unit,
+            currency=r.currency,
+            approval_role=r.approval_role,
+            time_limit=r.time_limit,
+            exception_condition=r.exception_condition,
+            required_documents=(
+                [d.strip() for d in r.required_documents.split(";") if d.strip()]
+                if r.required_documents
+                else []
+            ),
+            source_clause=r.source_clause,
+            status=PolicyLifecycleStatus(r.status),
+        )
 
     async def load_gate_inputs_for_versions(
         self,
@@ -324,61 +341,94 @@ class PolicyService:
         if not document_version_ids:
             return [], []
 
-        primary_doc_ver_id = document_version_ids[0]
         matched_versions = (
             await db.execute(
                 select(PolicyVersion).where(
-                    PolicyVersion.document_version_id == primary_doc_ver_id,
+                    PolicyVersion.document_version_id.in_(document_version_ids),
                     PolicyVersion.status != PolicyLifecycleStatus.WITHDRAWN.value,
                 )
             )
         ).scalars().all()
 
+        all_policy_version_rows: list[tuple[PolicyVersion, AuthorityTier]] = []
         if matched_versions:
             policy_ids = {pv.policy_id for pv in matched_versions}
-            all_policy_versions = (
+            raw_rows = (
                 await db.execute(
-                    select(PolicyVersion).where(
+                    select(PolicyVersion, Document.authority_tier)
+                    .outerjoin(
+                        DocumentVersion,
+                        PolicyVersion.document_version_id == DocumentVersion.id,
+                    )
+                    .outerjoin(Document, DocumentVersion.document_id == Document.id)
+                    .where(
                         PolicyVersion.policy_id.in_(policy_ids),
                         PolicyVersion.status != PolicyLifecycleStatus.WITHDRAWN.value,
                     )
                 )
-            ).scalars().all()
-        else:
-            all_policy_versions = []
+            ).all()
+            for row in raw_rows:
+                if isinstance(row, tuple) or (
+                    hasattr(row, "__len__") and hasattr(row, "__getitem__") and len(row) == 2
+                ):
+                    pv_obj, raw_tier = row[0], row[1]
+                    try:
+                        tier = (
+                            raw_tier
+                            if isinstance(raw_tier, AuthorityTier)
+                            else AuthorityTier(raw_tier)
+                        )
+                    except (ValueError, TypeError):
+                        tier = AuthorityTier.POLICY
+                else:
+                    pv_obj, tier = row, AuthorityTier.POLICY
+                all_policy_version_rows.append((pv_obj, tier))
 
         is_reader_only = not bool(user.roles & _PRIVILEGED_POLICY_ROLES)
         allowed_reader_statuses = {PolicyLifecycleStatus.EFFECTIVE.value}
         if allow_historical:
             allowed_reader_statuses.add(PolicyLifecycleStatus.SUPERSEDED.value)
 
-        visible_pvs: list[PolicyVersion] = []
-        for pv in all_policy_versions:
+        visible_pvs: list[tuple[PolicyVersion, AuthorityTier]] = []
+        for pv, tier in all_policy_version_rows:
             audiences = [a.strip() for a in pv.audience.split(",") if a.strip()]
             if not check_policy_audience(user, audiences):
                 continue
             if is_reader_only and pv.status not in allowed_reader_statuses:
                 continue
-            visible_pvs.append(pv)
+            visible_pvs.append((pv, tier))
 
         candidates = [
             ApplicabilityCandidate(
                 version_id=pv.document_version_id,
-                authority_tier=AuthorityTier.POLICY,
+                policy_id=pv.policy_id,
+                authority_tier=tier,
                 status=PolicyLifecycleStatus(pv.status),
                 effective_from=pv.effective_from,
                 effective_to=pv.effective_to,
                 scope=pv.scope,
             )
-            for pv in visible_pvs
+            for pv, tier in visible_pvs
         ]
 
+        visible_pv_ids = [pv.id for pv, _ in visible_pvs]
         critical_fields: list[CriticalFieldItem] = []
-        for pv in visible_pvs:
-            critical_fields.extend(
-                await self.list_critical_fields(
-                    db, user, pv.id, allow_historical=allow_historical
+        if visible_pv_ids:
+            cf_rows = (
+                await db.execute(
+                    select(CriticalField).where(
+                        CriticalField.policy_version_id.in_(visible_pv_ids),
+                        CriticalField.status != PolicyLifecycleStatus.WITHDRAWN.value,
+                        CriticalField.is_tombstoned.is_(False),
+                    )
                 )
-            )
+            ).scalars().all()
+            for r in cf_rows:
+                audiences = [a.strip() for a in r.audience.split(",") if a.strip()]
+                if not check_policy_audience(user, audiences):
+                    continue
+                if is_reader_only and r.status not in allowed_reader_statuses:
+                    continue
+                critical_fields.append(self._to_critical_field_item(r))
 
         return candidates, critical_fields

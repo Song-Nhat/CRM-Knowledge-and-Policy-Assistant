@@ -46,7 +46,7 @@ from src.shared.enums import (
     UserRole,
 )
 
-REPO_ROOT = Path(__file__).resolve().parents[2]
+REPO_ROOT = Path(__file__).resolve().parents[3]
 DATASET_PATH = REPO_ROOT / "data" / "eval" / "60_dev_tasks_nonleaking_clean_pii.csv"
 POLICY_CORPUS_PATH = REPO_ROOT / "data" / "g1" / "full" / "Policy_Corpus_G1_Full.csv"
 CRITICAL_FIELDS_PATH = REPO_ROOT / "data" / "g1" / "full" / "Critical_Fields_G1_Full.csv"

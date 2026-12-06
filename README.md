@@ -21,7 +21,7 @@ Trợ lý tri thức và chính sách CRM nội bộ cho nhân viên được �
 Hệ thống được thiết kế theo mô hình **5 tầng** bảo đảm kiểm soát chính sách xác định ngoài LLM prompt (*Policy Control Outside Prompt*) và nguyên tắc **fail-closed**:
 
 1. **Edge Gateway:** `Nginx` reverse proxy (`:80`, cấu hình tại [`infra/nginx/nginx.conf`](./infra/nginx/nginx.conf)) định tuyến `/` và `/api/*`.
-2. **Presentation:** `Next.js 14` / `TypeScript 5` (`:3000` — `/`, `/chat` Split-Screen Workspace, `/evidence`, `/referrals`, `/admin`).
+2. **Presentation:** `Next.js 14` / `TypeScript 5` (`:3000` — `/`, `/login`, `/chat` Split-Screen Workspace, `/evidence`, `/referrals`, `/admin`).
 3. **Application & Deterministic Policy Gate:** `FastAPI` Modular Monolith (`:8000 /api/v1/*`, tổ chức theo **6 Bounded Contexts + 1 `ai_gateway`** ánh xạ chặt vào kiến trúc **5 tầng**, bảo toàn `13` nhóm route `/api/v1/*`) — thực thi RBAC/audience, vòng đời chính sách `7+2` trạng thái, ngày hiệu lực múi giờ `Asia/Ho_Chi_Minh`, ma trận thẩm quyền `5` lớp và trường trọng yếu (`critical_fields`) bằng Python/SQL xác định; pipeline **Constrained RAG** qua `ai_gateway` giới hạn `<= 8` đoạn / `6.000` input tokens / `900` output tokens / `<= 2` LLM calls/package và chỉ trả `AnswerPackage` sau bước validation + kiểm tra trạng thái nguồn lần cuối (cấm pre-verification streaming).
 4. **Async Worker & Scheduler:** `Celery Worker + Beat` (`5.4+`, `Asia/Ho_Chi_Minh`) xử lý batch CSV (`<= 500` dòng/lô), lập chỉ mục vector, kích hoạt chính sách `scheduled` theo phút, kiểm tra `Snapshot Age` theo giờ (`check_staleness`) và xóa cache thu hồi khẩn cấp (`<= 5` phút).
 5. **Data & Cache:** `PostgreSQL 16` (`pgvector + unaccent + pg_trgm`) lưu dữ liệu quan hệ, trạng thái thẩm quyền, tìm kiếm ngữ nghĩa và từ khóa/trigram tiếng Việt; `Redis 7` làm Celery broker/backend, cache và purge tức thời.
@@ -65,9 +65,9 @@ flowchart LR
 │   │   │   └── audit/            # Layer 1 & 5 — audit (AuditLog, UsageCostMeter, Open Export) + evaluation (Chinese Wall)
 │   │   ├── ai_gateway/           # Layer 4 — Vendor-neutral OpenAICompatibleGateway (Cloud API trước, AI Local sau)
 │   │   └── shared/               # 6 Port contracts (contracts.py), auth, PII/injection guards, enums
-│   └── tests/                    # Unit, contract, eval/ & ops/ test suites
-├── worker/                       # Active G0/G1 runtime — Celery Worker + Beat (import_task, index_task, eval_task)
-├── frontend/src/app/             # Active G0/G1 runtime — Next.js 14 App Router (/, chat, evidence, referrals, admin)
+│   └── tests/                    # Consolidated feature suites: core/, answer/, domain/, ops/
+├── worker/                       # Active G0/G1/G2 runtime — Celery Worker + Beat (import_task, index_task, eval_task)
+├── frontend/src/app/             # Active G0/G1/G2 runtime — Next.js 14 App Router (/, login, chat, evidence, referrals, admin)
 ├── data/                         # Dữ liệu nạp & kiểm thử Base Scope (0% PII, không chứa sealed_100)
 │   ├── g1/                       # Bộ dữ liệu nạp & kiểm thử cho Gate G1
 │   ├── templates/                # Hợp đồng 2 CSV UTF-8 (passages 21 cột, critical_fields 23 cột)
@@ -86,7 +86,8 @@ flowchart LR
 │   ├── specs/g0/                 # 20 tệp đặc tả G0 (policy-and-scope, rbac-and-legal, architecture-and-contracts, qa-and-operations)
 │   └── work-packages/            # Báo cáo kiểm toán & tổng kết G1/G2-RC (CKPA-55, 56, 70, 71, 74, 80, 101)
 ├── .env.example                  # Biến môi trường mẫu (Base Scope M)
-├── docker-compose.yml            # Stack dev/test cô lập: db, redis + các service dưới --profile app
+├── docker-compose.yml            # Stack dev/test cô lập (`name: ckpa`): db, redis + các service dưới --profile app
+├── check_env.bat                 # Kiểm tra nhanh biến môi trường `.env` trên Windows trước khi chạy stack
 ├── dev.ps1 & Makefile            # Script thao tác nhanh cho local dev, lint, mypy, pytest, check-csv, migrate
 └── README.md
 ```

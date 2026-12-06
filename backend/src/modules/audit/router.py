@@ -45,10 +45,11 @@ async def get_monthly_cost_meter(
 
 @router.get("/export-open", response_model=OpenExportResponse)
 async def export_open_handover_manifest(
+    db: AsyncSession = Depends(get_db),
     current_user: AuthenticatedUser = Depends(
         require_roles(UserRole.ADMINISTRATOR, UserRole.POLICY_OWNER, UserRole.STEWARD)
     ),
 ) -> OpenExportResponse:
     """Export open non-proprietary dataset metadata supporting exit without lock-in (OPS 08)."""
     _ = current_user
-    return service.build_open_export_manifest()
+    return await service.build_open_export_manifest_async(db)

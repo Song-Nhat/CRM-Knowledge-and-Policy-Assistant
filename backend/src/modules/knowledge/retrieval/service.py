@@ -1,7 +1,9 @@
 """Pre-filtered hybrid Vietnamese retrieval service (ANS 02, VN 01, SEC 01, KNW 03)."""
 
+import math
 import re
 import unicodedata
+from collections.abc import Sequence
 from datetime import date, datetime
 from functools import lru_cache
 from zoneinfo import ZoneInfo
@@ -9,8 +11,11 @@ from zoneinfo import ZoneInfo
 from sqlalchemy import select
 
 from src.config import settings
-from src.modules.knowledge.models import DocumentVersion, Passage
-from src.modules.knowledge.retrieval.cache import PermissionScopedRetrievalCache
+from src.modules.knowledge.models import DocumentVersion, Passage, PassageEmbedding
+from src.modules.knowledge.retrieval.cache import (
+    PermissionScopedRetrievalCache,
+    get_shared_retrieval_cache,
+)
 from src.modules.knowledge.retrieval.models import (
     VIETNAMESE_CRM_SYNONYMS,
     VIETNAMESE_NEGATIONS,
@@ -20,6 +25,7 @@ from src.modules.knowledge.schemas import PassageSummary
 from src.shared.auth import AuthenticatedUser, check_policy_audience
 from src.shared.contracts import HybridQuerySpec
 from src.shared.enums import PolicyLifecycleStatus
+from src.shared.scope import scope_matches_filter
 
 UNACCENT_NEGATIONS_MAP: dict[str, str] = {
     "khong duoc": "không được",
@@ -127,6 +133,10 @@ class RetrievalService:
             "preserved_negations": negations,
         }
 
+    @classmethod
+    def _scope_matches(cls, passage_scope: str, scope_filter: str) -> bool:
+        return scope_matches_filter(passage_scope, scope_filter)
+
     def prefilter_passages(
         self,
         user: AuthenticatedUser,
@@ -172,12 +182,9 @@ class RetrievalService:
             if len(p.content) > settings.PASSAGE_MAX_CHARS:
                 continue
 
-            # 4. Scope matching (if provided)
-            if scope_filter:
-                clean_scope_filter = scope_filter.strip().lower()
-                clean_p_scope = p.scope.strip().lower()
-                if clean_scope_filter not in clean_p_scope and clean_p_scope != "all":
-                    continue
+            # 4. Scope matching (dimension-aware with 'all' wildcard for 6-dim scopes)
+            if scope_filter and not self._scope_matches(p.scope, scope_filter):
+                continue
 
             # 5. Strict 7-State Policy Lifecycle Filtering (KNW 03)
             # 5a. Withdrawn or tombstoned is STRICT FAIL-CLOSED
@@ -259,6 +266,7 @@ class RetrievalService:
         spec: HybridQuerySpec,
         *,
         db: object | None = None,
+        query_embedding: Sequence[float] | None = None,
     ) -> list[PassageSummary]:
         """Run pre-filtered Vietnamese hybrid retrieval (RBAC & lifecycle BEFORE ranking)."""
         normalized, expanded = self.normalize_query_vi(spec.query)
@@ -267,13 +275,17 @@ class RetrievalService:
                 user,
                 [],
                 governing_date=spec.governing_date,
+                scope_filter=spec.scope_filter,
                 allow_historical=spec.allow_historical,
                 allow_future_preview=spec.allow_future_preview,
                 top_k=spec.top_k,
             )
 
-        if self._cache is not None:
-            cached = self._cache.get(user, spec)
+        cache: PermissionScopedRetrievalCache | None = self._cache
+        if cache is None and settings.APP_ENV.strip().lower() not in {"staging", "production"}:
+            cache = get_shared_retrieval_cache()
+        if cache is not None:
+            cached = cache.get(user, spec)
             if cached is not None:
                 return cached
 
@@ -283,10 +295,13 @@ class RetrievalService:
             .where(
                 Passage.is_tombstoned.is_(False),
                 Passage.status != PolicyLifecycleStatus.WITHDRAWN.value,
+                DocumentVersion.status != PolicyLifecycleStatus.WITHDRAWN.value,
             )
         )
         if spec.applicable_version_ids:
             stmt = stmt.where(Passage.document_version_id.in_(spec.applicable_version_ids))
+        else:
+            stmt = stmt.limit(settings.CORPUS_MAX_PASSAGES)
 
         rows = (await db.execute(stmt)).all()  # type: ignore[attr-defined]
         raw_candidates: list[PassageSummary] = [
@@ -317,6 +332,7 @@ class RetrievalService:
             user,
             raw_candidates,
             governing_date=spec.governing_date,
+            scope_filter=spec.scope_filter,
             allow_historical=spec.allow_historical,
             allow_future_preview=spec.allow_future_preview,
             enforce_limit=False,
@@ -324,21 +340,105 @@ class RetrievalService:
         if not prefiltered:
             return []
 
-        # shortcut: lexical ranking over DB rows; upgrade to pgvector + FTS when embeddings exist
         query_terms = {
-            tok for tok in normalized.split() if len(tok) >= 2
-        } | {term.lower() for term in expanded if len(term) >= 2}
+            tok for tok in re.findall(r"[\w]+", normalized) if len(tok) >= 2
+        } | {
+            tok
+            for term in expanded
+            for tok in re.findall(r"[\w]+", term.lower())
+            if len(tok) >= 2
+        }
 
-        def _lexical_score(p: PassageSummary) -> tuple[int, str]:
-            haystack = f"{p.title} {p.content} {p.clause_ref}".lower()
-            hits = sum(1 for t in query_terms if t in haystack)
-            return hits, p.passage_id
+        def _trigrams(text: str) -> set[str]:
+            compact = re.sub(r"\s+", " ", text.strip())
+            if len(compact) < 3:
+                return {compact} if compact else set()
+            return {compact[i : i + 3] for i in range(len(compact) - 2)}
 
-        ranked = sorted(prefiltered, key=lambda p: (-_lexical_score(p)[0], p.passage_id))
+        query_trigrams = _trigrams(normalized)
+
+        lexical_scores: dict[str, int] = {}
+        trgm_scores: dict[str, float] = {}
+        for p in prefiltered:
+            haystack = unicodedata.normalize(
+                "NFC", f"{p.title} {p.content} {p.clause_ref}"
+            ).lower()
+            lexical_scores[p.passage_id] = sum(1 for t in query_terms if t in haystack)
+            if query_trigrams:
+                haystack_trigrams = _trigrams(haystack)
+                union_len = len(query_trigrams | haystack_trigrams)
+                trgm_scores[p.passage_id] = (
+                    len(query_trigrams & haystack_trigrams) / union_len if union_len else 0.0
+                )
+            else:
+                trgm_scores[p.passage_id] = 0.0
+
+        fts_ordered = sorted(
+            (p.passage_id for p in prefiltered if lexical_scores[p.passage_id] > 0),
+            key=lambda pid: (-lexical_scores[pid], pid),
+        )
+        fts_ranks = {pid: rank for rank, pid in enumerate(fts_ordered, start=1)}
+
+        trgm_ordered = sorted(
+            (p.passage_id for p in prefiltered if trgm_scores[p.passage_id] > 0.0),
+            key=lambda pid: (-trgm_scores[pid], pid),
+        )
+        trgm_ranks = {pid: rank for rank, pid in enumerate(trgm_ordered, start=1)}
+
+        vector_ranks: dict[str, int] = {}
+        if query_embedding is not None:
+            q_vec = [float(x) for x in query_embedding]
+            q_norm = math.sqrt(sum(v * v for v in q_vec))
+            if q_vec and q_norm > 0.0:
+                try:
+                    emb_stmt = select(
+                        PassageEmbedding.passage_id, PassageEmbedding.embedding
+                    ).where(
+                        PassageEmbedding.passage_id.in_([p.passage_id for p in prefiltered])
+                    )
+                    if hasattr(db, "begin_nested"):
+                        async with db.begin_nested():  # type: ignore[attr-defined]
+                            emb_rows = (await db.execute(emb_stmt)).all()  # type: ignore[attr-defined]
+                    else:
+                        emb_rows = (await db.execute(emb_stmt)).all()  # type: ignore[attr-defined]
+                    vec_scores: list[tuple[float, str]] = []
+                    q_dim = len(q_vec)
+                    for pid, raw_vec in emb_rows:
+                        if raw_vec is None:
+                            continue
+                        vec = [float(x) for x in raw_vec]
+                        if len(vec) != q_dim:
+                            continue
+                        norm = math.sqrt(sum(v * v for v in vec))
+                        if norm <= 0.0:
+                            continue
+                        sim = sum(a * b for a, b in zip(vec, q_vec, strict=True)) / (norm * q_norm)
+                        if sim > 0.0:
+                            vec_scores.append((sim, str(pid)))
+                    vec_scores.sort(key=lambda item: (-item[0], item[1]))
+                    vector_ranks = {
+                        pid: rank for rank, (_, pid) in enumerate(vec_scores, start=1)
+                    }
+                except Exception:
+                    vector_ranks = {}
+
+        rrf_scores = {
+            p.passage_id: self.compute_rrf_score(
+                vector_ranks.get(p.passage_id),
+                fts_ranks.get(p.passage_id),
+                trgm_ranks.get(p.passage_id),
+                k=60,
+            )
+            for p in prefiltered
+        }
+        ranked = sorted(
+            prefiltered,
+            key=lambda p: (-rrf_scores[p.passage_id], -lexical_scores[p.passage_id], p.passage_id),
+        )
         limit = min(spec.top_k or settings.ANSWER_MAX_PASSAGES, settings.ANSWER_MAX_PASSAGES)
         result = ranked[:limit]
-        if self._cache is not None:
-            self._cache.put(user, spec, result)
+        if cache is not None:
+            cache.put(user, spec, result)
         return result
 
     def search_prefiltered_candidates(
@@ -368,7 +468,7 @@ class RetrievalService:
             scope_filter=spec.scope_filter,
             allow_historical=spec.allow_historical,
             allow_future_preview=spec.allow_future_preview,
-            top_k=len(scoped_pool) or settings.ANSWER_MAX_PASSAGES,
+            enforce_limit=False,
         )
         if not eligible:
             return []

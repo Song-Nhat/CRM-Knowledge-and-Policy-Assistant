@@ -64,24 +64,15 @@ def _to_vn_date(dt: datetime) -> date:
 class KnowledgeService:
     """Provides audience-filtered access to approved documents, versions, and passages."""
 
-    async def get_passage(
+    def _validate_and_build_passage_summary(
         self,
-        db: AsyncSession,
         user: AuthenticatedUser,
-        passage_id: str,
+        passage: Passage,
+        version: DocumentVersion,
         *,
         allow_historical: bool = False,
     ) -> PassageSummary:
-        """Fetch a passage by ID after verifying audience permission and lifecycle state."""
-        stmt = (
-            select(Passage, DocumentVersion)
-            .join(DocumentVersion, Passage.document_version_id == DocumentVersion.id)
-            .where(Passage.id == passage_id)
-        )
-        row = (await db.execute(stmt)).first()
-        if row is None:
-            raise PolicyNotFound(f"Passage {passage_id} was not found.")
-        passage, version = row
+        """Verify audience permission and lifecycle state for a passage and build summary."""
         audiences = [a.strip() for a in passage.audience.split(",") if a.strip()]
         if not check_policy_audience(user, audiences):
             raise AccessDenied("User lacks audience access to this passage.")
@@ -91,7 +82,7 @@ class KnowledgeService:
             or passage.status == PolicyLifecycleStatus.WITHDRAWN.value
             or version_status == PolicyLifecycleStatus.WITHDRAWN.value
         ):
-            raise PolicyWithdrawn(f"Passage {passage_id} is withdrawn and cannot be viewed.")
+            raise PolicyWithdrawn(f"Passage {passage.id} is withdrawn and cannot be viewed.")
 
         is_reader_only = not bool(user.roles & _PRIVILEGED_KNOWLEDGE_ROLES)
         if is_reader_only and (
@@ -129,6 +120,53 @@ class KnowledgeService:
             supersedes=version.supersedes_version_id,
             is_tombstoned=passage.is_tombstoned,
         )
+
+    async def get_passage(
+        self,
+        db: AsyncSession,
+        user: AuthenticatedUser,
+        passage_id: str,
+        *,
+        allow_historical: bool = False,
+    ) -> PassageSummary:
+        """Fetch a passage by ID after verifying audience permission and lifecycle state."""
+        stmt = (
+            select(Passage, DocumentVersion)
+            .join(DocumentVersion, Passage.document_version_id == DocumentVersion.id)
+            .where(Passage.id == passage_id)
+        )
+        row = (await db.execute(stmt)).first()
+        if row is None:
+            raise PolicyNotFound(f"Passage {passage_id} was not found.")
+        passage, version = row
+        return self._validate_and_build_passage_summary(
+            user, passage, version, allow_historical=allow_historical
+        )
+
+    async def get_passages_batch(
+        self,
+        db: AsyncSession,
+        user: AuthenticatedUser,
+        passage_ids: list[str],
+        *,
+        allow_historical: bool = False,
+    ) -> dict[str, PassageSummary]:
+        """Batch-fetch passages by IDs after verifying audience permission and lifecycle state."""
+        unique_ids = list(dict.fromkeys(passage_ids))
+        if not unique_ids:
+            return {}
+        stmt = (
+            select(Passage, DocumentVersion)
+            .join(DocumentVersion, Passage.document_version_id == DocumentVersion.id)
+            .where(Passage.id.in_(unique_ids))
+        )
+        rows = (await db.execute(stmt)).all()
+        return {
+            passage.id: self._validate_and_build_passage_summary(
+                user, passage, version, allow_historical=allow_historical
+            )
+            for passage, version in rows
+        }
 
     async def get_document_lineage(
         self, db: AsyncSession, user: AuthenticatedUser, document_id: str

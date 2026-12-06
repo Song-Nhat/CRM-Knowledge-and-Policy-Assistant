@@ -1,5 +1,7 @@
 """Identity & 4-Role IAM HTTP router (/api/v1/identity/*)."""
 
+import asyncio
+
 from fastapi import APIRouter, Depends
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -34,7 +36,7 @@ async def logout_session(
     current_user: AuthenticatedUser = Depends(get_current_user),
 ) -> dict[str, object]:
     """Release the authenticated user's active session slot and record SEC 08 audit."""
-    return service.logout(current_user)
+    return await asyncio.to_thread(service.logout, current_user)
 
 
 @router.get("/me", response_model=UserProfileResponse)

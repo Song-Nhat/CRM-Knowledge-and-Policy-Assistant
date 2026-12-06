@@ -6,6 +6,8 @@
 #   (default) db, redis         — Phase 1-2: Foundation & Retrieval
 #   --profile app               — Full stack: backend + frontend + nginx + worker + beat
 
+name: ckpa
+
 services:
   # ── Databases (luôn khởi động trong dev/test cô lập) ──────────────────────
   db:
@@ -45,6 +47,7 @@ services:
 
   # ── Application services (chỉ dùng khi --profile app) ────────────────────
   backend:
+    image: ckpa-backend:latest
     profiles: [app]
     build:
       context: ./backend
@@ -89,6 +92,7 @@ services:
       - ./prompts:/app/prompts:ro
 
   worker:
+    image: ckpa-worker:latest
     profiles: [app]
     build:
       context: ./worker
@@ -122,6 +126,7 @@ services:
       - ./backend:/backend:ro
 
   beat:
+    image: ckpa-worker:latest
     profiles: [app]
     build:
       context: ./worker
@@ -152,10 +157,13 @@ services:
       - ./worker:/app
 
   frontend:
+    image: ckpa-frontend:latest
     profiles: [app]
     build:
       context: ./frontend
       dockerfile: Dockerfile
+      args:
+        NEXT_PUBLIC_API_URL: "http://localhost:${BACKEND_PORT:-8000}"
     restart: unless-stopped
     env_file: .env
     environment:

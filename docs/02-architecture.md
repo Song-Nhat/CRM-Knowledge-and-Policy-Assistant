@@ -28,14 +28,14 @@ Mọi thay đổi hiện tại (Monolith) và khi tách Microservices về sau b
 
 Kiểm toán trực tiếp mã nguồn `backend/src/` tại `develop` cho thấy hạ tầng nền tảng đã đủ `13` module và `6` Port contracts, nhưng tồn tại **4 lỗ hổng runtime** (chặn vận hành thương mại) và **7 điểm khớp nối ORM chéo module** (chặn tách Microservices):
 
-### 2.1 Bốn lỗ hổng Runtime (Pre-RC / G2) — Đã xử lý `G1–G2`, còn `G3–G4`
+### 2.1 Bốn lỗ hổng Runtime (Pre-RC / G2) — Đã xử lý toàn bộ `G1–G4`
 
-| # | Vị trí hiện tại | Hiện trạng thực tế (`v0.3.0-g2-rc`) | Tác động RFP / Thương mại |
+| # | Vị trí hiện tại | Hiện trạng thực tế (`G2 RC / Issue #73`) | Tác động RFP / Thương mại |
 |---|---|---|---|
-| **G1** | [answer/router.py](../backend/src/modules/answer/router.py) & [answer/service.py](../backend/src/modules/answer/service.py) | **Đã xử lý tại PR #51 (`v0.3.0-g2-rc`):** Nối `POST /api/v1/answer`, `/follow-up`, `/regenerate` vào `execute_pipeline` và chuẩn hóa thứ tự flush FK PostgreSQL (`AnswerPackageRecord` → `AnswerCitationRecord`). | Luồng E2E Layer 2–5 đã chạy thông; `/withdraw` đánh dấu `stale_answers_marked >= 1` (đóng Issue #48). |
-| **G2** | [knowledge/retrieval/service.py](../backend/src/modules/knowledge/retrieval/service.py) | **Đã xử lý tại PR #51 (`v0.3.0-g2-rc`):** `search_hybrid(...)` đã truy vấn PostgreSQL thực tế (pre-filter RBAC/`status`/`has_essential_attachments` + Hybrid RRF). | Không còn stub mảng rỗng; đã trả `PassageSummary` xác thực từ DB. |
-| **G3** | [backend/src/ai_gateway/gateway.py](../backend/src/ai_gateway/gateway.py) & [answer/service.py](../backend/src/modules/answer/service.py) | **Đã tạo adapter `OpenAICompatibleGateway` (`LLMGeneratorPort`) tại `backend/src/ai_gateway/`** (non-stream `INV-03`, `SEC 04`, `OPS 06`, fail-closed khi chưa cấu hình `LLM_API_KEY`); nối runtime vào `AnswerService` theo từng môi trường. | Layer 4 đã có cổng chuẩn vendor-neutral (Cloud API trước, AI Local sau); fallback offline giữ nguyên `citations` Tầng 3 + `critical_fields` Tầng 2 mà không bịa đặt. |
-| **G4** | [answer/router.py](../backend/src/modules/answer/router.py) (`L7`) | **Còn mở:** Import trực tiếp biến toàn cục `from src.modules.policy.admin.router import service as admin_service`. | Rò rỉ state in-memory giữa 2 module; cần đưa `emergency_disabled` vào Redis/DB shared state (`ckpa:emergency_disable`) cho multi-replica (`OPS 05`). |
+| **G1** | [answer/router.py](../backend/src/modules/answer/router.py) & [answer/service.py](../backend/src/modules/answer/service.py) | **Đã xử lý:** Nối `POST /api/v1/answer`, `/follow-up`, `/regenerate` vào `execute_pipeline` và chuẩn hóa thứ tự flush FK PostgreSQL (`AnswerPackageRecord` → `AnswerCitationRecord`). | Luồng E2E Layer 2–5 chạy thông; `/withdraw` đánh dấu `stale_answers_marked >= 1` (đóng Issue #48). |
+| **G2** | [knowledge/retrieval/service.py](../backend/src/modules/knowledge/retrieval/service.py) | **Đã xử lý:** `search_hybrid(...)` truy vấn PostgreSQL thực tế (pre-filter RBAC/`status`/`has_essential_attachments` + Hybrid RRF + mở rộng fallback không lọc cứng `scope` ở SQL). | Trả `PassageSummary` xác thực từ DB; tránh false-empty khi scope có wildcard `all`. |
+| **G3** | [backend/src/ai_gateway/gateway.py](../backend/src/ai_gateway/gateway.py) & [answer/service.py](../backend/src/modules/answer/service.py) | **Đã xử lý:** Nối `OpenAICompatibleGateway` (`LLMGeneratorPort`, `LLM_BASE_URL` trong `config.py`, non-stream `INV-03`, `SEC 04`, ngân sách token `OPS 08`, đóng `httpx.AsyncClient` khi shutdown). | Layer 4 chuẩn vendor-neutral (Cloud API trước, AI Local sau); kiểm soát ngân sách token trước khi gọi LLM. |
+| **G4** | [answer/router.py](../backend/src/modules/answer/router.py) & [policy/admin/service.py](../backend/src/modules/policy/admin/service.py) | **Đã xử lý:** Trạng thái `emergency_disable` lưu trên Redis shared state (`ckpa:emergency_disable`, fail-closed `OPS 05`), cho phép cả `POLICY_OWNER` và `ADMINISTRATOR` kích hoạt. | An toàn multi-replica; tắt khẩn cấp có hiệu lực tức thời trên toàn cụm. |
 
 ### 2.2 Bảy điểm khớp nối ORM chéo module (Coupling cản trở Microservices)
 

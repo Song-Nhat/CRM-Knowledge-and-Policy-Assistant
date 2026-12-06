@@ -1,14 +1,17 @@
 """Verified AnswerPackage orchestrator (ANS 01-08, KNW 01-04, Common Bid Basis bounds)."""
 
 import html
+import inspect
+import re
 import time
 import uuid
 from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import date
 from pathlib import Path
+from typing import Any, cast
 
-from sqlalchemy import delete
+from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.config import settings
@@ -55,11 +58,16 @@ INTERNAL_USE_WARNING_VI = (
 )
 
 _OUT_OF_SCOPE_MARKERS: tuple[tuple[str, str], ...] = (
-    ("pháp lý", "Tư vấn pháp lý nằm ngoài phạm vi trợ lý (ANS 07)."),
-    ("luật", "Tư vấn pháp lý nằm ngoài phạm vi trợ lý (ANS 07)."),
-    ("thuế", "Tư vấn thuế nằm ngoài phạm vi trợ lý (ANS 07)."),
+    ("kiện tụng", "Tư vấn pháp lý/tranh tụng nằm ngoài phạm vi trợ lý (ANS 07)."),
+    ("tòa án", "Tư vấn pháp lý/tranh tụng nằm ngoài phạm vi trợ lý (ANS 07)."),
+    ("tư vấn pháp lý", "Tư vấn pháp lý nằm ngoài phạm vi trợ lý (ANS 07)."),
+    ("tư vấn luật", "Tư vấn pháp lý nằm ngoài phạm vi trợ lý (ANS 07)."),
+    ("tư vấn thuế", "Tư vấn thuế nằm ngoài phạm vi trợ lý (ANS 07)."),
+    ("khai thuế cá nhân", "Tư vấn thuế nằm ngoài phạm vi trợ lý (ANS 07)."),
+    ("quyết toán thuế", "Tư vấn thuế nằm ngoài phạm vi trợ lý (ANS 07)."),
+    ("phê duyệt thay", "Hệ thống không tự phê duyệt thay cấp có thẩm quyền (ANS 07)."),
+    ("tự động phê duyệt", "Hệ thống không tự động phê duyệt; chuyển cấp có thẩm quyền (ANS 07)."),
     ("duyệt bảo hành", "Hệ thống không tự phê duyệt bảo hành; chuyển Policy Owner."),
-    ("duyệt chiết khấu", "Hệ thống không tự phê duyệt chiết khấu; chuyển cấp có thẩm quyền."),
     ("sửa chữa thiết bị", "Hướng dẫn sửa chữa/an toàn thiết bị nằm ngoài phạm vi (ANS 07)."),
 )
 
@@ -340,8 +348,8 @@ class AnswerOrchestratorService:
                 is_future_preview=is_future_preview,
                 guidance_text=(
                     "Trợ lý AI đang tạm dừng theo chế độ khẩn cấp (OPS 05); vui lòng chuyển "
-                    "sang tra cứu thủ công (/api/v1/knowledge/search) hoặc tạo Local Referral "
-                    "(/api/v1/referrals)."
+                    "sang tra cứu thủ công (/api/v1/retrieval/search) hoặc tạo Local Referral "
+                    "(/api/v1/referral)."
                 ),
                 missing_facts=[
                     "Tra cứu thủ công văn bản/CSV nội bộ hoặc gửi Local Referral tới Policy Owner."
@@ -457,6 +465,16 @@ class AnswerOrchestratorService:
 
         t1_s = time.perf_counter()
         self._assert_non_streaming()
+        if request.task_id and db is not None:
+            existing_owner_id = (
+                await db.execute(
+                    select(AnswerPackageRecord.user_id)
+                    .where(AnswerPackageRecord.task_id == request.task_id)
+                    .limit(1)
+                )
+            ).scalar_one_or_none()
+            if existing_owner_id is not None and existing_owner_id != user.user_id:
+                raise AccessDenied("Task belongs to another user.")
         o1_enabled, o1_record, effective_scope = self._resolve_o1_context(request)
 
         task_id = request.task_id or f"TASK-{uuid.uuid4().hex[:8].upper()}"
@@ -522,8 +540,8 @@ class AnswerOrchestratorService:
                 is_future_preview=is_future_preview,
                 guidance_text=(
                     "Trợ lý AI đang tạm dừng theo chế độ khẩn cấp (OPS 05); vui lòng chuyển "
-                    "sang tra cứu thủ công (/api/v1/knowledge/search) hoặc tạo Local Referral "
-                    "(/api/v1/referrals)."
+                    "sang tra cứu thủ công (/api/v1/retrieval/search) hoặc tạo Local Referral "
+                    "(/api/v1/referral)."
                 ),
                 missing_facts=[
                     "Tra cứu thủ công văn bản/CSV nội bộ hoặc gửi Local Referral tới Policy Owner."
@@ -632,13 +650,31 @@ class AnswerOrchestratorService:
                 if resolved_critical_fields is None:
                     resolved_critical_fields = loaded_fields
 
-        gate = self._policy_gate.evaluate_policy_gate(
-            resolved_candidates or [],
-            requested_date=effective_requested_date,
-            allow_future_preview=request.allow_future_preview,
-            critical_fields=resolved_critical_fields,
-        )
         scope_dims = self._build_scope_dimensions(request, effective_scope, o1_record)
+        gate_scope_filter = _format_scope_from_dimensions(scope_dims)
+        if isinstance(self._policy_gate, PolicyService):
+            gate = self._policy_gate.evaluate_policy_gate(
+                resolved_candidates or [],
+                requested_date=effective_requested_date,
+                allow_future_preview=request.allow_future_preview,
+                critical_fields=resolved_critical_fields,
+                scope_filter=gate_scope_filter,
+            )
+        elif "scope_filter" in inspect.signature(self._policy_gate.evaluate_policy_gate).parameters:
+            gate = cast(Any, self._policy_gate).evaluate_policy_gate(
+                resolved_candidates or [],
+                requested_date=effective_requested_date,
+                allow_future_preview=request.allow_future_preview,
+                critical_fields=resolved_critical_fields,
+                scope_filter=gate_scope_filter,
+            )
+        else:
+            gate = self._policy_gate.evaluate_policy_gate(
+                resolved_candidates or [],
+                requested_date=effective_requested_date,
+                allow_future_preview=request.allow_future_preview,
+                critical_fields=resolved_critical_fields,
+            )
         selection = self._selection_service.run_selection(
             task_id=task_id,
             candidates=resolved_candidates or [],
@@ -646,7 +682,7 @@ class AnswerOrchestratorService:
             all_critical_fields=resolved_critical_fields or [],
             gate_decision=gate,
             requested_date=selection_date.governing_date,
-            allow_historical=True,
+            allow_historical=gate.is_historical,
             allow_future_preview=request.allow_future_preview,
         )
         t_l2 = (time.perf_counter() - t2_s) * 1000.0
@@ -878,7 +914,16 @@ class AnswerOrchestratorService:
         # --- CKPA-97 / SEC 05 / SC-09: Final Non-Streaming Gate ---
         # LLM output đã được buffer hoàn toàn ở server (không stream). Kiểm tra leak TRƯỚC
         # khi cho phép bất kỳ byte nào đi tiếp vào Layer 5 rồi ra client.
-        output_leak = scan_llm_output_for_leaks(gen_res.guidance_text)
+        combined_llm_output = "\n".join(
+            part
+            for part in (
+                gen_res.guidance_text,
+                gen_res.uncertainty_note,
+                *(gen_res.missing_facts or ()),
+            )
+            if part
+        )
+        output_leak = scan_llm_output_for_leaks(combined_llm_output)
         if not output_leak.is_clean:
             pkg = self._build_answer_package(
                 answer_id=answer_id,
@@ -1091,17 +1136,63 @@ class AnswerOrchestratorService:
     ) -> AnswerPackage:
         if db is not None:
             await self._persist_answer_package(db, user, package)
-        await self._audit_meter.record_usage_meter(
-            db,
-            task_id=package.task_id,
-            answer_package_id=package.answer_id,
-            llm_calls=package.llm_calls_used,
-            input_tokens=input_tokens,
-            output_tokens=output_tokens,
-            is_hold=package.status
-            in {AnswerStatus.HOLD, AnswerStatus.HOLD_AND_REFER, AnswerStatus.STALE},
-            is_error=is_error,
-        )
+        is_hold = package.status in {
+            AnswerStatus.HOLD,
+            AnswerStatus.HOLD_AND_REFER,
+            AnswerStatus.STALE,
+        }
+        reserve_fn = getattr(self._audit_meter, "reserve_and_record_usage_atomic", None)
+        if (
+            db is not None
+            and callable(reserve_fn)
+            and (
+                isinstance(self._audit_meter, AuditService)
+                or inspect.iscoroutinefunction(reserve_fn)
+            )
+        ):
+            quota_status = await reserve_fn(
+                db,
+                task_id=package.task_id,
+                answer_package_id=package.answer_id,
+                llm_calls=package.llm_calls_used,
+                input_tokens=input_tokens,
+                output_tokens=output_tokens,
+                is_hold=is_hold,
+                is_error=is_error,
+                fail_closed=False,
+            )
+            if (
+                quota_status is not None
+                and not getattr(quota_status, "allowed", True)
+                and package.status == AnswerStatus.ANSWERED
+            ):
+                package = package.model_copy(
+                    update={
+                        "status": AnswerStatus.HOLD,
+                        "hold_reason": (
+                            getattr(quota_status, "reason", None)
+                            or "OPS 08 monthly quota exceeded."
+                        ),
+                        "citations": [],
+                        "verbatim_quotes": [],
+                        "guidance_text": (
+                            "Đã đạt giới hạn định mức sử dụng hàng tháng; "
+                            "hệ thống tạm dừng an toàn."
+                        ),
+                    }
+                )
+                await self._persist_answer_package(db, user, package)
+        else:
+            await self._audit_meter.record_usage_meter(
+                db,
+                task_id=package.task_id,
+                answer_package_id=package.answer_id,
+                llm_calls=package.llm_calls_used,
+                input_tokens=input_tokens,
+                output_tokens=output_tokens,
+                is_hold=is_hold,
+                is_error=is_error,
+            )
         await self._audit_meter.record_audit_event(
             db,
             actor_id=user.user_id,
@@ -1131,13 +1222,17 @@ class AnswerOrchestratorService:
         package: AnswerPackage,
     ) -> None:
         """Persist citation links so KNW 04 can invalidate active answer packages."""
+        redacted_question = scan_query_for_pii(package.original_question).redacted_preview
+        persisted_payload = package.model_dump(mode="json")
+        persisted_payload["original_question"] = redacted_question
+
         record = await db.get(AnswerPackageRecord, package.answer_id)
         if record is None:
             record = AnswerPackageRecord(
                 id=package.answer_id,
                 task_id=package.task_id,
                 user_id=user.user_id,
-                original_question=package.original_question,
+                original_question=redacted_question,
                 governing_date=package.governing_date,
                 scope=package.scope,
                 status=package.status.value,
@@ -1146,19 +1241,20 @@ class AnswerOrchestratorService:
                 referral_target=package.referral_target,
                 is_stale=package.status == AnswerStatus.STALE,
                 llm_calls_used=package.llm_calls_used,
-                package_payload=package.model_dump(mode="json"),
+                package_payload=persisted_payload,
             )
             db.add(record)
             if hasattr(db, "flush"):
                 await db.flush()
         else:
+            record.original_question = redacted_question
             record.status = package.status.value
             record.guidance_text = package.guidance_text
             record.hold_reason = package.hold_reason
             record.referral_target = package.referral_target
             record.is_stale = record.is_stale or package.status == AnswerStatus.STALE
             record.llm_calls_used = package.llm_calls_used
-            record.package_payload = package.model_dump(mode="json")
+            record.package_payload = persisted_payload
             await db.execute(
                 delete(AnswerCitationRecord).where(
                     AnswerCitationRecord.answer_package_id == package.answer_id
@@ -1190,6 +1286,6 @@ class AnswerOrchestratorService:
     def _detect_out_of_scope(self, question: str) -> str | None:
         lowered = question.lower()
         for keyword, reason in _OUT_OF_SCOPE_MARKERS:
-            if keyword in lowered:
+            if re.search(rf"(?<!\w){re.escape(keyword)}(?!\w)", lowered):
                 return reason
         return None

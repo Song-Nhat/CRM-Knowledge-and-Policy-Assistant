@@ -1,0 +1,65 @@
+"""Shared 6D policy scope parser and matcher (DAT 04, ANS 02, KNW 03)."""
+
+from __future__ import annotations
+
+import re
+
+SCOPE_WILDCARDS: frozenset[str] = frozenset({"", "all", "*", "any", "unspecified", "tất cả"})
+_SCOPE_KEY_ALIASES: dict[str, str] = {"customer_category": "customer_group"}
+_COMPANY_VALUE_ALIASES: dict[str, str] = {"songnhat": "sn"}
+
+
+def parse_scope_6dim(raw_scope: str) -> dict[str, set[str]]:
+    """Parse non-wildcard 6D scope dimensions from a semicolon-delimited scope string.
+
+    Supports both ``:`` and ``=`` delimiters, multi-value tokens separated by ``,``,
+    ``/``, or ``|``, wildcard filtering, ``customer_category`` -> ``customer_group``
+    key aliasing, and ``company=songnhat`` -> ``sn`` value aliasing.
+    """
+    if not raw_scope:
+        return {}
+    dims: dict[str, set[str]] = {}
+    for token in raw_scope.split(";"):
+        part = token.strip()
+        if not part or (":" not in part and "=" not in part):
+            continue
+        raw_key, raw_val = re.split(r"[:=]", part, maxsplit=1)
+        key = raw_key.strip().lower()
+        key = _SCOPE_KEY_ALIASES.get(key, key)
+        if not key:
+            continue
+        vals: set[str] = set()
+        for raw_item in re.split(r"[,/|]", raw_val):
+            item = raw_item.strip().lower()
+            if item in SCOPE_WILDCARDS:
+                continue
+            if key == "company":
+                item = _COMPANY_VALUE_ALIASES.get(item, item)
+            vals.add(item)
+        if vals:
+            dims.setdefault(key, set()).update(vals)
+    return dims
+
+
+def scope_matches_filter(candidate_scope: str, scope_filter: str) -> bool:
+    """Return True when candidate_scope satisfies every non-wildcard scope_filter dimension."""
+    clean_filter = (scope_filter or "").strip().lower()
+    clean_candidate = (candidate_scope or "").strip().lower()
+    if clean_filter in SCOPE_WILDCARDS or clean_candidate in SCOPE_WILDCARDS:
+        return True
+
+    if ":" not in clean_filter and "=" not in clean_filter:
+        return clean_filter in clean_candidate
+
+    req_dims = parse_scope_6dim(scope_filter)
+    if not req_dims:
+        return True
+
+    cand_dims = parse_scope_6dim(candidate_scope)
+    for key, req_vals in req_dims.items():
+        cand_vals = cand_dims.get(key)
+        if cand_vals is None:
+            continue
+        if not (cand_vals & req_vals):
+            return False
+    return True
