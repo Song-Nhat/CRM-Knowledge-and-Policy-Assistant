@@ -12,16 +12,23 @@ echo ============================================================
 echo.
 
 REM ------------------------------------------------------------
-REM 1. KIEM TRA CONG CU NEN
+REM 1. KIEM TRA CONG CU NEN VA PYTHON VENV
 REM ------------------------------------------------------------
-echo [1/5] Kiem tra Python, Node/NPM, Docker, Curl...
+echo [1/5] Kiem tra Python, Node/NPM, Docker, Curl va .env...
 
-where python >nul 2>&1
-if errorlevel 1 (
-    echo   [FAIL] Khong tim thay Python trong PATH.
-    exit /b 1
+set "PY_BIN=python"
+if exist "%ROOT%\backend\.venv\Scripts\python.exe" (
+    set "PY_BIN=%ROOT%\backend\.venv\Scripts\python.exe"
 )
-for /f "delims=" %%V in ('python --version 2^>^&1') do echo   [OK]   %%V
+
+where "%PY_BIN%" >nul 2>&1
+if errorlevel 1 (
+    if not exist "!PY_BIN!" (
+        echo   [FAIL] Khong tim thay Python trong PATH hoac backend\.venv.
+        exit /b 1
+    )
+)
+for /f "delims=" %%V in ('"!PY_BIN!" --version 2^>^&1') do echo   [OK]   %%V (!PY_BIN!)
 
 where node >nul 2>&1
 if errorlevel 1 (
@@ -50,6 +57,14 @@ if errorlevel 1 (
     exit /b 1
 )
 echo   [OK]   curl.exe san sang
+
+if not exist "%ROOT%\.env" (
+    echo   [WARN] Chua co file .env o thu muc goc. Copy tu .env.example va dien LLM_API_KEY that.
+) else (
+    pushd "%ROOT%\backend"
+    "!PY_BIN!" -c "from src.config import settings; ok = settings.LLM_API_KEY not in ('', 'sk-...'); print('  [OK]   LLM:', settings.LLM_MODEL, '| Base URL:', settings.LLM_BASE_URL or '(default OpenAI)', '| API key:', 'SET' if ok else 'PLACEHOLDER')" 2>nul
+    popd
+)
 echo.
 
 REM ------------------------------------------------------------
@@ -57,11 +72,11 @@ REM 2. CHUAN BI THU VIEN BACKEND VA FRONTEND
 REM ------------------------------------------------------------
 echo [2/5] Kiem tra va chuan bi thu vien Backend va Frontend...
 
-python -c "import fastapi, uvicorn, sqlalchemy, asyncpg, alembic, redis, httpx, pytest" >nul 2>&1
+"!PY_BIN!" -c "import fastapi, uvicorn, sqlalchemy, asyncpg, alembic, redis, httpx, pytest" >nul 2>&1
 if errorlevel 1 (
     echo   [WARN] Thieu thu vien Python. Dang cai dat backend[dev]...
     pushd "%ROOT%\backend"
-    python -m pip install -e ".[dev]"
+    "!PY_BIN!" -m pip install -e ".[dev]"
     if errorlevel 1 (
         popd
         echo   [FAIL] Cai dat thu vien backend that bai.
@@ -74,9 +89,13 @@ if errorlevel 1 (
 )
 
 if not exist "%ROOT%\frontend\node_modules" (
-    echo   [WARN] Chua co frontend\node_modules. Dang chay npm install...
+    echo   [WARN] Chua co frontend\node_modules. Dang cai dat goi npm...
     pushd "%ROOT%\frontend"
-    call npm install
+    if exist "package-lock.json" (
+        call npm ci --no-audit --no-fund
+    ) else (
+        call npm install
+    )
     if errorlevel 1 (
         popd
         echo   [FAIL] Cai dat thu vien frontend that bai.
@@ -130,10 +149,10 @@ if /i "!REDIS_PONG!"=="PONG" (
 
 echo   [*] Chay Alembic migration upgrade head...
 pushd "%ROOT%\backend"
-python -m alembic upgrade head >nul 2>&1
+"!PY_BIN!" -m alembic upgrade head >nul 2>&1
 if errorlevel 1 (
     popd
-    echo   [WARN] Alembic upgrade head bao loi - chay thu: cd backend ^&^& python -m alembic upgrade head
+    echo   [WARN] Alembic upgrade head bao loi - chay thu: cd backend ^&^& "!PY_BIN!" -m alembic upgrade head
 ) else (
     popd
     echo   [OK]   Database schema da o ban moi nhat.
@@ -151,7 +170,7 @@ if "!BE_CODE!"=="200" (
     echo   [OK]   Backend da chay san tren http://localhost:8000
 ) else (
     echo   [*] Mo cua so terminal moi cho Backend FastAPI :8000...
-    start "CKPA Backend - FastAPI :8000" cmd /k "chcp 65001 >nul && cd /d "%ROOT%\backend" && echo === CKPA BACKEND FastAPI :8000 === && python -m uvicorn src.main:app --reload --host 0.0.0.0 --port 8000"
+    start "CKPA Backend - FastAPI :8000" cmd /k "chcp 65001 >nul && cd /d "%ROOT%\backend" && echo === CKPA BACKEND FastAPI :8000 === && "%PY_BIN%" -m uvicorn src.main:app --reload --host 0.0.0.0 --port 8000"
 )
 
 set "FE_CODE=000"
@@ -191,7 +210,7 @@ if "!BE_READY!"=="1" (
     echo   [OK]   Swagger UI: http://localhost:8000/docs - HTTP !DOCS_CODE!
 
     pushd "%ROOT%\backend"
-    for /f "delims=" %%T in ('python -c "from src.shared.auth import AuthenticatedUser, create_access_token; from src.shared.enums import UserRole; print(create_access_token(AuthenticatedUser(user_id='p4-tra-my', email='tra.my@songnhat.vn', roles=frozenset({UserRole.READER}))))" 2^>nul') do set "SMOKE_TOKEN=%%T"
+    for /f "delims=" %%T in ('"!PY_BIN!" -c "from src.shared.auth import AuthenticatedUser, create_access_token; from src.shared.enums import UserRole; print(create_access_token(AuthenticatedUser(user_id='p4-tra-my', email='tra.my@songnhat.vn', roles=frozenset({UserRole.READER}))))" 2^>nul') do set "SMOKE_TOKEN=%%T"
     popd
 
     if defined SMOKE_TOKEN (
@@ -211,7 +230,7 @@ set "FE_READY=0"
 for /l %%I in (1,1,20) do (
     if "!FE_READY!"=="0" (
         set "FE_CODE=000"
-        for /f "delims=" %%C in ('curl.exe -s -o NUL -w "%%{http_code}" http://localhost:3000 2^>nul') do set "FE_CODE=%%C"
+        for /f "delims=" %%C in ('curl.exe -s -o NUL -w "%%{http_code}" http://localhost:3000/login 2^>nul') do set "FE_CODE=%%C"
         if "!FE_CODE!"=="200" (
             set "FE_READY=1"
         ) else (
@@ -221,7 +240,7 @@ for /l %%I in (1,1,20) do (
 )
 
 if "!FE_READY!"=="1" (
-    echo   [OK]   Frontend san sang: http://localhost:3000 - HTTP 200
+    echo   [OK]   Frontend san sang: http://localhost:3000/login - HTTP 200
 ) else (
     echo   [WARN] Frontend dang compile lan dau hoac chua len sau 20 giay - xem cua so "CKPA Frontend - Next.js :3000".
 )
@@ -229,11 +248,11 @@ if "!FE_READY!"=="1" (
 echo.
 echo ============================================================
 echo   DU AN DA KHOI CHAY
-echo   - Frontend : http://localhost:3000
+echo   - Login UI : http://localhost:3000/login
 echo   - Swagger  : http://localhost:8000/docs
 echo   - Health   : http://localhost:8000/health
 echo ============================================================
-echo   [*] Dang mo ung dung tren trinh duyet: http://localhost:3000
-start "" "http://localhost:3000"
+echo   [*] Dang mo ung dung tren trinh duyet: http://localhost:3000/login
+start "" "http://localhost:3000/login"
 endlocal
 exit /b 0
