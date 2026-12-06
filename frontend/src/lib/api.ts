@@ -24,6 +24,67 @@ import type {
 const API_BASE =
   process.env.NEXT_PUBLIC_API_URL?.replace(/\/$/, "") ?? "http://127.0.0.1:8000";
 
+const AUTH_TOKEN_KEY = "ckpa_access_token";
+const AUTH_PROFILE_KEY = "ckpa_user_profile";
+const AUTH_EVENT_NAME = "ckpa-auth-change";
+
+export interface AuthTokenResponse {
+  access_token: string;
+  token_type: string;
+  expires_in_seconds: number;
+}
+
+export interface UserProfile {
+  user_id: string;
+  email: string;
+  roles: string[];
+  company: string;
+  branch: string;
+  allowed_audiences: string[];
+}
+
+function notifyAuthChange(): void {
+  if (typeof window !== "undefined") {
+    window.dispatchEvent(new Event(AUTH_EVENT_NAME));
+  }
+}
+
+export function getStoredAccessToken(): string | null {
+  if (typeof window === "undefined") return null;
+  try {
+    return window.sessionStorage.getItem(AUTH_TOKEN_KEY);
+  } catch {
+    return null;
+  }
+}
+
+export function getStoredUserProfile(): UserProfile | null {
+  if (typeof window === "undefined") return null;
+  try {
+    const raw = window.sessionStorage.getItem(AUTH_PROFILE_KEY);
+    return raw ? (JSON.parse(raw) as UserProfile) : null;
+  } catch {
+    return null;
+  }
+}
+
+export function clearStoredAuth(): void {
+  if (typeof window === "undefined") return;
+  try {
+    window.sessionStorage.removeItem(AUTH_TOKEN_KEY);
+    window.sessionStorage.removeItem(AUTH_PROFILE_KEY);
+  } catch {
+    // ignore storage errors
+  }
+  notifyAuthChange();
+}
+
+export function subscribeAuthChange(listener: () => void): () => void {
+  if (typeof window === "undefined") return () => {};
+  window.addEventListener(AUTH_EVENT_NAME, listener);
+  return () => window.removeEventListener(AUTH_EVENT_NAME, listener);
+}
+
 export class ApiError extends Error {
   status: number;
   constructor(status: number, message: string) {
@@ -32,20 +93,112 @@ export class ApiError extends Error {
   }
 }
 
+/** Format API errors into clean, user-friendly Vietnamese messages without raw JSON dumps. */
+export function formatApiError(
+  err: unknown,
+  fallback = "Đã có lỗi xảy ra. Vui lòng thử lại."
+): string {
+  if (err instanceof ApiError) {
+    if (err.status === 403) {
+      return "Bạn không có quyền thực hiện thao tác này.";
+    }
+    if (err.status === 401) {
+      return "Phiên đăng nhập đã hết hạn. Vui lòng đăng nhập lại.";
+    }
+    if (err.status === 429) {
+      return "Hệ thống đang đạt giới hạn phiên đồng thời. Vui lòng thử lại sau.";
+    }
+    const rawBody = err.message.replace(/^API \d+:\s*/, "").trim();
+    if (rawBody) {
+      try {
+        const parsed = JSON.parse(rawBody) as { detail?: unknown };
+        if (typeof parsed.detail === "string" && parsed.detail.trim()) {
+          return parsed.detail.trim();
+        }
+        if (Array.isArray(parsed.detail)) {
+          const messages = parsed.detail
+            .map((item) =>
+              item && typeof item === "object" && "msg" in item && typeof item.msg === "string"
+                ? item.msg
+                : null
+            )
+            .filter((msg): msg is string => Boolean(msg));
+          if (messages.length > 0) {
+            return messages.join("; ");
+          }
+        }
+      } catch {
+        // Non-JSON error body
+      }
+      return rawBody;
+    }
+    return fallback;
+  }
+  if (err instanceof Error && err.message) {
+    return err.message;
+  }
+  return fallback;
+}
+
 async function requestJson<T>(path: string, init?: RequestInit): Promise<T> {
+  const token = getStoredAccessToken();
   const response = await fetch(`${API_BASE}/api/v1${path}`, {
     ...init,
     headers: {
       "Content-Type": "application/json",
+      ...(token ? { Authorization: `Bearer ${token}` } : {}),
       ...(init?.headers ?? {}),
     },
   });
 
+  if (response.status === 401 && path !== "/identity/token") {
+    clearStoredAuth();
+  }
   if (!response.ok) {
     const text = await response.text();
     throw new ApiError(response.status, `API ${response.status}: ${text}`);
   }
   return (await response.json()) as T;
+}
+
+/** Exchange an OIDC/SSO assertion for an env-bound JWT and load user profile (SEC 01). */
+export async function exchangeToken(idToken: string): Promise<UserProfile> {
+  const tokenRes = await requestJson<AuthTokenResponse>("/identity/token", {
+    method: "POST",
+    body: JSON.stringify({ id_token: idToken.trim() }),
+  });
+  if (typeof window !== "undefined") {
+    window.sessionStorage.setItem(AUTH_TOKEN_KEY, tokenRes.access_token);
+  }
+  try {
+    const profile = await requestJson<UserProfile>("/identity/me");
+    if (typeof window !== "undefined") {
+      window.sessionStorage.setItem(AUTH_PROFILE_KEY, JSON.stringify(profile));
+    }
+    notifyAuthChange();
+    return profile;
+  } catch (err) {
+    clearStoredAuth();
+    throw err;
+  }
+}
+
+/** Fetch current authenticated profile from backend. */
+export async function getMyProfile(): Promise<UserProfile> {
+  return requestJson<UserProfile>("/identity/me");
+}
+
+/** Revoke active JWT and release session slot on backend, then clear local storage. */
+export async function logoutSession(): Promise<void> {
+  try {
+    if (getStoredAccessToken()) {
+      await requestJson<{ status?: string }>("/identity/logout", { method: "POST" });
+    }
+  } catch {
+    // Always clear client token even if backend token already expired
+  } finally {
+    clearStoredAuth();
+  }
 }
 
 export interface AnswerQueryPayload {
@@ -137,6 +290,20 @@ export async function getPassageById(
   return requestJson<PassageSummary>(`/knowledge/passages/${encodeURIComponent(passageId)}${qs}`);
 }
 
+/** Search curated knowledge passages for direct lookup in the Evidence Viewer. */
+export async function searchPassages(
+  query: string,
+  topK = 8
+): Promise<{ passages: PassageSummary[]; total_candidates_filtered: number }> {
+  return requestJson<{ passages: PassageSummary[]; total_candidates_filtered: number }>(
+    "/retrieval/search",
+    {
+      method: "POST",
+      body: JSON.stringify({ query, top_k: topK }),
+    }
+  );
+}
+
 export async function verifyAnswerCurrentState(answer: AnswerPackage): Promise<{
   is_valid: boolean;
   stale: boolean;
@@ -222,10 +389,15 @@ export async function importCsvBatch(params: {
   form.append("file", params.file);
   form.append("manifest_file", params.manifestFile);
 
+  const token = getStoredAccessToken();
   const response = await fetch(`${API_BASE}/api/v1/ingestion/csv/import?${qs.toString()}`, {
     method: "POST",
+    headers: token ? { Authorization: `Bearer ${token}` } : undefined,
     body: form,
   });
+  if (response.status === 401) {
+    clearStoredAuth();
+  }
   if (!response.ok) {
     const text = await response.text();
     throw new ApiError(response.status, `API ${response.status}: ${text}`);
