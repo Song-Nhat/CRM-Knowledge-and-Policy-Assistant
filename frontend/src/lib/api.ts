@@ -5,12 +5,15 @@
 import type {
   AdminOpsSummary,
   AnswerPackage,
+  ChangeImpactReportItem,
   CostMeterSummary,
   CsvValidationReport,
   CustomerContextO1,
   DocumentLineageResponse,
+  EmergencyDisableState,
   FeedbackCandidateItem,
   KNW01FlagRequest,
+  LifecycleTransitionResponse,
   OpenExportBundle,
   PassageSummary,
   PolicyFamily,
@@ -265,8 +268,65 @@ export async function listLocalReferrals(): Promise<ReferralItem[]> {
   return requestJson<ReferralItem[]>("/referral");
 }
 
+/** Update a local referral status with owner response or closure note (KNW 05). */
+export async function updateLocalReferral(
+  referralId: string,
+  payload: {
+    status: "referred" | "owner_responded" | "closed";
+    owner_response?: string;
+    resolution_note?: string;
+  }
+): Promise<ReferralItem> {
+  return requestJson<ReferralItem>(`/referral/${encodeURIComponent(referralId)}`, {
+    method: "PATCH",
+    body: JSON.stringify(payload),
+  });
+}
+
 export async function getAdminOpsSummary(): Promise<AdminOpsSummary> {
   return requestJson<AdminOpsSummary>("/admin/ops-summary");
+}
+
+/** Execute an auditable KNW 03 policy lifecycle state transition. */
+export async function transitionPolicyLifecycle(
+  policyVersionId: string,
+  payload: { target_status: PolicyLifecycleStatus; reason: string }
+): Promise<LifecycleTransitionResponse> {
+  return requestJson<LifecycleTransitionResponse>(
+    `/admin/policies/${encodeURIComponent(policyVersionId)}/transition`,
+    {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }
+  );
+}
+
+/** Inspect OPS 05 emergency disable & manual fallback state. */
+export async function getEmergencyDisableState(): Promise<EmergencyDisableState> {
+  return requestJson<EmergencyDisableState>("/admin/emergency-disable");
+}
+
+/** Toggle OPS 05 emergency assistant disable mode while preserving manual CSV fallback. */
+export async function setEmergencyDisable(payload: {
+  disabled: boolean;
+  reason: string;
+}): Promise<EmergencyDisableState> {
+  return requestJson<EmergencyDisableState>("/admin/emergency-disable", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+/** List KNW 04 source/lifecycle change impact reports and stale-answer counts. */
+export async function listChangeImpacts(
+  policyVersionId?: string,
+  limit = 50
+): Promise<ChangeImpactReportItem[]> {
+  const qs = new URLSearchParams({ limit: String(limit) });
+  if (policyVersionId?.trim()) {
+    qs.set("policy_version_id", policyVersionId.trim());
+  }
+  return requestJson<ChangeImpactReportItem[]>(`/admin/change-impacts?${qs.toString()}`);
 }
 
 export async function withdrawPolicyImmediately(
@@ -375,7 +435,7 @@ export async function listQuarantineItems(): Promise<QuarantineItem[]> {
 /** Upload CSV + manifest for Base Scope 2-CSV ingestion. */
 export async function importCsvBatch(params: {
   sourceType: "passages" | "critical_fields";
-  batchType: "snapshot" | "delta";
+  batchType: "full_snapshot" | "delta";
   idempotencyKey: string;
   file: File;
   manifestFile: File;

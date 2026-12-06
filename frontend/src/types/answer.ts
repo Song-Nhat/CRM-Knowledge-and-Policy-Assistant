@@ -299,7 +299,7 @@ export interface QuarantineItem {
 }
 
 export interface CsvValidationReport {
-  batch_type: "snapshot" | "delta";
+  batch_type: "full_snapshot" | "delta";
   source_type: string;
   expected_rows: number;
   received_rows: number;
@@ -309,4 +309,37 @@ export interface CsvValidationReport {
   batch_id?: string | null;
   imported_rows: number;
   snapshot_age_seconds?: number | null;
+}
+
+export interface LifecycleTransitionResponse {
+  policy_version_id: string;
+  previous_status: PolicyLifecycleStatus;
+  current_status: PolicyLifecycleStatus;
+  actor_id: string;
+  change_impact_report_id?: string | null;
+}
+
+export interface EmergencyDisableState {
+  disabled: boolean;
+  reason?: string | null;
+  fallback_mode: "manual_search_and_referral" | "normal" | string;
+  actor_id?: string | null;
+  updated_at_vn?: string | null;
+  manual_search_endpoint?: string;
+  referral_endpoint?: string;
+  source?: string;
+}
+
+export interface ChangeImpactReportItem {
+  id: string;
+  event_type: string;
+  source_type: string;
+  source_id?: string | null;
+  document_version_id?: string | null;
+  policy_version_id?: string | null;
+  actor_id?: string | null;
+  reason: string;
+  stale_answers_marked: number;
+  active_view_refresh_interval_seconds: number;
+  created_at: string;
 }

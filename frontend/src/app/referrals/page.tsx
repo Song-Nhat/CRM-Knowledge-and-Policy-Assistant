@@ -11,6 +11,7 @@ import {
   listLocalReferrals,
   listUnansweredTopics,
   submitFeedback,
+  updateLocalReferral,
 } from "../../lib/api";
 import type {
   FeedbackCandidateItem,
@@ -23,6 +24,11 @@ import type {
 
 type TabKey = "referrals" | "feedback";
 type StatusFilter = "all" | ReferralStatus;
+type ReferralUpdateDraft = {
+  status: "owner_responded" | "closed";
+  owner_response: string;
+  resolution_note: string;
+};
 
 const STATUS_STYLE: Record<ReferralStatus, { bg: string; fg: string }> = {
   referred: { bg: "var(--warn-bg)", fg: "var(--warn-fg)" },
@@ -106,10 +112,12 @@ export default function ReferralsTrackerPage() {
   const [feedbackAccessDenied, setFeedbackAccessDenied] = useState(false);
   const [loading, setLoading] = useState(false);
   const [creatingReferral, setCreatingReferral] = useState(false);
+  const [updatingReferralId, setUpdatingReferralId] = useState<string | null>(null);
   const [submittingFeedback, setSubmittingFeedback] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [referralForm, setReferralForm] = useState(INITIAL_REFERRAL);
+  const [referralDrafts, setReferralDrafts] = useState<Record<string, ReferralUpdateDraft>>({});
   const [feedbackForm, setFeedbackForm] = useState(INITIAL_FEEDBACK);
 
   const loadTab = useCallback(async (tab: TabKey) => {
@@ -175,6 +183,59 @@ export default function ReferralsTrackerPage() {
       setError(formatApiError(err, "Không thể tạo phiếu chuyển xử lý."));
     } finally {
       setCreatingReferral(false);
+    }
+  }
+
+  function getReferralDraft(ref: ReferralItem): ReferralUpdateDraft {
+    return (
+      referralDrafts[ref.id] ?? {
+        status: ref.status === "owner_responded" ? "closed" : "owner_responded",
+        owner_response: ref.owner_response ?? "",
+        resolution_note: ref.resolution_note ?? "",
+      }
+    );
+  }
+
+  function setReferralDraft(ref: ReferralItem, patch: Partial<ReferralUpdateDraft>) {
+    setReferralDrafts((current) => ({
+      ...current,
+      [ref.id]: {
+        ...getReferralDraft(ref),
+        ...patch,
+      },
+    }));
+  }
+
+  async function handleUpdateReferral(ref: ReferralItem) {
+    const draft = getReferralDraft(ref);
+    const ownerResponse = draft.owner_response.trim();
+    const resolutionNote = draft.resolution_note.trim();
+
+    if (draft.status === "owner_responded" && ownerResponse.length < 3) {
+      setError("Nội dung phản hồi của người xử lý phải có ít nhất 3 ký tự.");
+      return;
+    }
+
+    setUpdatingReferralId(ref.id);
+    setError(null);
+    setNotice(null);
+    try {
+      await updateLocalReferral(ref.id, {
+        status: draft.status,
+        owner_response: draft.status === "owner_responded" ? ownerResponse : undefined,
+        resolution_note: draft.status === "closed" && resolutionNote ? resolutionNote : undefined,
+      });
+      setReferralDrafts((current) => {
+        const next = { ...current };
+        delete next[ref.id];
+        return next;
+      });
+      setNotice(`Đã cập nhật trạng thái phiếu ${ref.id}.`);
+      await loadTab("referrals");
+    } catch (err) {
+      setError(formatApiError(err, "Không thể cập nhật phiếu chuyển xử lý."));
+    } finally {
+      setUpdatingReferralId(null);
     }
   }
 
@@ -465,6 +526,90 @@ export default function ReferralsTrackerPage() {
                     <div style={{ fontSize: 12, color: "var(--text-muted)" }}>
                       Người xử lý: <strong>{formatOwnerLabel(ref.target_owner)}</strong>
                     </div>
+                    {ref.owner_response && (
+                      <div style={{ fontSize: 12.5, color: "var(--text-secondary)" }}>
+                        Phản hồi xử lý: {ref.owner_response}
+                      </div>
+                    )}
+                    {ref.resolution_note && (
+                      <div style={{ fontSize: 12.5, color: "var(--text-secondary)" }}>
+                        Ghi chú đóng phiếu: {ref.resolution_note}
+                      </div>
+                    )}
+                    {ref.status !== "closed" && (() => {
+                      const draft = getReferralDraft(ref);
+                      const isUpdating = updatingReferralId === ref.id;
+                      return (
+                        <div
+                          style={{
+                            display: "flex",
+                            gap: 8,
+                            flexWrap: "wrap",
+                            alignItems: "center",
+                            marginTop: 6,
+                            paddingTop: 8,
+                            borderTop: "1px solid var(--border-subtle)",
+                          }}
+                        >
+                          <select
+                            className="ckpa-input"
+                            aria-label={`Trạng thái mới cho ${ref.id}`}
+                            value={draft.status}
+                            disabled={isUpdating}
+                            onChange={(event) =>
+                              setReferralDraft(ref, {
+                                status: event.target.value as "owner_responded" | "closed",
+                              })
+                            }
+                            style={{ width: "auto", minWidth: 140 }}
+                          >
+                            {ref.status === "referred" && (
+                              <option value="owner_responded">Đã phản hồi</option>
+                            )}
+                            {ref.status === "owner_responded" && (
+                              <option value="closed">Đã đóng</option>
+                            )}
+                          </select>
+
+                          {draft.status === "owner_responded" ? (
+                            <input
+                              type="text"
+                              className="ckpa-input"
+                              aria-label={`Phản hồi xử lý cho ${ref.id}`}
+                              placeholder="Phản hồi của người xử lý (tối thiểu 3 ký tự)..."
+                              value={draft.owner_response}
+                              disabled={isUpdating}
+                              onChange={(event) =>
+                                setReferralDraft(ref, { owner_response: event.target.value })
+                              }
+                              style={{ flex: "1 1 220px" }}
+                            />
+                          ) : (
+                            <input
+                              type="text"
+                              className="ckpa-input"
+                              aria-label={`Ghi chú đóng phiếu cho ${ref.id}`}
+                              placeholder="Ghi chú đóng phiếu (tùy chọn)..."
+                              value={draft.resolution_note}
+                              disabled={isUpdating}
+                              onChange={(event) =>
+                                setReferralDraft(ref, { resolution_note: event.target.value })
+                              }
+                              style={{ flex: "1 1 220px" }}
+                            />
+                          )}
+
+                          <button
+                            type="button"
+                            disabled={isUpdating}
+                            onClick={() => void handleUpdateReferral(ref)}
+                            className="ckpa-btn ckpa-btn-secondary"
+                          >
+                            {isUpdating ? "Đang lưu..." : "Cập nhật"}
+                          </button>
+                        </div>
+                      );
+                    })()}
                   </div>
                 );
               })}
