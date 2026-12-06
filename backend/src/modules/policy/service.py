@@ -1,6 +1,5 @@
 """Policy applicability, authority matrix, and deterministic threshold logic (DAT 03-06)."""
 
-import re
 from datetime import date, datetime
 from decimal import Decimal, InvalidOperation
 from functools import lru_cache
@@ -28,6 +27,7 @@ from src.shared.enums import (
     PolicyLifecycleStatus,
     UserRole,
 )
+from src.shared.scope import scope_matches_filter
 
 _PRIVILEGED_POLICY_ROLES: frozenset[UserRole] = frozenset(
     {
@@ -37,47 +37,6 @@ _PRIVILEGED_POLICY_ROLES: frozenset[UserRole] = frozenset(
     }
 )
 
-_SCOPE_6DIM_KEYS: frozenset[str] = frozenset(
-    {"company", "branch", "role", "customer_category", "product", "transaction_scope"}
-)
-_SCOPE_KEY_ALIASES: dict[str, str] = {"customer_group": "customer_category"}
-_SCOPE_WILDCARDS: frozenset[str] = frozenset({"", "unspecified", "all", "*", "any", "tất cả"})
-
-
-def _parse_scope_6dim(scope_str: str | None) -> dict[str, str]:
-    """Parse non-wildcard 6D scope dimensions from a semicolon-delimited scope string."""
-    if not scope_str:
-        return {}
-    dims: dict[str, str] = {}
-    for token in scope_str.split(";"):
-        part = token.strip()
-        if not part:
-            continue
-        sep = ":" if ":" in part else ("=" if "=" in part else None)
-        if sep is None:
-            continue
-        raw_key, raw_val = part.split(sep, maxsplit=1)
-        key = _SCOPE_KEY_ALIASES.get(raw_key.strip().lower(), raw_key.strip().lower())
-        val = raw_val.strip().lower()
-        if key in _SCOPE_6DIM_KEYS and val not in _SCOPE_WILDCARDS:
-            dims[key] = val
-    return dims
-
-
-def _candidate_matches_scope_filter(candidate_scope: str, request_dims: dict[str, str]) -> bool:
-    """Return True when candidate scope matches every non-wildcard requested 6D dimension."""
-    if not request_dims:
-        return True
-    cand_dims = _parse_scope_6dim(candidate_scope)
-    for key, req_val in request_dims.items():
-        cand_val = cand_dims.get(key)
-        if cand_val is None:
-            continue
-        cand_tokens = {t.strip() for t in re.split(r"[,/|]", cand_val) if t.strip()}
-        if req_val not in cand_tokens:
-            return False
-    return True
-
 
 @lru_cache(maxsize=4)
 def _get_tz(tz_name: str) -> ZoneInfo:
@@ -86,6 +45,13 @@ def _get_tz(tz_name: str) -> ZoneInfo:
 
 class PolicyService:
     """Enforces VN governing-date logic, conflict hold, and typed critical field arithmetic."""
+
+    @staticmethod
+    def _candidate_matches_scope_filter(candidate_scope: str, scope_filter: str | None) -> bool:
+        """Return True when candidate scope matches every non-wildcard requested 6D dimension."""
+        if not scope_filter:
+            return True
+        return scope_matches_filter(candidate_scope, scope_filter)
 
     def resolve_governing_date_vn(
         self, requested_date: date | None
@@ -107,7 +73,6 @@ class PolicyService:
         tz = _get_tz(settings.APP_TIMEZONE)
         gov_date, is_historical, is_future = self.resolve_governing_date_vn(requested_date)
         future_preview = is_future and allow_future_preview
-        request_dims = _parse_scope_6dim(scope_filter)
         eligible: list[ApplicabilityCandidate] = []
 
         for c in candidates:
@@ -121,12 +86,15 @@ class PolicyService:
             eff_from = self._to_vn_date(c.effective_from, tz)
             eff_to = self._to_vn_date(c.effective_to, tz) if c.effective_to else None
             if eff_from <= gov_date and (eff_to is None or gov_date <= eff_to):
-                if _candidate_matches_scope_filter(c.scope, request_dims):
+                if self._candidate_matches_scope_filter(c.scope, scope_filter):
                     eligible.append(c)
 
         tiers = {c.authority_tier for c in eligible if c.authority_tier != AuthorityTier.STAFF_NOTE}
         non_note = [c for c in eligible if c.authority_tier != AuthorityTier.STAFF_NOTE]
-        multiple_same_scope = len(non_note) > 1
+        by_policy: dict[str, list[ApplicabilityCandidate]] = {}
+        for c in non_note:
+            by_policy.setdefault(c.policy_id or "__default__", []).append(c)
+        multiple_same_scope = any(len(group) > 1 for group in by_policy.values())
         contract_vs_policy = (
             AuthorityTier.CUSTOMER_CONTRACT in tiers and AuthorityTier.POLICY in tiers
         )
@@ -433,6 +401,7 @@ class PolicyService:
         candidates = [
             ApplicabilityCandidate(
                 version_id=pv.document_version_id,
+                policy_id=pv.policy_id,
                 authority_tier=tier,
                 status=PolicyLifecycleStatus(pv.status),
                 effective_from=pv.effective_from,

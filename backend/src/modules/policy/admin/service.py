@@ -203,6 +203,7 @@ class AdminService:
         elif target_status in {
             PolicyLifecycleStatus.EFFECTIVE,
             PolicyLifecycleStatus.SUPERSEDED,
+            PolicyLifecycleStatus.SCHEDULED,
         }:
             get_shared_retrieval_cache().invalidate_all()
         return LifecycleTransitionResponse(

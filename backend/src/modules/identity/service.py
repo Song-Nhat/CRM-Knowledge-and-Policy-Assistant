@@ -40,6 +40,7 @@ from src.shared.enums import UserRole
 
 SSO_ASSERTION_PREFIX = "sso:songnhat:g1:"
 ACTIVE_SESSIONS_REDIS_KEY = "ckpa:iam:active_sessions"
+MAX_SESSIONS_PER_USER = 5
 
 
 class IdentityService:
@@ -160,7 +161,8 @@ class IdentityService:
                 for entry in client.zscan_iter(ACTIVE_SESSIONS_REDIS_KEY)
             ]
         if hasattr(client, "zsets"):
-            return [str(k) for k in list(client.zsets.get(ACTIVE_SESSIONS_REDIS_KEY, {}).keys())]
+            zset_map = client.zsets.get(ACTIVE_SESSIONS_REDIS_KEY, {})
+            return [str(k) for k, _ in sorted(zset_map.items(), key=lambda item: item[1])]
         return []
 
     def release_session(self, identifier: str) -> None:
@@ -230,12 +232,17 @@ class IdentityService:
         "local members = redis.call('ZRANGE', KEYS[1], 0, -1) "
         "local users = {} "
         "local count = 0 "
+        "local user_members = {} "
         "for _, m in ipairs(members) do "
         "  local idx = string.find(m, '::', 1, true) "
         "  local uid = idx and string.sub(m, 1, idx - 1) or m "
         "  if not users[uid] then users[uid] = true; count = count + 1 end "
+        "  if uid == ARGV[5] and m ~= ARGV[2] then table.insert(user_members, m) end "
         "end "
         "if not users[ARGV[5]] and count >= tonumber(ARGV[3]) then return 0 end "
+        "local max_per_user = tonumber(ARGV[6]) or 5 "
+        "local excess = #user_members - max_per_user + 1 "
+        "for i = 1, excess do redis.call('ZREM', KEYS[1], user_members[i]) end "
         "redis.call('ZADD', KEYS[1], tonumber(ARGV[4]), ARGV[2]) "
         "return 1"
     )
@@ -261,18 +268,26 @@ class IdentityService:
                         str(settings.PILOT_MAX_CONCURRENT_SESSIONS),
                         str(expiry_ts),
                         user.user_id,
+                        str(MAX_SESSIONS_PER_USER),
                     )
                 )
                 if not acquired:
                     self._raise_session_cap_reached(user)
                 return
             client.zremrangebyscore(ACTIVE_SESSIONS_REDIS_KEY, "-inf", now_ts)
-            active_users = {self._member_user_id(m) for m in self._redis_zset_members(client)}
+            members = self._redis_zset_members(client)
+            active_users = {self._member_user_id(m) for m in members}
             if (
                 user.user_id not in active_users
                 and len(active_users) >= settings.PILOT_MAX_CONCURRENT_SESSIONS
             ):
                 self._raise_session_cap_reached(user)
+            user_members = [
+                m for m in members if self._member_user_id(m) == user.user_id and m != member_key
+            ]
+            excess = len(user_members) - MAX_SESSIONS_PER_USER + 1
+            for old_member in user_members[: max(0, excess)]:
+                client.zrem(ACTIVE_SESSIONS_REDIS_KEY, old_member)
             client.zadd(ACTIVE_SESSIONS_REDIS_KEY, {member_key: expiry_ts})
             return
         except (RedisError, OSError, ValueError) as exc:
@@ -290,6 +305,17 @@ class IdentityService:
                 and len(active_users) >= settings.PILOT_MAX_CONCURRENT_SESSIONS
             ):
                 self._raise_session_cap_reached(user)
+            user_members = sorted(
+                (
+                    (k, exp)
+                    for k, exp in self._active_sessions.items()
+                    if self._member_user_id(k) == user.user_id and k != member_key
+                ),
+                key=lambda item: item[1],
+            )
+            excess = len(user_members) - MAX_SESSIONS_PER_USER + 1
+            for old_key, _ in user_members[: max(0, excess)]:
+                self._active_sessions.pop(old_key, None)
             self._active_sessions[member_key] = expiry
 
     def logout(self, user: AuthenticatedUser) -> dict[str, object]:

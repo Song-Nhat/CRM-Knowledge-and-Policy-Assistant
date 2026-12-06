@@ -3,6 +3,7 @@
 import math
 import re
 import unicodedata
+from collections.abc import Sequence
 from datetime import date, datetime
 from functools import lru_cache
 from zoneinfo import ZoneInfo
@@ -24,6 +25,7 @@ from src.modules.knowledge.schemas import PassageSummary
 from src.shared.auth import AuthenticatedUser, check_policy_audience
 from src.shared.contracts import HybridQuerySpec
 from src.shared.enums import PolicyLifecycleStatus
+from src.shared.scope import scope_matches_filter
 
 UNACCENT_NEGATIONS_MAP: dict[str, str] = {
     "khong duoc": "không được",
@@ -131,40 +133,9 @@ class RetrievalService:
             "preserved_negations": negations,
         }
 
-    @staticmethod
-    def _parse_scope_dims(raw_scope: str) -> dict[str, str]:
-        dims: dict[str, str] = {}
-        for part in raw_scope.split(";"):
-            if ":" not in part:
-                continue
-            k, v = part.split(":", 1)
-            key = k.strip().lower()
-            val = v.strip().lower()
-            if key == "customer_category":
-                key = "customer_group"
-            if key == "company" and val == "songnhat":
-                val = "sn"
-            if key:
-                dims[key] = val
-        return dims
-
     @classmethod
     def _scope_matches(cls, passage_scope: str, scope_filter: str) -> bool:
-        clean_filter = scope_filter.strip().lower()
-        clean_passage = passage_scope.strip().lower()
-        if not clean_filter or clean_filter == "all" or clean_passage == "all":
-            return True
-        if ":" in clean_filter and ":" in clean_passage:
-            req_dims = cls._parse_scope_dims(clean_filter)
-            p_dims = cls._parse_scope_dims(clean_passage)
-            for key, req_val in req_dims.items():
-                if req_val in {"", "all", "*"}:
-                    continue
-                p_val = p_dims.get(key)
-                if p_val and p_val not in {"", "all", "*"} and p_val != req_val:
-                    return False
-            return True
-        return clean_filter in clean_passage
+        return scope_matches_filter(passage_scope, scope_filter)
 
     def prefilter_passages(
         self,
@@ -295,6 +266,7 @@ class RetrievalService:
         spec: HybridQuerySpec,
         *,
         db: object | None = None,
+        query_embedding: Sequence[float] | None = None,
     ) -> list[PassageSummary]:
         """Run pre-filtered Vietnamese hybrid retrieval (RBAC & lifecycle BEFORE ranking)."""
         normalized, expanded = self.normalize_query_vi(spec.query)
@@ -309,10 +281,13 @@ class RetrievalService:
                 top_k=spec.top_k,
             )
 
-        cache = self._cache or get_shared_retrieval_cache()
-        cached = cache.get(user, spec)
-        if cached is not None:
-            return cached
+        cache: PermissionScopedRetrievalCache | None = self._cache
+        if cache is None and settings.APP_ENV.strip().lower() not in {"staging", "production"}:
+            cache = get_shared_retrieval_cache()
+        if cache is not None:
+            cached = cache.get(user, spec)
+            if cached is not None:
+                return cached
 
         stmt = (
             select(Passage, DocumentVersion)
@@ -411,42 +386,41 @@ class RetrievalService:
         trgm_ranks = {pid: rank for rank, pid in enumerate(trgm_ordered, start=1)}
 
         vector_ranks: dict[str, int] = {}
-        try:
-            emb_stmt = select(PassageEmbedding.passage_id, PassageEmbedding.embedding).where(
-                PassageEmbedding.passage_id.in_([p.passage_id for p in prefiltered])
-            )
-            if hasattr(db, "begin_nested"):
-                async with db.begin_nested():  # type: ignore[attr-defined]
-                    emb_rows = (await db.execute(emb_stmt)).all()  # type: ignore[attr-defined]
-            else:
-                emb_rows = (await db.execute(emb_stmt)).all()  # type: ignore[attr-defined]
-            vec_scores: list[tuple[float, str]] = []
-            for pid, raw_vec in emb_rows:
-                if raw_vec is None:
-                    continue
-                vec = [float(x) for x in raw_vec]
-                if not vec:
-                    continue
-                norm = math.sqrt(sum(v * v for v in vec))
-                if norm <= 0.0:
-                    continue
-                # Deterministic query projection onto embedding space when no live query vector
-                dim = len(vec)
-                q_proj = [0.0] * dim
-                for tok in query_terms or {normalized}:
-                    idx = sum(ord(ch) for ch in tok) % dim
-                    q_proj[idx] += 1.0
-                q_norm = math.sqrt(sum(v * v for v in q_proj))
-                sim = (
-                    sum(a * b for a, b in zip(vec, q_proj, strict=False)) / (norm * q_norm)
-                    if q_norm > 0.0
-                    else 0.0
-                )
-                vec_scores.append((sim, str(pid)))
-            vec_scores.sort(key=lambda item: (-item[0], item[1]))
-            vector_ranks = {pid: rank for rank, (_, pid) in enumerate(vec_scores, start=1)}
-        except Exception:
-            vector_ranks = {}
+        if query_embedding is not None:
+            q_vec = [float(x) for x in query_embedding]
+            q_norm = math.sqrt(sum(v * v for v in q_vec))
+            if q_vec and q_norm > 0.0:
+                try:
+                    emb_stmt = select(
+                        PassageEmbedding.passage_id, PassageEmbedding.embedding
+                    ).where(
+                        PassageEmbedding.passage_id.in_([p.passage_id for p in prefiltered])
+                    )
+                    if hasattr(db, "begin_nested"):
+                        async with db.begin_nested():  # type: ignore[attr-defined]
+                            emb_rows = (await db.execute(emb_stmt)).all()  # type: ignore[attr-defined]
+                    else:
+                        emb_rows = (await db.execute(emb_stmt)).all()  # type: ignore[attr-defined]
+                    vec_scores: list[tuple[float, str]] = []
+                    q_dim = len(q_vec)
+                    for pid, raw_vec in emb_rows:
+                        if raw_vec is None:
+                            continue
+                        vec = [float(x) for x in raw_vec]
+                        if len(vec) != q_dim:
+                            continue
+                        norm = math.sqrt(sum(v * v for v in vec))
+                        if norm <= 0.0:
+                            continue
+                        sim = sum(a * b for a, b in zip(vec, q_vec, strict=True)) / (norm * q_norm)
+                        if sim > 0.0:
+                            vec_scores.append((sim, str(pid)))
+                    vec_scores.sort(key=lambda item: (-item[0], item[1]))
+                    vector_ranks = {
+                        pid: rank for rank, (_, pid) in enumerate(vec_scores, start=1)
+                    }
+                except Exception:
+                    vector_ranks = {}
 
         rrf_scores = {
             p.passage_id: self.compute_rrf_score(
@@ -463,7 +437,8 @@ class RetrievalService:
         )
         limit = min(spec.top_k or settings.ANSWER_MAX_PASSAGES, settings.ANSWER_MAX_PASSAGES)
         result = ranked[:limit]
-        cache.put(user, spec, result)
+        if cache is not None:
+            cache.put(user, spec, result)
         return result
 
     def search_prefiltered_candidates(
