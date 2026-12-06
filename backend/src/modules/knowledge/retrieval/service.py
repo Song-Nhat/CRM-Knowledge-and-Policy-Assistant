@@ -26,10 +26,18 @@ from src.modules.knowledge.retrieval.models import (
 from src.modules.knowledge.schemas import PassageSummary
 from src.shared.auth import AuthenticatedUser, check_policy_audience
 from src.shared.contracts import HybridQuerySpec
-from src.shared.enums import PolicyLifecycleStatus
+from src.shared.enums import PolicyLifecycleStatus, UserRole
 from src.shared.scope import scope_matches_filter
 
 logger = logging.getLogger(__name__)
+
+_PRIVILEGED_LIFECYCLE_ROLES: frozenset[UserRole] = frozenset(
+    {
+        UserRole.POLICY_OWNER,
+        UserRole.STEWARD,
+        UserRole.ADMINISTRATOR,
+    }
+)
 
 UNACCENT_NEGATIONS_MAP: dict[str, str] = {
     "khong duoc": "không được",
@@ -152,6 +160,7 @@ class RetrievalService:
         allow_future_preview: bool = False,
         top_k: int | None = None,
         enforce_limit: bool = True,
+        status_filter: set[PolicyLifecycleStatus] | None = None,
     ) -> list[PassageSummary]:
         """Enforce RBAC (SEC 01) and strict 7 lifecycle states (KNW 03) BEFORE ranking.
 
@@ -167,6 +176,8 @@ class RetrievalService:
         """
         limit = min(top_k or settings.ANSWER_MAX_PASSAGES, settings.ANSWER_MAX_PASSAGES)
         filtered: list[PassageSummary] = []
+        is_privileged = bool(user.roles & _PRIVILEGED_LIFECYCLE_ROLES)
+        privileged_status_mode = bool(status_filter) and is_privileged
 
         tz = _get_tz(settings.APP_TIMEZONE)
         target_date = governing_date
@@ -200,51 +211,62 @@ class RetrievalService:
                 continue
 
             # 5. Strict 7-State Policy Lifecycle Filtering (KNW 03)
-            # 5a. Withdrawn or tombstoned is STRICT FAIL-CLOSED
-            if p.is_tombstoned or p.status == PolicyLifecycleStatus.WITHDRAWN:
+            # 5a. Tombstoned records are ALWAYS excluded
+            if p.is_tombstoned:
                 continue
 
-            # 5b. Ingestion / Governance / Pre-publication states are 100% rejected
-            if p.status in {
-                PolicyLifecycleStatus.DRAFT,
-                PolicyLifecycleStatus.OWNER_REVIEWED,
-                PolicyLifecycleStatus.APPROVED,
-                PolicyLifecycleStatus.QUARANTINED,
-                PolicyLifecycleStatus.FEEDBACK_CANDIDATE,
-            }:
-                continue
-
-            # 5c. Scheduled policies (future)
-            if p.status == PolicyLifecycleStatus.SCHEDULED:
-                if not allow_future_preview:
+            if privileged_status_mode and status_filter is not None:
+                if p.status not in status_filter:
                     continue
-                eff_start = _to_vn_date(p.effective_from, tz)
-                if target_date < eff_start and not allow_future_preview:
+            else:
+                # Withdrawn is STRICT FAIL-CLOSED for non-privileged / default retrieval
+                if p.status == PolicyLifecycleStatus.WITHDRAWN:
                     continue
 
-            # 5d. Superseded policies (historical)
-            elif p.status == PolicyLifecycleStatus.SUPERSEDED:
-                if not allow_historical:
+                # 5b. Ingestion / Governance / Pre-publication states are 100% rejected
+                if p.status in {
+                    PolicyLifecycleStatus.DRAFT,
+                    PolicyLifecycleStatus.OWNER_REVIEWED,
+                    PolicyLifecycleStatus.APPROVED,
+                    PolicyLifecycleStatus.QUARANTINED,
+                    PolicyLifecycleStatus.FEEDBACK_CANDIDATE,
+                }:
                     continue
-                if target_date is not None:
-                    eff_start = _to_vn_date(p.effective_from, tz)
-                    if target_date < eff_start:
+
+                # 5c. Scheduled policies (future)
+                if p.status == PolicyLifecycleStatus.SCHEDULED:
+                    if not allow_future_preview:
                         continue
-                    if p.effective_to is not None:
-                        eff_end = _to_vn_date(p.effective_to, tz)
-                        if target_date > eff_end:
-                            continue
-
-            # 5e. Effective policies (current active)
-            elif p.status == PolicyLifecycleStatus.EFFECTIVE:
-                if target_date is not None:
                     eff_start = _to_vn_date(p.effective_from, tz)
-                    if target_date < eff_start:
+                    if target_date < eff_start and not allow_future_preview:
                         continue
-                    if p.effective_to is not None:
-                        eff_end = _to_vn_date(p.effective_to, tz)
-                        if target_date > eff_end:
+
+                # 5d. Superseded policies (historical)
+                elif p.status == PolicyLifecycleStatus.SUPERSEDED:
+                    if not allow_historical:
+                        continue
+                    if target_date is not None:
+                        eff_start = _to_vn_date(p.effective_from, tz)
+                        if target_date < eff_start:
                             continue
+                        if p.effective_to is not None:
+                            eff_end = _to_vn_date(p.effective_to, tz)
+                            if target_date > eff_end:
+                                continue
+
+                # 5e. Effective policies (current active)
+                elif p.status == PolicyLifecycleStatus.EFFECTIVE:
+                    if target_date is not None:
+                        eff_start = _to_vn_date(p.effective_from, tz)
+                        if target_date < eff_start:
+                            continue
+                        if p.effective_to is not None:
+                            eff_end = _to_vn_date(p.effective_to, tz)
+                            if target_date > eff_end:
+                                continue
+
+                if status_filter and p.status not in status_filter:
+                    continue
 
             filtered.append(p)
             if enforce_limit and len(filtered) >= limit:
@@ -280,6 +302,7 @@ class RetrievalService:
         *,
         db: object | None = None,
         query_embedding: Sequence[float] | None = None,
+        status_filter: set[PolicyLifecycleStatus] | None = None,
     ) -> list[PassageSummary]:
         """Run pre-filtered Vietnamese hybrid retrieval (RBAC & lifecycle BEFORE ranking)."""
         normalized, expanded = self.normalize_query_vi(spec.query)
@@ -292,24 +315,35 @@ class RetrievalService:
                 allow_historical=spec.allow_historical,
                 allow_future_preview=spec.allow_future_preview,
                 top_k=spec.top_k,
+                status_filter=status_filter,
             )
 
-        cache: PermissionScopedRetrievalCache = (
-            self._cache if self._cache is not None else get_shared_retrieval_cache()
+        cache: PermissionScopedRetrievalCache | None = (
+            None
+            if status_filter
+            else (self._cache if self._cache is not None else get_shared_retrieval_cache())
         )
-        cached = await asyncio.to_thread(cache.get, user, spec)
-        if cached is not None:
-            return cached
+        if cache is not None:
+            cached = await asyncio.to_thread(cache.get, user, spec)
+            if cached is not None:
+                return cached
 
+        is_privileged = bool(user.roles & _PRIVILEGED_LIFECYCLE_ROLES)
+        include_withdrawn = (
+            is_privileged
+            and bool(status_filter)
+            and PolicyLifecycleStatus.WITHDRAWN in (status_filter or set())
+        )
         stmt = (
             select(Passage, DocumentVersion)
             .join(DocumentVersion, Passage.document_version_id == DocumentVersion.id)
-            .where(
-                Passage.is_tombstoned.is_(False),
+            .where(Passage.is_tombstoned.is_(False))
+        )
+        if not include_withdrawn:
+            stmt = stmt.where(
                 Passage.status != PolicyLifecycleStatus.WITHDRAWN.value,
                 DocumentVersion.status != PolicyLifecycleStatus.WITHDRAWN.value,
             )
-        )
         if spec.applicable_version_ids:
             stmt = stmt.where(Passage.document_version_id.in_(spec.applicable_version_ids))
         else:
@@ -348,6 +382,7 @@ class RetrievalService:
             allow_historical=spec.allow_historical,
             allow_future_preview=spec.allow_future_preview,
             enforce_limit=False,
+            status_filter=status_filter,
         )
         if not prefiltered:
             return []
@@ -449,7 +484,8 @@ class RetrievalService:
         )
         limit = min(spec.top_k or settings.ANSWER_MAX_PASSAGES, settings.ANSWER_MAX_PASSAGES)
         result = ranked[:limit]
-        await asyncio.to_thread(cache.put, user, spec, result)
+        if cache is not None:
+            await asyncio.to_thread(cache.put, user, spec, result)
         return result
 
     def search_prefiltered_candidates(
