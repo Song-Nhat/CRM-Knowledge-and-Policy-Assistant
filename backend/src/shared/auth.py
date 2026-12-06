@@ -1,5 +1,6 @@
 """Authentication, 4-role IAM & RBAC enforcement (SEC 01, SEC 06, SRS-FR-02)."""
 
+import asyncio
 import re
 import uuid
 from collections.abc import Callable, Coroutine
@@ -314,7 +315,7 @@ def create_access_token(
         "branch": user.branch,
         "allowed_audiences": sorted(user.allowed_audiences),
         "env": target_env,
-        "jti": uuid.uuid4().hex,
+        "jti": user.jti or uuid.uuid4().hex,
         "iat": int(now.timestamp()),
         "exp": int((now + timedelta(minutes=ttl_minutes)).timestamp()),
     }
@@ -405,7 +406,7 @@ def verify_access_token(token: str) -> AuthenticatedUser:
 
 async def get_current_user(token: str = Depends(oauth2_scheme)) -> AuthenticatedUser:
     """Authenticate organizational bearer token and fail closed on any anomaly (SEC 01)."""
-    return verify_access_token(token)
+    return await asyncio.to_thread(verify_access_token, token)
 
 
 def require_roles(

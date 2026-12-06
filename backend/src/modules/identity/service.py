@@ -1,7 +1,12 @@
 """Identity, 4-role IAM, session concurrency cap, and SEC 08 audit trail service."""
 
+import asyncio
 import json
 import re
+import threading
+import uuid
+from collections import deque
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from typing import Any, NoReturn
 from zoneinfo import ZoneInfo
@@ -41,7 +46,8 @@ class IdentityService:
 
     def __init__(self) -> None:
         self._active_sessions: dict[str, datetime] = {}
-        self._audit_events: list[dict[str, object]] = []
+        self._sessions_lock = threading.Lock()
+        self._audit_events: deque[dict[str, object]] = deque(maxlen=1000)
 
     @staticmethod
     def _is_production() -> bool:
@@ -85,18 +91,47 @@ class IdentityService:
 
     def reset_sessions(self) -> None:
         """Clear active session tracker in memory and Redis for deterministic testing."""
-        self._active_sessions.clear()
+        with self._sessions_lock:
+            self._active_sessions.clear()
         try:
             client = get_iam_redis_client()
             client.delete(ACTIVE_SESSIONS_REDIS_KEY)
         except (RedisError, OSError, ValueError):
             pass
 
-    def release_session(self, user_id: str) -> None:
-        """Release an active named-user session slot (fail-closed 503 in prod if Redis down)."""
+    @staticmethod
+    def _session_member_key(user: AuthenticatedUser) -> str:
+        """Key active-session ZSET members by user_id::jti (fallback user_id if jti empty)."""
+        return f"{user.user_id}::{user.jti}" if user.jti else user.user_id
+
+    @staticmethod
+    def _member_user_id(member: str) -> str:
+        """Extract canonical user_id from a ZSET session member key."""
+        return member.split("::", 1)[0]
+
+    @staticmethod
+    def _redis_zset_members(client: object) -> list[str]:
+        if hasattr(client, "zrange"):
+            return [str(m) for m in client.zrange(ACTIVE_SESSIONS_REDIS_KEY, 0, -1)]
+        if hasattr(client, "zscan_iter"):
+            return [
+                str(entry[0] if isinstance(entry, tuple) else entry)
+                for entry in client.zscan_iter(ACTIVE_SESSIONS_REDIS_KEY)
+            ]
+        if hasattr(client, "zsets"):
+            return [str(k) for k in list(client.zsets.get(ACTIVE_SESSIONS_REDIS_KEY, {}).keys())]
+        return []
+
+    def release_session(self, identifier: str) -> None:
+        """Release an active session slot (or all user_id::* slots when given bare user_id)."""
+        prefix = f"{identifier}::"
         try:
             client = get_iam_redis_client()
-            client.zrem(ACTIVE_SESSIONS_REDIS_KEY, user_id)
+            removed = int(client.zrem(ACTIVE_SESSIONS_REDIS_KEY, identifier) or 0)
+            if removed == 0 or "::" not in identifier:
+                for member in self._redis_zset_members(client):
+                    if member.startswith(prefix):
+                        client.zrem(ACTIVE_SESSIONS_REDIS_KEY, member)
             return
         except (RedisError, OSError, ValueError) as exc:
             if self._is_production():
@@ -104,14 +139,21 @@ class IdentityService:
                     status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
                     detail="IAM session store (Redis) unavailable (fail-closed SEC 01).",
                 ) from exc
-        self._active_sessions.pop(user_id, None)
+        with self._sessions_lock:
+            popped = self._active_sessions.pop(identifier, None)
+            if popped is None or "::" not in identifier:
+                for key in [k for k in list(self._active_sessions.keys()) if k.startswith(prefix)]:
+                    self._active_sessions.pop(key, None)
 
     def _get_active_sessions_count(self) -> int:
-        """Return active concurrent session count from Redis ZSET or dev/test memory fallback."""
+        """Return active distinct-user session count from Redis ZSET or dev/test memory."""
         now_ts = datetime.now(UTC).timestamp()
         try:
             client = get_iam_redis_client()
             client.zremrangebyscore(ACTIVE_SESSIONS_REDIS_KEY, "-inf", now_ts)
+            members = self._redis_zset_members(client)
+            if members or not hasattr(client, "zcard"):
+                return len({self._member_user_id(m) for m in members})
             return int(client.zcard(ACTIVE_SESSIONS_REDIS_KEY))
         except (RedisError, OSError, ValueError) as exc:
             if self._is_production():
@@ -119,8 +161,9 @@ class IdentityService:
                     status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
                     detail="IAM session store (Redis) unavailable (fail-closed SEC 01).",
                 ) from exc
-        self._prune_expired_sessions()
-        return len(self._active_sessions)
+        with self._sessions_lock:
+            self._prune_expired_sessions()
+            return len({self._member_user_id(k) for k in self._active_sessions})
 
     def _raise_session_cap_reached(self, user: AuthenticatedUser) -> NoReturn:
         self._record_sec08_audit(
@@ -143,19 +186,26 @@ class IdentityService:
 
     _ACQUIRE_SESSION_LUA = (
         "redis.call('ZREMRANGEBYSCORE', KEYS[1], '-inf', tonumber(ARGV[1])) "
-        "local existing = redis.call('ZSCORE', KEYS[1], ARGV[2]) "
-        "local count = redis.call('ZCARD', KEYS[1]) "
-        "if not existing and count >= tonumber(ARGV[3]) then return 0 end "
+        "local members = redis.call('ZRANGE', KEYS[1], 0, -1) "
+        "local users = {} "
+        "local count = 0 "
+        "for _, m in ipairs(members) do "
+        "  local idx = string.find(m, '::', 1, true) "
+        "  local uid = idx and string.sub(m, 1, idx - 1) or m "
+        "  if not users[uid] then users[uid] = true; count = count + 1 end "
+        "end "
+        "if not users[ARGV[5]] and count >= tonumber(ARGV[3]) then return 0 end "
         "redis.call('ZADD', KEYS[1], tonumber(ARGV[4]), ARGV[2]) "
         "return 1"
     )
 
     def _acquire_session_slot(self, user: AuthenticatedUser) -> None:
-        """Atomically enforce 5-concurrent-session cap via Redis Lua (fail-closed 503 in prod)."""
+        """Atomically enforce 5-concurrent-user cap via Redis Lua (fail-closed 503 in prod)."""
         now = datetime.now(UTC)
         now_ts = now.timestamp()
         expiry = now + timedelta(minutes=settings.JWT_ACCESS_TOKEN_EXPIRE_MINUTES)
         expiry_ts = expiry.timestamp()
+        member_key = self._session_member_key(user)
 
         try:
             client = get_iam_redis_client()
@@ -166,20 +216,23 @@ class IdentityService:
                         1,
                         ACTIVE_SESSIONS_REDIS_KEY,
                         str(now_ts),
-                        user.user_id,
+                        member_key,
                         str(settings.PILOT_MAX_CONCURRENT_SESSIONS),
                         str(expiry_ts),
+                        user.user_id,
                     )
                 )
                 if not acquired:
                     self._raise_session_cap_reached(user)
                 return
             client.zremrangebyscore(ACTIVE_SESSIONS_REDIS_KEY, "-inf", now_ts)
-            existing = client.zscore(ACTIVE_SESSIONS_REDIS_KEY, user.user_id)
-            active_count = int(client.zcard(ACTIVE_SESSIONS_REDIS_KEY))
-            if existing is None and active_count >= settings.PILOT_MAX_CONCURRENT_SESSIONS:
+            active_users = {self._member_user_id(m) for m in self._redis_zset_members(client)}
+            if (
+                user.user_id not in active_users
+                and len(active_users) >= settings.PILOT_MAX_CONCURRENT_SESSIONS
+            ):
                 self._raise_session_cap_reached(user)
-            client.zadd(ACTIVE_SESSIONS_REDIS_KEY, {user.user_id: expiry_ts})
+            client.zadd(ACTIVE_SESSIONS_REDIS_KEY, {member_key: expiry_ts})
             return
         except (RedisError, OSError, ValueError) as exc:
             if self._is_production():
@@ -188,19 +241,21 @@ class IdentityService:
                     detail="IAM session store (Redis) unavailable (fail-closed SEC 01).",
                 ) from exc
 
-        self._prune_expired_sessions()
-        if (
-            user.user_id not in self._active_sessions
-            and len(self._active_sessions) >= settings.PILOT_MAX_CONCURRENT_SESSIONS
-        ):
-            self._raise_session_cap_reached(user)
-        self._active_sessions[user.user_id] = expiry
+        with self._sessions_lock:
+            self._prune_expired_sessions()
+            active_users = {self._member_user_id(k) for k in self._active_sessions}
+            if (
+                user.user_id not in active_users
+                and len(active_users) >= settings.PILOT_MAX_CONCURRENT_SESSIONS
+            ):
+                self._raise_session_cap_reached(user)
+            self._active_sessions[member_key] = expiry
 
     def logout(self, user: AuthenticatedUser) -> dict[str, object]:
         """Revoke JWT first (fail-closed), then release active session slot and record audit."""
         if user.jti:
             revoke_access_token(user.jti, user.exp)
-        self.release_session(user.user_id)
+        self.release_session(self._session_member_key(user))
         role_str = ",".join(sorted(r.value for r in user.roles))
         self._record_sec08_audit(
             actor_id=user.user_id,
@@ -370,7 +425,7 @@ class IdentityService:
                     select(User).where(User.is_active.is_(True), User.id == sub)
                 )
                 db_user = user_result.scalar_one_or_none()
-            if db_user is None and email and (not sub or claims.get("email_verified") is True):
+            if db_user is None and email and claims.get("email_verified") is True:
                 email_result = await db.execute(
                     select(User).where(User.is_active.is_(True), func.lower(User.email) == email)
                 )
@@ -468,10 +523,9 @@ class IdentityService:
             allowed_audiences=audiences,
         )
 
-    def _issue_jwt_for_user(
+    def _finalize_jwt_for_user(
         self, user: AuthenticatedUser, iso: dict[str, object]
     ) -> TokenResponse:
-        self._acquire_session_slot(user)
         token = create_access_token(user)
         role_str = ",".join(sorted(r.value for r in user.roles))
         self._record_sec08_audit(
@@ -487,6 +541,14 @@ class IdentityService:
             token_type="bearer",
             expires_in_seconds=settings.JWT_ACCESS_TOKEN_EXPIRE_MINUTES * 60,
         )
+
+    def _issue_jwt_for_user(
+        self, user: AuthenticatedUser, iso: dict[str, object]
+    ) -> TokenResponse:
+        if not user.jti:
+            user = replace(user, jti=uuid.uuid4().hex)
+        self._acquire_session_slot(user)
+        return self._finalize_jwt_for_user(user, iso)
 
     def exchange_token(self, id_token: str) -> TokenResponse:
         """Exchange a Gate G1 organizational assertion for an environment-bound JWT (SEC 01)."""
@@ -519,7 +581,10 @@ class IdentityService:
             user = self._resolve_g1_prefix_user(cleaned)
         else:
             user = await self._resolve_oidc_user(cleaned, db)
-        return self._issue_jwt_for_user(user, iso)
+        if not user.jti:
+            user = replace(user, jti=uuid.uuid4().hex)
+        await asyncio.to_thread(self._acquire_session_slot, user)
+        return self._finalize_jwt_for_user(user, iso)
 
     def get_profile(self, user: AuthenticatedUser) -> UserProfileResponse:
         """Serialize effective organizational identity and least-privilege grants."""
