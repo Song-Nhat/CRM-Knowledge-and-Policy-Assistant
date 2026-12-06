@@ -144,7 +144,7 @@ export function formatApiError(
 }
 
 async function requestJson<T>(path: string, init?: RequestInit): Promise<T> {
-  const token = getStoredAccessToken();
+  const token = path === "/identity/token" ? null : getStoredAccessToken();
   const response = await fetch(`${API_BASE}/api/v1${path}`, {
     ...init,
     headers: {
@@ -166,6 +166,9 @@ async function requestJson<T>(path: string, init?: RequestInit): Promise<T> {
 
 /** Exchange an OIDC/SSO assertion for an env-bound JWT and load user profile (SEC 01). */
 export async function exchangeToken(idToken: string): Promise<UserProfile> {
+  if (getStoredAccessToken()) {
+    await logoutSession();
+  }
   const tokenRes = await requestJson<AuthTokenResponse>("/identity/token", {
     method: "POST",
     body: JSON.stringify({ id_token: idToken.trim() }),
@@ -181,7 +184,7 @@ export async function exchangeToken(idToken: string): Promise<UserProfile> {
     notifyAuthChange();
     return profile;
   } catch (err) {
-    clearStoredAuth();
+    await logoutSession();
     throw err;
   }
 }

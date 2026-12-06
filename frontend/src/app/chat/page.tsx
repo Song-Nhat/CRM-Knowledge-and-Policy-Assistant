@@ -14,6 +14,7 @@ import {
   askFollowUpQuestion,
   askPolicyQuestion,
   createLocalReferral,
+  formatApiError,
   regenerateAnswerPackage,
   submitKNW01Flag,
   verifyAnswerCurrentState,
@@ -245,9 +246,7 @@ export default function ChatWorkspacePage() {
     } catch (err) {
       if (reqId !== reqSeqRef.current) return;
       setLastLatencyMs(Math.round(performance.now() - startedAt));
-      setStatusNote(
-        err instanceof Error ? err.message : "Không thể kết nối máy chủ kiểm chứng."
-      );
+      setStatusNote(formatApiError(err, "Không thể kết nối máy chủ kiểm chứng."));
     } finally {
       if (reqId === reqSeqRef.current) {
         setLoading(false);
@@ -274,7 +273,7 @@ export default function ChatWorkspacePage() {
       });
       setStatusNote(`Đã tạo phiếu chuyển xử lý nội bộ: ${ticket.id}`);
     } catch (err) {
-      setStatusNote(err instanceof Error ? err.message : "Lỗi tạo phiếu chuyển xử lý.");
+      setStatusNote(formatApiError(err, "Lỗi tạo phiếu chuyển xử lý."));
     }
   }, []);
 
@@ -307,7 +306,10 @@ export default function ChatWorkspacePage() {
       statusNote.includes("STALE") ||
       statusNote.includes("Lỗi") ||
       statusNote.startsWith("API ") ||
-      statusNote.includes("Không thể"));
+      statusNote.includes("Không thể") ||
+      statusNote.includes("Bạn không có quyền") ||
+      statusNote.includes("Phiên đăng nhập") ||
+      statusNote.includes("Hệ thống đang đạt giới hạn"));
   const piiMatches = detectClientPii(question);
   const scopeDims = parseScope(scope);
 

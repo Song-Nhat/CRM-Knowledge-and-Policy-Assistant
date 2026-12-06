@@ -18,13 +18,7 @@ const NAV_ITEMS = [
   { href: "/admin", label: "Quản trị", key: "admin" },
 ];
 
-const ADMIN_NAV_ROLES = new Set([
-  "administrator",
-  "steward",
-  "knowledge_steward",
-  "policy_owner",
-  "privacy_security_owner",
-]);
+const ADMIN_NAV_ROLES = new Set(["administrator", "steward", "policy_owner"]);
 
 const ROUTE_TITLES: Record<string, string> = {
   "/": "Tổng quan",
@@ -115,8 +109,10 @@ export default function AppShell({ children }: { children: ReactNode }) {
         router.replace("/login");
         return;
       }
+      const currentUrl =
+        typeof window !== "undefined" ? pathname + window.location.search : pathname;
       const target =
-        pathname === "/" ? "/login" : `/login?next=${encodeURIComponent(pathname)}`;
+        pathname === "/" ? "/login" : `/login?next=${encodeURIComponent(currentUrl)}`;
       router.replace(target);
     }
   }, [authReady, hasToken, isLoginRoute, pathname, router]);

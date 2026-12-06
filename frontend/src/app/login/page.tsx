@@ -2,20 +2,39 @@
 
 import { useRouter } from "next/navigation";
 import { useEffect, useState, type FormEvent } from "react";
-import { ApiError, exchangeToken, getStoredAccessToken, getStoredUserProfile } from "../../lib/api";
+import {
+  exchangeToken,
+  formatApiError,
+  getStoredAccessToken,
+  getStoredUserProfile,
+} from "../../lib/api";
+
+const SHOW_DEV_LOGIN =
+  process.env.NODE_ENV !== "production" || process.env.NEXT_PUBLIC_ENABLE_DEV_LOGIN === "true";
 
 const G1_DEV_ACCOUNTS = [
   { id: "p4-tra-my", label: "Trà My (P4 · Reader)", role: "reader" },
   { id: "p2-huu-tai", label: "Hữu Tài (P2 · Policy Owner)", role: "policy_owner" },
   { id: "p3-chi-kha", label: "Chí Kha (P3 · Steward)", role: "knowledge_steward" },
-  { id: "s5-ngoc-duy", label: "Ngọc Duy (S5 · Security)", role: "privacy_security_owner" },
-  { id: "p5-anh-khoa", label: "Anh Khoa (P5 · Admin)", role: "administrator" },
+  { id: "s5-ngoc-duy", label: "Ngọc Duy (S5 · Admin)", role: "administrator" },
+  { id: "p5-anh-khoa", label: "Anh Khoa (P5 · Admin & Security)", role: "administrator" },
 ];
 
 function resolveNextPath(): string {
   if (typeof window === "undefined") return "/chat";
   const next = new URLSearchParams(window.location.search).get("next") ?? "";
-  return next.startsWith("/") && !next.startsWith("//") && next !== "/login" ? next : "/chat";
+  if (!next.startsWith("/") || next.startsWith("//") || next.startsWith("/\\")) {
+    return "/chat";
+  }
+  try {
+    const url = new URL(next, window.location.origin);
+    if (url.origin !== window.location.origin || url.pathname.startsWith("/login")) {
+      return "/chat";
+    }
+    return url.pathname + url.search + url.hash;
+  } catch {
+    return "/chat";
+  }
 }
 
 export default function LoginPage() {
@@ -43,11 +62,7 @@ export default function LoginPage() {
       await exchangeToken(trimmed);
       router.push(resolveNextPath());
     } catch (err) {
-      if (err instanceof ApiError) {
-        setError(`Đăng nhập thất bại (${err.status}): ${err.message}`);
-      } else {
-        setError("Không kết nối được tới máy chủ xác thực. Vui lòng thử lại.");
-      }
+      setError(formatApiError(err, "Không kết nối được tới máy chủ xác thực. Vui lòng thử lại."));
     } finally {
       setLoading(false);
     }
@@ -143,29 +158,31 @@ export default function LoginPage() {
         </form>
       </div>
 
-      <div className="ckpa-card" style={{ display: "grid", gap: 10 }}>
-        <div style={{ fontSize: 12.5, fontWeight: 600, color: "var(--text-secondary)" }}>
-          Đăng nhập nhanh (môi trường thử nghiệm nội bộ)
+      {SHOW_DEV_LOGIN && (
+        <div className="ckpa-card" style={{ display: "grid", gap: 10 }}>
+          <div style={{ fontSize: 12.5, fontWeight: 600, color: "var(--text-secondary)" }}>
+            Đăng nhập nhanh (môi trường thử nghiệm nội bộ)
+          </div>
+          <div style={{ display: "flex", flexWrap: "wrap", gap: 8 }}>
+            {G1_DEV_ACCOUNTS.map((acc) => (
+              <button
+                key={acc.id}
+                type="button"
+                disabled={loading}
+                onClick={() => {
+                  const assertion = `sso:songnhat:g1:${acc.id}`;
+                  setIdToken(assertion);
+                  void doLogin(assertion);
+                }}
+                className="ckpa-chip"
+                style={{ cursor: "pointer", padding: "6px 10px" }}
+              >
+                {acc.label}
+              </button>
+            ))}
+          </div>
         </div>
-        <div style={{ display: "flex", flexWrap: "wrap", gap: 8 }}>
-          {G1_DEV_ACCOUNTS.map((acc) => (
-            <button
-              key={acc.id}
-              type="button"
-              disabled={loading}
-              onClick={() => {
-                const assertion = `sso:songnhat:g1:${acc.id}`;
-                setIdToken(assertion);
-                void doLogin(assertion);
-              }}
-              className="ckpa-chip"
-              style={{ cursor: "pointer", padding: "6px 10px" }}
-            >
-              {acc.label}
-            </button>
-          ))}
-        </div>
-      </div>
+      )}
     </div>
   );
 }

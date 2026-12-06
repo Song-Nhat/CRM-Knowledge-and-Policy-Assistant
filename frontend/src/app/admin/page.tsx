@@ -30,13 +30,7 @@ import type {
   QuarantineItem,
 } from "../../types/answer";
 
-const ADMIN_ALLOWED_ROLES = new Set([
-  "administrator",
-  "steward",
-  "knowledge_steward",
-  "policy_owner",
-  "privacy_security_owner",
-]);
+const ADMIN_ALLOWED_ROLES = new Set(["administrator", "steward", "policy_owner"]);
 
 const LIFECYCLE_STATUS_OPTIONS: { value: PolicyLifecycleStatus; label: string }[] = [
   { value: "draft", label: "Bản nháp (draft)" },
@@ -97,9 +91,12 @@ export default function AdminConsolePage() {
   const hasAdminAccess = Boolean(
     profile?.roles.some((role) => ADMIN_ALLOWED_ROLES.has(role))
   );
+  const canManagePolicies = Boolean(
+    profile?.roles.some((r) => r === "administrator" || r === "policy_owner")
+  );
 
   useEffect(() => {
-    if (!hasAdminAccess) return;
+    if (!canManagePolicies) return;
     let active = true;
     void getEmergencyDisableState()
       .then((state) => {
@@ -111,7 +108,7 @@ export default function AdminConsolePage() {
     return () => {
       active = false;
     };
-  }, [hasAdminAccess]);
+  }, [canManagePolicies]);
 
   async function loadSummary() {
     setError(null);
@@ -429,71 +426,73 @@ export default function AdminConsolePage() {
         )}
       </section>
 
-      <section className="ckpa-card" style={{ display: "grid", gap: 14 }}>
-        <div
-          style={{
-            display: "flex",
-            justifyContent: "space-between",
-            alignItems: "center",
-            flexWrap: "wrap",
-            gap: 10,
-          }}
-        >
-          <h2 style={{ margin: 0, fontSize: 15, fontWeight: 600 }}>Định mức &amp; Chi phí</h2>
-          <button type="button" onClick={loadCostMeter} className="ckpa-btn ckpa-btn-secondary">
-            Tải định mức
-          </button>
-        </div>
-
-        {costMeter && (
-          <div style={{ display: "grid", gap: 12 }}>
-            <div style={{ display: "grid", gap: 6 }}>
-              <div style={{ display: "flex", justifyContent: "space-between", fontSize: 13 }}>
-                <span>Gói trả lời ({costMeter.month_key})</span>
-                <span className="mono">
-                  {costMeter.total_packages} / {costMeter.package_quota}
-                </span>
-              </div>
-              <div className="ckpa-progress">
-                <div
-                  className="ckpa-progress-fill"
-                  style={{
-                    width: `${calcPercent(costMeter.total_packages, costMeter.package_quota)}%`,
-                  }}
-                />
-              </div>
-            </div>
-
-            <div style={{ display: "grid", gap: 6 }}>
-              <div style={{ display: "flex", justifyContent: "space-between", fontSize: 13 }}>
-                <span>Lượt gọi mô hình AI</span>
-                <span className="mono">
-                  {costMeter.total_llm_calls} / {costMeter.llm_call_quota}
-                </span>
-              </div>
-              <div className="ckpa-progress">
-                <div
-                  className="ckpa-progress-fill"
-                  style={{
-                    width: `${calcPercent(costMeter.total_llm_calls, costMeter.llm_call_quota)}%`,
-                  }}
-                />
-              </div>
-            </div>
-
-            <div style={{ display: "flex", gap: 10, flexWrap: "wrap", fontSize: 12.5 }}>
-              <span className="ckpa-chip mono">
-                Token đầu vào: {costMeter.total_input_tokens.toLocaleString()}
-              </span>
-              <span className="ckpa-chip mono">
-                Token đầu ra: {costMeter.total_output_tokens.toLocaleString()}
-              </span>
-              <span className="ckpa-chip mono">Tạm giữ: {costMeter.hold_count}</span>
-              <span className="ckpa-chip mono">Lỗi: {costMeter.error_count}</span>
-            </div>
+      {canManagePolicies && (
+        <section className="ckpa-card" style={{ display: "grid", gap: 14 }}>
+          <div
+            style={{
+              display: "flex",
+              justifyContent: "space-between",
+              alignItems: "center",
+              flexWrap: "wrap",
+              gap: 10,
+            }}
+          >
+            <h2 style={{ margin: 0, fontSize: 15, fontWeight: 600 }}>Định mức &amp; Chi phí</h2>
+            <button type="button" onClick={loadCostMeter} className="ckpa-btn ckpa-btn-secondary">
+              Tải định mức
+            </button>
           </div>
-        )}
-      </section>
+
+          {costMeter && (
+            <div style={{ display: "grid", gap: 12 }}>
+              <div style={{ display: "grid", gap: 6 }}>
+                <div style={{ display: "flex", justifyContent: "space-between", fontSize: 13 }}>
+                  <span>Gói trả lời ({costMeter.month_key})</span>
+                  <span className="mono">
+                    {costMeter.total_packages} / {costMeter.package_quota}
+                  </span>
+                </div>
+                <div className="ckpa-progress">
+                  <div
+                    className="ckpa-progress-fill"
+                    style={{
+                      width: `${calcPercent(costMeter.total_packages, costMeter.package_quota)}%`,
+                    }}
+                  />
+                </div>
+              </div>
+
+              <div style={{ display: "grid", gap: 6 }}>
+                <div style={{ display: "flex", justifyContent: "space-between", fontSize: 13 }}>
+                  <span>Lượt gọi mô hình AI</span>
+                  <span className="mono">
+                    {costMeter.total_llm_calls} / {costMeter.llm_call_quota}
+                  </span>
+                </div>
+                <div className="ckpa-progress">
+                  <div
+                    className="ckpa-progress-fill"
+                    style={{
+                      width: `${calcPercent(costMeter.total_llm_calls, costMeter.llm_call_quota)}%`,
+                    }}
+                  />
+                </div>
+              </div>
+
+              <div style={{ display: "flex", gap: 10, flexWrap: "wrap", fontSize: 12.5 }}>
+                <span className="ckpa-chip mono">
+                  Token đầu vào: {costMeter.total_input_tokens.toLocaleString()}
+                </span>
+                <span className="ckpa-chip mono">
+                  Token đầu ra: {costMeter.total_output_tokens.toLocaleString()}
+                </span>
+                <span className="ckpa-chip mono">Tạm giữ: {costMeter.hold_count}</span>
+                <span className="ckpa-chip mono">Lỗi: {costMeter.error_count}</span>
+              </div>
+            </div>
+          )}
+        </section>
+      )}
 
       <section className="ckpa-card" style={{ display: "grid", gap: 14 }}>
         <div
@@ -657,117 +656,121 @@ export default function AdminConsolePage() {
         )}
       </section>
 
-      <section className="ckpa-card" style={{ display: "grid", gap: 12 }}>
-        <h2 style={{ margin: 0, fontSize: 15, fontWeight: 600 }}>Chuyển trạng thái vòng đời</h2>
-        <div
-          style={{
-            display: "grid",
-            gridTemplateColumns: "repeat(auto-fit, minmax(200px, 1fr))",
-            gap: 10,
-          }}
-        >
-          <input
-            type="text"
-            className="ckpa-input"
-            aria-label="Mã phiên bản chuyển trạng thái"
-            placeholder="Mã phiên bản chính sách (VD: PVER-001)"
-            value={lifecycleVersionId}
-            onChange={(e) => setLifecycleVersionId(e.target.value)}
-          />
-          <select
-            className="ckpa-input"
-            aria-label="Trạng thái đích"
-            value={lifecycleTargetStatus}
-            onChange={(e) => setLifecycleTargetStatus(e.target.value as PolicyLifecycleStatus)}
+      {canManagePolicies && (
+        <section className="ckpa-card" style={{ display: "grid", gap: 12 }}>
+          <h2 style={{ margin: 0, fontSize: 15, fontWeight: 600 }}>Chuyển trạng thái vòng đời</h2>
+          <div
+            style={{
+              display: "grid",
+              gridTemplateColumns: "repeat(auto-fit, minmax(200px, 1fr))",
+              gap: 10,
+            }}
           >
-            {LIFECYCLE_STATUS_OPTIONS.map((opt) => (
-              <option key={opt.value} value={opt.value}>
-                {opt.label}
-              </option>
-            ))}
-          </select>
-          <input
-            type="text"
-            className="ckpa-input"
-            aria-label="Lý do chuyển trạng thái"
-            placeholder="Lý do chuyển trạng thái (tối thiểu 3 ký tự)..."
-            value={lifecycleReason}
-            onChange={(e) => setLifecycleReason(e.target.value)}
-          />
-        </div>
-        <div>
-          <button
-            type="button"
-            onClick={handleLifecycleTransition}
-            className="ckpa-btn ckpa-btn-primary"
-          >
-            Chuyển trạng thái
-          </button>
-        </div>
-      </section>
-
-      <section className="ckpa-card" style={{ display: "grid", gap: 12 }}>
-        <div
-          style={{
-            display: "flex",
-            justifyContent: "space-between",
-            alignItems: "center",
-            flexWrap: "wrap",
-            gap: 10,
-          }}
-        >
-          <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
-            <h2 style={{ margin: 0, fontSize: 15, fontWeight: 600 }}>Chế độ tạm khóa khẩn cấp</h2>
-            <span
-              className="ckpa-pill"
-              style={{
-                backgroundColor: emergencyState?.disabled ? "var(--danger-bg)" : "var(--ok-bg)",
-                color: emergencyState?.disabled ? "var(--danger-fg)" : "var(--ok-fg)",
-              }}
+            <input
+              type="text"
+              className="ckpa-input"
+              aria-label="Mã phiên bản chuyển trạng thái"
+              placeholder="Mã phiên bản chính sách (VD: PVER-001)"
+              value={lifecycleVersionId}
+              onChange={(e) => setLifecycleVersionId(e.target.value)}
+            />
+            <select
+              className="ckpa-input"
+              aria-label="Trạng thái đích"
+              value={lifecycleTargetStatus}
+              onChange={(e) => setLifecycleTargetStatus(e.target.value as PolicyLifecycleStatus)}
             >
-              {emergencyState
-                ? emergencyState.disabled
-                  ? "Đang tạm khóa"
-                  : "Đang hoạt động"
-                : "Chưa tải trạng thái"}
-            </span>
+              {LIFECYCLE_STATUS_OPTIONS.map((opt) => (
+                <option key={opt.value} value={opt.value}>
+                  {opt.label}
+                </option>
+              ))}
+            </select>
+            <input
+              type="text"
+              className="ckpa-input"
+              aria-label="Lý do chuyển trạng thái"
+              placeholder="Lý do chuyển trạng thái (tối thiểu 3 ký tự)..."
+              value={lifecycleReason}
+              onChange={(e) => setLifecycleReason(e.target.value)}
+            />
           </div>
-          <button
-            type="button"
-            onClick={loadEmergencyState}
-            className="ckpa-btn ckpa-btn-secondary"
-          >
-            Kiểm tra trạng thái
-          </button>
-        </div>
-
-        {emergencyState?.reason && (
-          <div style={{ fontSize: 12.5, color: "var(--text-secondary)" }}>
-            Lý do gần nhất: {emergencyState.reason}
+          <div>
+            <button
+              type="button"
+              onClick={handleLifecycleTransition}
+              className="ckpa-btn ckpa-btn-primary"
+            >
+              Chuyển trạng thái
+            </button>
           </div>
-        )}
+        </section>
+      )}
 
-        <div style={{ display: "flex", gap: 10, flexWrap: "wrap", alignItems: "center" }}>
-          <input
-            type="text"
-            className="ckpa-input"
-            aria-label="Lý do tạm khóa khẩn cấp"
-            placeholder="Lý do bật/tắt tạm khóa (tối thiểu 5 ký tự)..."
-            value={emergencyReason}
-            onChange={(e) => setEmergencyReason(e.target.value)}
-            style={{ flex: "1 1 280px" }}
-          />
-          <button
-            type="button"
-            onClick={handleToggleEmergencyDisable}
-            className={
-              emergencyState?.disabled ? "ckpa-btn ckpa-btn-primary" : "ckpa-btn ckpa-btn-danger"
-            }
+      {canManagePolicies && (
+        <section className="ckpa-card" style={{ display: "grid", gap: 12 }}>
+          <div
+            style={{
+              display: "flex",
+              justifyContent: "space-between",
+              alignItems: "center",
+              flexWrap: "wrap",
+              gap: 10,
+            }}
           >
-            {emergencyState?.disabled ? "Tắt tạm khóa" : "Bật tạm khóa"}
-          </button>
-        </div>
-      </section>
+            <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
+              <h2 style={{ margin: 0, fontSize: 15, fontWeight: 600 }}>Chế độ tạm khóa khẩn cấp</h2>
+              <span
+                className="ckpa-pill"
+                style={{
+                  backgroundColor: emergencyState?.disabled ? "var(--danger-bg)" : "var(--ok-bg)",
+                  color: emergencyState?.disabled ? "var(--danger-fg)" : "var(--ok-fg)",
+                }}
+              >
+                {emergencyState
+                  ? emergencyState.disabled
+                    ? "Đang tạm khóa"
+                    : "Đang hoạt động"
+                  : "Chưa tải trạng thái"}
+              </span>
+            </div>
+            <button
+              type="button"
+              onClick={loadEmergencyState}
+              className="ckpa-btn ckpa-btn-secondary"
+            >
+              Kiểm tra trạng thái
+            </button>
+          </div>
+
+          {emergencyState?.reason && (
+            <div style={{ fontSize: 12.5, color: "var(--text-secondary)" }}>
+              Lý do gần nhất: {emergencyState.reason}
+            </div>
+          )}
+
+          <div style={{ display: "flex", gap: 10, flexWrap: "wrap", alignItems: "center" }}>
+            <input
+              type="text"
+              className="ckpa-input"
+              aria-label="Lý do tạm khóa khẩn cấp"
+              placeholder="Lý do bật/tắt tạm khóa (tối thiểu 5 ký tự)..."
+              value={emergencyReason}
+              onChange={(e) => setEmergencyReason(e.target.value)}
+              style={{ flex: "1 1 280px" }}
+            />
+            <button
+              type="button"
+              onClick={handleToggleEmergencyDisable}
+              className={
+                emergencyState?.disabled ? "ckpa-btn ckpa-btn-primary" : "ckpa-btn ckpa-btn-danger"
+              }
+            >
+              {emergencyState?.disabled ? "Tắt tạm khóa" : "Bật tạm khóa"}
+            </button>
+          </div>
+        </section>
+      )}
 
       <section className="ckpa-card" style={{ display: "grid", gap: 12 }}>
         <div
@@ -838,57 +841,59 @@ export default function AdminConsolePage() {
         )}
       </section>
 
-      <section
-        className="ckpa-card"
-        style={{
-          borderColor: "var(--danger-border)",
-          backgroundColor: "var(--danger-bg)",
-          display: "grid",
-          gap: 12,
-        }}
-      >
-        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
-          <h2 style={{ margin: 0, fontSize: 15, fontWeight: 600, color: "var(--danger-fg)" }}>
-            Thu hồi khẩn cấp
-          </h2>
-          <span
-            className="ckpa-pill"
-            style={{ backgroundColor: "#fff", color: "var(--danger-fg)" }}
-          >
-            Cam kết ≤ 5 phút
-          </span>
-        </div>
-
-        <div style={{ display: "grid", gap: 10, maxWidth: 520 }}>
-          <input
-            type="text"
-            className="ckpa-input"
-            aria-label="Mã phiên bản chính sách"
-            placeholder="Mã phiên bản chính sách (VD: PVER-001)"
-            value={withdrawVersionId}
-            onChange={(e) => setWithdrawVersionId(e.target.value)}
-            style={{ backgroundColor: "#fff" }}
-          />
-          <input
-            type="text"
-            className="ckpa-input"
-            aria-label="Lý do thu hồi bắt buộc"
-            placeholder="Lý do thu hồi bắt buộc (tối thiểu 5 ký tự)..."
-            value={withdrawReason}
-            onChange={(e) => setWithdrawReason(e.target.value)}
-            style={{ backgroundColor: "#fff" }}
-          />
-          <div>
-            <button
-              type="button"
-              onClick={handleInstantWithdraw}
-              className="ckpa-btn ckpa-btn-danger"
+      {canManagePolicies && (
+        <section
+          className="ckpa-card"
+          style={{
+            borderColor: "var(--danger-border)",
+            backgroundColor: "var(--danger-bg)",
+            display: "grid",
+            gap: 12,
+          }}
+        >
+          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
+            <h2 style={{ margin: 0, fontSize: 15, fontWeight: 600, color: "var(--danger-fg)" }}>
+              Thu hồi khẩn cấp
+            </h2>
+            <span
+              className="ckpa-pill"
+              style={{ backgroundColor: "#fff", color: "var(--danger-fg)" }}
             >
-              Thu hồi ngay &amp; Xóa bộ nhớ đệm
-            </button>
+              Cam kết ≤ 5 phút
+            </span>
           </div>
-        </div>
-      </section>
+
+          <div style={{ display: "grid", gap: 10, maxWidth: 520 }}>
+            <input
+              type="text"
+              className="ckpa-input"
+              aria-label="Mã phiên bản chính sách"
+              placeholder="Mã phiên bản chính sách (VD: PVER-001)"
+              value={withdrawVersionId}
+              onChange={(e) => setWithdrawVersionId(e.target.value)}
+              style={{ backgroundColor: "#fff" }}
+            />
+            <input
+              type="text"
+              className="ckpa-input"
+              aria-label="Lý do thu hồi bắt buộc"
+              placeholder="Lý do thu hồi bắt buộc (tối thiểu 5 ký tự)..."
+              value={withdrawReason}
+              onChange={(e) => setWithdrawReason(e.target.value)}
+              style={{ backgroundColor: "#fff" }}
+            />
+            <div>
+              <button
+                type="button"
+                onClick={handleInstantWithdraw}
+                className="ckpa-btn ckpa-btn-danger"
+              >
+                Thu hồi ngay &amp; Xóa bộ nhớ đệm
+              </button>
+            </div>
+          </div>
+        </section>
+      )}
     </div>
   );
 }

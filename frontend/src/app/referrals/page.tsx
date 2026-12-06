@@ -7,11 +7,14 @@ import {
   ApiError,
   createLocalReferral,
   formatApiError,
+  getStoredUserProfile,
   listFeedbackCandidates,
   listLocalReferrals,
   listUnansweredTopics,
   submitFeedback,
+  subscribeAuthChange,
   updateLocalReferral,
+  type UserProfile,
 } from "../../lib/api";
 import type {
   FeedbackCandidateItem,
@@ -99,11 +102,19 @@ const INITIAL_FEEDBACK = {
   unanswered_topic: "",
 };
 
+const REFERRAL_HANDLER_ROLES = new Set([
+  "policy_owner",
+  "referral_handler",
+  "steward",
+  "administrator",
+]);
+
 function formatOwnerLabel(owner: string): string {
   return OWNER_LABEL[owner] ?? owner;
 }
 
 export default function ReferralsTrackerPage() {
+  const [profile, setProfile] = useState<UserProfile | null>(null);
   const [activeTab, setActiveTab] = useState<TabKey>("referrals");
   const [statusFilter, setStatusFilter] = useState<StatusFilter>("all");
   const [referrals, setReferrals] = useState<ReferralItem[]>([]);
@@ -154,6 +165,18 @@ export default function ReferralsTrackerPage() {
       setLoading(false);
     }
   }, []);
+
+  useEffect(() => {
+    const syncProfile = () => {
+      setProfile(getStoredUserProfile());
+    };
+    syncProfile();
+    return subscribeAuthChange(syncProfile);
+  }, []);
+
+  const isReferralHandler = Boolean(
+    profile?.roles.some((role) => REFERRAL_HANDLER_ROLES.has(role))
+  );
 
   useEffect(() => {
     void loadTab(activeTab);
@@ -536,7 +559,11 @@ export default function ReferralsTrackerPage() {
                         Ghi chú đóng phiếu: {ref.resolution_note}
                       </div>
                     )}
-                    {ref.status !== "closed" && (() => {
+                    {ref.status !== "closed" &&
+                      isReferralHandler &&
+                      profile &&
+                      ref.requester_id !== profile.user_id &&
+                      (() => {
                       const draft = getReferralDraft(ref);
                       const isUpdating = updatingReferralId === ref.id;
                       return (

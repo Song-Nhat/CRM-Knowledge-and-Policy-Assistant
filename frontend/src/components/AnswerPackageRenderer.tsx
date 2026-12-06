@@ -9,6 +9,7 @@
 import Link from "next/link";
 import { memo, useEffect, useRef, useState } from "react";
 
+import { formatApiError } from "../lib/api";
 import type {
   AnswerCitation,
   AnswerPackage,
@@ -884,7 +885,7 @@ function KNW01FlagPanel({ onFlag }: KNW01PanelProps) {
         setOpen(false);
       }, 2500);
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : "Không thể gửi phản hồi. Vui lòng thử lại.");
+      setErrorMsg(formatApiError(err, "Không thể gửi phản hồi. Vui lòng thử lại."));
     } finally {
       setSending(false);
     }
