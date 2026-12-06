@@ -13,6 +13,7 @@ from fastapi.responses import JSONResponse
 
 from src.config import settings
 from src.modules.answer.router import router as answer_router
+from src.modules.answer.router import service as answer_service
 from src.modules.answer.validation.router import router as validation_router
 from src.modules.audit.evaluation.router import router as evaluation_router
 from src.modules.audit.router import router as audit_router
@@ -43,7 +44,16 @@ from src.shared.exceptions import (
 async def lifespan(_application: FastAPI) -> AsyncIterator[None]:
     """Verify SEC 06 Test/Prod isolation and SEC 04 training locks at startup."""
     settings.verify_sec06_test_prod_isolation()
-    yield
+    try:
+        yield
+    finally:
+        llm_generator = getattr(answer_service, "_llm_generator", None)
+        aclose = getattr(llm_generator, "aclose", None)
+        if callable(aclose):
+            try:
+                await aclose()
+            except Exception:
+                pass
 
 
 app = FastAPI(

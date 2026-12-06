@@ -82,6 +82,11 @@ def _contains_numeric_token(normalized_text: str, norm_val: str) -> bool:
     return bool(re.search(rf"(?<!\d){re.escape(norm_val)}(?!\d)", normalized_text))
 
 
+def _has_bounded_match(needle: str, haystack: str) -> bool:
+    """Match needle in haystack only on word/digit boundaries."""
+    return bool(re.search(rf"(?<!\w){re.escape(needle)}(?!\w)", haystack))
+
+
 def _clause_ref_matches(cf_source_clause: str, cited_clause_refs: set[str]) -> bool:
     """Match a critical field's source_clause against cited passage clause_ref values."""
     norm_src = cf_source_clause.strip().lower()
@@ -94,12 +99,16 @@ def _clause_ref_matches(cf_source_clause: str, cited_clause_refs: set[str]) -> b
         norm_ref = ref.strip().lower()
         if not norm_ref:
             continue
-        if norm_ref == norm_src or norm_ref in norm_src or norm_src in norm_ref:
+        if (
+            norm_ref == norm_src
+            or _has_bounded_match(norm_ref, norm_src)
+            or _has_bounded_match(norm_src, norm_ref)
+        ):
             return True
         ref_prefix = re.split(r"[,(]", norm_ref, maxsplit=1)[0].strip()
-        if len(ref_prefix) >= 3 and ref_prefix in norm_src:
+        if len(ref_prefix) >= 3 and _has_bounded_match(ref_prefix, norm_src):
             return True
-        if len(src_prefix) >= 3 and src_prefix in norm_ref:
+        if len(src_prefix) >= 3 and _has_bounded_match(src_prefix, norm_ref):
             return True
         ref_codes = {m.upper() for m in _CLAUSE_CODE_RE.findall(ref)}
         if src_codes and ref_codes and (src_codes & ref_codes):

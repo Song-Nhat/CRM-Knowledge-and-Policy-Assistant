@@ -9,11 +9,16 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
+from sqlalchemy import create_engine, select
+from sqlalchemy.orm import Session
 
+from src.db import Base
 from src.modules.answer.models import AnswerPackageRecord
 from src.modules.answer.schemas import AnswerCitation, AnswerPackage, AnswerQueryRequest
 from src.modules.answer.service import AnswerOrchestratorService
-from src.modules.answer.validation.service import ValidationService
+from src.modules.answer.validation.service import ValidationService, _clause_ref_matches
+from src.modules.audit.models import UsageCostMeter
+from src.modules.audit.service import AuditService
 from src.modules.knowledge.schemas import PassageSummary
 from src.modules.policy.schemas import ApplicabilityCandidate, CriticalFieldItem
 from src.modules.policy.service import PolicyService
@@ -725,4 +730,94 @@ async def test_record_and_return_converts_answered_to_hold_when_atomic_quota_exc
     assert result.hold_reason == "Monthly AnswerPackage quota reached (1000/1000)."
     assert "tạm dừng an toàn" in result.guidance_text
     assert records["ANS-QUOTA1"].status == AnswerStatus.HOLD.value
+
+
+def test_clause_ref_matches_enforces_word_and_digit_boundaries() -> None:
+    assert _clause_ref_matches("Điều 10", {"Điều 1"}) is False
+    assert _clause_ref_matches("Điều 11", {"Điều 1"}) is False
+    assert _clause_ref_matches("Mục 20", {"Mục 2"}) is False
+    assert _clause_ref_matches("Điều 1.2", {"Điều 1"}) is True
+    assert _clause_ref_matches("Điều 1, trang 2", {"Điều 1"}) is True
+
+
+@pytest.mark.asyncio
+async def test_reserve_and_record_usage_atomic_persists_spent_llm_calls_when_over_cap() -> None:
+    engine = create_engine("sqlite+pysqlite:///:memory:")
+    Base.metadata.create_all(engine, tables=[UsageCostMeter.__table__])
+    service = AuditService()
+
+    class _AsyncSessionAdapter:
+        def __init__(self, session: Session) -> None:
+            self.session = session
+            self.bind = session.get_bind()
+
+        async def execute(self, statement: object, params: object = None) -> object:
+            if params is not None:
+                return self.session.execute(statement, params)  # type: ignore[arg-type]
+            return self.session.execute(statement)  # type: ignore[arg-type]
+
+        def add(self, entity: object) -> None:
+            self.session.add(entity)
+
+        async def commit(self) -> None:
+            self.session.commit()
+
+    with Session(engine) as session:
+        session.add_all(
+            [
+                UsageCostMeter(
+                    month_key="2026-12",
+                    task_id=f"SEED-{idx:04d}",
+                    llm_calls=1,
+                    input_tokens=100,
+                    output_tokens=50,
+                )
+                for idx in range(1000)
+            ]
+        )
+        session.commit()
+        db = _AsyncSessionAdapter(session)
+
+        status = await service.reserve_and_record_usage_atomic(
+            db,  # type: ignore[arg-type]
+            task_id="TASK-OVER-CAP",
+            answer_package_id="ANS-OVER-CAP",
+            llm_calls=1,
+            input_tokens=320,
+            output_tokens=80,
+            estimated_cost_vnd=125.5,
+            month_key="2026-12",
+            fail_closed=False,
+        )
+        assert status.allowed is False
+        persisted = session.execute(
+            select(UsageCostMeter).where(UsageCostMeter.task_id == "TASK-OVER-CAP")
+        ).scalar_one()
+        assert persisted.is_hold is True
+        assert persisted.llm_calls == 1
+        assert persisted.input_tokens == 320
+        assert persisted.output_tokens == 80
+        assert persisted.estimated_cost_vnd == pytest.approx(125.5)
+
+        token_over_status = await service.reserve_and_record_usage_atomic(
+            db,  # type: ignore[arg-type]
+            task_id="TASK-OVER-TOKENS",
+            answer_package_id="ANS-OVER-TOKENS",
+            llm_calls=1,
+            input_tokens=7000,
+            output_tokens=100,
+            estimated_cost_vnd=450.0,
+            month_key="2027-02",
+            fail_closed=False,
+        )
+        assert token_over_status.allowed is False
+        persisted_tok = session.execute(
+            select(UsageCostMeter).where(UsageCostMeter.task_id == "TASK-OVER-TOKENS")
+        ).scalar_one()
+        assert persisted_tok.is_hold is True
+        assert persisted_tok.llm_calls == 1
+        assert persisted_tok.input_tokens == 7000
+        assert persisted_tok.output_tokens == 100
+        assert persisted_tok.estimated_cost_vnd == pytest.approx(450.0)
+
 
