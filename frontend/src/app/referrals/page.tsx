@@ -209,9 +209,12 @@ export default function ReferralsTrackerPage() {
     }
   }
 
-  function getReferralDraft(ref: ReferralItem): ReferralUpdateDraft {
+  function getReferralDraft(
+    ref: ReferralItem,
+    drafts: Record<string, ReferralUpdateDraft> = referralDrafts
+  ): ReferralUpdateDraft {
     return (
-      referralDrafts[ref.id] ?? {
+      drafts[ref.id] ?? {
         status: ref.status === "owner_responded" ? "closed" : "owner_responded",
         owner_response: ref.owner_response ?? "",
         resolution_note: ref.resolution_note ?? "",
@@ -223,7 +226,7 @@ export default function ReferralsTrackerPage() {
     setReferralDrafts((current) => ({
       ...current,
       [ref.id]: {
-        ...getReferralDraft(ref),
+        ...getReferralDraft(ref, current),
         ...patch,
       },
     }));

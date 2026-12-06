@@ -164,17 +164,55 @@ async function requestJson<T>(path: string, init?: RequestInit): Promise<T> {
   return (await response.json()) as T;
 }
 
+/** Best-effort backend revocation without mutating local storage (avoids clearing a newer token on 401). */
+async function revokeTokenBestEffort(token: string): Promise<void> {
+  try {
+    await fetch(`${API_BASE}/api/v1/identity/logout`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${token}`,
+      },
+    });
+  } catch {
+    // Ignore network/expiry errors on best-effort revocation
+  }
+}
+
 /** Exchange an OIDC/SSO assertion for an env-bound JWT and load user profile (SEC 01). */
 export async function exchangeToken(idToken: string): Promise<UserProfile> {
-  if (getStoredAccessToken()) {
-    await logoutSession();
+  const previousToken = getStoredAccessToken();
+  const payload = JSON.stringify({ id_token: idToken.trim() });
+  const postToken = () =>
+    requestJson<AuthTokenResponse>("/identity/token", {
+      method: "POST",
+      body: payload,
+    });
+
+  let tokenRes: AuthTokenResponse;
+  let previousRevoked = false;
+  try {
+    tokenRes = await postToken();
+  } catch (err) {
+    if (err instanceof ApiError && err.status === 429 && previousToken) {
+      await revokeTokenBestEffort(previousToken);
+      previousRevoked = true;
+      try {
+        tokenRes = await postToken();
+      } catch (retryErr) {
+        clearStoredAuth();
+        throw retryErr;
+      }
+    } else {
+      throw err;
+    }
   }
-  const tokenRes = await requestJson<AuthTokenResponse>("/identity/token", {
-    method: "POST",
-    body: JSON.stringify({ id_token: idToken.trim() }),
-  });
+
   if (typeof window !== "undefined") {
     window.sessionStorage.setItem(AUTH_TOKEN_KEY, tokenRes.access_token);
+  }
+  if (previousToken && !previousRevoked && previousToken !== tokenRes.access_token) {
+    await revokeTokenBestEffort(previousToken);
   }
   try {
     const profile = await requestJson<UserProfile>("/identity/me");
