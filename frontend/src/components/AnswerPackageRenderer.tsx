@@ -7,7 +7,7 @@
  */
 
 import Link from "next/link";
-import { memo, useState } from "react";
+import { memo, useEffect, useRef, useState } from "react";
 
 import type {
   AnswerCitation,
@@ -19,11 +19,11 @@ import type {
 
 /** 5 exact Backend FeedbackReason values (KNW 01 / KNW 07). */
 const KNW01_FLAG_OPTIONS: { value: FeedbackReason; label: string }[] = [
-  { value: "missing_source", label: "Thiếu nguồn (missing_source)" },
-  { value: "outdated_rule", label: "Quy định lỗi thời (outdated_rule)" },
-  { value: "wrong_scope", label: "Sai phạm vi (wrong_scope)" },
-  { value: "missing_exception", label: "Thiếu ngoại lệ (missing_exception)" },
-  { value: "rejected", label: "Từ chối (rejected)" },
+  { value: "missing_source", label: "Thiếu nguồn chính sách" },
+  { value: "outdated_rule", label: "Quy định đã lỗi thời" },
+  { value: "wrong_scope", label: "Áp dụng sai phạm vi" },
+  { value: "missing_exception", label: "Thiếu trường hợp ngoại lệ" },
+  { value: "rejected", label: "Nội dung chưa chính xác" },
 ];
 
 const SCOPE_DIMENSION_LABELS: { key: string; label: string }[] = [
@@ -47,10 +47,10 @@ function countWords(text: string): number {
 }
 
 const REFERRAL_TARGET_LABELS: Record<string, string> = {
-  policy_owner: "Chủ sở hữu chính sách (policy_owner)",
-  steward: "Quản lý tri thức / Steward (steward)",
-  administrator: "Quản trị viên hệ thống (administrator)",
-  referral_handler: "Đầu mối xử lý chuyển tuyến (referral_handler)",
+  policy_owner: "Chủ sở hữu chính sách",
+  steward: "Quản lý tri thức",
+  administrator: "Quản trị viên hệ thống",
+  referral_handler: "Đầu mối xử lý chuyển tuyến",
 };
 
 function formatReferralTarget(target?: string | null): string {
@@ -135,25 +135,25 @@ function StatusBadge({ pkg }: { pkg: AnswerPackage }) {
     { label: string; bg: string; fg: string; border: string }
   > = {
     answered: {
-      label: "Answered",
+      label: "Đã trả lời",
       bg: "var(--ok-bg)",
       fg: "var(--ok-fg)",
       border: "var(--ok-border)",
     },
     answered_with_conditions: {
-      label: "Answered with conditions",
+      label: "Trả lời có điều kiện",
       bg: "var(--warn-bg)",
       fg: "var(--warn-fg)",
       border: "var(--warn-border)",
     },
     hold_and_refer: {
-      label: "Hold & Refer",
+      label: "Tạm dừng & Chuyển xử lý",
       bg: "var(--danger-bg)",
       fg: "var(--danger-fg)",
       border: "var(--danger-border)",
     },
     hold: {
-      label: "Hold",
+      label: "Tạm dừng",
       bg: "var(--warn-bg)",
       fg: "var(--warn-fg)",
       border: "var(--warn-border)",
@@ -171,13 +171,13 @@ function StatusBadge({ pkg }: { pkg: AnswerPackage }) {
       border: "var(--info-border)",
     },
     stale: {
-      label: "STALE — Đã thu hồi",
+      label: "Đã hết hiệu lực",
       bg: "var(--danger-bg)",
       fg: "var(--danger-fg)",
       border: "var(--danger-border)",
     },
     refused_out_of_scope: {
-      label: "Ngoài phạm vi (ANS 07)",
+      label: "Ngoài phạm vi hỗ trợ",
       bg: "var(--bg-muted)",
       fg: "var(--text-secondary)",
       border: "var(--border-subtle)",
@@ -219,9 +219,8 @@ function Part1Header({ pkg }: { pkg: AnswerPackage }) {
           <StatusBadge pkg={pkg} />
         </div>
         <div style={{ display: "flex", gap: 6, flexWrap: "wrap", fontSize: 11.5 }}>
-          <span className="ckpa-chip mono">Task {pkg.task_id}</span>
-          <span className="ckpa-chip mono">Pkg {pkg.answer_id}</span>
-          <span className="ckpa-chip mono">LLM {pkg.llm_calls_used}/2</span>
+          <span className="ckpa-chip mono">Mã phiên {pkg.task_id}</span>
+          <span className="ckpa-chip mono">Mã kết quả {pkg.answer_id}</span>
         </div>
       </div>
 
@@ -241,14 +240,14 @@ function Part1Header({ pkg }: { pkg: AnswerPackage }) {
 
       {pkg.pii_warning && (
         <div role="alert" style={ALERT_STYLE("warning")}>
-          <strong>PII (SEC 02):</strong> {pkg.pii_warning}
+          <strong>Lưu ý bảo mật:</strong> {pkg.pii_warning}
         </div>
       )}
 
       {pkg.status === "stale" && (
         <div role="alert" style={ALERT_STYLE("danger")}>
-          <strong>STALE:</strong> Nguồn vừa bị thu hồi. Không sử dụng hướng dẫn này; hãy tra cứu
-          lại.
+          <strong>Hết hiệu lực:</strong> Nguồn chính sách vừa bị thu hồi. Không sử dụng hướng dẫn
+          này; hãy tra cứu lại.
         </div>
       )}
     </section>
@@ -285,9 +284,9 @@ function O1RecordPanel({
         }}
       >
         <span>
-          <strong>O1 CRM Context</strong> · 0 bản ghi khách hàng
+          <strong>Hồ sơ khách hàng</strong> · Không đính kèm bản ghi CRM
         </span>
-        <span className="ckpa-chip">OFF — Base Scope</span>
+        <span className="ckpa-chip">Phạm vi chuẩn</span>
       </section>
     );
   }
@@ -304,7 +303,7 @@ function O1RecordPanel({
       }}
     >
       <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
-        <span style={{ ...PART_TAG_STYLE, color: "var(--ok-fg)" }}>O1 · CRM Context (1/1)</span>
+        <span style={{ ...PART_TAG_STYLE, color: "var(--ok-fg)" }}>Hồ sơ khách hàng (1/1)</span>
         <span
           className="ckpa-pill"
           style={{
@@ -313,12 +312,12 @@ function O1RecordPanel({
             border: "1px solid var(--ok-border)",
           }}
         >
-          Active
+          Đang bật
         </span>
       </div>
       {!o1Record ? (
         <p style={{ margin: 0, fontSize: 12.5, color: "var(--text-secondary)" }}>
-          O1 đã bật nhưng không đính kèm bản ghi khách hàng.
+          Đã bật chế độ hồ sơ khách hàng nhưng chưa đính kèm bản ghi.
         </p>
       ) : (
         <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
@@ -342,7 +341,7 @@ function Part2Scope({ pkg }: { pkg: AnswerPackage }) {
   return (
     <section className="ckpa-card" style={{ display: "grid", gap: 10 }}>
       <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: 8 }}>
-        <span style={PART_TAG_STYLE}>2 · Hiệu lực &amp; Phạm vi 6 chiều</span>
+        <span style={PART_TAG_STYLE}>2 · Hiệu lực &amp; Phạm vi áp dụng</span>
         <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
           <span className="ckpa-chip mono">
             {pkg.governing_date} ({pkg.timezone})
@@ -434,7 +433,7 @@ function Part3Guidance({ pkg }: { pkg: AnswerPackage }) {
     <section className="ckpa-card" style={{ display: "grid", gap: 10 }}>
       <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
         <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-          <span style={PART_TAG_STYLE}>3 · Diễn giải của AI (VN 01)</span>
+          <span style={PART_TAG_STYLE}>3 · Hướng dẫn thực hiện</span>
           <span
             className="ckpa-pill"
             style={{
@@ -442,21 +441,23 @@ function Part3Guidance({ pkg }: { pkg: AnswerPackage }) {
               color: isPositiveAnswer ? "var(--ok-fg)" : "var(--warn-fg)",
             }}
           >
-            {isPositiveAnswer ? "Diễn giải trên nguồn đã kiểm chứng" : "Thông báo trạng thái / HOLD"}
+            {isPositiveAnswer ? "Tổng hợp từ nguồn đã xác thực" : "Thông báo tạm dừng"}
           </span>
         </div>
-        <span
-          data-testid="guidance-word-count"
-          className="ckpa-chip mono"
-          style={{
-            color: inRecommendedRange || !isPositiveAnswer ? "var(--text-secondary)" : "var(--warn-fg)",
-            background: inRecommendedRange || !isPositiveAnswer ? "var(--bg-muted)" : "var(--warn-bg)",
-          }}
-        >
-          {wordCount} từ (100–250)
-          {isPositiveAnswer && wordCount < 100 && " · <100"}
-          {isPositiveAnswer && wordCount > 250 && " · >250"}
-        </span>
+        {pkg.status !== "hold" && (
+          <span
+            data-testid="guidance-word-count"
+            className="ckpa-chip mono"
+            style={{
+              color: inRecommendedRange || !isPositiveAnswer ? "var(--text-secondary)" : "var(--warn-fg)",
+              background: inRecommendedRange || !isPositiveAnswer ? "var(--bg-muted)" : "var(--warn-bg)",
+            }}
+          >
+            {wordCount} từ (100–250)
+            {isPositiveAnswer && wordCount < 100 && " · <100"}
+            {isPositiveAnswer && wordCount > 250 && " · >250"}
+          </span>
+        )}
       </div>
 
       <div
@@ -547,7 +548,7 @@ const CitationCard = memo(function CitationCard({
             href={viewerHref}
             style={{ color: "var(--accent-primary)", fontWeight: 600, fontSize: 12 }}
           >
-            Evidence Viewer →
+            Xem chi tiết nguồn →
           </Link>
         </div>
       </div>
@@ -709,7 +710,7 @@ function Part5CriticalFields({
   return (
     <section className="ckpa-card" style={{ display: "grid", gap: 10 }}>
       <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-        <span style={PART_TAG_STYLE}>5 · Trường trọng yếu (0% LLM)</span>
+        <span style={PART_TAG_STYLE}>5 · Thông tin &amp; Ngưỡng trọng yếu</span>
         <span className="ckpa-chip mono">
           {shown.length}/{MAX_CRITICAL_FIELDS} · ≤{MAX_FIELD_CHARS.toLocaleString()} ký tự
         </span>
@@ -821,7 +822,7 @@ function Part6MissingAndRouting({ pkg }: { pkg: AnswerPackage }) {
 
       {pkg.hold_reason && (
         <div style={ALERT_STYLE("warning")} role="note">
-          <strong>Lý do tạm giữ (HOLD):</strong> {normalizeVi(pkg.hold_reason)}
+          <strong>Lý do tạm dừng:</strong> {normalizeVi(pkg.hold_reason)}
         </div>
       )}
 
@@ -857,6 +858,13 @@ function KNW01FlagPanel({ onFlag }: KNW01PanelProps) {
   const [sending, setSending] = useState(false);
   const [sent, setSent] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const closeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (closeTimerRef.current) clearTimeout(closeTimerRef.current);
+    };
+  }, []);
 
   async function handleSubmit() {
     const trimmed = comment.trim();
@@ -870,12 +878,13 @@ function KNW01FlagPanel({ onFlag }: KNW01PanelProps) {
       await onFlag(reason, trimmed);
       setSent(true);
       setComment("");
-      setTimeout(() => {
+      if (closeTimerRef.current) clearTimeout(closeTimerRef.current);
+      closeTimerRef.current = setTimeout(() => {
         setSent(false);
         setOpen(false);
       }, 2500);
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : "Không thể gửi phản hồi KNW 01.");
+      setErrorMsg(err instanceof Error ? err.message : "Không thể gửi phản hồi. Vui lòng thử lại.");
     } finally {
       setSending(false);
     }
@@ -893,9 +902,9 @@ function KNW01FlagPanel({ onFlag }: KNW01PanelProps) {
     >
       <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
         <div>
-          <span style={{ ...PART_TAG_STYLE, color: "var(--danger-fg)" }}>KNW 01 · Báo lỗi / Thiếu ngoại lệ</span>
+          <span style={{ ...PART_TAG_STYLE, color: "var(--danger-fg)" }}>Báo lỗi / Thiếu ngoại lệ</span>
           <div style={{ fontSize: 11.5, color: "var(--text-secondary)", marginTop: 2 }}>
-            Lưu <code className="mono">feedback_candidate</code> cho Steward duyệt (KNW 06).
+            Gửi góp ý tới quản lý tri thức để rà soát và cập nhật chính sách.
           </div>
         </div>
 
@@ -906,21 +915,21 @@ function KNW01FlagPanel({ onFlag }: KNW01PanelProps) {
             onClick={() => setOpen(true)}
             className="ckpa-btn ckpa-btn-danger"
           >
-            Gắn cờ KNW 01
+            Báo lỗi nội dung
           </button>
         )}
       </div>
 
       {sent && (
         <div role="status" style={ALERT_STYLE("ok")}>
-          Đã ghi nhận phản hồi KNW 01 vào hàng đợi Steward.
+          Đã ghi nhận phản hồi và chuyển tới quản lý tri thức.
         </div>
       )}
 
       {open && !sent && (
         <div style={{ display: "grid", gap: 8 }}>
           <label style={FIELD_LABEL_STYLE}>
-            Lý do (KNW 07)
+            Lý do phản hồi
             <select
               className="ckpa-input"
               value={reason}
@@ -985,7 +994,7 @@ function Part7Disclaimer({ warning }: { warning: string }) {
   return (
     <footer
       role="note"
-      aria-label="Cảnh báo nội bộ KNW 02"
+      aria-label="Lưu ý sử dụng nội bộ"
       style={{
         padding: "8px 12px",
         background: "var(--warn-bg)",
@@ -995,7 +1004,7 @@ function Part7Disclaimer({ warning }: { warning: string }) {
         color: "var(--warn-fg)",
       }}
     >
-      <strong>7 · KNW 02:</strong> {warning}
+      <strong>7 · Lưu ý nội bộ:</strong> {warning}
     </footer>
   );
 }
@@ -1022,7 +1031,7 @@ const AnswerPackageRenderer = memo(function AnswerPackageRenderer({
   const o1Enabled = showO1 ?? Boolean(pkg.o1_enabled || pkg.o1_record);
 
   return (
-    <article aria-label="Answer Package" style={{ display: "grid", gap: 12 }}>
+    <article aria-label="Chi tiết câu trả lời" style={{ display: "grid", gap: 12 }}>
       <Part1Header pkg={pkg} />
       <O1RecordPanel o1Enabled={o1Enabled} o1Record={pkg.o1_record} />
       <Part2Scope pkg={pkg} />
@@ -1051,7 +1060,7 @@ const AnswerPackageRenderer = memo(function AnswerPackageRenderer({
 
         {onReferral && (
           <section className="ckpa-card" style={{ display: "grid", gap: 8 }}>
-            <span style={PART_TAG_STYLE}>Chuyển xử lý · KNW 05</span>
+            <span style={PART_TAG_STYLE}>Chuyển xử lý</span>
             <button type="button" onClick={onReferral} className="ckpa-btn ckpa-btn-primary">
               Chuyển {formatReferralTarget(pkg.referral_target ?? "policy_owner")}
             </button>
