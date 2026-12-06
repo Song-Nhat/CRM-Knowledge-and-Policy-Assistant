@@ -12,8 +12,11 @@ self-hosted AI Local runtimes (vLLM, Ollama, llama.cpp) via the same OpenAI-comp
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
+import re
+import weakref
 from typing import Any
 
 import httpx
@@ -76,8 +79,72 @@ class OpenAICompatibleGateway:
             else timeout_seconds
         )
         self._client = client
+        self._loop_clients: weakref.WeakKeyDictionary[
+            asyncio.AbstractEventLoop, httpx.AsyncClient
+        ] = weakref.WeakKeyDictionary()
 
         self._validate_policy_guards()
+
+    def _get_or_create_loop_client(self) -> httpx.AsyncClient:
+        """Return an httpx.AsyncClient pooled per running event loop."""
+        loop = asyncio.get_running_loop()
+        client = self._loop_clients.get(loop)
+        if client is None or client.is_closed:
+            client = httpx.AsyncClient()
+            self._loop_clients[loop] = client
+        return client
+
+    async def aclose(self) -> None:
+        """Close and release the pooled httpx.AsyncClient for the current event loop."""
+        loop = asyncio.get_running_loop()
+        client = self._loop_clients.pop(loop, None)
+        if client is not None and not client.is_closed:
+            await client.aclose()
+
+    @staticmethod
+    def _truncate_envelope_safely(envelope: str, max_chars: int) -> str:
+        """Truncate envelope to <= max_chars without slicing mid-tag, closing open tags."""
+        if max_chars <= 0:
+            return ""
+        if len(envelope) <= max_chars:
+            return envelope
+
+        tracked_tags = ("passage", "retrieved_passages", "critical_fields", "prompt_envelope")
+        tag_pattern = re.compile(
+            r"<(/?)(" + "|".join(tracked_tags) + r")\b[^>]*>"
+        )
+
+        def _cut_without_partial_tag(text: str, limit: int) -> str:
+            snippet = text[:limit]
+            last_lt = snippet.rfind("<")
+            last_gt = snippet.rfind(">")
+            if last_lt > last_gt:
+                snippet = snippet[:last_lt]
+            return snippet
+
+        def _closing_suffix(snippet: str) -> str:
+            stack: list[str] = []
+            for match in tag_pattern.finditer(snippet):
+                is_close = bool(match.group(1))
+                tag = match.group(2)
+                if not is_close:
+                    stack.append(tag)
+                elif tag in stack:
+                    while stack:
+                        popped = stack.pop()
+                        if popped == tag:
+                            break
+            return "".join(f"</{tag}>" for tag in reversed(stack))
+
+        budget = max_chars
+        while budget > 0:
+            truncated = _cut_without_partial_tag(envelope, budget)
+            suffix = _closing_suffix(truncated)
+            if len(truncated) + len(suffix) <= max_chars:
+                return f"{truncated}{suffix}"
+            next_budget = max_chars - len(suffix)
+            budget = next_budget if next_budget < budget else budget - 1
+        return ""
 
     def _validate_policy_guards(self) -> None:
         """Fail fast on SEC 04, INV-03, or OPS 06 ceiling violations."""
@@ -135,7 +202,9 @@ class OpenAICompatibleGateway:
         # shortcut: approximate Vietnamese char-to-token ratio (~2 chars/token),
         # upgrade to tokenizer-based counting when exact per-model budgets are required.
         max_envelope_chars = max(0, effective_max_input * 2 - len(system_prompt))
-        bounded_envelope = request.user_prompt_envelope[:max_envelope_chars]
+        bounded_envelope = self._truncate_envelope_safely(
+            request.user_prompt_envelope, max_envelope_chars
+        )
 
         payload: dict[str, Any] = {
             "model": self._model,
@@ -393,20 +462,17 @@ class OpenAICompatibleGateway:
         endpoint = f"{self._base_url}/chat/completions"
 
         try:
-            if self._client is not None:
-                response = await self._client.post(
-                    endpoint,
-                    json=payload,
-                    headers=headers,
-                    timeout=timeout_seconds,
-                )
-            else:
-                async with httpx.AsyncClient(timeout=timeout_seconds) as client:
-                    response = await client.post(
-                        endpoint,
-                        json=payload,
-                        headers=headers,
-                    )
+            client = (
+                self._client
+                if self._client is not None
+                else self._get_or_create_loop_client()
+            )
+            response = await client.post(
+                endpoint,
+                json=payload,
+                headers=headers,
+                timeout=timeout_seconds,
+            )
             response.raise_for_status()
             data = response.json()
         except httpx.TimeoutException:
