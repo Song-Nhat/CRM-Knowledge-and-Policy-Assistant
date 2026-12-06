@@ -485,7 +485,7 @@ async def test_orchestrator_last_stage_timings_isolated_across_concurrent_tasks(
     class _DelayLLM:
         async def generate(self, req: LLMGenerationRequest) -> LLMGenerationResult:
             if "SLOW" in req.question:
-                await asyncio.sleep(0.04)
+                await asyncio.sleep(0.08)
             else:
                 await asyncio.sleep(0.005)
             cit = AnswerCitation(

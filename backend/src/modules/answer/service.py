@@ -9,6 +9,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import date
 from pathlib import Path
+from typing import Any, cast
 
 from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -651,19 +652,29 @@ class AnswerOrchestratorService:
 
         scope_dims = self._build_scope_dimensions(request, effective_scope, o1_record)
         gate_scope_filter = _format_scope_from_dimensions(scope_dims)
-        gate_kwargs: dict[str, object] = {
-            "requested_date": effective_requested_date,
-            "allow_future_preview": request.allow_future_preview,
-            "critical_fields": resolved_critical_fields,
-        }
-        if isinstance(self._policy_gate, PolicyService) or (
-            "scope_filter" in inspect.signature(self._policy_gate.evaluate_policy_gate).parameters
-        ):
-            gate_kwargs["scope_filter"] = gate_scope_filter
-        gate = self._policy_gate.evaluate_policy_gate(
-            resolved_candidates or [],
-            **gate_kwargs,
-        )
+        if isinstance(self._policy_gate, PolicyService):
+            gate = self._policy_gate.evaluate_policy_gate(
+                resolved_candidates or [],
+                requested_date=effective_requested_date,
+                allow_future_preview=request.allow_future_preview,
+                critical_fields=resolved_critical_fields,
+                scope_filter=gate_scope_filter,
+            )
+        elif "scope_filter" in inspect.signature(self._policy_gate.evaluate_policy_gate).parameters:
+            gate = cast(Any, self._policy_gate).evaluate_policy_gate(
+                resolved_candidates or [],
+                requested_date=effective_requested_date,
+                allow_future_preview=request.allow_future_preview,
+                critical_fields=resolved_critical_fields,
+                scope_filter=gate_scope_filter,
+            )
+        else:
+            gate = self._policy_gate.evaluate_policy_gate(
+                resolved_candidates or [],
+                requested_date=effective_requested_date,
+                allow_future_preview=request.allow_future_preview,
+                critical_fields=resolved_critical_fields,
+            )
         selection = self._selection_service.run_selection(
             task_id=task_id,
             candidates=resolved_candidates or [],
@@ -1131,8 +1142,13 @@ class AnswerOrchestratorService:
             AnswerStatus.STALE,
         }
         reserve_fn = getattr(self._audit_meter, "reserve_and_record_usage_atomic", None)
-        if db is not None and (
-            isinstance(self._audit_meter, AuditService) or inspect.iscoroutinefunction(reserve_fn)
+        if (
+            db is not None
+            and callable(reserve_fn)
+            and (
+                isinstance(self._audit_meter, AuditService)
+                or inspect.iscoroutinefunction(reserve_fn)
+            )
         ):
             quota_status = await reserve_fn(
                 db,

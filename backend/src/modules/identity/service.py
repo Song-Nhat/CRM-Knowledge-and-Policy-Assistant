@@ -305,7 +305,7 @@ class IdentityService:
                 and len(active_users) >= settings.PILOT_MAX_CONCURRENT_SESSIONS
             ):
                 self._raise_session_cap_reached(user)
-            user_members = sorted(
+            local_user_members = sorted(
                 (
                     (k, exp)
                     for k, exp in self._active_sessions.items()
@@ -313,8 +313,8 @@ class IdentityService:
                 ),
                 key=lambda item: item[1],
             )
-            excess = len(user_members) - MAX_SESSIONS_PER_USER + 1
-            for old_key, _ in user_members[: max(0, excess)]:
+            excess = len(local_user_members) - MAX_SESSIONS_PER_USER + 1
+            for old_key, _ in local_user_members[: max(0, excess)]:
                 self._active_sessions.pop(old_key, None)
             self._active_sessions[member_key] = expiry
 

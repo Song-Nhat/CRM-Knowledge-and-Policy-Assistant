@@ -373,7 +373,8 @@ test("Login page exchanges SSO assertion and redirects to Chat workspace", async
   await page.goto("/login");
 
   await expect(page.getByRole("heading", { name: "Đăng nhập SongNhat CKPA" })).toBeVisible();
-  await page.getByRole("button", { name: "Anh Khoa (P5 · Admin)" }).click();
+  await page.getByLabel("Mã xác thực SSO / OIDC").fill("sso:songnhat:g1:p5-anh-khoa");
+  await page.getByRole("button", { name: "Đăng nhập" }).click();
 
   await expect(page).toHaveURL(/\/chat$/);
   await expect(page.getByText(MOCK_USER_PROFILE.email)).toBeVisible();
