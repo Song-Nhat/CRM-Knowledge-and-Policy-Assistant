@@ -103,7 +103,7 @@ async def run_selection(
             ),
         )
 
-    gate = body.gate_decision or _synthesise_gate(
+    gate = _synthesise_gate(
         body.candidates,
         body.requested_date,
         allow_future_preview=body.allow_future_preview,

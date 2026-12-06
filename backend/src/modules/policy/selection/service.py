@@ -320,15 +320,15 @@ class SelectionService:
         - 0% LLM: all logic is pure Python deterministic code.
         """
         cap = settings.CORPUS_MAX_CRITICAL_FIELDS  # ≤ 50
-        version_set = set(request.version_ids)
         results: list[CriticalFieldLookupResult] = []
 
         for version_id in request.version_ids:
             matching: list[CriticalFieldItem] = []
             for cf in all_critical_fields:
-                if cf.policy_version_id not in version_set:
-                    continue
-                if cf.policy_version_id != version_id:
+                if (
+                    cf.policy_version_id != version_id
+                    and cf.document_version_id != version_id
+                ):
                     continue
                 # Exclude non-queryable lifecycle states (DAT 08)
                 if cf.status in {

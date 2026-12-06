@@ -495,28 +495,21 @@ class AdminService:
                 "src.tasks.index_task.withdraw_and_purge_cache",
                 args=(policy_version_id, document_version_id),
             )
-            try:
-                task_payload = await asyncio.to_thread(async_result.get, timeout=5.0)
-                if isinstance(task_payload, dict):
-                    raw_elapsed = task_payload.get("elapsed_seconds")
-                    return {
-                        "purged_keys": task_payload.get("purged_keys", 0),
-                        "worker_duration_seconds": (
-                            float(raw_elapsed) if isinstance(raw_elapsed, int | float) else None
-                        ),
-                        "completed_at": task_payload.get("completed_at_vn"),
-                        "source": "celery_worker",
-                    }
-            except (CeleryError, TimeoutError) as wait_exc:
-                logging.getLogger(__name__).warning(
-                    "withdrawal_cache_purge_worker_result_unavailable",
-                    exc_info=wait_exc,
-                    extra={"policy_version_id": policy_version_id},
-                )
+            task_payload = await asyncio.to_thread(async_result.get, timeout=5.0)
+            if isinstance(task_payload, dict):
+                raw_elapsed = task_payload.get("elapsed_seconds")
+                return {
+                    "purged_keys": task_payload.get("purged_keys", 0),
+                    "worker_duration_seconds": (
+                        float(raw_elapsed) if isinstance(raw_elapsed, int | float) else None
+                    ),
+                    "completed_at": task_payload.get("completed_at_vn"),
+                    "source": "celery_worker",
+                }
             return {"source": "celery_queued_no_worker_reply"}
-        except KombuError as exc:
+        except (KombuError, CeleryError, TimeoutError) as exc:
             logging.getLogger(__name__).warning(
-                "withdrawal_cache_purge_enqueue_failed_attempting_direct_redis",
+                "withdrawal_cache_purge_celery_failed_attempting_direct_redis",
                 exc_info=exc,
                 extra={"policy_version_id": policy_version_id},
             )
@@ -558,10 +551,11 @@ class AdminService:
         writer.writeheader()
         for row in reader:
             raw_aud = (row.get("audience") or "").strip()
-            if raw_aud:
-                row_audiences = {a.strip().lower() for a in raw_aud.split(",") if a.strip()}
-                if row_audiences and not (row_audiences & allowed_audiences):
-                    continue
+            if not raw_aud:
+                continue
+            row_audiences = {a.strip().lower() for a in raw_aud.split(",") if a.strip()}
+            if not (row_audiences & allowed_audiences):
+                continue
             if not is_privileged:
                 row_status = (row.get("status") or "").strip().lower()
                 if row_status != PolicyLifecycleStatus.EFFECTIVE.value:
@@ -624,15 +618,20 @@ class AdminService:
         }
 
         redis_persisted = False
-        try:
+        payload_json = json.dumps(payload)
+
+        def _write_emergency_disable_redis() -> None:
             client = redis.from_url(
                 settings.REDIS_URL, socket_connect_timeout=1, socket_timeout=1
             )
             try:
-                client.set(settings.EMERGENCY_DISABLE_CACHE_KEY, json.dumps(payload))
-                redis_persisted = True
+                client.set(settings.EMERGENCY_DISABLE_CACHE_KEY, payload_json)
             finally:
                 client.close()
+
+        try:
+            await asyncio.to_thread(_write_emergency_disable_redis)
+            redis_persisted = True
         except redis.RedisError as exc:
             if not disabled:
                 raise AuthorityUnavailable(
@@ -677,14 +676,18 @@ class AdminService:
 
     async def get_emergency_disable_state(self) -> dict[str, object]:
         """Inspect current OPS 05 emergency disable state from Redis with local fallback."""
-        try:
+
+        def _read_emergency_disable_redis() -> object:
             client = redis.from_url(
                 settings.REDIS_URL, socket_connect_timeout=1, socket_timeout=1
             )
             try:
-                raw_val = client.get(settings.EMERGENCY_DISABLE_CACHE_KEY)
+                return client.get(settings.EMERGENCY_DISABLE_CACHE_KEY)
             finally:
                 client.close()
+
+        try:
+            raw_val = await asyncio.to_thread(_read_emergency_disable_redis)
             if raw_val is not None:
                 text_val = raw_val.decode("utf-8") if isinstance(raw_val, bytes) else str(raw_val)
                 try:
@@ -713,7 +716,15 @@ class AdminService:
                         "source": "redis_raw",
                     }
         except redis.RedisError:
-            pass
+            if settings.APP_ENV.strip().lower() in {"production", "staging"}:
+                return {
+                    "disabled": True,
+                    "reason": "OPS 05 fail-closed: Redis unavailable in production/staging.",
+                    "fallback_mode": "manual_search_and_referral",
+                    "manual_search_endpoint": "/api/v1/retrieval/search",
+                    "referral_endpoint": "/api/v1/referral",
+                    "source": "redis_unavailable_fail_closed",
+                }
 
         return {
             "disabled": self._emergency_disabled,
@@ -765,47 +776,57 @@ class AdminService:
             except SQLAlchemyError:
                 db_ok = False
 
-        redis_ok = False
-        redis_client: Any = None
-        try:
-            redis_client = redis.from_url(
-                settings.REDIS_URL, socket_connect_timeout=2, socket_timeout=2
-            )
-            redis_ok = bool(redis_client.ping())
-        except redis.RedisError:
-            redis_ok = False
-
-        healthy = db_ok and redis_ok
-        total_probes = 0
-        healthy_probes = 0
-        redis_counts_available = False
         day_key = f"ckpa:ops06:uptime:{current_vn.strftime('%Y-%m-%d')}"
 
-        try:
-            if redis_client is not None and redis_ok:
-                try:
-                    if record_sample and in_window:
-                        total_probes = int(redis_client.hincrby(day_key, "total", 1))
-                        if healthy:
-                            healthy_probes = int(redis_client.hincrby(day_key, "healthy", 1))
+        def _probe_redis_uptime_sync() -> tuple[bool, bool, int, int, bool]:
+            r_ok = False
+            h_ok = False
+            t_probes = 0
+            h_probes = 0
+            counts_ok = False
+            redis_client: Any = None
+            try:
+                redis_client = redis.from_url(
+                    settings.REDIS_URL, socket_connect_timeout=2, socket_timeout=2
+                )
+                r_ok = bool(redis_client.ping())
+                h_ok = db_ok and r_ok
+                if r_ok:
+                    try:
+                        if record_sample and in_window:
+                            t_probes = int(redis_client.hincrby(day_key, "total", 1))
+                            if h_ok:
+                                h_probes = int(redis_client.hincrby(day_key, "healthy", 1))
+                            else:
+                                h_probes = int(redis_client.hget(day_key, "healthy") or 0)
                         else:
-                            healthy_probes = int(redis_client.hget(day_key, "healthy") or 0)
-                    else:
-                        raw_total = redis_client.hget(day_key, "total")
-                        raw_healthy = redis_client.hget(day_key, "healthy")
-                        total_probes = int(raw_total or 0)
-                        healthy_probes = int(raw_healthy or 0)
-                    redis_counts_available = True
-                except redis.RedisError as exc:
-                    redis_ok = False
-                    healthy = False
-                    logging.getLogger(__name__).warning(
-                        "ops06_uptime_redis_counter_unavailable_using_database",
-                        exc_info=exc,
-                    )
-        finally:
-            if redis_client is not None:
-                redis_client.close()
+                            raw_total = redis_client.hget(day_key, "total")
+                            raw_healthy = redis_client.hget(day_key, "healthy")
+                            t_probes = int(raw_total or 0)
+                            h_probes = int(raw_healthy or 0)
+                        counts_ok = True
+                    except redis.RedisError as exc:
+                        r_ok = False
+                        h_ok = False
+                        logging.getLogger(__name__).warning(
+                            "ops06_uptime_redis_counter_unavailable_using_database",
+                            exc_info=exc,
+                        )
+            except redis.RedisError:
+                r_ok = False
+                h_ok = False
+            finally:
+                if redis_client is not None:
+                    redis_client.close()
+            return r_ok, h_ok, t_probes, h_probes, counts_ok
+
+        (
+            redis_ok,
+            healthy,
+            total_probes,
+            healthy_probes,
+            redis_counts_available,
+        ) = await asyncio.to_thread(_probe_redis_uptime_sync)
 
         if not redis_counts_available:
             total_probes, healthy_probes = await self._read_database_uptime_counts(

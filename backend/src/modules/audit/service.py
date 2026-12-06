@@ -15,6 +15,9 @@ from src.modules.audit.schemas import (
     OpenExportResponse,
     TokenBudgetCheckResponse,
 )
+from src.modules.collaboration.referral.models import LocalReferral
+from src.modules.knowledge.models import Passage
+from src.modules.policy.models import CriticalField
 from src.shared.contracts import QuotaStatus
 from src.shared.exceptions import QuotaExceeded
 
@@ -78,6 +81,26 @@ class AuditService:
         return OpenExportResponse(
             timezone=settings.APP_TIMEZONE,
             record_counts={"passages": 0, "critical_fields": 0, "referrals": 0},
+        )
+
+    async def build_open_export_manifest_async(
+        self, db: AsyncSession | None = None
+    ) -> OpenExportResponse:
+        """Describe open non-proprietary export bundle with live DB record counts (OPS 08 / G4)."""
+        if db is None:
+            return self.build_open_export_manifest()
+        passage_count = int((await db.execute(select(func.count(Passage.id)))).scalar_one() or 0)
+        cf_count = int((await db.execute(select(func.count(CriticalField.id)))).scalar_one() or 0)
+        referral_count = int(
+            (await db.execute(select(func.count(LocalReferral.id)))).scalar_one() or 0
+        )
+        return OpenExportResponse(
+            timezone=settings.APP_TIMEZONE,
+            record_counts={
+                "passages": passage_count,
+                "critical_fields": cf_count,
+                "referrals": referral_count,
+            },
         )
 
     async def check_monthly_quota(

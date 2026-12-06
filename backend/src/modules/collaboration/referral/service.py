@@ -108,6 +108,7 @@ class ReferralService:
         ref = await db.get(LocalReferral, referral_id)
         if ref is None:
             raise PolicyNotFound(f"Referral {referral_id} not found.")
+
         if not (user.roles & _REFERRAL_PRIVILEGED_ROLES) and ref.requester_id != user.user_id:
             raise AccessDenied("User lacks permission to view another user's referral.")
         return self._to_schema(ref)
@@ -153,6 +154,12 @@ class ReferralService:
         ref = await db.get(LocalReferral, referral_id)
         if ref is None:
             raise PolicyNotFound(f"Referral {referral_id} not found.")
+
+        if ref.requester_id == user.user_id:
+            raise AccessDenied(
+                "Self-approval is prohibited: requester cannot respond to or close "
+                "their own referral."
+            )
 
         current = ReferralStatus(ref.status)
         allowed = _ALLOWED_TRANSITIONS[current]

@@ -286,31 +286,32 @@ class PolicyService:
                 continue
             visible_rows.append(r)
 
-        return [
-            CriticalFieldItem(
-                field_id=r.id,
-                policy_id=r.policy_id,
-                policy_version_id=r.policy_version_id,
-                document_version_id=r.document_version_id,
-                field_name=r.field_name,
-                field_type=CriticalFieldType(r.field_type),
-                operator=ComparisonOperator(r.operator),
-                value=r.value,
-                unit=r.unit,
-                currency=r.currency,
-                approval_role=r.approval_role,
-                time_limit=r.time_limit,
-                exception_condition=r.exception_condition,
-                required_documents=(
-                    [d.strip() for d in r.required_documents.split(";") if d.strip()]
-                    if r.required_documents
-                    else []
-                ),
-                source_clause=r.source_clause,
-                status=PolicyLifecycleStatus(r.status),
-            )
-            for r in visible_rows
-        ]
+        return [self._to_critical_field_item(r) for r in visible_rows]
+
+    @staticmethod
+    def _to_critical_field_item(r: CriticalField) -> CriticalFieldItem:
+        return CriticalFieldItem(
+            field_id=r.id,
+            policy_id=r.policy_id,
+            policy_version_id=r.policy_version_id,
+            document_version_id=r.document_version_id,
+            field_name=r.field_name,
+            field_type=CriticalFieldType(r.field_type),
+            operator=ComparisonOperator(r.operator),
+            value=r.value,
+            unit=r.unit,
+            currency=r.currency,
+            approval_role=r.approval_role,
+            time_limit=r.time_limit,
+            exception_condition=r.exception_condition,
+            required_documents=(
+                [d.strip() for d in r.required_documents.split(";") if d.strip()]
+                if r.required_documents
+                else []
+            ),
+            source_clause=r.source_clause,
+            status=PolicyLifecycleStatus(r.status),
+        )
 
     async def load_gate_inputs_for_versions(
         self,
@@ -324,11 +325,10 @@ class PolicyService:
         if not document_version_ids:
             return [], []
 
-        primary_doc_ver_id = document_version_ids[0]
         matched_versions = (
             await db.execute(
                 select(PolicyVersion).where(
-                    PolicyVersion.document_version_id == primary_doc_ver_id,
+                    PolicyVersion.document_version_id.in_(document_version_ids),
                     PolicyVersion.status != PolicyLifecycleStatus.WITHDRAWN.value,
                 )
             )
@@ -373,12 +373,24 @@ class PolicyService:
             for pv in visible_pvs
         ]
 
+        visible_pv_ids = [pv.id for pv in visible_pvs]
         critical_fields: list[CriticalFieldItem] = []
-        for pv in visible_pvs:
-            critical_fields.extend(
-                await self.list_critical_fields(
-                    db, user, pv.id, allow_historical=allow_historical
+        if visible_pv_ids:
+            cf_rows = (
+                await db.execute(
+                    select(CriticalField).where(
+                        CriticalField.policy_version_id.in_(visible_pv_ids),
+                        CriticalField.status != PolicyLifecycleStatus.WITHDRAWN.value,
+                        CriticalField.is_tombstoned.is_(False),
+                    )
                 )
-            )
+            ).scalars().all()
+            for r in cf_rows:
+                audiences = [a.strip() for a in r.audience.split(",") if a.strip()]
+                if not check_policy_audience(user, audiences):
+                    continue
+                if is_reader_only and r.status not in allowed_reader_statuses:
+                    continue
+                critical_fields.append(self._to_critical_field_item(r))
 
         return candidates, critical_fields
