@@ -10,6 +10,7 @@ import {
   subscribeAuthChange,
   type UserProfile,
 } from "../lib/api";
+import { StatusBadge } from "./ui/StatusBadge";
 
 const NAV_ITEMS = [
   { href: "/chat", label: "Tra cứu", key: "chat" },
@@ -76,11 +77,13 @@ export default function AppShell({ children }: { children: ReactNode }) {
   const pathname = usePathname() || "/";
   const router = useRouter();
   const [fallbackOpen, setFallbackOpen] = useState(false);
+  const [mobileNavOpen, setMobileNavOpen] = useState(false);
   const [authReady, setAuthReady] = useState(false);
   const [profile, setProfile] = useState<UserProfile | null>(null);
   const [hasToken, setHasToken] = useState(false);
   const [loggingOut, setLoggingOut] = useState(false);
   const isLoggingOutRef = useRef(false);
+
   const title = ROUTE_TITLES[pathname] ?? "SongNhat CKPA";
   const canAccessAdmin = Boolean(profile?.roles?.some((role) => ADMIN_NAV_ROLES.has(role)));
   const visibleNavItems = canAccessAdmin
@@ -96,6 +99,22 @@ export default function AppShell({ children }: { children: ReactNode }) {
     syncAuth();
     return subscribeAuthChange(syncAuth);
   }, []);
+
+  useEffect(() => {
+    setMobileNavOpen(false);
+  }, [pathname]);
+
+  useEffect(() => {
+    if (!fallbackOpen && !mobileNavOpen) return;
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        if (fallbackOpen) setFallbackOpen(false);
+        if (mobileNavOpen) setMobileNavOpen(false);
+      }
+    };
+    window.addEventListener("keydown", handleKeyDown);
+    return () => window.removeEventListener("keydown", handleKeyDown);
+  }, [fallbackOpen, mobileNavOpen]);
 
   const isLoginRoute = pathname === "/login";
 
@@ -139,7 +158,7 @@ export default function AppShell({ children }: { children: ReactNode }) {
           display: "grid",
           placeItems: "center",
           padding: 24,
-          background: "var(--bg-canvas, #f8fafc)",
+          background: "var(--bg-canvas)",
         }}
       >
         <div style={{ width: "100%", maxWidth: 520 }}>{children}</div>
@@ -167,17 +186,62 @@ export default function AppShell({ children }: { children: ReactNode }) {
   return (
     <div className="ckpa-shell">
       <aside className="ckpa-sidebar" aria-label="Điều hướng chính">
-        <Link href="/" className="ckpa-brand">
-          <span className="ckpa-brand-mark" aria-hidden="true">
-            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5">
-              <path d="M12 2L2 7l10 5 10-5-10-5z" />
-              <path d="M2 17l10 5 10-5" />
-            </svg>
-          </span>
-          <span>SongNhat CKPA</span>
-        </Link>
+        <div className="ckpa-sidebar-head">
+          <Link href="/" className="ckpa-brand">
+            <span className="ckpa-brand-mark" aria-hidden="true">
+              <svg
+                width="14"
+                height="14"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                strokeWidth="2.5"
+              >
+                <path d="M12 2L2 7l10 5 10-5-10-5z" />
+                <path d="M2 17l10 5 10-5" />
+              </svg>
+            </span>
+            <span>SongNhat CKPA</span>
+          </Link>
 
-        <nav className="ckpa-nav">
+          <button
+            type="button"
+            className="ckpa-mobile-nav-toggle"
+            onClick={() => setMobileNavOpen((open) => !open)}
+            aria-expanded={mobileNavOpen}
+            aria-controls="ckpa-primary-nav"
+            aria-label={mobileNavOpen ? "Đóng menu điều hướng" : "Mở menu điều hướng"}
+          >
+            <svg
+              width="18"
+              height="18"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="2"
+              strokeLinecap="round"
+              aria-hidden="true"
+            >
+              {mobileNavOpen ? (
+                <>
+                  <line x1="18" y1="6" x2="6" y2="18" />
+                  <line x1="6" y1="6" x2="18" y2="18" />
+                </>
+              ) : (
+                <>
+                  <line x1="4" y1="7" x2="20" y2="7" />
+                  <line x1="4" y1="12" x2="20" y2="12" />
+                  <line x1="4" y1="17" x2="20" y2="17" />
+                </>
+              )}
+            </svg>
+          </button>
+        </div>
+
+        <nav
+          id="ckpa-primary-nav"
+          className={`ckpa-nav ${mobileNavOpen ? "is-mobile-open" : ""}`}
+        >
           {visibleNavItems.map((item) => {
             const active = pathname === item.href || pathname.startsWith(`${item.href}/`);
             return (
@@ -204,25 +268,12 @@ export default function AppShell({ children }: { children: ReactNode }) {
 
       <div className="ckpa-main-col">
         <header className="ckpa-topbar">
-          <div style={{ fontWeight: 600, fontSize: 14.5 }}>{title}</div>
-          <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-            <span
-              className="ckpa-pill"
-              style={{ backgroundColor: "var(--ok-bg)", color: "var(--ok-fg)" }}
-            >
-              <span
-                style={{
-                  width: 6,
-                  height: 6,
-                  borderRadius: "50%",
-                  backgroundColor: "currentColor",
-                }}
-              />
-              Đã xác thực nguồn
-            </span>
+          <div className="ckpa-topbar-title">{title}</div>
+          <div className="ckpa-topbar-actions">
+            <StatusBadge tone="ok" label="Đã xác thực nguồn" />
             <button
               type="button"
-              onClick={() => setFallbackOpen((v) => !v)}
+              onClick={() => setFallbackOpen((open) => !open)}
               className="ckpa-chip"
               aria-expanded={fallbackOpen}
             >
@@ -247,29 +298,16 @@ export default function AppShell({ children }: { children: ReactNode }) {
         </header>
 
         {fallbackOpen && (
-          <div
-            role="note"
-            style={{
-              background: "var(--warn-bg)",
-              borderBottom: "1px solid var(--warn-border)",
-              color: "var(--warn-fg)",
-              padding: "10px 24px",
-              fontSize: 12.5,
-              display: "flex",
-              justifyContent: "space-between",
-              alignItems: "center",
-              gap: 12,
-            }}
-          >
+          <div role="note" className="ckpa-fallback-banner">
             <span>
               <strong>Tài liệu dự phòng thủ công:</strong> Khi hệ thống tạm khóa, tra cứu 2 tệp CSV
-              đã phê duyệt tại kho nội bộ (08:00–17:00 VN).
+              đã phê duyệt tại kho nội bộ (08:00 - 17:00 VN).
             </span>
             <button
               type="button"
               onClick={() => setFallbackOpen(false)}
               className="ckpa-chip"
-              style={{ background: "#fff", borderColor: "var(--warn-border)" }}
+              style={{ background: "var(--bg-surface)", borderColor: "var(--warn-border)" }}
             >
               Đóng
             </button>
