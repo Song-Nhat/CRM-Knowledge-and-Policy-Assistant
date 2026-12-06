@@ -57,14 +57,6 @@ if errorlevel 1 (
     exit /b 1
 )
 echo   [OK]   curl.exe san sang
-
-if not exist "%ROOT%\.env" (
-    echo   [WARN] Chua co file .env o thu muc goc. Copy tu .env.example va dien LLM_API_KEY that.
-) else (
-    pushd "%ROOT%\backend"
-    "!PY_BIN!" -c "from src.config import settings; ok = settings.LLM_API_KEY not in ('', 'sk-...'); print('  [OK]   LLM:', settings.LLM_MODEL, '| Base URL:', settings.LLM_BASE_URL or '(default OpenAI)', '| API key:', 'SET' if ok else 'PLACEHOLDER')" 2>nul
-    popd
-)
 echo.
 
 REM ------------------------------------------------------------
@@ -105,6 +97,14 @@ if not exist "%ROOT%\frontend\node_modules" (
     echo   [OK]   Da cai dat xong thu vien frontend.
 ) else (
     echo   [OK]   Thu vien frontend da day du.
+)
+
+if not exist "%ROOT%\.env" (
+    echo   [WARN] Chua co file .env o thu muc goc. Copy tu .env.example va dien LLM_API_KEY that.
+) else (
+    pushd "%ROOT%\backend"
+    "!PY_BIN!" -c "from src.config import settings; ok = settings.LLM_API_KEY not in ('', 'sk-...'); print('  [OK]   LLM:', settings.LLM_MODEL, '| Base URL:', settings.LLM_BASE_URL or '(default OpenAI)', '| API key:', 'SET' if ok else 'PLACEHOLDER')" 2>nul
+    popd
 )
 echo.
 
@@ -170,7 +170,7 @@ if "!BE_CODE!"=="200" (
     echo   [OK]   Backend da chay san tren http://localhost:8000
 ) else (
     echo   [*] Mo cua so terminal moi cho Backend FastAPI :8000...
-    start "CKPA Backend - FastAPI :8000" cmd /k "chcp 65001 >nul && cd /d "%ROOT%\backend" && echo === CKPA BACKEND FastAPI :8000 === && "%PY_BIN%" -m uvicorn src.main:app --reload --host 0.0.0.0 --port 8000"
+    start "CKPA Backend - FastAPI :8000" cmd /k ""chcp 65001 >nul && cd /d "%ROOT%\backend" && echo === CKPA BACKEND FastAPI :8000 === && "%PY_BIN%" -m uvicorn src.main:app --reload --host 0.0.0.0 --port 8000""
 )
 
 set "FE_CODE=000"
@@ -179,7 +179,7 @@ if "!FE_CODE!"=="200" (
     echo   [OK]   Frontend da chay san tren http://localhost:3000
 ) else (
     echo   [*] Mo cua so terminal moi cho Frontend Next.js :3000...
-    start "CKPA Frontend - Next.js :3000" cmd /k "chcp 65001 >nul && cd /d "%ROOT%\frontend" && echo === CKPA FRONTEND Next.js :3000 === && npm run dev"
+    start "CKPA Frontend - Next.js :3000" cmd /k ""chcp 65001 >nul && cd /d "%ROOT%\frontend" && echo === CKPA FRONTEND Next.js :3000 === && npm run dev""
 )
 echo.
 
