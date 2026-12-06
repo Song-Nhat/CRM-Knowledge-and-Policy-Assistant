@@ -1,6 +1,7 @@
 """Verified AnswerPackage orchestrator (ANS 01-08, KNW 01-04, Common Bid Basis bounds)."""
 
 import html
+import re
 import time
 import uuid
 from contextvars import ContextVar
@@ -8,7 +9,7 @@ from dataclasses import dataclass
 from datetime import date
 from pathlib import Path
 
-from sqlalchemy import delete
+from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.config import settings
@@ -457,6 +458,16 @@ class AnswerOrchestratorService:
 
         t1_s = time.perf_counter()
         self._assert_non_streaming()
+        if request.task_id and db is not None:
+            existing_owner_id = (
+                await db.execute(
+                    select(AnswerPackageRecord.user_id)
+                    .where(AnswerPackageRecord.task_id == request.task_id)
+                    .limit(1)
+                )
+            ).scalar_one_or_none()
+            if existing_owner_id is not None and existing_owner_id != user.user_id:
+                raise AccessDenied("Task belongs to another user.")
         o1_enabled, o1_record, effective_scope = self._resolve_o1_context(request)
 
         task_id = request.task_id or f"TASK-{uuid.uuid4().hex[:8].upper()}"
@@ -646,7 +657,7 @@ class AnswerOrchestratorService:
             all_critical_fields=resolved_critical_fields or [],
             gate_decision=gate,
             requested_date=selection_date.governing_date,
-            allow_historical=True,
+            allow_historical=gate.is_historical,
             allow_future_preview=request.allow_future_preview,
         )
         t_l2 = (time.perf_counter() - t2_s) * 1000.0
@@ -878,7 +889,16 @@ class AnswerOrchestratorService:
         # --- CKPA-97 / SEC 05 / SC-09: Final Non-Streaming Gate ---
         # LLM output đã được buffer hoàn toàn ở server (không stream). Kiểm tra leak TRƯỚC
         # khi cho phép bất kỳ byte nào đi tiếp vào Layer 5 rồi ra client.
-        output_leak = scan_llm_output_for_leaks(gen_res.guidance_text)
+        combined_llm_output = "\n".join(
+            part
+            for part in (
+                gen_res.guidance_text,
+                gen_res.uncertainty_note,
+                *(gen_res.missing_facts or ()),
+            )
+            if part
+        )
+        output_leak = scan_llm_output_for_leaks(combined_llm_output)
         if not output_leak.is_clean:
             pkg = self._build_answer_package(
                 answer_id=answer_id,
@@ -1190,6 +1210,6 @@ class AnswerOrchestratorService:
     def _detect_out_of_scope(self, question: str) -> str | None:
         lowered = question.lower()
         for keyword, reason in _OUT_OF_SCOPE_MARKERS:
-            if keyword in lowered:
+            if re.search(rf"(?<!\w){re.escape(keyword)}(?!\w)", lowered):
                 return reason
         return None

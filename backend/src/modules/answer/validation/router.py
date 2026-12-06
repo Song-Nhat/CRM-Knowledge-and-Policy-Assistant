@@ -20,7 +20,6 @@ from src.shared.enums import PolicyLifecycleStatus
 from src.shared.exceptions import (
     AccessDenied,
     CitationValidationFailed,
-    PolicyNotFound,
     PolicyWithdrawn,
 )
 
@@ -37,9 +36,17 @@ async def verify_authoritative_state(
 ) -> FinalValidationResponse:
     """Revalidate stored stale state and each citation against authoritative DB rows."""
     stored_package = await db.get(AnswerPackageRecord, payload.answer_id)
-    if stored_package is not None and stored_package.user_id != current_user.user_id:
+    if stored_package is None:
+        return FinalValidationResponse(
+            is_valid=False,
+            stale=True,
+            verified_citations_count=0,
+            errors=["Stored answer package not found; answer blocked."],
+            active_view_refresh_interval_seconds=ACTIVE_VIEW_REFRESH_INTERVAL_SECONDS,
+        )
+    if stored_package.user_id != current_user.user_id:
         raise AccessDenied("Answer package is not available to the current user.")
-    if stored_package is not None and stored_package.is_stale:
+    if stored_package.is_stale:
         return FinalValidationResponse(
             is_valid=False,
             stale=True,
@@ -48,64 +55,62 @@ async def verify_authoritative_state(
             active_view_refresh_interval_seconds=ACTIVE_VIEW_REFRESH_INTERVAL_SECONDS,
         )
 
-    citations = payload.citations
-    policy_version_ids: set[str] = set()
-    if stored_package is not None:
-        package_payload = stored_package.package_payload
-        if not isinstance(package_payload, dict):
-            return FinalValidationResponse(
-                is_valid=False,
-                stale=True,
-                errors=["Stored answer package data is invalid; answer blocked."],
-                active_view_refresh_interval_seconds=ACTIVE_VIEW_REFRESH_INTERVAL_SECONDS,
-            )
-        stored_citations = package_payload.get("citations", [])
-        if not isinstance(stored_citations, list):
-            return FinalValidationResponse(
-                is_valid=False,
-                stale=True,
-                errors=["Stored answer citation data is invalid; answer blocked."],
-                active_view_refresh_interval_seconds=ACTIVE_VIEW_REFRESH_INTERVAL_SECONDS,
-            )
-        if stored_citations:
-            try:
-                authoritative_citations = [
-                    CitationCheckInput.model_validate(citation)
-                    for citation in stored_citations
-                ]
-            except (TypeError, ValueError):
-                return FinalValidationResponse(
-                    is_valid=False,
-                    stale=True,
-                    errors=["Stored answer citation data is invalid; answer blocked."],
-                    active_view_refresh_interval_seconds=ACTIVE_VIEW_REFRESH_INTERVAL_SECONDS,
-                )
-            if authoritative_citations != payload.citations:
-                return FinalValidationResponse(
-                    is_valid=False,
-                    stale=True,
-                    errors=["Submitted citations do not match the stored answer package."],
-                    active_view_refresh_interval_seconds=ACTIVE_VIEW_REFRESH_INTERVAL_SECONDS,
-                )
-            citations = authoritative_citations
-
-        stored_links = (
-            await db.execute(
-                select(AnswerCitationRecord).where(
-                    AnswerCitationRecord.answer_package_id == payload.answer_id
-                )
-            )
-        ).scalars().all()
-        policy_version_ids = {
-            link.policy_version_id for link in stored_links if link.policy_version_id
-        }
-
-    if not citations:
+    package_payload = stored_package.package_payload
+    if not isinstance(package_payload, dict):
         return FinalValidationResponse(
             is_valid=False,
+            stale=True,
+            errors=["Stored answer package data is invalid; answer blocked."],
+            active_view_refresh_interval_seconds=ACTIVE_VIEW_REFRESH_INTERVAL_SECONDS,
+        )
+    stored_citations = package_payload.get("citations", [])
+    if not isinstance(stored_citations, list):
+        return FinalValidationResponse(
+            is_valid=False,
+            stale=True,
+            errors=["Stored answer citation data is invalid; answer blocked."],
+            active_view_refresh_interval_seconds=ACTIVE_VIEW_REFRESH_INTERVAL_SECONDS,
+        )
+    if not stored_citations:
+        return FinalValidationResponse(
+            is_valid=False,
+            stale=False,
+            verified_citations_count=0,
             errors=["Citation missing: cannot verify answer without evidence."],
             active_view_refresh_interval_seconds=ACTIVE_VIEW_REFRESH_INTERVAL_SECONDS,
         )
+
+    try:
+        authoritative_citations = [
+            CitationCheckInput.model_validate(citation)
+            for citation in stored_citations
+        ]
+    except (TypeError, ValueError):
+        return FinalValidationResponse(
+            is_valid=False,
+            stale=True,
+            errors=["Stored answer citation data is invalid; answer blocked."],
+            active_view_refresh_interval_seconds=ACTIVE_VIEW_REFRESH_INTERVAL_SECONDS,
+        )
+    if authoritative_citations != payload.citations:
+        return FinalValidationResponse(
+            is_valid=False,
+            stale=True,
+            errors=["Submitted citations do not match the stored answer package."],
+            active_view_refresh_interval_seconds=ACTIVE_VIEW_REFRESH_INTERVAL_SECONDS,
+        )
+    citations = authoritative_citations
+
+    stored_links = (
+        await db.execute(
+            select(AnswerCitationRecord).where(
+                AnswerCitationRecord.answer_package_id == payload.answer_id
+            )
+        )
+    ).scalars().all()
+    policy_version_ids = {
+        link.policy_version_id for link in stored_links if link.policy_version_id
+    }
 
     if policy_version_ids:
         policy_versions = (
@@ -175,35 +180,36 @@ async def verify_authoritative_state(
                 active_view_refresh_interval_seconds=ACTIVE_VIEW_REFRESH_INTERVAL_SECONDS,
             )
 
-    authoritative_passages = {}
-    errors: list[str] = []
-    for citation in citations:
-        try:
-            authoritative_passages[citation.passage_id] = await knowledge_service.get_passage(
-                db,
-                current_user,
-                citation.passage_id,
-                allow_historical=payload.allow_historical,
-            )
-        except PolicyWithdrawn as exc:
-            return FinalValidationResponse(
-                is_valid=False,
-                stale=True,
-                verified_citations_count=0,
-                errors=[str(exc)],
-                active_view_refresh_interval_seconds=ACTIVE_VIEW_REFRESH_INTERVAL_SECONDS,
-            )
-        except AccessDenied:
-            return FinalValidationResponse(
-                is_valid=False,
-                stale=True,
-                verified_citations_count=0,
-                errors=["Citation is no longer available to the current user."],
-                active_view_refresh_interval_seconds=ACTIVE_VIEW_REFRESH_INTERVAL_SECONDS,
-            )
-        except PolicyNotFound:
-            errors.append(f"Authoritative source not found: {citation.passage_id}")
+    passage_ids = [citation.passage_id for citation in citations]
+    try:
+        authoritative_passages = await knowledge_service.get_passages_batch(
+            db,
+            current_user,
+            passage_ids,
+            allow_historical=payload.allow_historical,
+        )
+    except PolicyWithdrawn as exc:
+        return FinalValidationResponse(
+            is_valid=False,
+            stale=True,
+            verified_citations_count=0,
+            errors=[str(exc)],
+            active_view_refresh_interval_seconds=ACTIVE_VIEW_REFRESH_INTERVAL_SECONDS,
+        )
+    except AccessDenied:
+        return FinalValidationResponse(
+            is_valid=False,
+            stale=True,
+            verified_citations_count=0,
+            errors=["Citation is no longer available to the current user."],
+            active_view_refresh_interval_seconds=ACTIVE_VIEW_REFRESH_INTERVAL_SECONDS,
+        )
 
+    errors = [
+        f"Authoritative source not found: {citation.passage_id}"
+        for citation in citations
+        if citation.passage_id not in authoritative_passages
+    ]
     if errors:
         return FinalValidationResponse(
             is_valid=False,
