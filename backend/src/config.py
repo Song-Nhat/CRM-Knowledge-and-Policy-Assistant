@@ -20,6 +20,7 @@ class Settings(BaseSettings):
     LLM_PROVIDER: str = "openai"
     LLM_API_KEY: str = ""
     LLM_MODEL: str = "gpt-4o"
+    LLM_BASE_URL: str = ""
     LLM_MAX_INPUT_TOKENS: int = 6000
     LLM_MAX_OUTPUT_TOKENS: int = 900
     LLM_MAX_CALLS_PER_MONTH: int = 2000
@@ -90,7 +91,7 @@ class Settings(BaseSettings):
     def verify_sec06_test_prod_isolation(self) -> dict[str, object]:
         """Enforce SEC 04 training lock and SEC 06 100% Dev/Test vs Prod isolation."""
         env_norm = self.APP_ENV.strip().lower()
-        if env_norm not in {"development", "test", "staging", "production"}:
+        if env_norm not in {"development", "test", "isolated-test", "staging", "production"}:
             raise ValueError(f"Unsupported APP_ENV={self.APP_ENV!r} (SEC 06).")
 
         if self.LLM_ALLOW_TRAINING:
@@ -107,14 +108,15 @@ class Settings(BaseSettings):
         if not self.ISOLATED_VPC_NETWORK.strip() or "prod" in self.ISOLATED_VPC_NETWORK.lower():
             raise ValueError("SEC 06 violation: VPC network must be isolated from production.")
 
-        if env_norm == "production":
+        if env_norm in {"production", "staging"}:
             if (
                 self.APP_SECRET_KEY.strip() in self.INSECURE_DEFAULT_SECRETS
                 or len(self.APP_SECRET_KEY.strip()) < 16
             ):
                 raise ValueError(
-                    "SEC 06 violation: production environment cannot use default/weak secret key."
+                    f"SEC 06 violation: {env_norm} environment cannot use default/weak secret key."
                 )
+        if env_norm == "production":
             if "ckpa_pass@" in db_lower or "localhost" in db_lower or "ckpa_test" in db_lower:
                 raise ValueError(
                     "SEC 06 violation: production environment cannot connect to dev/test database."
@@ -135,7 +137,8 @@ class Settings(BaseSettings):
 
         return {
             "app_env": env_norm,
-            "isolated_from_production": env_norm in {"development", "test", "staging"},
+            "isolated_from_production": env_norm
+            in {"development", "test", "isolated-test", "staging"},
             "isolation_layers": {
                 "vpc": True,
                 "db": True,

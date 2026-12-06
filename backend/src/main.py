@@ -1,8 +1,7 @@
 """FastAPI application entrypoint mounting all 13 SRS modules & fail-closed handlers [CKPA-17].
 
 Gate: G1 | SRS: Mục 4.3, Mục 7.2, SRS-FR-06.1 | RFP: ANS03, ANS04, DEL02
-Responsible: C1 (Phạm Lương Yến Nhi — Lead LLM Eng), B2 (Hữu Tài — Policy Eng),
-B3 (Phạm Quý Hải — Retrieval Eng)
+Responsible: P1..P5 (Platform & Policy Engineering), S1..S5 (Service & Retrieval Engineering)
 """
 
 from collections.abc import AsyncIterator
@@ -14,6 +13,7 @@ from fastapi.responses import JSONResponse
 
 from src.config import settings
 from src.modules.answer.router import router as answer_router
+from src.modules.answer.router import service as answer_service
 from src.modules.answer.validation.router import router as validation_router
 from src.modules.audit.evaluation.router import router as evaluation_router
 from src.modules.audit.router import router as audit_router
@@ -44,7 +44,16 @@ from src.shared.exceptions import (
 async def lifespan(_application: FastAPI) -> AsyncIterator[None]:
     """Verify SEC 06 Test/Prod isolation and SEC 04 training locks at startup."""
     settings.verify_sec06_test_prod_isolation()
-    yield
+    try:
+        yield
+    finally:
+        llm_generator = getattr(answer_service, "_llm_generator", None)
+        aclose = getattr(llm_generator, "aclose", None)
+        if callable(aclose):
+            try:
+                await aclose()
+            except Exception:
+                pass
 
 
 app = FastAPI(

@@ -3,9 +3,13 @@ import { expect, test, type Page } from "@playwright/test";
 import type {
   AdminOpsSummary,
   AnswerPackage,
+  ChangeImpactReportItem,
   CostMeterSummary,
+  CsvValidationReport,
   DocumentLineageResponse,
+  EmergencyDisableState,
   FeedbackCandidateItem,
+  LifecycleTransitionResponse,
   PassageSummary,
   ReferralItem,
   SnapshotAgeResponse,
@@ -180,12 +184,80 @@ const MOCK_ADMIN_SUMMARY: AdminOpsSummary = {
   corpus_max_critical_fields: 500,
 };
 
+const MOCK_USER_PROFILE = {
+  user_id: "p5-anh-khoa",
+  email: "anh.khoa@songnhat.vn",
+  roles: ["administrator", "policy_owner"],
+  company: "SongNhat",
+  branch: "HCM",
+  allowed_audiences: ["sales", "steward", "administrator"],
+};
+
+const MOCK_CSV_REPORT: CsvValidationReport = {
+  batch_type: "full_snapshot",
+  source_type: "passages",
+  expected_rows: 10,
+  received_rows: 10,
+  accepted_rows: 10,
+  rejected_rows: 0,
+  quarantined_rows: 0,
+  batch_id: "BATCH-2026-12-06",
+  imported_rows: 10,
+  snapshot_age_seconds: 5,
+};
+
+const MOCK_CHANGE_IMPACTS: ChangeImpactReportItem[] = [
+  {
+    id: "CIR-001",
+    event_type: "lifecycle_effective",
+    source_type: "policy_version",
+    source_id: "PVER-001",
+    document_version_id: "DVER-001",
+    policy_version_id: "PVER-001",
+    actor_id: "p5-anh-khoa",
+    reason: "Phát hành chính sách chiết khấu B2B năm 2026",
+    stale_answers_marked: 2,
+    active_view_refresh_interval_seconds: 60,
+    created_at: "2026-12-06T09:00:00+07:00",
+  },
+];
+
+async function seedAuthSession(page: Page) {
+  await page.addInitScript((profile) => {
+    window.sessionStorage.setItem("ckpa_access_token", "mock-jwt-token-for-e2e-tests");
+    window.sessionStorage.setItem("ckpa_user_profile", JSON.stringify(profile));
+  }, MOCK_USER_PROFILE);
+}
+
 async function setupApiMocks(page: Page) {
+  let referralsState: ReferralItem[] = MOCK_REFERRALS.map((item) => ({ ...item }));
+  let emergencyState: EmergencyDisableState = {
+    disabled: false,
+    reason: null,
+    fallback_mode: "normal",
+    source: "redis",
+  };
+
   await page.route("**/api/v1/**", async (route) => {
     const url = new URL(route.request().url());
     const method = route.request().method();
     const path = url.pathname;
 
+    if (method === "POST" && path.endsWith("/api/v1/identity/token")) {
+      return route.fulfill({
+        json: {
+          access_token: "mock-jwt-token-for-e2e-tests",
+          token_type: "bearer",
+          expires_in_seconds: 3600,
+        },
+      });
+    }
+    if (method === "GET" && path.endsWith("/api/v1/identity/me")) {
+      return route.fulfill({ json: MOCK_USER_PROFILE });
+    }
+    if (method === "POST" && path.endsWith("/api/v1/identity/logout")) {
+      return route.fulfill({ json: { status: "logged_out" } });
+    }
     if (method === "POST" && path.endsWith("/api/v1/answer")) {
       return route.fulfill({ json: MOCK_ANSWER_PACKAGE });
     }
@@ -210,7 +282,27 @@ async function setupApiMocks(page: Page) {
       return route.fulfill({ json: MOCK_SNAPSHOT_AGE });
     }
     if (method === "GET" && path.endsWith("/api/v1/referral")) {
-      return route.fulfill({ json: MOCK_REFERRALS });
+      return route.fulfill({ json: referralsState });
+    }
+    if (method === "PATCH" && /\/api\/v1\/referral\/[^/]+$/.test(path)) {
+      const referralId = decodeURIComponent(path.split("/").pop() ?? "");
+      const body = route.request().postDataJSON() as {
+        status: ReferralItem["status"];
+        owner_response?: string;
+        resolution_note?: string;
+      };
+      referralsState = referralsState.map((item) =>
+        item.id === referralId
+          ? {
+              ...item,
+              status: body.status,
+              owner_response: body.owner_response ?? item.owner_response,
+              resolution_note: body.resolution_note ?? item.resolution_note,
+            }
+          : item
+      );
+      const updated = referralsState.find((item) => item.id === referralId) ?? referralsState[0];
+      return route.fulfill({ json: updated });
     }
     if (method === "GET" && path.endsWith("/api/v1/feedback/candidates")) {
       return route.fulfill({ json: MOCK_FEEDBACK_CANDIDATES });
@@ -223,6 +315,45 @@ async function setupApiMocks(page: Page) {
     }
     if (method === "GET" && path.endsWith("/api/v1/admin/ops-summary")) {
       return route.fulfill({ json: MOCK_ADMIN_SUMMARY });
+    }
+    if (method === "POST" && /\/api\/v1\/admin\/policies\/.+\/transition$/.test(path)) {
+      const segments = path.split("/");
+      const policyVersionId = decodeURIComponent(segments[segments.length - 2] ?? "PVER-001");
+      const body = route.request().postDataJSON() as {
+        target_status: LifecycleTransitionResponse["current_status"];
+        reason: string;
+      };
+      const transitionResponse: LifecycleTransitionResponse = {
+        policy_version_id: policyVersionId,
+        previous_status: "draft",
+        current_status: body.target_status,
+        actor_id: MOCK_USER_PROFILE.user_id,
+        change_impact_report_id: "CIR-001",
+      };
+      return route.fulfill({ json: transitionResponse });
+    }
+    if (method === "GET" && path.endsWith("/api/v1/admin/emergency-disable")) {
+      return route.fulfill({ json: emergencyState });
+    }
+    if (method === "POST" && path.endsWith("/api/v1/admin/emergency-disable")) {
+      const body = route.request().postDataJSON() as { disabled: boolean; reason: string };
+      emergencyState = {
+        disabled: body.disabled,
+        reason: body.reason,
+        fallback_mode: body.disabled ? "manual_search_and_referral" : "normal",
+        actor_id: MOCK_USER_PROFILE.user_id,
+        source: "redis",
+      };
+      return route.fulfill({ json: emergencyState });
+    }
+    if (method === "GET" && path.endsWith("/api/v1/admin/change-impacts")) {
+      return route.fulfill({ json: MOCK_CHANGE_IMPACTS });
+    }
+    if (method === "POST" && path.endsWith("/api/v1/ingestion/csv/import")) {
+      return route.fulfill({ json: MOCK_CSV_REPORT });
+    }
+    if (method === "GET" && path.endsWith("/api/v1/ingestion/quarantine")) {
+      return route.fulfill({ json: [] });
     }
     if (method === "POST" && /\/api\/v1\/admin\/policies\/.+\/withdraw$/.test(path)) {
       return route.fulfill({
@@ -238,9 +369,21 @@ test.beforeEach(async ({ page }) => {
   await setupApiMocks(page);
 });
 
-test("Home page renders AppShell sidebar links, OPS 05 toggle banner, and 4 launch cards", async ({
+test("Login page exchanges SSO assertion and redirects to Chat workspace", async ({ page }) => {
+  await page.goto("/login");
+
+  await expect(page.getByRole("heading", { name: "Đăng nhập SongNhat CKPA" })).toBeVisible();
+  await page.getByLabel("Mã xác thực SSO / OIDC").fill("sso:songnhat:g1:p5-anh-khoa");
+  await page.getByRole("button", { name: "Đăng nhập" }).click();
+
+  await expect(page).toHaveURL(/\/chat$/);
+  await expect(page.getByText(MOCK_USER_PROFILE.email)).toBeVisible();
+});
+
+test("Home page renders AppShell sidebar links, manual fallback banner, and 4 launch cards", async ({
   page,
 }) => {
+  await seedAuthSession(page);
   await page.goto("/");
 
   const sidebar = page.getByLabel("Điều hướng chính");
@@ -252,11 +395,11 @@ test("Home page renders AppShell sidebar links, OPS 05 toggle banner, and 4 laun
   );
   await expect(sidebar.getByRole("link", { name: "Quản trị" })).toHaveAttribute("href", "/admin");
 
-  const opsButton = page.getByRole("button", { name: "OPS 05 · Dự phòng" });
+  const opsButton = page.getByRole("button", { name: "Tài liệu dự phòng" });
   await expect(opsButton).toHaveAttribute("aria-expanded", "false");
   await opsButton.click();
   await expect(opsButton).toHaveAttribute("aria-expanded", "true");
-  await expect(page.getByText("Dự phòng thủ công (OPS 05):")).toBeVisible();
+  await expect(page.getByText("Tài liệu dự phòng thủ công:")).toBeVisible();
 
   await expect(page.locator('a[href="/chat"].ckpa-card')).toBeVisible();
   await expect(page.locator('a[href="/evidence"].ckpa-card')).toBeVisible();
@@ -267,6 +410,7 @@ test("Home page renders AppShell sidebar links, OPS 05 toggle banner, and 4 laun
 test("Chat workspace tests 6-dim scope selects, PII warning, Answer Package, and EvidenceDrawer", async ({
   page,
 }) => {
+  await seedAuthSession(page);
   await page.goto("/chat");
 
   // 1. 6-dim <select> dropdowns inside .ckpa-scope-grid
@@ -289,7 +433,7 @@ test("Chat workspace tests 6-dim scope selects, PII warning, Answer Package, and
   await expect(page.getByTestId("client-pii-warning")).toBeHidden();
   await page.getByRole("button", { name: "Tra cứu chính sách" }).click();
 
-  await expect(page.getByTestId("answer-status-badge")).toHaveText("Answered");
+  await expect(page.getByTestId("answer-status-badge")).toHaveText("Đã trả lời");
   await expect(page.getByTestId("o1-panel-locked")).toBeVisible();
   await expect(page.getByTestId("guidance-word-count")).toContainText("32 từ");
   await expect(page.getByRole("table")).toContainText("Mức chiết khấu B2B");
@@ -301,38 +445,71 @@ test("Chat workspace tests 6-dim scope selects, PII warning, Answer Package, and
   await expect(drawer).toContainText(MOCK_PASSAGE.content);
 });
 
-test("Referrals page switches between Local Referrals and KNW 01 Feedback Candidates tabs", async ({
+test("Referrals page updates referral status via PATCH and switches to Feedback Candidates tab", async ({
   page,
 }) => {
+  await seedAuthSession(page);
   await page.goto("/referrals");
 
   await expect(page.getByText("REF-001")).toBeVisible();
   await expect(page.getByText(MOCK_REFERRALS[0].question_summary)).toBeVisible();
 
-  await page.getByRole("tab", { name: /KNW 01/ }).click();
+  await page.getByLabel("Phản hồi xử lý cho REF-001").fill("Đã duyệt ngoại lệ chiết khấu 18%");
+  await page.getByRole("button", { name: "Cập nhật" }).click();
+  await expect(page.getByRole("status")).toContainText("Đã cập nhật trạng thái phiếu REF-001.");
+  await expect(page.getByText("Phản hồi xử lý: Đã duyệt ngoại lệ chiết khấu 18%")).toBeVisible();
+
+  await page.getByRole("tab", { name: /Hàng đợi phản hồi/ }).click();
   await expect(page.getByText("FBC-001")).toBeVisible();
   await expect(page.getByText(MOCK_FEEDBACK_CANDIDATES[0].comment)).toBeVisible();
   await expect(page.getByText("Chiết khấu thanh toán sớm", { exact: true })).toBeVisible();
 });
 
-test("Admin page loads mocked Cost Meter, Ops Summary, and submits Danger Zone withdrawal", async ({
+test("Admin page aligns CSV full_snapshot contract and exercises WP05 governance panels", async ({
   page,
 }) => {
+  await seedAuthSession(page);
   await page.goto("/admin");
 
-  await page.getByRole("button", { name: "Tải Cost Meter" }).click();
+  await page.getByRole("button", { name: "Tải định mức" }).click();
   await expect(page.getByText("120 / 500")).toBeVisible();
   await expect(page.getByText("85 / 1000")).toBeVisible();
 
   await page.getByRole("button", { name: "Tải cấu hình vận hành" }).click();
   await expect(page.getByRole("main").getByText("Asia/Ho_Chi_Minh")).toBeVisible();
-  await expect(page.getByText("30 docs · 2000 đoạn")).toBeVisible();
+  await expect(page.getByText("30 tài liệu · 2000 đoạn")).toBeVisible();
 
-  await page.getByPlaceholder("Policy Version ID (VD: PVER-001)").fill("PVER-001");
-  await page.getByPlaceholder("Lý do thu hồi bắt buộc...").fill("Cập nhật biểu phí mới");
+  // Verify CSV import defaults to full_snapshot and Manifest CSV label
+  await expect(page.getByLabel("Chế độ nhập dữ liệu")).toHaveValue("full_snapshot");
+  await expect(page.getByText("Tệp đối chiếu nguồn (Manifest CSV)")).toBeVisible();
+
+  // 1. Lifecycle transition panel
+  await page.getByLabel("Mã phiên bản chuyển trạng thái").fill("PVER-001");
+  await page.getByLabel("Trạng thái đích").selectOption("approved");
+  await page.getByLabel("Lý do chuyển trạng thái").fill("Phê duyệt chính sách mới");
+  await page.getByRole("button", { name: "Chuyển trạng thái" }).click();
+  await expect(page.getByRole("status")).toContainText(
+    "Đã chuyển phiên bản PVER-001 từ draft sang approved."
+  );
+
+  // 2. Emergency disable panel
+  await expect(page.getByText("Đang hoạt động")).toBeVisible();
+  await page.getByLabel("Lý do tạm khóa khẩn cấp").fill("Bảo trì khẩn cấp hệ thống");
+  await page.getByRole("button", { name: "Bật tạm khóa" }).click();
+  await expect(page.getByText("Đang tạm khóa")).toBeVisible();
+  await expect(page.getByRole("button", { name: "Tắt tạm khóa" })).toBeVisible();
+
+  // 3. Change impacts panel
+  await page.getByRole("button", { name: "Tải báo cáo tác động" }).click();
+  await expect(page.getByText("lifecycle_effective")).toBeVisible();
+  await expect(page.getByText("Phát hành chính sách chiết khấu B2B năm 2026")).toBeVisible();
+
+  // 4. Instant withdrawal panel
+  await page.getByLabel("Mã phiên bản chính sách").fill("PVER-001");
+  await page.getByLabel("Lý do thu hồi bắt buộc").fill("Cập nhật biểu phí mới");
   await page.getByRole("button", { name: /Thu hồi ngay/ }).click();
 
   await expect(page.getByRole("status")).toContainText(
-    "Đã thu hồi ngay PVER-001 (trạng thái: withdrawn, đánh dấu stale: 3)."
+    "Đã thu hồi ngay phiên bản PVER-001 (đánh dấu hết hiệu lực 3 câu trả lời liên quan)."
   );
 });

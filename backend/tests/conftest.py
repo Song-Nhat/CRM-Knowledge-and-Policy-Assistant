@@ -14,7 +14,7 @@ def _clear_redis_emergency_key() -> None:
     with suppress(redis.RedisError):
         client = redis.from_url(settings.REDIS_URL, socket_connect_timeout=1, socket_timeout=1)
         try:
-            client.delete(settings.EMERGENCY_DISABLE_CACHE_KEY)
+            client.delete(settings.EMERGENCY_DISABLE_CACHE_KEY, "ckpa:iam:active_sessions")
         finally:
             client.close()
 

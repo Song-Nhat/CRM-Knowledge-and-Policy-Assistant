@@ -15,6 +15,9 @@ from src.modules.audit.schemas import (
     OpenExportResponse,
     TokenBudgetCheckResponse,
 )
+from src.modules.collaboration.referral.models import LocalReferral
+from src.modules.knowledge.models import Passage
+from src.modules.policy.models import CriticalField
 from src.shared.contracts import QuotaStatus
 from src.shared.exceptions import QuotaExceeded
 
@@ -78,6 +81,26 @@ class AuditService:
         return OpenExportResponse(
             timezone=settings.APP_TIMEZONE,
             record_counts={"passages": 0, "critical_fields": 0, "referrals": 0},
+        )
+
+    async def build_open_export_manifest_async(
+        self, db: AsyncSession | None = None
+    ) -> OpenExportResponse:
+        """Describe open non-proprietary export bundle with live DB record counts (OPS 08 / G4)."""
+        if db is None:
+            return self.build_open_export_manifest()
+        passage_count = int((await db.execute(select(func.count(Passage.id)))).scalar_one() or 0)
+        cf_count = int((await db.execute(select(func.count(CriticalField.id)))).scalar_one() or 0)
+        referral_count = int(
+            (await db.execute(select(func.count(LocalReferral.id)))).scalar_one() or 0
+        )
+        return OpenExportResponse(
+            timezone=settings.APP_TIMEZONE,
+            record_counts={
+                "passages": passage_count,
+                "critical_fields": cf_count,
+                "referrals": referral_count,
+            },
         )
 
     async def check_monthly_quota(
@@ -218,6 +241,36 @@ class AuditService:
             lock_id = crc32(f"ckpa:ops08:quota:{target_month}".encode()) & 0x7FFFFFFF
             await db.execute(text("SELECT pg_advisory_xact_lock(:lock_id)"), {"lock_id": lock_id})
 
+    async def _persist_usage_row(
+        self,
+        db: AsyncSession,
+        *,
+        month_key: str,
+        task_id: str,
+        answer_package_id: str | None,
+        llm_calls: int,
+        input_tokens: int,
+        output_tokens: int,
+        is_hold: bool,
+        is_error: bool,
+        estimated_cost_vnd: float,
+    ) -> None:
+        """Persist a UsageCostMeter row and commit."""
+        db.add(
+            UsageCostMeter(
+                month_key=month_key,
+                task_id=task_id,
+                answer_package_id=answer_package_id,
+                llm_calls=llm_calls,
+                input_tokens=input_tokens,
+                output_tokens=output_tokens,
+                is_hold=is_hold,
+                is_error=is_error,
+                estimated_cost_vnd=estimated_cost_vnd,
+            )
+        )
+        await db.commit()
+
     async def reserve_and_record_usage_atomic(
         self,
         db: AsyncSession | None,
@@ -259,11 +312,23 @@ class AuditService:
             )
             if fail_closed:
                 raise QuotaExceeded(msg)
+            await self._persist_usage_row(
+                db,
+                month_key=target_month,
+                task_id=task_id,
+                answer_package_id=answer_package_id,
+                llm_calls=llm_calls,
+                input_tokens=max(0, input_tokens) + max(0, instruction_tokens),
+                output_tokens=max(0, output_tokens),
+                is_hold=True,
+                is_error=is_error,
+                estimated_cost_vnd=estimated_cost_vnd,
+            )
             return QuotaStatus(
                 month_key=target_month,
                 packages_used=0,
                 package_quota=settings.ANSWER_MAX_PACKAGES_PER_MONTH,
-                llm_calls_used=0,
+                llm_calls_used=llm_calls,
                 llm_call_quota=settings.LLM_MAX_CALLS_PER_MONTH,
                 allowed=False,
                 reason=msg,
@@ -276,11 +341,24 @@ class AuditService:
             raise_on_exceed=fail_closed,
         )
         if not token_check.allowed:
+            if llm_calls > 0:
+                await self._persist_usage_row(
+                    db,
+                    month_key=target_month,
+                    task_id=task_id,
+                    answer_package_id=answer_package_id,
+                    llm_calls=llm_calls,
+                    input_tokens=token_check.total_input_tokens,
+                    output_tokens=output_tokens,
+                    is_hold=True,
+                    is_error=is_error,
+                    estimated_cost_vnd=estimated_cost_vnd,
+                )
             return QuotaStatus(
                 month_key=target_month,
                 packages_used=0,
                 package_quota=settings.ANSWER_MAX_PACKAGES_PER_MONTH,
-                llm_calls_used=0,
+                llm_calls_used=llm_calls,
                 llm_call_quota=settings.LLM_MAX_CALLS_PER_MONTH,
                 allowed=False,
                 reason=token_check.reason,
@@ -305,11 +383,24 @@ class AuditService:
             )
             if fail_closed:
                 raise QuotaExceeded(reason)
+            if llm_calls > 0:
+                await self._persist_usage_row(
+                    db,
+                    month_key=target_month,
+                    task_id=task_id,
+                    answer_package_id=answer_package_id,
+                    llm_calls=llm_calls,
+                    input_tokens=token_check.total_input_tokens,
+                    output_tokens=output_tokens,
+                    is_hold=True,
+                    is_error=is_error,
+                    estimated_cost_vnd=estimated_cost_vnd,
+                )
             return QuotaStatus(
                 month_key=target_month,
-                packages_used=used_packages,
+                packages_used=used_packages + (1 if llm_calls > 0 else 0),
                 package_quota=pkg_quota,
-                llm_calls_used=used_calls,
+                llm_calls_used=used_calls + llm_calls,
                 llm_call_quota=call_quota,
                 allowed=False,
                 reason=reason,
@@ -322,30 +413,41 @@ class AuditService:
             )
             if fail_closed:
                 raise QuotaExceeded(reason)
+            if llm_calls > 0:
+                await self._persist_usage_row(
+                    db,
+                    month_key=target_month,
+                    task_id=task_id,
+                    answer_package_id=answer_package_id,
+                    llm_calls=llm_calls,
+                    input_tokens=token_check.total_input_tokens,
+                    output_tokens=output_tokens,
+                    is_hold=True,
+                    is_error=is_error,
+                    estimated_cost_vnd=estimated_cost_vnd,
+                )
             return QuotaStatus(
                 month_key=target_month,
-                packages_used=used_packages,
+                packages_used=used_packages + (1 if llm_calls > 0 else 0),
                 package_quota=pkg_quota,
-                llm_calls_used=used_calls,
+                llm_calls_used=used_calls + llm_calls,
                 llm_call_quota=call_quota,
                 allowed=False,
                 reason=reason,
             )
 
-        db.add(
-            UsageCostMeter(
-                month_key=target_month,
-                task_id=task_id,
-                answer_package_id=answer_package_id,
-                llm_calls=llm_calls,
-                input_tokens=token_check.total_input_tokens,
-                output_tokens=output_tokens,
-                is_hold=is_hold,
-                is_error=is_error,
-                estimated_cost_vnd=estimated_cost_vnd,
-            )
+        await self._persist_usage_row(
+            db,
+            month_key=target_month,
+            task_id=task_id,
+            answer_package_id=answer_package_id,
+            llm_calls=llm_calls,
+            input_tokens=token_check.total_input_tokens,
+            output_tokens=output_tokens,
+            is_hold=is_hold,
+            is_error=is_error,
+            estimated_cost_vnd=estimated_cost_vnd,
         )
-        await db.commit()
         return QuotaStatus(
             month_key=target_month,
             packages_used=used_packages + 1,

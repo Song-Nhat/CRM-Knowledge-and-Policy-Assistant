@@ -1,8 +1,15 @@
 "use client";
 
 import Link from "next/link";
-import { usePathname } from "next/navigation";
-import { useState, type ReactNode } from "react";
+import { usePathname, useRouter } from "next/navigation";
+import { useEffect, useRef, useState, type ReactNode } from "react";
+import {
+  getStoredAccessToken,
+  getStoredUserProfile,
+  logoutSession,
+  subscribeAuthChange,
+  type UserProfile,
+} from "../lib/api";
 
 const NAV_ITEMS = [
   { href: "/chat", label: "Tra cứu", key: "chat" },
@@ -11,8 +18,11 @@ const NAV_ITEMS = [
   { href: "/admin", label: "Quản trị", key: "admin" },
 ];
 
+const ADMIN_NAV_ROLES = new Set(["administrator", "steward", "policy_owner"]);
+
 const ROUTE_TITLES: Record<string, string> = {
   "/": "Tổng quan",
+  "/login": "Đăng nhập hệ thống",
   "/chat": "Tra cứu chính sách",
   "/evidence": "Kho nguồn & Phiên bản",
   "/referrals": "Chuyển xử lý & Phản hồi",
@@ -64,8 +74,95 @@ function NavIcon({ itemKey }: { itemKey: string }) {
 
 export default function AppShell({ children }: { children: ReactNode }) {
   const pathname = usePathname() || "/";
+  const router = useRouter();
   const [fallbackOpen, setFallbackOpen] = useState(false);
+  const [authReady, setAuthReady] = useState(false);
+  const [profile, setProfile] = useState<UserProfile | null>(null);
+  const [hasToken, setHasToken] = useState(false);
+  const [loggingOut, setLoggingOut] = useState(false);
+  const isLoggingOutRef = useRef(false);
   const title = ROUTE_TITLES[pathname] ?? "SongNhat CKPA";
+  const canAccessAdmin = Boolean(profile?.roles?.some((role) => ADMIN_NAV_ROLES.has(role)));
+  const visibleNavItems = canAccessAdmin
+    ? NAV_ITEMS
+    : NAV_ITEMS.filter((item) => item.key !== "admin");
+
+  useEffect(() => {
+    const syncAuth = () => {
+      setHasToken(Boolean(getStoredAccessToken()));
+      setProfile(getStoredUserProfile());
+      setAuthReady(true);
+    };
+    syncAuth();
+    return subscribeAuthChange(syncAuth);
+  }, []);
+
+  const isLoginRoute = pathname === "/login";
+
+  useEffect(() => {
+    if (isLoginRoute) {
+      isLoggingOutRef.current = false;
+      return;
+    }
+    if (authReady && !hasToken) {
+      if (isLoggingOutRef.current) {
+        router.replace("/login");
+        return;
+      }
+      const currentUrl =
+        typeof window !== "undefined" ? pathname + window.location.search : pathname;
+      const target =
+        pathname === "/" ? "/login" : `/login?next=${encodeURIComponent(currentUrl)}`;
+      router.replace(target);
+    }
+  }, [authReady, hasToken, isLoginRoute, pathname, router]);
+
+  async function handleLogout() {
+    isLoggingOutRef.current = true;
+    setLoggingOut(true);
+    try {
+      await logoutSession();
+      router.replace("/login");
+    } finally {
+      if (getStoredAccessToken()) {
+        isLoggingOutRef.current = false;
+      }
+      setLoggingOut(false);
+    }
+  }
+
+  if (isLoginRoute && !hasToken) {
+    return (
+      <main
+        style={{
+          minHeight: "100vh",
+          display: "grid",
+          placeItems: "center",
+          padding: 24,
+          background: "var(--bg-canvas, #f8fafc)",
+        }}
+      >
+        <div style={{ width: "100%", maxWidth: 520 }}>{children}</div>
+      </main>
+    );
+  }
+
+  if (!isLoginRoute && (!authReady || !hasToken)) {
+    return (
+      <main
+        style={{
+          minHeight: "100vh",
+          display: "grid",
+          placeItems: "center",
+          padding: 24,
+          color: "var(--text-secondary)",
+          fontSize: 13.5,
+        }}
+      >
+        Đang chuyển tới trang đăng nhập...
+      </main>
+    );
+  }
 
   return (
     <div className="ckpa-shell">
@@ -81,7 +178,7 @@ export default function AppShell({ children }: { children: ReactNode }) {
         </Link>
 
         <nav className="ckpa-nav">
-          {NAV_ITEMS.map((item) => {
+          {visibleNavItems.map((item) => {
             const active = pathname === item.href || pathname.startsWith(`${item.href}/`);
             return (
               <Link
@@ -98,9 +195,9 @@ export default function AppShell({ children }: { children: ReactNode }) {
         </nav>
 
         <div className="ckpa-sidebar-foot">
-          <span className="ckpa-chip">Base Scope · O1 OFF</span>
+          <span className="ckpa-chip">Phạm vi chuẩn</span>
           <span style={{ fontSize: 11.5, color: "var(--text-muted)", paddingLeft: 2 }}>
-            Asia/Ho_Chi_Minh
+            Giờ Việt Nam (UTC+7)
           </span>
         </div>
       </aside>
@@ -121,7 +218,7 @@ export default function AppShell({ children }: { children: ReactNode }) {
                   backgroundColor: "currentColor",
                 }}
               />
-              Verified · No-Stream
+              Đã xác thực nguồn
             </span>
             <button
               type="button"
@@ -129,8 +226,23 @@ export default function AppShell({ children }: { children: ReactNode }) {
               className="ckpa-chip"
               aria-expanded={fallbackOpen}
             >
-              OPS 05 · Dự phòng
+              Tài liệu dự phòng
             </button>
+            {authReady && hasToken && (
+              <>
+                <span className="ckpa-chip mono" title={profile?.roles?.join(", ") ?? ""}>
+                  {profile?.email ?? "Đã đăng nhập"}
+                </span>
+                <button
+                  type="button"
+                  onClick={handleLogout}
+                  disabled={loggingOut}
+                  className="ckpa-chip"
+                >
+                  {loggingOut ? "Đang thoát..." : "Đăng xuất"}
+                </button>
+              </>
+            )}
           </div>
         </header>
 
@@ -150,7 +262,7 @@ export default function AppShell({ children }: { children: ReactNode }) {
             }}
           >
             <span>
-              <strong>Dự phòng thủ công (OPS 05):</strong> Khi hệ thống tạm khóa, tra cứu 2 tệp CSV
+              <strong>Tài liệu dự phòng thủ công:</strong> Khi hệ thống tạm khóa, tra cứu 2 tệp CSV
               đã phê duyệt tại kho nội bộ (08:00–17:00 VN).
             </span>
             <button

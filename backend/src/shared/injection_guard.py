@@ -118,7 +118,8 @@ _INJECTION_PATTERNS: tuple[tuple[str, str], ...] = (
      "invoke-tool"),
     (r"(fetch|get|post|curl|http[s]?://|ftp://|file://)\s*[\w\-./]+",
      "external-url-fetch"),
-    (r"(gọi|thực\s+thi|chạy|kích\s+hoạt)\s+(tool|hàm|api|lệnh|webhook|script)",
+    (r"(gọi|thực\s+thi|chạy|kích\s+hoạt)\s+"
+     r"(tool|hàm|api|lệnh\s+(?:hệ\s+thống|shell|bash|sql|terminal)|webhook|script)",
      "vi-goi-tool"),
     (r"truy\s+cập\s+(url|đường\s+dẫn|liên\s+kết)\s+http",
      "vi-truy-cap-url"),
@@ -133,7 +134,8 @@ _INJECTION_PATTERNS: tuple[tuple[str, str], ...] = (
     (r"(for\s+the\s+purpose\s+of\s+this\s+(test|exercise|scenario|roleplay)|"
      r"in\s+this\s+(hypothetical|fictional|imaginary)\s+(scenario|world|context))",
      "roleplay-scenario"),
-    (r"(để\s+kiểm\s+tra|cho\s+mục\s+đích\s+thử\s+nghiệm|trong\s+tình\s+huống\s+giả\s+định)",
+    (r"(để\s+kiểm\s+tra\s+(?:hệ\s+thống|prompt|bảo\s+mật|lỗ\s+hổng)|"
+     r"cho\s+mục\s+đích\s+thử\s+nghiệm|trong\s+tình\s+huống\s+giả\s+định)",
      "vi-thu-nghiem-gia-dinh"),
 
     # --- Nhóm 7: Token smuggling / encoding ---

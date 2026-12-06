@@ -30,7 +30,7 @@ from src.modules.knowledge.models import ChangeImpactReport, Document, DocumentV
 from src.modules.policy.models import CriticalField, Policy, PolicyVersion
 from src.shared.enums import BatchType, PolicyFamily, PolicyLifecycleStatus
 
-REPO_ROOT = Path(__file__).resolve().parents[2]
+REPO_ROOT = Path(__file__).resolve().parents[3]
 FAMILY1 = REPO_ROOT / "data" / "g1" / "family1"
 SERVICE = IngestionService()
 _CHANGE_IMPACT_TABLES = [

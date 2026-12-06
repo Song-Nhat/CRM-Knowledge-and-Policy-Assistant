@@ -14,6 +14,7 @@ import {
   askFollowUpQuestion,
   askPolicyQuestion,
   createLocalReferral,
+  formatApiError,
   regenerateAnswerPackage,
   submitKNW01Flag,
   verifyAnswerCurrentState,
@@ -68,6 +69,20 @@ const SCOPE_DIMENSIONS: {
   },
 ];
 
+const SCOPE_OPTION_LABELS: Record<string, string> = {
+  all: "Tất cả",
+  sales: "Kinh doanh",
+  cs: "Chăm sóc KH",
+  warranty: "Bảo hành",
+  manager: "Quản lý",
+  software: "Phần mềm",
+  hardware: "Phần cứng",
+  service: "Dịch vụ",
+  quote: "Báo giá",
+  discount: "Chiết khấu",
+  data_export: "Xuất dữ liệu",
+};
+
 function parseScope(scopeStr: string): Record<ScopeDimKey, string> {
   const result = Object.fromEntries(
     SCOPE_DIMENSIONS.map((d) => [d.key, d.defaultValue])
@@ -117,8 +132,8 @@ const SAMPLE_QUESTIONS: { label: string; query: string }[] = [
 const LOADING_STEPS = [
   "1. Kiểm tra quyền & phạm vi",
   "2. Truy xuất nguồn hiệu lực",
-  "3. Trích xuất trường trọng yếu",
-  "4. Kiểm chứng Answer Package",
+  "3. Trích xuất thông tin trọng yếu",
+  "4. Kiểm chứng câu trả lời",
 ];
 
 export default function ChatWorkspacePage() {
@@ -137,6 +152,7 @@ export default function ChatWorkspacePage() {
 
   const pollRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const answerRef = useRef<AnswerPackage | null>(null);
+  const reqSeqRef = useRef(0);
   answerRef.current = answer;
 
   const checkCitedPassagesStillValid = useCallback(async () => {
@@ -157,12 +173,12 @@ export default function ChatWorkspacePage() {
                 critical_fields: [],
                 hold_reason:
                   verification.errors.join(" ") ||
-                  "Authoritative source changed while workspace was open (KNW 04).",
+                  "Nguồn chính sách đã thay đổi trong lúc trang đang mở.",
               }
             : null
         );
         setStatusNote(
-          "Cảnh báo STALE: Nguồn hoặc quyền truy cập đã thay đổi. Tuyệt đối không dùng hướng dẫn cũ."
+          "Cảnh báo: Nguồn chính sách hoặc quyền truy cập đã thay đổi. Không sử dụng hướng dẫn cũ."
         );
       }
     } catch (err) {
@@ -182,7 +198,7 @@ export default function ChatWorkspacePage() {
             }
           : null
       );
-      setStatusNote(`Cảnh báo STALE: ${message} Tạm ngưng sử dụng hướng dẫn cũ.`);
+      setStatusNote(`Cảnh báo: ${message} Tạm ngưng sử dụng hướng dẫn cũ.`);
     }
   }, []);
 
@@ -205,6 +221,7 @@ export default function ChatWorkspacePage() {
 
   async function runQuery(mode: "ask" | "follow_up" | "regenerate") {
     if (!question.trim()) return;
+    const reqId = ++reqSeqRef.current;
     setLoading(true);
     setStatusNote(null);
     const startedAt = performance.now();
@@ -222,16 +239,18 @@ export default function ChatWorkspacePage() {
           : mode === "regenerate"
           ? await regenerateAnswerPackage(payload)
           : await askPolicyQuestion(payload);
+      if (reqId !== reqSeqRef.current) return;
       setLastLatencyMs(Math.round(performance.now() - startedAt));
       setAnswer(pkg);
       setTaskId(pkg.task_id);
     } catch (err) {
+      if (reqId !== reqSeqRef.current) return;
       setLastLatencyMs(Math.round(performance.now() - startedAt));
-      setStatusNote(
-        err instanceof Error ? err.message : "Không thể kết nối máy chủ kiểm chứng."
-      );
+      setStatusNote(formatApiError(err, "Không thể kết nối máy chủ kiểm chứng."));
     } finally {
-      setLoading(false);
+      if (reqId === reqSeqRef.current) {
+        setLoading(false);
+      }
     }
   }
 
@@ -254,7 +273,7 @@ export default function ChatWorkspacePage() {
       });
       setStatusNote(`Đã tạo phiếu chuyển xử lý nội bộ: ${ticket.id}`);
     } catch (err) {
-      setStatusNote(err instanceof Error ? err.message : "Lỗi tạo phiếu chuyển xử lý.");
+      setStatusNote(formatApiError(err, "Lỗi tạo phiếu chuyển xử lý."));
     }
   }, []);
 
@@ -267,11 +286,13 @@ export default function ChatWorkspacePage() {
       reason,
       comment,
     });
-    setStatusNote("Đã gửi phản hồi KNW 01 vào hàng đợi Steward.");
+    setStatusNote("Đã gửi phản hồi tới quản lý tri thức.");
   }, []);
 
   function handleNewQuestion() {
+    reqSeqRef.current += 1;
     if (pollRef.current) clearInterval(pollRef.current);
+    setLoading(false);
     setAnswer(null);
     setTaskId(undefined);
     setQuestion("");
@@ -281,10 +302,14 @@ export default function ChatWorkspacePage() {
 
   const isStatusError =
     statusNote != null &&
-    (statusNote.includes("STALE") ||
+    (statusNote.includes("Cảnh báo") ||
+      statusNote.includes("STALE") ||
       statusNote.includes("Lỗi") ||
       statusNote.startsWith("API ") ||
-      statusNote.includes("Không thể"));
+      statusNote.includes("Không thể") ||
+      statusNote.includes("Bạn không có quyền") ||
+      statusNote.includes("Phiên đăng nhập") ||
+      statusNote.includes("Hệ thống đang đạt giới hạn"));
   const piiMatches = detectClientPii(question);
   const scopeDims = parseScope(scope);
 
@@ -301,7 +326,7 @@ export default function ChatWorkspacePage() {
           )}
         </div>
 
-        {/* SEC 02 PII Notice */}
+        {/* PII Notice */}
         <div
           role="note"
           style={{
@@ -313,7 +338,8 @@ export default function ChatWorkspacePage() {
             padding: "6px 10px",
           }}
         >
-          <strong>SEC 02:</strong> Không nhập SĐT, email, CCCD/MST, STK ngân hàng vào câu hỏi.
+          <strong>Bảo mật thông tin:</strong> Không nhập SĐT, email, CCCD/MST, STK ngân hàng vào câu
+          hỏi.
         </div>
 
         {/* 3 Sample Question Chips */}
@@ -364,8 +390,7 @@ export default function ChatWorkspacePage() {
                 padding: "6px 10px",
               }}
             >
-              Phát hiện dữ liệu nhạy cảm ({piiMatches.join(", ")}). Vui lòng ẩn danh trước khi gửi
-              (SEC 02).
+              Phát hiện dữ liệu nhạy cảm ({piiMatches.join(", ")}). Vui lòng ẩn danh trước khi gửi.
             </div>
           )}
 
@@ -404,7 +429,7 @@ export default function ChatWorkspacePage() {
           <div style={{ display: "grid", gap: 6 }}>
             <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
               <span style={{ fontSize: 12.5, fontWeight: 600, color: "var(--text-secondary)" }}>
-                Phạm vi 6 chiều (DAT 04)
+                Phạm vi tra cứu (6 tiêu chí)
               </span>
               <button
                 type="button"
@@ -412,7 +437,7 @@ export default function ChatWorkspacePage() {
                 onClick={() => setShowRawScope((prev) => !prev)}
                 style={{ cursor: "pointer", fontSize: 11 }}
               >
-                {showRawScope ? "Bộ chọn" : "Chuỗi raw"}
+                {showRawScope ? "Bộ chọn" : "Nhập mã"}
               </button>
             </div>
 
@@ -423,7 +448,7 @@ export default function ChatWorkspacePage() {
                 value={scope}
                 onChange={(e) => setScope(e.target.value)}
                 placeholder={DEFAULT_SCOPE}
-                aria-label="Phạm vi 6 chiều (DAT 04)"
+                aria-label="Phạm vi tra cứu (6 tiêu chí)"
                 style={{ fontSize: 11.5 }}
               />
             ) : (
@@ -441,7 +466,7 @@ export default function ChatWorkspacePage() {
                     >
                       {dim.options.map((opt) => (
                         <option key={opt} value={opt}>
-                          {opt}
+                          {SCOPE_OPTION_LABELS[opt] ?? opt}
                         </option>
                       ))}
                     </select>
@@ -535,7 +560,7 @@ export default function ChatWorkspacePage() {
             color: "var(--text-muted)",
           }}
         >
-          <strong>KNW 02:</strong> Hướng dẫn nội bộ — kiểm tra nguồn hiệu hành và thẩm quyền trước
+          <strong>Lưu ý:</strong> Hướng dẫn nội bộ — kiểm tra nguồn hiện hành và thẩm quyền trước
           khi thực thi.
         </p>
       </aside>
@@ -552,7 +577,7 @@ export default function ChatWorkspacePage() {
                 color: lastLatencyMs <= 25_000 ? "var(--ok-fg)" : "var(--danger-fg)",
               }}
             >
-              Thời gian xử lý: {(lastLatencyMs / 1000).toFixed(2)}s (ngưỡng OPS 02 ≤ 25s)
+              Thời gian xử lý: {(lastLatencyMs / 1000).toFixed(2)}s (mục tiêu ≤ 25s)
             </span>
           </div>
         )}
@@ -568,7 +593,7 @@ export default function ChatWorkspacePage() {
               color: "var(--text-muted)",
             }}
           >
-            Nhập câu hỏi hoặc chọn mẫu để hiển thị Answer Package 7 phần.
+            Nhập câu hỏi hoặc chọn mẫu bên trái để xem câu trả lời kèm trích dẫn nguồn.
           </div>
         ) : (
           <AnswerPackageRenderer

@@ -12,14 +12,18 @@ self-hosted AI Local runtimes (vLLM, Ollama, llama.cpp) via the same OpenAI-comp
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
+import re
+import weakref
 from typing import Any
 
 import httpx
 
 from src.config import settings
 from src.modules.answer.schemas import AnswerCitation
+from src.modules.audit.service import AuditService
 from src.modules.knowledge.schemas import PassageSummary
 from src.shared.contracts import LLMGenerationRequest, LLMGenerationResult
 
@@ -27,6 +31,16 @@ DEFAULT_OPENAI_BASE_URL = "https://api.openai.com/v1"
 MAX_INPUT_TOKENS_CEILING = 6000
 MAX_OUTPUT_TOKENS_CEILING = 900
 MAX_TIMEOUT_SECONDS_CEILING = 20
+
+_RETRIEVED_PASSAGES_RE = re.compile(
+    r"(<retrieved_passages\b[^>]*>)(.*?)(</retrieved_passages>)",
+    re.DOTALL,
+)
+_PASSAGE_BLOCK_RE = re.compile(r"\s*<passage\b[^>]*>.*?</passage>", re.DOTALL)
+
+
+class _TokenBudgetExceededError(ValueError):
+    """Raised internally when input exceeds OPS 08 token ceiling without silent truncation."""
 
 
 class OpenAICompatibleGateway:
@@ -76,8 +90,72 @@ class OpenAICompatibleGateway:
             else timeout_seconds
         )
         self._client = client
+        self._loop_clients: weakref.WeakKeyDictionary[
+            asyncio.AbstractEventLoop, httpx.AsyncClient
+        ] = weakref.WeakKeyDictionary()
 
         self._validate_policy_guards()
+
+    def _get_or_create_loop_client(self) -> httpx.AsyncClient:
+        """Return an httpx.AsyncClient pooled per running event loop."""
+        loop = asyncio.get_running_loop()
+        client = self._loop_clients.get(loop)
+        if client is None or client.is_closed:
+            client = httpx.AsyncClient()
+            self._loop_clients[loop] = client
+        return client
+
+    async def aclose(self) -> None:
+        """Close and release the pooled httpx.AsyncClient for the current event loop."""
+        loop = asyncio.get_running_loop()
+        client = self._loop_clients.pop(loop, None)
+        if client is not None and not client.is_closed:
+            await client.aclose()
+
+    @staticmethod
+    def _truncate_envelope_safely(envelope: str, max_chars: int) -> str:
+        """Truncate envelope to <= max_chars without slicing mid-tag, closing open tags."""
+        if max_chars <= 0:
+            return ""
+        if len(envelope) <= max_chars:
+            return envelope
+
+        tracked_tags = ("passage", "retrieved_passages", "critical_fields", "prompt_envelope")
+        tag_pattern = re.compile(
+            r"<(/?)(" + "|".join(tracked_tags) + r")\b[^>]*>"
+        )
+
+        def _cut_without_partial_tag(text: str, limit: int) -> str:
+            snippet = text[:limit]
+            last_lt = snippet.rfind("<")
+            last_gt = snippet.rfind(">")
+            if last_lt > last_gt:
+                snippet = snippet[:last_lt]
+            return snippet
+
+        def _closing_suffix(snippet: str) -> str:
+            stack: list[str] = []
+            for match in tag_pattern.finditer(snippet):
+                is_close = bool(match.group(1))
+                tag = match.group(2)
+                if not is_close:
+                    stack.append(tag)
+                elif tag in stack:
+                    while stack:
+                        popped = stack.pop()
+                        if popped == tag:
+                            break
+            return "".join(f"</{tag}>" for tag in reversed(stack))
+
+        budget = max_chars
+        while budget > 0:
+            truncated = _cut_without_partial_tag(envelope, budget)
+            suffix = _closing_suffix(truncated)
+            if len(truncated) + len(suffix) <= max_chars:
+                return f"{truncated}{suffix}"
+            next_budget = max_chars - len(suffix)
+            budget = next_budget if next_budget < budget else budget - 1
+        return ""
 
     def _validate_policy_guards(self) -> None:
         """Fail fast on SEC 04, INV-03, or OPS 06 ceiling violations."""
@@ -100,8 +178,35 @@ class OpenAICompatibleGateway:
                 f"OPS 06 violation: timeout_seconds must be in 1..{MAX_TIMEOUT_SECONDS_CEILING}."
             )
 
+    @staticmethod
+    def _estimate_token_split(system_prompt: str, envelope: str) -> tuple[int, int, int]:
+        """Estimate (instruction_tokens, envelope_tokens, total_tokens) at ~2 chars/token."""
+        total_tokens = (len(system_prompt) + len(envelope) + 1) // 2
+        instruction_tokens = (len(system_prompt) + 1) // 2
+        envelope_tokens = max(0, total_tokens - instruction_tokens)
+        return instruction_tokens, envelope_tokens, total_tokens
+
+    @staticmethod
+    def _drop_last_passage(envelope: str) -> tuple[str, bool]:
+        """Drop the lowest-ranked <passage> block inside <retrieved_passages> preserving XML."""
+        section_match = _RETRIEVED_PASSAGES_RE.search(envelope)
+        if section_match is None:
+            return envelope, False
+        inner = section_match.group(2)
+        passage_matches = list(_PASSAGE_BLOCK_RE.finditer(inner))
+        if len(passage_matches) <= 1:
+            return envelope, False
+        last = passage_matches[-1]
+        updated_inner = inner[: last.start()] + inner[last.end() :]
+        updated_envelope = (
+            envelope[: section_match.start(2)]
+            + updated_inner
+            + envelope[section_match.end(2) :]
+        )
+        return updated_envelope, True
+
     def _build_payload(self, request: LLMGenerationRequest) -> tuple[dict[str, Any], float]:
-        """Build a strictly bounded, non-streaming OpenAI-compatible chat payload."""
+        """Build a strictly bounded, non-streaming OpenAI-compatible chat payload (OPS 08)."""
         effective_max_input = min(
             max(1, request.max_input_tokens),
             self._max_input_tokens,
@@ -120,10 +225,43 @@ class OpenAICompatibleGateway:
             )
         )
 
-        # shortcut: approximate Vietnamese char-to-token ratio (~2 chars/token),
-        # upgrade to tokenizer-based counting when exact per-model budgets are required.
-        max_envelope_chars = max(0, effective_max_input * 2 - len(request.system_prompt))
-        bounded_envelope = request.user_prompt_envelope[:max_envelope_chars]
+        system_prompt = request.system_prompt
+        # Providers such as OpenAI/Groq reject response_format={"type":"json_object"}
+        # with HTTP 400 unless "json" appears in messages.
+        if (
+            "json" not in system_prompt.lower()
+            and "json" not in request.user_prompt_envelope.lower()
+        ):
+            system_prompt = (
+                f"{system_prompt.rstrip()}\n\n"
+                "Trả về duy nhất một đối tượng JSON hợp lệ (valid JSON object)."
+            )
+
+        audit_service = AuditService()
+        bounded_envelope = request.user_prompt_envelope
+
+        def _within_budget(envelope_text: str) -> bool:
+            inst_toks, env_toks, total_toks = self._estimate_token_split(
+                system_prompt, envelope_text
+            )
+            if total_toks > effective_max_input:
+                return False
+            check = audit_service.validate_token_budget(
+                input_tokens=env_toks,
+                instruction_tokens=inst_toks,
+                output_tokens=effective_max_output,
+                raise_on_exceed=False,
+            )
+            return check.allowed
+
+        while not _within_budget(bounded_envelope):
+            candidate, dropped = self._drop_last_passage(bounded_envelope)
+            if not dropped:
+                raise _TokenBudgetExceededError(
+                    "OPS_08_TOKEN_BUDGET_EXCEEDED: input exceeds max_input_tokens ceiling "
+                    "without silent truncation."
+                )
+            bounded_envelope = candidate
 
         payload: dict[str, Any] = {
             "model": self._model,
@@ -132,7 +270,7 @@ class OpenAICompatibleGateway:
             "max_tokens": effective_max_output,
             "response_format": {"type": "json_object"},
             "messages": [
-                {"role": "system", "content": request.system_prompt},
+                {"role": "system", "content": system_prompt},
                 {"role": "user", "content": bounded_envelope},
             ],
         }
@@ -372,7 +510,18 @@ class OpenAICompatibleGateway:
                 model_name=self._model,
             )
 
-        payload, timeout_seconds = self._build_payload(request)
+        try:
+            payload, timeout_seconds = self._build_payload(request)
+        except _TokenBudgetExceededError:
+            return LLMGenerationResult(
+                guidance_text="",
+                hold_reason=(
+                    "OPS_08_TOKEN_BUDGET_EXCEEDED: input exceeds max_input_tokens ceiling "
+                    "without silent truncation."
+                ),
+                llm_calls_used=0,
+                model_name=self._model,
+            )
         headers = {
             "Authorization": f"Bearer {self._api_key}",
             "Content-Type": "application/json",
@@ -381,20 +530,17 @@ class OpenAICompatibleGateway:
         endpoint = f"{self._base_url}/chat/completions"
 
         try:
-            if self._client is not None:
-                response = await self._client.post(
-                    endpoint,
-                    json=payload,
-                    headers=headers,
-                    timeout=timeout_seconds,
-                )
-            else:
-                async with httpx.AsyncClient(timeout=timeout_seconds) as client:
-                    response = await client.post(
-                        endpoint,
-                        json=payload,
-                        headers=headers,
-                    )
+            client = (
+                self._client
+                if self._client is not None
+                else self._get_or_create_loop_client()
+            )
+            response = await client.post(
+                endpoint,
+                json=payload,
+                headers=headers,
+                timeout=timeout_seconds,
+            )
             response.raise_for_status()
             data = response.json()
         except httpx.TimeoutException:
