@@ -91,7 +91,7 @@ class Settings(BaseSettings):
     def verify_sec06_test_prod_isolation(self) -> dict[str, object]:
         """Enforce SEC 04 training lock and SEC 06 100% Dev/Test vs Prod isolation."""
         env_norm = self.APP_ENV.strip().lower()
-        if env_norm not in {"development", "test", "staging", "production"}:
+        if env_norm not in {"development", "test", "isolated-test", "staging", "production"}:
             raise ValueError(f"Unsupported APP_ENV={self.APP_ENV!r} (SEC 06).")
 
         if self.LLM_ALLOW_TRAINING:
@@ -137,7 +137,8 @@ class Settings(BaseSettings):
 
         return {
             "app_env": env_norm,
-            "isolated_from_production": env_norm in {"development", "test", "staging"},
+            "isolated_from_production": env_norm
+            in {"development", "test", "isolated-test", "staging"},
             "isolation_layers": {
                 "vpc": True,
                 "db": True,

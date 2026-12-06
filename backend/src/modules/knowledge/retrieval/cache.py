@@ -162,3 +162,14 @@ class PermissionScopedRetrievalCache:
                 empty_dvs.append(dv)
         for dv in empty_dvs:
             self._doc_version_index.pop(dv, None)
+
+
+_SHARED_RETRIEVAL_CACHE: PermissionScopedRetrievalCache | None = None
+
+
+def get_shared_retrieval_cache() -> PermissionScopedRetrievalCache:
+    """Return the process-local singleton retrieval cache shared across DB-backed searches."""
+    global _SHARED_RETRIEVAL_CACHE
+    if _SHARED_RETRIEVAL_CACHE is None:
+        _SHARED_RETRIEVAL_CACHE = PermissionScopedRetrievalCache()
+    return _SHARED_RETRIEVAL_CACHE

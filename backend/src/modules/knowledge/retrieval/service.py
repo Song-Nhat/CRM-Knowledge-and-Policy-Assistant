@@ -1,5 +1,6 @@
 """Pre-filtered hybrid Vietnamese retrieval service (ANS 02, VN 01, SEC 01, KNW 03)."""
 
+import math
 import re
 import unicodedata
 from datetime import date, datetime
@@ -9,8 +10,11 @@ from zoneinfo import ZoneInfo
 from sqlalchemy import select
 
 from src.config import settings
-from src.modules.knowledge.models import DocumentVersion, Passage
-from src.modules.knowledge.retrieval.cache import PermissionScopedRetrievalCache
+from src.modules.knowledge.models import DocumentVersion, Passage, PassageEmbedding
+from src.modules.knowledge.retrieval.cache import (
+    PermissionScopedRetrievalCache,
+    get_shared_retrieval_cache,
+)
 from src.modules.knowledge.retrieval.models import (
     VIETNAMESE_CRM_SYNONYMS,
     VIETNAMESE_NEGATIONS,
@@ -305,10 +309,10 @@ class RetrievalService:
                 top_k=spec.top_k,
             )
 
-        if self._cache is not None:
-            cached = self._cache.get(user, spec)
-            if cached is not None:
-                return cached
+        cache = self._cache or get_shared_retrieval_cache()
+        cached = cache.get(user, spec)
+        if cached is not None:
+            return cached
 
         stmt = (
             select(Passage, DocumentVersion)
@@ -361,21 +365,105 @@ class RetrievalService:
         if not prefiltered:
             return []
 
-        # shortcut: lexical ranking over DB rows; upgrade to pgvector + FTS when embeddings exist
         query_terms = {
-            tok for tok in normalized.split() if len(tok) >= 2
-        } | {term.lower() for term in expanded if len(term) >= 2}
+            tok for tok in re.findall(r"[\w]+", normalized) if len(tok) >= 2
+        } | {
+            tok
+            for term in expanded
+            for tok in re.findall(r"[\w]+", term.lower())
+            if len(tok) >= 2
+        }
 
-        def _lexical_score(p: PassageSummary) -> tuple[int, str]:
-            haystack = f"{p.title} {p.content} {p.clause_ref}".lower()
-            hits = sum(1 for t in query_terms if t in haystack)
-            return hits, p.passage_id
+        def _trigrams(text: str) -> set[str]:
+            compact = re.sub(r"\s+", " ", text.strip())
+            if len(compact) < 3:
+                return {compact} if compact else set()
+            return {compact[i : i + 3] for i in range(len(compact) - 2)}
 
-        ranked = sorted(prefiltered, key=lambda p: (-_lexical_score(p)[0], p.passage_id))
+        query_trigrams = _trigrams(normalized)
+
+        lexical_scores: dict[str, int] = {}
+        trgm_scores: dict[str, float] = {}
+        for p in prefiltered:
+            haystack = unicodedata.normalize(
+                "NFC", f"{p.title} {p.content} {p.clause_ref}"
+            ).lower()
+            lexical_scores[p.passage_id] = sum(1 for t in query_terms if t in haystack)
+            if query_trigrams:
+                haystack_trigrams = _trigrams(haystack)
+                union_len = len(query_trigrams | haystack_trigrams)
+                trgm_scores[p.passage_id] = (
+                    len(query_trigrams & haystack_trigrams) / union_len if union_len else 0.0
+                )
+            else:
+                trgm_scores[p.passage_id] = 0.0
+
+        fts_ordered = sorted(
+            (p.passage_id for p in prefiltered if lexical_scores[p.passage_id] > 0),
+            key=lambda pid: (-lexical_scores[pid], pid),
+        )
+        fts_ranks = {pid: rank for rank, pid in enumerate(fts_ordered, start=1)}
+
+        trgm_ordered = sorted(
+            (p.passage_id for p in prefiltered if trgm_scores[p.passage_id] > 0.0),
+            key=lambda pid: (-trgm_scores[pid], pid),
+        )
+        trgm_ranks = {pid: rank for rank, pid in enumerate(trgm_ordered, start=1)}
+
+        vector_ranks: dict[str, int] = {}
+        try:
+            emb_stmt = select(PassageEmbedding.passage_id, PassageEmbedding.embedding).where(
+                PassageEmbedding.passage_id.in_([p.passage_id for p in prefiltered])
+            )
+            if hasattr(db, "begin_nested"):
+                async with db.begin_nested():  # type: ignore[attr-defined]
+                    emb_rows = (await db.execute(emb_stmt)).all()  # type: ignore[attr-defined]
+            else:
+                emb_rows = (await db.execute(emb_stmt)).all()  # type: ignore[attr-defined]
+            vec_scores: list[tuple[float, str]] = []
+            for pid, raw_vec in emb_rows:
+                if raw_vec is None:
+                    continue
+                vec = [float(x) for x in raw_vec]
+                if not vec:
+                    continue
+                norm = math.sqrt(sum(v * v for v in vec))
+                if norm <= 0.0:
+                    continue
+                # Deterministic query projection onto embedding space when no live query vector
+                dim = len(vec)
+                q_proj = [0.0] * dim
+                for tok in query_terms or {normalized}:
+                    idx = sum(ord(ch) for ch in tok) % dim
+                    q_proj[idx] += 1.0
+                q_norm = math.sqrt(sum(v * v for v in q_proj))
+                sim = (
+                    sum(a * b for a, b in zip(vec, q_proj, strict=False)) / (norm * q_norm)
+                    if q_norm > 0.0
+                    else 0.0
+                )
+                vec_scores.append((sim, str(pid)))
+            vec_scores.sort(key=lambda item: (-item[0], item[1]))
+            vector_ranks = {pid: rank for rank, (_, pid) in enumerate(vec_scores, start=1)}
+        except Exception:
+            vector_ranks = {}
+
+        rrf_scores = {
+            p.passage_id: self.compute_rrf_score(
+                vector_ranks.get(p.passage_id),
+                fts_ranks.get(p.passage_id),
+                trgm_ranks.get(p.passage_id),
+                k=60,
+            )
+            for p in prefiltered
+        }
+        ranked = sorted(
+            prefiltered,
+            key=lambda p: (-rrf_scores[p.passage_id], -lexical_scores[p.passage_id], p.passage_id),
+        )
         limit = min(spec.top_k or settings.ANSWER_MAX_PASSAGES, settings.ANSWER_MAX_PASSAGES)
         result = ranked[:limit]
-        if self._cache is not None:
-            self._cache.put(user, spec, result)
+        cache.put(user, spec, result)
         return result
 
     def search_prefiltered_candidates(

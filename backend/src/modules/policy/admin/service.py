@@ -31,6 +31,7 @@ from src.modules.knowledge.models import (
     Passage,
     PassageEmbedding,
 )
+from src.modules.knowledge.retrieval.cache import get_shared_retrieval_cache
 from src.modules.policy.admin.models import ALLOWED_LIFECYCLE_TRANSITIONS, KNW03_LIFECYCLE_STATUSES
 from src.modules.policy.admin.schemas import (
     AdminOpsSummaryResponse,
@@ -199,6 +200,11 @@ class AdminService:
             await self._trigger_cache_purge(
                 policy_version_id, version.document_version_id, cache_purger
             )
+        elif target_status in {
+            PolicyLifecycleStatus.EFFECTIVE,
+            PolicyLifecycleStatus.SUPERSEDED,
+        }:
+            get_shared_retrieval_cache().invalidate_all()
         return LifecycleTransitionResponse(
             policy_version_id=policy_version_id,
             previous_status=current_status,
@@ -473,6 +479,10 @@ class AdminService:
         document_version_id: str,
         cache_purger: CachePurgePort | None,
     ) -> dict[str, object]:
+        # Always purge the process-local shared retrieval cache immediately (KNW 04).
+        await get_shared_retrieval_cache().purge_policy_caches(
+            policy_version_id, document_version_id
+        )
         if cache_purger is not None:
             started = time.perf_counter()
             purged = await cache_purger.purge_policy_caches(

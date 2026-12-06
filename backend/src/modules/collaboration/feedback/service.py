@@ -30,14 +30,24 @@ class FeedbackService:
         payload: FeedbackCreateRequest,
     ) -> FeedbackCandidateResponse:
         """Persist staff feedback strictly as a review candidate (auto_applied=False)."""
+        safe_topic = (
+            scan_query_for_pii(payload.unanswered_topic).redacted_preview
+            if payload.unanswered_topic is not None
+            else None
+        )
+        safe_comment = (
+            scan_query_for_pii(payload.comment).redacted_preview
+            if payload.comment is not None
+            else None
+        )
         item = FeedbackCandidate(
             id=f"FBK-{uuid.uuid4().hex[:10].upper()}",
             task_id=payload.task_id,
             answer_package_id=payload.answer_package_id,
             reporter_id=user.user_id,
             reason=payload.reason.value,
-            unanswered_topic=payload.unanswered_topic,
-            comment=payload.comment,
+            unanswered_topic=safe_topic,
+            comment=safe_comment,
             candidate_status=PolicyLifecycleStatus.FEEDBACK_CANDIDATE.value,
             auto_applied=False,
         )

@@ -56,7 +56,9 @@ async def withdraw_policy_immediately(
 async def toggle_emergency_disable(
     payload: EmergencyDisableRequest,
     db: AsyncSession = Depends(get_db),
-    current_user: AuthenticatedUser = Depends(require_roles(UserRole.ADMINISTRATOR)),
+    current_user: AuthenticatedUser = Depends(
+        require_roles(UserRole.POLICY_OWNER, UserRole.ADMINISTRATOR)
+    ),
 ) -> dict[str, object]:
     """Toggle emergency disable mode while preserving manual CSV lookup fallback (OPS 05)."""
     return await service.set_emergency_disable(

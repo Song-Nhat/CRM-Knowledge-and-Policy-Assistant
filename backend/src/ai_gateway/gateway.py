@@ -23,6 +23,7 @@ import httpx
 
 from src.config import settings
 from src.modules.answer.schemas import AnswerCitation
+from src.modules.audit.service import AuditService
 from src.modules.knowledge.schemas import PassageSummary
 from src.shared.contracts import LLMGenerationRequest, LLMGenerationResult
 
@@ -30,6 +31,16 @@ DEFAULT_OPENAI_BASE_URL = "https://api.openai.com/v1"
 MAX_INPUT_TOKENS_CEILING = 6000
 MAX_OUTPUT_TOKENS_CEILING = 900
 MAX_TIMEOUT_SECONDS_CEILING = 20
+
+_RETRIEVED_PASSAGES_RE = re.compile(
+    r"(<retrieved_passages\b[^>]*>)(.*?)(</retrieved_passages>)",
+    re.DOTALL,
+)
+_PASSAGE_BLOCK_RE = re.compile(r"\s*<passage\b[^>]*>.*?</passage>", re.DOTALL)
+
+
+class _TokenBudgetExceededError(ValueError):
+    """Raised internally when input exceeds OPS 08 token ceiling without silent truncation."""
 
 
 class OpenAICompatibleGateway:
@@ -167,8 +178,35 @@ class OpenAICompatibleGateway:
                 f"OPS 06 violation: timeout_seconds must be in 1..{MAX_TIMEOUT_SECONDS_CEILING}."
             )
 
+    @staticmethod
+    def _estimate_token_split(system_prompt: str, envelope: str) -> tuple[int, int, int]:
+        """Estimate (instruction_tokens, envelope_tokens, total_tokens) at ~2 chars/token."""
+        total_tokens = (len(system_prompt) + len(envelope) + 1) // 2
+        instruction_tokens = (len(system_prompt) + 1) // 2
+        envelope_tokens = max(0, total_tokens - instruction_tokens)
+        return instruction_tokens, envelope_tokens, total_tokens
+
+    @staticmethod
+    def _drop_last_passage(envelope: str) -> tuple[str, bool]:
+        """Drop the lowest-ranked <passage> block inside <retrieved_passages> preserving XML."""
+        section_match = _RETRIEVED_PASSAGES_RE.search(envelope)
+        if section_match is None:
+            return envelope, False
+        inner = section_match.group(2)
+        passage_matches = list(_PASSAGE_BLOCK_RE.finditer(inner))
+        if len(passage_matches) <= 1:
+            return envelope, False
+        last = passage_matches[-1]
+        updated_inner = inner[: last.start()] + inner[last.end() :]
+        updated_envelope = (
+            envelope[: section_match.start(2)]
+            + updated_inner
+            + envelope[section_match.end(2) :]
+        )
+        return updated_envelope, True
+
     def _build_payload(self, request: LLMGenerationRequest) -> tuple[dict[str, Any], float]:
-        """Build a strictly bounded, non-streaming OpenAI-compatible chat payload."""
+        """Build a strictly bounded, non-streaming OpenAI-compatible chat payload (OPS 08)."""
         effective_max_input = min(
             max(1, request.max_input_tokens),
             self._max_input_tokens,
@@ -199,12 +237,31 @@ class OpenAICompatibleGateway:
                 "Trả về duy nhất một đối tượng JSON hợp lệ (valid JSON object)."
             )
 
-        # shortcut: approximate Vietnamese char-to-token ratio (~2 chars/token),
-        # upgrade to tokenizer-based counting when exact per-model budgets are required.
-        max_envelope_chars = max(0, effective_max_input * 2 - len(system_prompt))
-        bounded_envelope = self._truncate_envelope_safely(
-            request.user_prompt_envelope, max_envelope_chars
-        )
+        audit_service = AuditService()
+        bounded_envelope = request.user_prompt_envelope
+
+        def _within_budget(envelope_text: str) -> bool:
+            inst_toks, env_toks, total_toks = self._estimate_token_split(
+                system_prompt, envelope_text
+            )
+            if total_toks > effective_max_input:
+                return False
+            check = audit_service.validate_token_budget(
+                input_tokens=env_toks,
+                instruction_tokens=inst_toks,
+                output_tokens=effective_max_output,
+                raise_on_exceed=False,
+            )
+            return check.allowed
+
+        while not _within_budget(bounded_envelope):
+            candidate, dropped = self._drop_last_passage(bounded_envelope)
+            if not dropped:
+                raise _TokenBudgetExceededError(
+                    "OPS_08_TOKEN_BUDGET_EXCEEDED: input exceeds max_input_tokens ceiling "
+                    "without silent truncation."
+                )
+            bounded_envelope = candidate
 
         payload: dict[str, Any] = {
             "model": self._model,
@@ -453,7 +510,18 @@ class OpenAICompatibleGateway:
                 model_name=self._model,
             )
 
-        payload, timeout_seconds = self._build_payload(request)
+        try:
+            payload, timeout_seconds = self._build_payload(request)
+        except _TokenBudgetExceededError:
+            return LLMGenerationResult(
+                guidance_text="",
+                hold_reason=(
+                    "OPS_08_TOKEN_BUDGET_EXCEEDED: input exceeds max_input_tokens ceiling "
+                    "without silent truncation."
+                ),
+                llm_calls_used=0,
+                model_name=self._model,
+            )
         headers = {
             "Authorization": f"Bearer {self._api_key}",
             "Content-Type": "application/json",

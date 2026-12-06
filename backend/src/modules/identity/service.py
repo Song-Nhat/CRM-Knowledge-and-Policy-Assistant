@@ -18,6 +18,7 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.config import settings
+from src.modules.audit.models import AuditLog
 from src.modules.identity.models import User, UserRoleAssignment
 from src.modules.identity.schemas import (
     IamEnvironmentStatusResponse,
@@ -88,6 +89,46 @@ class IdentityService:
     def get_recent_audit_events(self) -> list[dict[str, object]]:
         """Return recorded SEC 08 IAM and environment isolation audit events."""
         return list(self._audit_events)
+
+    async def _persist_sec08_audit(
+        self,
+        db: AsyncSession | None,
+        *,
+        actor_id: str,
+        actor_role: str,
+        action: str,
+        resource_id: str,
+        outcome: str,
+        detail: str,
+    ) -> None:
+        """Persist SEC 08 IAM audit event into AuditLog when a real DB session is available."""
+        if db is None or not hasattr(db, "add") or not hasattr(db, "commit"):
+            return
+        try:
+            db.add(
+                AuditLog(
+                    actor_id=actor_id[:64],
+                    actor_role=actor_role[:64],
+                    action=action[:128],
+                    resource_type="iam_environment",
+                    resource_id=resource_id[:64],
+                    outcome=outcome[:32],
+                    detail=detail,
+                    metadata_json={"app_env": settings.APP_ENV},
+                )
+            )
+            commit_result = db.commit()
+            if asyncio.iscoroutine(commit_result):
+                await commit_result
+        except Exception:
+            rollback = getattr(db, "rollback", None)
+            if callable(rollback):
+                try:
+                    rollback_result = rollback()
+                    if asyncio.iscoroutine(rollback_result):
+                        await rollback_result
+                except Exception:
+                    pass
 
     def reset_sessions(self) -> None:
         """Clear active session tracker in memory and Redis for deterministic testing."""
@@ -584,7 +625,17 @@ class IdentityService:
         if not user.jti:
             user = replace(user, jti=uuid.uuid4().hex)
         await asyncio.to_thread(self._acquire_session_slot, user)
-        return self._finalize_jwt_for_user(user, iso)
+        response = self._finalize_jwt_for_user(user, iso)
+        await self._persist_sec08_audit(
+            db,
+            actor_id=user.user_id,
+            actor_role=",".join(sorted(r.value for r in user.roles)),
+            action="iam.token_exchange",
+            resource_id=user.user_id,
+            outcome="success",
+            detail=f"Issued JWT in env={iso['app_env']} (training_locked=True).",
+        )
+        return response
 
     def get_profile(self, user: AuthenticatedUser) -> UserProfileResponse:
         """Serialize effective organizational identity and least-privilege grants."""
