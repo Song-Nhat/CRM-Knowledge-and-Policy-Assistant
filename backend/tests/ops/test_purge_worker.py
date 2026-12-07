@@ -82,6 +82,11 @@ class _FakeRedisNoScan:
                 deleted += 1
         return deleted
 
+    def incr(self, key: str) -> int:
+        next_val = int(self.kv.get(key, "0")) + 1
+        self.kv[key] = str(next_val)
+        return next_val
+
     def scan_iter(self, *args: Any, **kwargs: Any) -> Any:
         raise AssertionError("Glob scan_iter is forbidden; must use reverse-index sets.")
 
@@ -194,6 +199,7 @@ async def test_ckpa98_p1_admin_purge_falls_back_to_direct_redis_and_fails_closed
 
     assert "ans:direct-key" not in fake.kv
     assert "ckpa:withdrawn:pv:PV-FALLBACK" in fake.kv
+    assert fake.kv.get("ckpa:retrieval_cache:epoch") == "1"
     assert await service.is_emergency_disabled() is False
 
     # Dual outage (Celery + Redis down) -> fail-closed AuthorityUnavailable & emergency disable
