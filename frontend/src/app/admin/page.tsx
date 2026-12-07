@@ -6,6 +6,7 @@ import {
   useEffect,
   useRef,
   useState,
+  type DragEvent,
   type FormEvent,
   type KeyboardEvent,
 } from "react";
@@ -122,6 +123,7 @@ export default function AdminConsolePage() {
   const [idempotencyKey, setIdempotencyKey] = useState("");
   const [csvFile, setCsvFile] = useState<File | null>(null);
   const [manifestFile, setManifestFile] = useState<File | null>(null);
+  const [dragTarget, setDragTarget] = useState<"csv" | "manifest" | null>(null);
   const [importingCsv, setImportingCsv] = useState(false);
   const [importReport, setImportReport] = useState<CsvValidationReport | null>(null);
   const [quarantine, setQuarantine] = useState<QuarantineItem[]>([]);
@@ -404,6 +406,38 @@ export default function AdminConsolePage() {
     } catch (err) {
       reportError(formatApiError(err, "Không thể tải danh sách cách ly."));
     }
+  }
+
+  function selectCsvUploadFile(target: "csv" | "manifest", file: File | null) {
+    if (!file) {
+      if (target === "csv") setCsvFile(null);
+      else setManifestFile(null);
+      return;
+    }
+    if (!file.name.toLowerCase().endsWith(".csv")) {
+      reportError("Chỉ hỗ trợ tệp định dạng .csv.");
+      return;
+    }
+    setError(null);
+    if (target === "csv") setCsvFile(file);
+    else setManifestFile(file);
+  }
+
+  function handleFileDragOver(target: "csv" | "manifest", e: DragEvent<HTMLLabelElement>) {
+    e.preventDefault();
+    e.dataTransfer.dropEffect = "copy";
+    if (dragTarget !== target) setDragTarget(target);
+  }
+
+  function handleFileDrop(target: "csv" | "manifest", e: DragEvent<HTMLLabelElement>) {
+    e.preventDefault();
+    setDragTarget(null);
+    const dropped = e.dataTransfer.files?.[0] ?? null;
+    selectCsvUploadFile(target, dropped);
+  }
+
+  function formatFileSizeKb(bytes: number): string {
+    return bytes < 1024 ? `${bytes} B` : `${(bytes / 1024).toFixed(1)} KB`;
   }
 
   async function handleCsvImport() {
@@ -956,25 +990,105 @@ export default function AdminConsolePage() {
               </label>
             </div>
 
+            <div className={styles.dropZoneGrid}>
+              <label
+                className={`${styles.dropZone} ${
+                  dragTarget === "csv" ? styles.dropZoneActive : ""
+                } ${csvFile ? styles.dropZoneFilled : ""}`}
+                onDragOver={(e) => handleFileDragOver("csv", e)}
+                onDragLeave={(e) => {
+                  if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+                    setDragTarget((curr) => (curr === "csv" ? null : curr));
+                  }
+                }}
+                onDrop={(e) => handleFileDrop("csv", e)}
+                data-testid="csv-dropzone"
+              >
+                <span className={styles.dropZoneTitle}>Tệp dữ liệu CSV</span>
+                <input
+                  type="file"
+                  accept=".csv"
+                  className={styles.dropZoneInput}
+                  onChange={(e) => {
+                    selectCsvUploadFile("csv", e.target.files?.[0] ?? null);
+                    e.currentTarget.value = "";
+                  }}
+                />
+                {csvFile ? (
+                  <span className={styles.dropZoneFileRow}>
+                    <span className={styles.dropZoneFileName} title={csvFile.name}>
+                      {csvFile.name} ({formatFileSizeKb(csvFile.size)})
+                    </span>
+                    <button
+                      type="button"
+                      className="ckpa-btn ckpa-btn-ghost"
+                      style={{ padding: "2px 8px", fontSize: 11.5 }}
+                      onClick={(e) => {
+                        e.preventDefault();
+                        e.stopPropagation();
+                        setCsvFile(null);
+                      }}
+                    >
+                      Bỏ chọn
+                    </button>
+                  </span>
+                ) : (
+                  <span className={styles.dropZoneHint}>
+                    Kéo thả tệp .csv vào đây hoặc bấm để chọn từ máy
+                  </span>
+                )}
+              </label>
+
+              <label
+                className={`${styles.dropZone} ${
+                  dragTarget === "manifest" ? styles.dropZoneActive : ""
+                } ${manifestFile ? styles.dropZoneFilled : ""}`}
+                onDragOver={(e) => handleFileDragOver("manifest", e)}
+                onDragLeave={(e) => {
+                  if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+                    setDragTarget((curr) => (curr === "manifest" ? null : curr));
+                  }
+                }}
+                onDrop={(e) => handleFileDrop("manifest", e)}
+                data-testid="manifest-dropzone"
+              >
+                <span className={styles.dropZoneTitle}>Tệp đối chiếu nguồn (Manifest CSV)</span>
+                <input
+                  type="file"
+                  accept=".csv"
+                  className={styles.dropZoneInput}
+                  onChange={(e) => {
+                    selectCsvUploadFile("manifest", e.target.files?.[0] ?? null);
+                    e.currentTarget.value = "";
+                  }}
+                />
+                {manifestFile ? (
+                  <span className={styles.dropZoneFileRow}>
+                    <span className={styles.dropZoneFileName} title={manifestFile.name}>
+                      {manifestFile.name} ({formatFileSizeKb(manifestFile.size)})
+                    </span>
+                    <button
+                      type="button"
+                      className="ckpa-btn ckpa-btn-ghost"
+                      style={{ padding: "2px 8px", fontSize: 11.5 }}
+                      onClick={(e) => {
+                        e.preventDefault();
+                        e.stopPropagation();
+                        setManifestFile(null);
+                      }}
+                    >
+                      Bỏ chọn
+                    </button>
+                  </span>
+                ) : (
+                  <span className={styles.dropZoneHint}>
+                    Kéo thả tệp Manifest .csv vào đây hoặc bấm để chọn
+                  </span>
+                )}
+              </label>
+            </div>
+
             <div className={styles.filterRow}>
-              <label className={styles.filterField} style={{ minWidth: 0 }}>
-                <span>Tệp dữ liệu CSV</span>
-                <input
-                  type="file"
-                  accept=".csv"
-                  style={{ maxWidth: "100%" }}
-                  onChange={(e) => setCsvFile(e.target.files?.[0] ?? null)}
-                />
-              </label>
-              <label className={styles.filterField} style={{ minWidth: 0 }}>
-                <span>Tệp đối chiếu nguồn (Manifest CSV)</span>
-                <input
-                  type="file"
-                  accept=".csv"
-                  style={{ maxWidth: "100%" }}
-                  onChange={(e) => setManifestFile(e.target.files?.[0] ?? null)}
-                />
-              </label>
               <button
                 type="button"
                 onClick={() => void handleCsvImport()}
