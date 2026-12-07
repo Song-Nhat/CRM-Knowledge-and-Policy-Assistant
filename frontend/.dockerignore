@@ -1,0 +1,12 @@
+.env*
+.venv/
+node_modules/
+.next/
+tests/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+test-results/
+*.db
+*.pem
+*.key

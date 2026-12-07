@@ -334,7 +334,7 @@ jobs:
         env:
           DATABASE_URL: postgresql+asyncpg://ckpa:ckpa_pass@localhost:5432/ckpa_db
           REDIS_URL: redis://localhost:6379/0
-          PYTHONPATH: worker
+          PYTHONPATH: .
         run: pytest -q tests
 
   frontend-lint-and-build:
@@ -474,13 +474,21 @@ jobs:
       - name: Validate Chinese-Wall (no restricted files tracked)
         run: |
           python3 - <<'PY'
+          import pathlib
           import subprocess
 
           tracked = subprocess.check_output(["git", "ls-files"], text=True).splitlines()
-          forbidden = [
-              f for f in tracked
-              if "_restricted_out_of_repo" in f or "SongNhat_RFP_Mapping" in f
-          ]
-          assert not forbidden, "Chinese-Wall violation — forbidden tracked files:\n" + "\n".join(forbidden)
-          print(f"Chinese-Wall verified across {len(tracked)} tracked files (0 violations).")
+          forbidden = []
+          for f in tracked:
+              p = pathlib.PurePosixPath(f)
+              if (
+                  "_restricted_out_of_repo" in f
+                  or "SongNhat_RFP_Mapping" in f
+                  or any(part.startswith(("sealed_100", "challenges_80")) for part in p.parts)
+                  or p.name == ".env"
+                  or p.suffix in {".pem", ".key"}
+              ):
+                  forbidden.append(f)
+          assert not forbidden, "Chinese-Wall / secret violation — forbidden tracked files:\n" + "\n".join(forbidden)
+          print(f"Chinese-Wall & secret hygiene verified across {len(tracked)} tracked files (0 violations).")
           PY
