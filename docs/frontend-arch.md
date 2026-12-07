@@ -113,7 +113,7 @@ frontend/src/
 - **`Skeleton`, `EmptyState`, `StatusBadge`**: đồng bộ trạng thái đang tải, trạng thái rỗng có nút hành động và nhãn trạng thái có chấm màu ngữ nghĩa trên mọi màn hình.
 
 ### 3.3 API Client, Phiên Làm Việc & Bảo toàn `INV-02` / `INV-06`
-- **Client tập trung (`src/lib/api.ts`)**: dùng Native `fetch` tới `${NEXT_PUBLIC_API_URL}/api/v1/*`, đính kèm Bearer JWT từ `window.sessionStorage` (`ckpa_access_token`, `ckpa_user_profile`). Khi nhận `401` hoặc đăng xuất (`POST /api/v1/identity/logout`), xóa ngay thông tin phiên và phát sự kiện đồng bộ `ckpa-auth-change`.
+- **Client tập trung (`src/lib/api.ts`)**: dùng Native `fetch` tới `${NEXT_PUBLIC_API_URL}/api/v1/*`, đính kèm Bearer JWT từ `window.sessionStorage` (`ckpa_access_token`, `ckpa_user_profile`). Khi đăng nhập qua `/login`, các nút đăng nhập nhanh dev được chặn bởi điều kiện `NODE_ENV !== "production" || NEXT_PUBLIC_ENABLE_DEV_LOGIN === "true"`; khi gặp va chạm trần `429` phiên đồng thời, client tự thu hồi token cũ trước khi thử lại. Khi nhận `401` hoặc đăng xuất (`POST /api/v1/identity/logout`), xóa ngay thông tin phiên và phát sự kiện đồng bộ `ckpa-auth-change`.
 - **Không lưu nội dung chính sách vào Web Storage (`INV-06`)**: mọi `AnswerPackage`, `PassageSummary`, `CriticalFieldItem` chỉ tồn tại trong React memory state.
 - **Tái xác thực trạng thái đang mở**: cả `/chat` (`POST /api/v1/validation/verify`) và `/evidence` (`GET /api/v1/knowledge/passages/{id}`) tự kiểm tra lại mỗi `60s` và khi cửa sổ lấy lại `focus`. Nếu nguồn bị thu hồi (`stale: true` hoặc `409`), giao diện chuyển sang trạng thái `stale`, xóa sạch trích dẫn/trường trọng yếu và hiện banner cảnh báo đỏ.
 - **Chuẩn hóa thông báo lỗi tiếng Việt (`formatApiError`)**: dịch `401`, `403`, `429` và chuỗi `detail` từ FastAPI sang thông báo thân thiện, không lộ JSON thô.
@@ -143,3 +143,6 @@ frontend/src/
 - **Kiểm thử E2E Playwright (`frontend/tests/e2e/ckpa-ui.spec.ts`)**:
   - Mock đầy đủ hợp đồng `/api/v1/**` (bao gồm `POST /api/v1/retrieval/search`, `POST/GET /api/v1/audit/effort-logs` có chặn PII `422`, `GET /api/v1/audit/effort-logs/export.csv`).
   - Bao phủ 7 nhóm kịch bản: `/login`, `/` (AppShell + banner dự phòng CSV + 4 thẻ điều hướng), `/chat` (6-dim scope, PII warning, 3-layer AnswerPackage, copy nội bộ, `EvidenceDrawer` `<mark>` + `Esc`, `EffortBar` 1-click), `/referrals` (lọc chip + PATCH + Feedback Candidates), `/admin` (đủ 4 tab + 2-step `ConfirmDialog` cho Thu hồi & Tạm khóa + xuất CSV Effort), `/evidence` (lọc 7 trạng thái + tìm kiếm + định dạng ngày VN + nội dung đoạn), và kiểm tra Responsive/A11y/Hold/Stale trên Desktop (`1280x800`, `1440x900`) & Mobile (`390x844`) với `0` lỗi console, `0` lỗi API `>= 400`, `0` tràn ngang (`scrollWidth <= innerWidth + 1`).
+
+### 4.1 Điểm nợ kỹ thuật Frontend cần theo dõi (G3/G4)
+- **Độ lớn tệp màn hình:** Một số trang/component tập trung nhiều trạng thái và logic hiển thị (`admin/page.tsx` ~1.978 dòng, `AnswerPackageRenderer.tsx` ~1.241 dòng, `referrals/page.tsx` ~1.139 dòng, `evidence/page.tsx` ~1.101 dòng). Khuyến nghị tách thành sub-component theo tab/section sau khi chốt Gate G2 để giảm chi phí bảo trì mà không đổi hợp đồng API.

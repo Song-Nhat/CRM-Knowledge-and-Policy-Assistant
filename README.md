@@ -20,9 +20,9 @@ Trợ lý tri thức và chính sách CRM nội bộ cho nhân viên được �
 
 Hệ thống được thiết kế theo mô hình **5 tầng** bảo đảm kiểm soát chính sách xác định ngoài LLM prompt (*Policy Control Outside Prompt*) và nguyên tắc **fail-closed**:
 
-1. **Edge Gateway:** `Nginx` reverse proxy (`:80`, cấu hình tại [`infra/nginx/nginx.conf`](./infra/nginx/nginx.conf)) định tuyến `/` và `/api/*`.
+1. **Edge Gateway:** `Nginx` reverse proxy (`:80` dev tại [`infra/nginx/nginx.conf`](./infra/nginx/nginx.conf), `:80/:443` TLS + security headers prod tại [`infra/nginx/nginx.prod.conf`](./infra/nginx/nginx.prod.conf)) định tuyến `/` và `/api/*`.
 2. **Presentation:** `Next.js 14` / `TypeScript 5` (`:3000` — `/`, `/login`, `/chat` Split-Screen Workspace, `/evidence`, `/referrals`, `/admin`).
-3. **Application & Deterministic Policy Gate:** `FastAPI` Modular Monolith (`:8000 /api/v1/*`, tổ chức theo **6 Bounded Contexts + 1 `ai_gateway`** ánh xạ chặt vào kiến trúc **5 tầng**, bảo toàn `13` nhóm route `/api/v1/*`) — thực thi RBAC/audience, vòng đời chính sách `7+2` trạng thái, ngày hiệu lực múi giờ `Asia/Ho_Chi_Minh`, ma trận thẩm quyền `5` lớp và trường trọng yếu (`critical_fields`) bằng Python/SQL xác định; pipeline **Constrained RAG** qua `ai_gateway` giới hạn `<= 8` đoạn / `6.000` input tokens / `900` output tokens / `<= 2` LLM calls/package và chỉ trả `AnswerPackage` sau bước validation + kiểm tra trạng thái nguồn lần cuối (cấm pre-verification streaming).
+3. **Application & Deterministic Policy Gate:** `FastAPI` Modular Monolith (`:8000 /api/v1/*`, tổ chức theo **6 Bounded Contexts + 1 `ai_gateway`** ánh xạ chặt vào kiến trúc **5 tầng**, bảo toàn `13` nhóm route `/api/v1/*` và `7` Ports tại `shared/contracts.py`) — thực thi RBAC/audience, vòng đời chính sách `7+2` trạng thái, ngày hiệu lực múi giờ `Asia/Ho_Chi_Minh`, ma trận thẩm quyền `5` lớp và trường trọng yếu (`critical_fields`) bằng Python/SQL xác định; pipeline **Constrained RAG** qua `ai_gateway` giới hạn `<= 8` đoạn / `6.000` input tokens / `900` output tokens / `<= 2` LLM calls/package và chỉ trả `AnswerPackage` sau bước validation + kiểm tra trạng thái nguồn lần cuối (cấm pre-verification streaming).
 4. **Async Worker & Scheduler:** `Celery Worker + Beat` (`5.4+`, `Asia/Ho_Chi_Minh`) xử lý batch CSV (`<= 500` dòng/lô), lập chỉ mục vector, kích hoạt chính sách `scheduled` theo phút, kiểm tra `Snapshot Age` theo giờ (`check_staleness`) và xóa cache thu hồi khẩn cấp (`<= 5` phút).
 5. **Data & Cache:** `PostgreSQL 16` (`pgvector + unaccent + pg_trgm`) lưu dữ liệu quan hệ, trạng thái thẩm quyền, tìm kiếm ngữ nghĩa và từ khóa/trigram tiếng Việt; `Redis 7` làm Celery broker/backend, cache và purge tức thời.
 
@@ -63,8 +63,8 @@ flowchart LR
 │   │   │   ├── answer/           # Layer 4 & 5 — answer (7-part AnswerPackage orchestrator) + validation (ValidationGate)
 │   │   │   ├── collaboration/    # Layer 5 — referral (Owner Referral) + feedback (5 nhãn, k >= 5)
 │   │   │   └── audit/            # Layer 1 & 5 — audit (AuditLog, UsageCostMeter, Open Export) + evaluation (Chinese Wall)
-│   │   ├── ai_gateway/           # Layer 4 — Vendor-neutral OpenAICompatibleGateway (Cloud API trước, AI Local sau)
-│   │   └── shared/               # 6 Port contracts (contracts.py), auth, PII/injection guards, enums
+│   │   ├── ai_gateway/           # Layer 4 — OpenAICompatibleGateway & fail-safe embeddings.py (Cloud API trước, AI Local sau)
+│   │   └── shared/               # 7 Port contracts (contracts.py), vn_glossary.py, constants.py, auth, PII/injection guards, enums
 │   └── tests/                    # Consolidated feature suites: core/, answer/, domain/, ops/
 ├── worker/                       # Active G0/G1/G2 runtime — Celery Worker + Beat (import_task, index_task, eval_task)
 ├── frontend/src/app/             # Active G0/G1/G2 runtime — Next.js 14 App Router (/, login, chat, evidence, referrals, admin)
@@ -79,7 +79,7 @@ flowchart LR
 │   ├── README.md                 # Mục lục điều hướng tài liệu & lộ trình đọc theo vai trò
 │   ├── 01-overview.md            # Tổng quan nghiệp vụ, Base Scope (M) & ranh giới O / O1
 │   ├── 02-architecture.md        # Kiến trúc 5 tầng, Modular Monolith, RAG Gate & phân tách 4 không gian
-│   ├── 03-database-and-contracts.md  # ERD 24 bảng, PostgreSQL/pgvector & hợp đồng 2 CSV UTF-8
+│   ├── 03-database-and-contracts.md  # ERD 25 bảng (8 migrations, GIN/HNSW), PostgreSQL/pgvector & hợp đồng 2 CSV UTF-8
 │   ├── 04-setup-and-operations.md    # Cài đặt, vận hành, kiểm thử 4 tầng & OPS 01–08
 │   ├── 05-roadmap-and-team.md    # Lộ trình 5 Gate (G0–G4), 10 vai RFP & quy tắc Dual-Hat
 │   ├── rfp-compliance-matrix.md  # Ma trận đánh giá tuân thủ RFP & truy vết Jira (G0–G4)
@@ -87,6 +87,7 @@ flowchart LR
 │   └── work-packages/            # Báo cáo kiểm toán & tổng kết G1/G2-RC (CKPA-55, 56, 70, 71, 74, 80, 101)
 ├── .env.example                  # Biến môi trường mẫu (Base Scope M)
 ├── docker-compose.yml            # Stack dev/test cô lập (`name: ckpa`): db, redis + các service dưới --profile app
+├── docker-compose.prod.yml       # Overlay hardening SEC 06 cho Staging/Production (TLS, Redis auth, internal network)
 ├── check_env.bat                 # Kiểm tra nhanh biến môi trường `.env` trên Windows trước khi chạy stack
 ├── dev.ps1 & Makefile            # Script thao tác nhanh cho local dev, lint, mypy, pytest, check-csv, migrate
 └── README.md
