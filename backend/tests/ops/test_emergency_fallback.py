@@ -99,6 +99,8 @@ async def test_ckpa98_p4_emergency_disable_persists_redis_and_audit_under_5s() -
             current_state = await admin_router_service.get_emergency_disable_state()
             assert current_state["manual_search_endpoint"] == "/api/v1/retrieval/search"
             assert current_state["referral_endpoint"] == "/api/v1/referral"
+            assert current_state["actor_id"] == admin_user.user_id
+            assert current_state["updated_at_vn"] == res["updated_at_vn"]
             assert await admin_router_service.is_emergency_disabled() is True
 
             raw_json = fake_redis.store["ckpa:emergency_disable"]
@@ -194,7 +196,10 @@ def test_ckpa98_p4_live_answer_endpoint_switches_to_manual_fallback_under_5s() -
                 headers={"Authorization": f"Bearer {reader_token}"},
             )
             assert status_resp.status_code == 200
-            assert status_resp.json()["disabled"] is True
+            status_body = status_resp.json()
+            assert status_body["disabled"] is True
+            assert status_body["actor_id"] == "s5-ngoc-duy"
+            assert isinstance(status_body["updated_at_vn"], str) and status_body["updated_at_vn"]
 
             ans_resp = client.post(
                 "/api/v1/answer",
@@ -218,3 +223,30 @@ def test_ckpa98_p4_live_answer_endpoint_switches_to_manual_fallback_under_5s() -
             )
     finally:
         app.dependency_overrides.pop(get_db, None)
+
+
+@pytest.mark.asyncio
+async def test_emergency_disable_memory_fallback_exposes_actor_and_timestamp() -> None:
+    """OPS 05 parity: memory fallback preserves actor_id and updated_at_vn."""
+    admin_user = AuthenticatedUser(
+        user_id="s5-ngoc-duy",
+        email="ngoc.duy@supplier.songnhat.vn",
+        roles=frozenset({UserRole.ADMINISTRATOR}),
+    )
+    with patch(
+        "src.modules.policy.admin.service.redis.from_url",
+        side_effect=redis.ConnectionError("Redis temporarily unavailable"),
+    ):
+        res = await admin_router_service.set_emergency_disable(
+            admin_user, True, "Memory fallback audit test"
+        )
+        state = await admin_router_service.get_emergency_disable_state()
+        assert state["source"] == "memory_fallback"
+        assert state["disabled"] is True
+        assert state["actor_id"] == "s5-ngoc-duy"
+        assert state["updated_at_vn"] == res["updated_at_vn"]
+    # Restore local service state so subsequent tests start cleanly
+    admin_router_service._emergency_disabled = False
+    admin_router_service._emergency_disable_reason = None
+    admin_router_service._emergency_disable_actor_id = None
+    admin_router_service._emergency_disable_updated_at_vn = None

@@ -18,6 +18,7 @@ import { StatusBadge } from "./ui/StatusBadge";
 
 const FOCUSABLE_SELECTOR =
   'a[href], button:not([disabled]), textarea:not([disabled]), input:not([disabled]), select:not([disabled]), [tabindex]:not([tabindex="-1"])';
+const ACTIVE_VIEW_REFRESH_INTERVAL_MS = 60_000;
 
 export interface EvidenceDrawerProps {
   passageId: string | null;
@@ -123,6 +124,7 @@ export default function EvidenceDrawer({
   const [passage, setPassage] = useState<PassageSummary | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [terminalFailure, setTerminalFailure] = useState(false);
 
   const drawerRef = useRef<HTMLElement | null>(null);
   const closeBtnRef = useRef<HTMLButtonElement | null>(null);
@@ -136,6 +138,7 @@ export default function EvidenceDrawer({
       setPassage(null);
       setError(null);
       setLoading(false);
+      setTerminalFailure(false);
       return;
     }
 
@@ -143,25 +146,37 @@ export default function EvidenceDrawer({
     setLoading(true);
     setError(null);
     setPassage(null);
+    setTerminalFailure(false);
 
     getPassageById(passageId, allowHistorical)
       .then((data) => {
-        if (!cancelled) {
-          setPassage(data);
+        if (cancelled) return;
+        if (data.status === "withdrawn" || data.is_tombstoned) {
+          setPassage(null);
+          setTerminalFailure(true);
+          setError(
+            "Đoạn chính sách này đã bị thu hồi hoặc vô hiệu hóa. Không sử dụng nội dung cũ; hãy tra cứu lại phiên bản mới nhất."
+          );
+          return;
         }
+        setPassage(data);
       })
       .catch((err: unknown) => {
         if (cancelled) return;
+        setPassage(null);
         if (err instanceof ApiError) {
           if (err.status === 403) {
+            setTerminalFailure(true);
             setError(
               "Bạn không có quyền xem đoạn tài liệu này. Liên hệ quản trị viên nếu cần mở quyền truy cập nhóm đối tượng liên quan."
             );
           } else if (err.status === 409) {
+            setTerminalFailure(true);
             setError(
               "Đoạn chính sách này đã bị thu hồi hoặc hết hiệu lực. Không sử dụng nội dung cũ; hãy tra cứu lại phiên bản mới nhất."
             );
           } else {
+            if (err.status === 404) setTerminalFailure(true);
             setError(formatApiError(err, "Không thể tải đoạn chứng cứ. Vui lòng thử lại."));
           }
         } else {
@@ -178,6 +193,73 @@ export default function EvidenceDrawer({
       cancelled = true;
     };
   }, [passageId, allowHistorical]);
+
+  // INV-06 active-view revalidation while drawer stays open (60s + focus + visibilitychange).
+  useEffect(() => {
+    if (!isOpen || !passageId || terminalFailure) return;
+    let cancelled = false;
+
+    const revalidate = async () => {
+      try {
+        const latest = await getPassageById(passageId, allowHistorical);
+        if (cancelled) return;
+        if (latest.status === "withdrawn" || latest.is_tombstoned) {
+          setPassage(null);
+          setTerminalFailure(true);
+          setError(
+            "Đoạn chính sách này vừa bị thu hồi trong lúc đang mở. Nội dung đã bị gỡ bỏ theo chế độ fail-closed."
+          );
+          return;
+        }
+        setPassage(latest);
+        setError(null);
+      } catch (err: unknown) {
+        if (cancelled) return;
+        setPassage(null);
+        if (err instanceof ApiError) {
+          if (err.status === 409) {
+            setTerminalFailure(true);
+            setError(
+              "Đoạn chính sách này vừa bị thu hồi hoặc vô hiệu hóa. Không sử dụng nội dung cũ; hãy tra cứu lại phiên bản mới nhất."
+            );
+            return;
+          }
+          if (err.status === 403 || err.status === 404) {
+            setTerminalFailure(true);
+            setError(
+              err.status === 403
+                ? "Quyền xem đoạn tài liệu này vừa bị thu hồi. Nội dung đã được gỡ bỏ."
+                : formatApiError(err, "Không còn tìm thấy đoạn chứng cứ này.")
+            );
+            return;
+          }
+        }
+        setError(
+          formatApiError(
+            err,
+            "Không thể xác minh trạng thái hiệu lực hiện tại của đoạn chứng cứ. Tạm ngưng hiển thị theo chế độ fail-closed."
+          )
+        );
+      }
+    };
+
+    const onFocus = () => void revalidate();
+    const onVisibilityChange = () => {
+      if (document.visibilityState === "visible") {
+        void revalidate();
+      }
+    };
+    const intervalId = window.setInterval(() => void revalidate(), ACTIVE_VIEW_REFRESH_INTERVAL_MS);
+    window.addEventListener("focus", onFocus);
+    document.addEventListener("visibilitychange", onVisibilityChange);
+
+    return () => {
+      cancelled = true;
+      window.clearInterval(intervalId);
+      window.removeEventListener("focus", onFocus);
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+    };
+  }, [isOpen, passageId, allowHistorical, terminalFailure]);
 
   // Capture opener focus on open, focus close button, and restore focus on close.
   useEffect(() => {
@@ -298,7 +380,7 @@ export default function EvidenceDrawer({
           </div>
         )}
 
-        {passage && (
+        {passage && passage.status !== "withdrawn" && !passage.is_tombstoned && (
           <>
             <div style={{ display: "grid", gap: 10 }}>
               <div

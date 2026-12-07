@@ -24,6 +24,7 @@ export interface EffortBarProps {
   lookupSeconds: number;
   verifySeconds: number;
   logged?: boolean;
+  isStale?: boolean;
   pilotArm?: PilotArm;
   onBeforeSubmit?: () => { lookupSeconds: number; verifySeconds: number };
   onLogged?: (item: PilotEffortLogItem) => void;
@@ -42,6 +43,7 @@ export function EffortBar({
   lookupSeconds,
   verifySeconds,
   logged = false,
+  isStale = false,
   pilotArm = "arm_b_ckpa",
   onBeforeSubmit,
   onLogged,
@@ -68,19 +70,30 @@ export function EffortBar({
 
   const piiHits = note.trim() ? detectSuspectedPii(note) : [];
   const hasPii = piiHits.length > 0;
+  const trimmedRework = reworkMinutes.trim();
+  const parsedRework = trimmedRework === "" ? 0 : Number(trimmedRework);
+  const reworkInvalid =
+    trimmedRework !== "" &&
+    (!Number.isFinite(parsedRework) || parsedRework < 0 || parsedRework > 120);
   const totalSeconds = clampSeconds(lookupSeconds) + clampSeconds(verifySeconds);
   const isSaved = Boolean(savedLog) || logged;
 
   async function handleSubmit(outcome: PilotEffortOutcome) {
-    if (submittingRef.current || submitting || isSaved || hasPii) return;
+    if (
+      submittingRef.current ||
+      submitting ||
+      isSaved ||
+      hasPii ||
+      reworkInvalid ||
+      (outcome === "resolved" && isStale)
+    ) {
+      return;
+    }
     submittingRef.current = true;
     const submitSeq = caseSeqRef.current;
 
-    const parsedMinutes = reworkMinutes.trim() ? Number(reworkMinutes.trim()) : 0;
     const manualReworkSeconds =
-      Number.isFinite(parsedMinutes) && parsedMinutes > 0
-        ? clampSeconds(parsedMinutes * 60)
-        : 0;
+      Number.isFinite(parsedRework) && parsedRework > 0 ? clampSeconds(parsedRework * 60) : 0;
 
     setSubmitting(outcome);
     try {
@@ -182,11 +195,27 @@ export function EffortBar({
         </button>
       </div>
 
+      {isStale && (
+        <div
+          role="note"
+          data-testid="effort-stale-notice"
+          style={{ fontSize: 12, color: "var(--warn-fg)", lineHeight: 1.45 }}
+        >
+          Câu trả lời đã hết hiệu lực — không thể ghi nhận kết quả &ldquo;Giải quyết được&rdquo;.
+          Hãy chọn kết quả phản ánh đúng thực tế xử lý hoặc tạo lại câu trả lời mới.
+        </div>
+      )}
+
       <div className={styles.effortActions}>
         <button
           type="button"
           onClick={() => void handleSubmit("resolved")}
-          disabled={Boolean(submitting) || hasPii}
+          disabled={Boolean(submitting) || hasPii || reworkInvalid || isStale}
+          title={
+            isStale
+              ? "Không thể ghi nhận giải quyết được khi câu trả lời đã hết hiệu lực."
+              : undefined
+          }
           className={`${styles.effortBtn} ${styles.effortBtnOk}`}
         >
           {submitting === "resolved" ? "Đang lưu..." : "Giải quyết được"}
@@ -194,7 +223,7 @@ export function EffortBar({
         <button
           type="button"
           onClick={() => void handleSubmit("needs_referral")}
-          disabled={Boolean(submitting) || hasPii}
+          disabled={Boolean(submitting) || hasPii || reworkInvalid}
           className={`${styles.effortBtn} ${styles.effortBtnWarn}`}
         >
           {submitting === "needs_referral" ? "Đang lưu..." : "Cần chuyển Referral"}
@@ -202,23 +231,32 @@ export function EffortBar({
         <button
           type="button"
           onClick={() => void handleSubmit("manual_lookup_needed")}
-          disabled={Boolean(submitting) || hasPii}
+          disabled={Boolean(submitting) || hasPii || reworkInvalid}
           className={styles.effortBtn}
         >
           {submitting === "manual_lookup_needed" ? "Đang lưu..." : "Phải tra tay thêm"}
+        </button>
+        <button
+          type="button"
+          onClick={() => void handleSubmit("unused_or_abandoned")}
+          disabled={Boolean(submitting) || hasPii || reworkInvalid}
+          className={styles.effortBtn}
+        >
+          {submitting === "unused_or_abandoned" ? "Đang lưu..." : "Chưa sử dụng"}
         </button>
       </div>
 
       {extrasOpen && (
         <div className={styles.effortExtraPanel}>
           <label className={styles.effortField}>
-            <span>Phút tra tay thêm</span>
+            <span>Phút tra tay thêm (0–120)</span>
             <input
               type="number"
               min={0}
               max={120}
               step={0.5}
               inputMode="decimal"
+              aria-invalid={reworkInvalid}
               value={reworkMinutes}
               onChange={(event) => setReworkMinutes(event.target.value)}
               placeholder="0"
@@ -238,6 +276,11 @@ export function EffortBar({
               className="ckpa-input"
             />
           </label>
+          {reworkInvalid && (
+            <div role="alert" className={styles.effortPiiAlert} data-testid="effort-rework-error">
+              Thời gian tra tay thêm phải nằm trong khoảng từ 0 đến 120 phút.
+            </div>
+          )}
           {hasPii && (
             <div role="alert" className={styles.effortPiiAlert} data-testid="effort-pii-warning">
               Phát hiện thông tin nhạy cảm ({piiHits.join(", ")}) trong ghi chú. Vui lòng xóa SĐT,

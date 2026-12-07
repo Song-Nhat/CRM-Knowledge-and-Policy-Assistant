@@ -364,6 +364,10 @@ jobs:
         id: lint
         run: npm run lint
 
+      - name: Run frontend unit tests
+        id: unit
+        run: npm test
+
       - name: Frontend Route & Static Safety Contract
         id: safety
         working-directory: .
@@ -419,6 +423,7 @@ jobs:
             echo "| --- | --- |"
             echo "| TypeScript (\`tsc --noEmit\`) | ${{ steps.tsc.outcome }} |"
             echo "| ESLint (\`next lint\`) | ${{ steps.lint.outcome }} |"
+            echo "| Unit Tests (\`npm test\`) | ${{ steps.unit.outcome }} |"
             echo "| Route & Static Safety Contract | ${{ steps.safety.outcome }} |"
             echo "| Next.js Build (\`next build\`) | ${{ steps.build.outcome }} |"
             echo "| Playwright E2E (\`npm run test:e2e\`) | ${{ steps.e2e.outcome }} |"

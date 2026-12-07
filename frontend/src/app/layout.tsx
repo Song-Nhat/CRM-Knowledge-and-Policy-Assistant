@@ -19,6 +19,8 @@ const ibmPlexMono = IBM_Plex_Mono({
   display: "swap",
 });
 
+export const dynamic = "force-dynamic";
+
 export const metadata: Metadata = {
   title: "CKPA | CRM Knowledge & Policy Assistant",
   description: "Trợ lý tra cứu quy trình CRM nội bộ SongNhat",

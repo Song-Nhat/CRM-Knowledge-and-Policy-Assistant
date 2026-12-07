@@ -75,14 +75,33 @@ export interface AnswerCitation {
 // Critical Field (Part 5) — Deterministic, 0% LLM
 // ---------------------------------------------------------------------------
 
+export type CriticalFieldType =
+  | "number"
+  | "currency"
+  | "duration"
+  | "role"
+  | "document_list"
+  | "boolean"
+  | "text_rule";
+
+export type ComparisonOperator =
+  | "<="
+  | "<"
+  | ">="
+  | ">"
+  | "=="
+  | "in"
+  | "between"
+  | "required";
+
 export interface CriticalFieldItem {
   field_id: string;
   policy_id: string;
   policy_version_id: string;
   document_version_id: string;
   field_name: string;
-  field_type: string;
-  operator: string;
+  field_type: CriticalFieldType;
+  operator: ComparisonOperator;
   value: string;
   unit?: string | null;
   currency?: string | null;
@@ -241,12 +260,19 @@ export interface ReferralItem {
   task_id: string;
   answer_package_id?: string | null;
   requester_id: string;
+  owner_role?: string | null;
   target_owner: string;
   policy_family: PolicyFamily;
   question_summary: string;
+  minimal_context?: Record<string, unknown>;
+  hold_reason?: string | null;
   status: ReferralStatus;
   owner_response?: string | null;
+  owner_responded_at?: string | null;
+  responded_by?: string | null;
   resolution_note?: string | null;
+  closed_at?: string | null;
+  closed_by?: string | null;
   created_at: string;
 }
 
@@ -309,6 +335,7 @@ export interface CsvValidationReport {
   batch_id?: string | null;
   imported_rows: number;
   snapshot_age_seconds?: number | null;
+  quarantine_issues?: unknown[];
 }
 
 export interface LifecycleTransitionResponse {
@@ -329,6 +356,8 @@ export interface EmergencyDisableState {
   referral_endpoint?: string;
   source?: string;
 }
+
+export type EmergencyDisableStatus = EmergencyDisableState;
 
 export interface ChangeImpactReportItem {
   id: string;

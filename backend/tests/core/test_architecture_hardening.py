@@ -38,7 +38,12 @@ from src.modules.policy.selection.router import SelectionRequest
 from src.shared import constants as shared_constants
 from src.shared import vn_glossary
 from src.shared.auth import AuthenticatedUser
-from src.shared.contracts import HybridQuerySpec, QuotaStatus
+from src.shared.contracts import (
+    HybridQuerySpec,
+    LLMGenerationRequest,
+    LLMGenerationResult,
+    QuotaStatus,
+)
 from src.shared.enums import AuthorityTier, PolicyLifecycleStatus, UserRole
 from src.shared.exceptions import AccessDenied
 
@@ -691,3 +696,70 @@ def test_selection_request_gate_decision_marked_deprecated_for_inv01() -> None:
     assert field_info.deprecated is True
     assert field_info.description is not None
     assert "INV-01" in field_info.description
+
+
+@pytest.mark.asyncio
+async def test_answer_pipeline_propagates_snapshot_age_and_non_empty_hold_guidance() -> None:
+    """Phase 9 live contract parity: HOLD never returns empty guidance_text and preserves age."""
+
+    class _EmptyHoldLLM:
+        async def generate(self, request: LLMGenerationRequest) -> LLMGenerationResult:
+            _ = request
+            return LLMGenerationResult(
+                guidance_text="",
+                hold_reason="OPS_08_TOKEN_BUDGET_EXCEEDED: input exceeds budget.",
+                llm_calls_used=0,
+            )
+
+    class _StaticRetrieval:
+        async def search(
+            self,
+            user: AuthenticatedUser,
+            spec: HybridQuerySpec,
+            *,
+            db: AsyncSession | None = None,
+            query_embedding: Sequence[float] | None = None,
+        ) -> list[PassageSummary]:
+            _ = (user, spec, db, query_embedding)
+            return [
+                PassageSummary(
+                    passage_id="PSG-LIVE-1",
+                    document_id="DOC-LIVE-1",
+                    document_version_id="DV-LIVE-1",
+                    title="Chính sách bảo hành",
+                    content="Bảo hành đổi mới trong 7 ngày đầu.",
+                    source_ref="BH-01",
+                    page_number=1,
+                    clause_ref="Điều 1",
+                    language="vi",
+                    scope="company:SN",
+                    audience=["sales"],
+                    status=PolicyLifecycleStatus.EFFECTIVE,
+                    has_essential_attachments=False,
+                    effective_from=date(2026, 1, 1),
+                    effective_to=None,
+                    is_tombstoned=False,
+                )
+            ]
+
+        async def fetch_authoritative_passages(
+            self,
+            user: AuthenticatedUser,
+            passage_ids: Sequence[str],
+            db: AsyncSession | None = None,
+        ) -> dict[str, PassageSummary]:
+            _ = (user, passage_ids, db)
+            return {}
+
+    svc = AnswerOrchestratorService(
+        retrieval_port=_StaticRetrieval(),  # type: ignore[arg-type]
+        llm_generator=_EmptyHoldLLM(),
+    )
+    pkg = await svc.execute_pipeline(
+        _reader_user(),
+        AnswerQueryRequest(question="Quy trình bảo hành 7 ngày cần chứng từ gì?"),
+        snapshot_age_hours=12.5,
+    )
+    assert pkg.status.value == "hold"
+    assert pkg.snapshot_age_hours == 12.5
+    assert pkg.guidance_text.strip() != ""

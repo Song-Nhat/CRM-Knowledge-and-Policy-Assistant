@@ -16,6 +16,7 @@ class Settings(BaseSettings):
 
     DATABASE_URL: str = "postgresql+asyncpg://ckpa:ckpa_pass@localhost:5432/ckpa_db"
     DATABASE_POOL_SIZE: int = 10
+    SQL_ECHO: bool = False
 
     REDIS_URL: str = "redis://localhost:6379/0"
 

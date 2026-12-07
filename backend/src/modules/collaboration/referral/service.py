@@ -46,6 +46,14 @@ _ALLOWED_TRANSITIONS: dict[ReferralStatus, frozenset[ReferralStatus]] = {
 }
 
 
+def _sanitize_optional_text(value: str | None) -> str | None:
+    """Strip suspected customer PII from optional free-text referral notes (SEC 02)."""
+    if not value:
+        return value
+    scan = scan_query_for_pii(value)
+    return scan.redacted_preview if scan.has_suspected_pii else value
+
+
 def _sanitize_context_value(value: Any) -> Any:
     """Recursively strip suspected PII from minimal_context values (SEC 02)."""
     if isinstance(value, str):
@@ -173,13 +181,13 @@ class ReferralService:
         now = datetime.now(UTC)
         ref.status = payload.status.value
         if payload.status == ReferralStatus.OWNER_RESPONDED:
-            ref.owner_response = payload.owner_response
+            ref.owner_response = _sanitize_optional_text(payload.owner_response)
             ref.owner_responded_at = now
             ref.responded_by = user.user_id
         elif payload.status == ReferralStatus.CLOSED:
             if payload.owner_response is not None:
-                ref.owner_response = payload.owner_response
-            ref.resolution_note = payload.resolution_note
+                ref.owner_response = _sanitize_optional_text(payload.owner_response)
+            ref.resolution_note = _sanitize_optional_text(payload.resolution_note)
             ref.closed_at = now
             ref.closed_by = user.user_id
 

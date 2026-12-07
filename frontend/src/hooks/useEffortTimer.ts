@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 export type EffortTimerPhase = "idle" | "lookup" | "verify" | "logged";
 
@@ -45,10 +45,12 @@ export function useEffortTimer(initialTaskId?: string): UseEffortTimerReturn {
     const delta = Math.max(0, now - segmentStartRef.current);
     if (phaseRef.current === "lookup") {
       lookupMsRef.current += delta;
-      setLookupSeconds(Math.floor(lookupMsRef.current / 1000));
+      const nextLookup = Math.floor(lookupMsRef.current / 1000);
+      setLookupSeconds((prev) => (prev === nextLookup ? prev : nextLookup));
     } else if (phaseRef.current === "verify") {
       verifyMsRef.current += delta;
-      setVerifySeconds(Math.floor(verifyMsRef.current / 1000));
+      const nextVerify = Math.floor(verifyMsRef.current / 1000);
+      setVerifySeconds((prev) => (prev === nextVerify ? prev : nextVerify));
     }
     segmentStartRef.current = now;
   }, []);
@@ -163,19 +165,32 @@ export function useEffortTimer(initialTaskId?: string): UseEffortTimerReturn {
     setPhase("idle");
   }, []);
 
-  return {
-    taskId,
-    phase,
-    lookupSeconds,
-    verifySeconds,
-    totalSeconds: lookupSeconds + verifySeconds,
-    isRunning: phase === "lookup" || phase === "verify",
-    startLookup,
-    markAnswerArrived,
-    markLogged,
-    flushAndReadSeconds,
-    resetCase,
-  };
+  return useMemo(
+    () => ({
+      taskId,
+      phase,
+      lookupSeconds,
+      verifySeconds,
+      totalSeconds: lookupSeconds + verifySeconds,
+      isRunning: phase === "lookup" || phase === "verify",
+      startLookup,
+      markAnswerArrived,
+      markLogged,
+      flushAndReadSeconds,
+      resetCase,
+    }),
+    [
+      taskId,
+      phase,
+      lookupSeconds,
+      verifySeconds,
+      startLookup,
+      markAnswerArrived,
+      markLogged,
+      flushAndReadSeconds,
+      resetCase,
+    ]
+  );
 }
 
 export default useEffortTimer;
