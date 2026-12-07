@@ -575,7 +575,12 @@ class SelectionService:
                 AuthorityTier.CUSTOMER_CONTRACT in tiers
                 and AuthorityTier.POLICY in tiers
             )
-            multiple_versions = len(non_note) > 1
+            by_policy_tier: dict[tuple[str, AuthorityTier], list[ApplicabilityCandidate]] = {}
+            for c in non_note:
+                by_policy_tier.setdefault(
+                    (c.policy_id or "__default__", c.authority_tier), []
+                ).append(c)
+            multiple_versions = any(len(group) > 1 for group in by_policy_tier.values())
             has_conflict = contract_vs_policy or multiple_versions
         else:
             has_conflict = gate_decision.has_conflict
