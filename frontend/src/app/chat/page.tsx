@@ -6,6 +6,7 @@
  * Invariants: non-streaming (INV-03), no client persistence (INV-06), 60s STALE verification.
  */
 
+import Link from "next/link";
 import {
   useCallback,
   useEffect,
@@ -42,6 +43,8 @@ import type { AnswerPackage, FeedbackReason, PolicyFamily } from "../../types/an
 
 /** Lightweight authoritative status check (0 LLM tokens / 0 AnswerPackage quota). */
 const STALE_POLL_INTERVAL_MS = 60_000;
+
+const FUTURE_PREVIEW_ROLES = new Set(["administrator", "steward", "policy_owner"]);
 
 const STALE_GUIDANCE_MESSAGE =
   "Nội dung hướng dẫn trước đó đã bị vô hiệu hóa vì nguồn chính sách vừa thay đổi hoặc bị thu hồi. Vui lòng tạo lại câu trả lời để kiểm tra nguồn hiệu lực hiện tại.";
@@ -161,7 +164,21 @@ function detectPolicyFamily(pkg: AnswerPackage): PolicyFamily {
 
 export default function ChatWorkspacePage() {
   const { showToast } = useToast();
-  const effortTimer = useEffortTimer();
+  const {
+    taskId: effortTaskId,
+    phase: effortPhase,
+    lookupSeconds,
+    verifySeconds,
+    startLookup,
+    markAnswerArrived,
+    markLogged,
+    flushAndReadSeconds,
+    resetCase,
+  } = useEffortTimer();
+  const effortPhaseRef = useRef(effortPhase);
+  const effortTaskIdRef = useRef(effortTaskId);
+  effortPhaseRef.current = effortPhase;
+  effortTaskIdRef.current = effortTaskId;
 
   const [question, setQuestion] = useState("");
   const [taskId, setTaskId] = useState<string | undefined>(undefined);
@@ -195,6 +212,16 @@ export default function ChatWorkspacePage() {
     syncAuth();
     return subscribeAuthChange(syncAuth);
   }, []);
+
+  const canPreviewFuture = Boolean(
+    profile?.roles.some((role) => FUTURE_PREVIEW_ROLES.has(role))
+  );
+
+  useEffect(() => {
+    if (!canPreviewFuture && allowFuture) {
+      setAllowFuture(false);
+    }
+  }, [canPreviewFuture, allowFuture]);
 
   useEffect(() => {
     return () => {
@@ -230,6 +257,8 @@ export default function ChatWorkspacePage() {
         const reason =
           verification.errors.join(" ") ||
           "Nguồn chính sách đã thay đổi trong lúc trang đang mở.";
+        setDrawerPassageId(null);
+        setDrawerHighlightText(null);
         setAnswer((prev) =>
           prev && prev.answer_id === current.answer_id
             ? {
@@ -239,6 +268,10 @@ export default function ChatWorkspacePage() {
                 citations: [],
                 verbatim_quotes: [],
                 critical_fields: [],
+                critical_field_cap_warning: null,
+                missing_facts: [],
+                uncertainty_note: null,
+                o1_record: null,
                 hold_reason: reason,
               }
             : prev
@@ -257,6 +290,8 @@ export default function ChatWorkspacePage() {
         err instanceof ApiError && err.status === 409
           ? "Nguồn chính sách vừa bị thu hồi (HTTP 409)."
           : "Không thể xác minh trạng thái nguồn hiện tại.";
+      setDrawerPassageId(null);
+      setDrawerHighlightText(null);
       setAnswer((prev) =>
         prev && prev.answer_id === current.answer_id
           ? {
@@ -266,6 +301,10 @@ export default function ChatWorkspacePage() {
               citations: [],
               verbatim_quotes: [],
               critical_fields: [],
+              critical_field_cap_warning: null,
+              missing_facts: [],
+              uncertainty_note: null,
+              o1_record: null,
               hold_reason: message,
             }
           : prev
@@ -284,27 +323,36 @@ export default function ChatWorkspacePage() {
     const onFocus = () => {
       void checkCitedPassagesStillValid();
     };
+    const onVisibilityChange = () => {
+      if (document.visibilityState === "visible") {
+        void checkCitedPassagesStillValid();
+      }
+    };
     window.addEventListener("focus", onFocus);
+    document.addEventListener("visibilitychange", onVisibilityChange);
     return () => {
       if (pollRef.current) clearInterval(pollRef.current);
       window.removeEventListener("focus", onFocus);
+      document.removeEventListener("visibilitychange", onVisibilityChange);
     };
   }, [answer, checkCitedPassagesStillValid]);
 
   const runQuery = useCallback(
     async (mode: "ask" | "follow_up" | "regenerate") => {
       const trimmedQuestion = question.trim();
-      if (!trimmedQuestion || queryBusyRef.current) return;
+      if (trimmedQuestion.length < 2 || queryBusyRef.current) return;
       queryBusyRef.current = true;
 
       const reqId = ++reqSeqRef.current;
       const continuingTaskId =
-        mode === "ask" ? undefined : taskId ?? answerRef.current?.task_id ?? effortTimer.taskId ?? undefined;
+        mode === "ask"
+          ? undefined
+          : taskId ?? answerRef.current?.task_id ?? effortTaskIdRef.current ?? undefined;
 
-      if (mode === "ask" && effortTimer.phase === "verify") {
-        effortTimer.resetCase();
+      if (mode === "ask" && effortPhaseRef.current === "verify") {
+        resetCase();
       }
-      effortTimer.startLookup(continuingTaskId);
+      startLookup(continuingTaskId);
 
       setLoading(true);
       setErrorMessage(null);
@@ -315,7 +363,7 @@ export default function ChatWorkspacePage() {
         task_id: continuingTaskId,
         governing_date: governingDate || undefined,
         scope,
-        allow_future_preview: allowFuture,
+        allow_future_preview: canPreviewFuture ? allowFuture : false,
       };
 
       activeAbortRef.current?.abort();
@@ -334,7 +382,7 @@ export default function ChatWorkspacePage() {
         setLastLatencyMs(Math.round(performance.now() - startedAt));
         setAnswer(pkg);
         setTaskId(pkg.task_id);
-        effortTimer.markAnswerArrived(pkg.task_id);
+        markAnswerArrived(pkg.task_id);
       } catch (err) {
         if ((err instanceof Error && err.name === "AbortError") || controller.signal.aborted) {
           return;
@@ -345,12 +393,12 @@ export default function ChatWorkspacePage() {
           err,
           "Không thể kết nối máy chủ kiểm định chính sách. Vui lòng thử lại."
         );
+        // INV-02 fail-closed: clear prior answer and open drawer whenever a query fails.
+        setAnswer(null);
+        setDrawerPassageId(null);
+        setDrawerHighlightText(null);
         setErrorMessage(friendlyError);
-        if (answerRef.current) {
-          effortTimer.markAnswerArrived(answerRef.current.task_id);
-        } else {
-          effortTimer.resetCase();
-        }
+        resetCase();
       } finally {
         if (activeAbortRef.current === controller) {
           activeAbortRef.current = null;
@@ -361,7 +409,7 @@ export default function ChatWorkspacePage() {
         }
       }
     },
-    [allowFuture, effortTimer, governingDate, question, scope, taskId]
+    [allowFuture, canPreviewFuture, governingDate, markAnswerArrived, question, resetCase, scope, startLookup, taskId]
   );
 
   function handleAsk(event: FormEvent) {
@@ -372,7 +420,7 @@ export default function ChatWorkspacePage() {
   function handleTextareaKeyDown(event: KeyboardEvent<HTMLTextAreaElement>) {
     if ((event.ctrlKey || event.metaKey) && event.key === "Enter") {
       event.preventDefault();
-      if (!loading && question.trim().length > 0) {
+      if (!loading && question.trim().length >= 2) {
         void runQuery("ask");
       }
     }
@@ -403,12 +451,25 @@ export default function ChatWorkspacePage() {
     setErrorMessage(null);
 
     try {
+      const rawSummary = current.original_question.trim().slice(0, 200);
+      const safeSummary =
+        rawSummary.length >= 5
+          ? rawSummary
+          : `Yêu cầu chính sách: ${rawSummary || current.task_id}`;
+      const ownerTarget = current.referral_target ?? "policy_owner";
       const ticket = await createLocalReferral({
         task_id: current.task_id,
         answer_package_id: current.answer_id,
-        target_owner: current.referral_target ?? "policy_owner",
+        owner_role: ownerTarget,
+        target_owner: ownerTarget,
         policy_family: detectPolicyFamily(current),
-        question_summary: current.original_question.slice(0, 200),
+        question_summary: safeSummary,
+        hold_reason: current.hold_reason ?? undefined,
+        minimal_context: {
+          governing_date: current.governing_date,
+          scope: current.scope,
+          status: current.status,
+        },
       });
       showToast({
         tone: "success",
@@ -456,13 +517,13 @@ export default function ChatWorkspacePage() {
     setLastLatencyMs(null);
     setDrawerPassageId(null);
     setDrawerHighlightText(null);
-    effortTimer.resetCase();
+    resetCase();
     textareaRef.current?.focus();
-  }, [effortTimer]);
+  }, [resetCase]);
 
   const piiMatches = detectSuspectedPii(question);
   const scopeDims = parseScope(scope);
-  const activeTaskId = answer?.task_id ?? taskId ?? effortTimer.taskId ?? undefined;
+  const activeTaskId = answer?.task_id ?? taskId ?? effortTaskId ?? undefined;
   const hasActiveCase = Boolean(answer || activeTaskId);
   const isIndependentEvaluator = Boolean(profile?.roles.includes("independent_evaluator"));
 
@@ -574,6 +635,7 @@ export default function ChatWorkspacePage() {
                 onKeyDown={handleTextareaKeyDown}
                 style={{ resize: "vertical" }}
                 required
+                minLength={2}
                 maxLength={2000}
               />
               <span style={{ fontSize: 11.5, color: "var(--text-muted)", fontWeight: 400 }}>
@@ -600,7 +662,13 @@ export default function ChatWorkspacePage() {
               </div>
             )}
 
-            <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8 }}>
+            <div
+              style={{
+                display: "grid",
+                gridTemplateColumns: canPreviewFuture ? "1fr 1fr" : "1fr",
+                gap: 8,
+              }}
+            >
               <label style={LABEL_STYLE}>
                 <span>Ngày hiệu lực</span>
                 <input
@@ -611,25 +679,27 @@ export default function ChatWorkspacePage() {
                 />
               </label>
 
-              <label
-                style={{
-                  ...LABEL_STYLE,
-                  display: "flex",
-                  flexDirection: "row",
-                  alignItems: "center",
-                  gap: 6,
-                  alignSelf: "end",
-                  paddingBottom: 9,
-                  fontWeight: 500,
-                }}
-              >
-                <input
-                  type="checkbox"
-                  checked={allowFuture}
-                  onChange={(e) => setAllowFuture(e.target.checked)}
-                />
-                <span>Xem trước sắp hiệu lực</span>
-              </label>
+              {canPreviewFuture && (
+                <label
+                  style={{
+                    ...LABEL_STYLE,
+                    display: "flex",
+                    flexDirection: "row",
+                    alignItems: "center",
+                    gap: 6,
+                    alignSelf: "end",
+                    paddingBottom: 9,
+                    fontWeight: 500,
+                  }}
+                >
+                  <input
+                    type="checkbox"
+                    checked={allowFuture}
+                    onChange={(e) => setAllowFuture(e.target.checked)}
+                  />
+                  <span>Xem trước sắp hiệu lực</span>
+                </label>
+              )}
             </div>
 
             {/* 6-Dimension Scope Grid (exact 6 native <select> elements) */}
@@ -660,25 +730,31 @@ export default function ChatWorkspacePage() {
                 />
               ) : (
                 <div className="ckpa-scope-grid">
-                  {SCOPE_DIMENSIONS.map((dim) => (
-                    <label key={dim.key} style={LABEL_STYLE}>
-                      <span style={{ fontSize: 11.5 }}>{dim.label}</span>
-                      <select
-                        className="ckpa-select"
-                        value={scopeDims[dim.key]}
-                        onChange={(e) =>
-                          setScope(buildScope({ ...scopeDims, [dim.key]: e.target.value }))
-                        }
-                        style={{ fontSize: 12.5, padding: "6px 8px" }}
-                      >
-                        {dim.options.map((opt) => (
-                          <option key={opt} value={opt}>
-                            {formatScopeValueVi(opt)}
-                          </option>
-                        ))}
-                      </select>
-                    </label>
-                  ))}
+                  {SCOPE_DIMENSIONS.map((dim) => {
+                    const currentVal = scopeDims[dim.key];
+                    const options = dim.options.includes(currentVal)
+                      ? dim.options
+                      : [...dim.options, currentVal];
+                    return (
+                      <label key={dim.key} style={LABEL_STYLE}>
+                        <span style={{ fontSize: 11.5 }}>{dim.label}</span>
+                        <select
+                          className="ckpa-select"
+                          value={currentVal}
+                          onChange={(e) =>
+                            setScope(buildScope({ ...scopeDims, [dim.key]: e.target.value }))
+                          }
+                          style={{ fontSize: 12.5, padding: "6px 8px" }}
+                        >
+                          {options.map((opt) => (
+                            <option key={opt} value={opt}>
+                              {formatScopeValueVi(opt)}
+                            </option>
+                          ))}
+                        </select>
+                      </label>
+                    );
+                  })}
                 </div>
               )}
             </div>
@@ -686,7 +762,7 @@ export default function ChatWorkspacePage() {
             <div style={{ display: "grid", gap: 8, marginTop: 2 }}>
               <button
                 type="submit"
-                disabled={loading || !question.trim()}
+                disabled={loading || question.trim().length < 2}
                 className="ckpa-btn ckpa-btn-primary"
               >
                 {loading ? "Đang kiểm định..." : "Tra cứu chính sách"}
@@ -697,7 +773,7 @@ export default function ChatWorkspacePage() {
                   <button
                     type="button"
                     onClick={() => void runQuery("follow_up")}
-                    disabled={loading || !question.trim()}
+                    disabled={loading || question.trim().length < 2}
                     className="ckpa-btn ckpa-btn-secondary"
                   >
                     Hỏi tiếp
@@ -705,7 +781,7 @@ export default function ChatWorkspacePage() {
                   <button
                     type="button"
                     onClick={() => void runQuery("regenerate")}
-                    disabled={loading || !question.trim()}
+                    disabled={loading || question.trim().length < 2}
                     className="ckpa-btn ckpa-btn-secondary"
                   >
                     Tạo lại
@@ -793,13 +869,48 @@ export default function ChatWorkspacePage() {
               <SkeletonCard lines={3} label="Đang tải thông số trọng yếu và trích dẫn" />
             </>
           ) : !answer ? (
-            <EmptyState
-              icon="search"
-              title="Sẵn sàng tra cứu chính sách nội bộ"
-              description="Nhập câu hỏi nghiệp vụ ở khung bên trái hoặc chọn một tình huống mẫu để nhận hướng dẫn kèm thông số chuẩn hóa và trích dẫn nguyên văn."
-              actionLabel="Nhập câu hỏi ngay"
-              onAction={() => textareaRef.current?.focus()}
-            />
+            errorMessage ? (
+              <section
+                role="alert"
+                data-testid="chat-fail-closed-panel"
+                className="ckpa-card"
+                style={{
+                  display: "grid",
+                  gap: 12,
+                  background: "var(--err-bg)",
+                  borderColor: "var(--err-border)",
+                  color: "var(--err-fg)",
+                }}
+              >
+                <div style={{ display: "grid", gap: 4 }}>
+                  <h2 style={{ margin: 0, fontSize: 16, fontWeight: 700 }}>
+                    Không thể hiển thị kết quả tra cứu (Chế độ an toàn fail-closed)
+                  </h2>
+                  <p style={{ margin: 0, fontSize: 13.5, lineHeight: 1.5 }}>{errorMessage}</p>
+                  <p style={{ margin: 0, fontSize: 12.5, lineHeight: 1.5 }}>
+                    Kết quả trước đó (nếu có) đã được gỡ khỏi màn hình để tránh áp dụng thông tin
+                    chưa xác minh. Bạn có thể tra cứu trực tiếp văn bản nguồn, dùng bộ CSV dự phòng
+                    hoặc tạo phiếu chuyển xử lý nội bộ.
+                  </p>
+                </div>
+                <div style={{ display: "flex", flexWrap: "wrap", gap: 8 }}>
+                  <Link href="/evidence" className="ckpa-btn ckpa-btn-secondary ckpa-btn-sm">
+                    Mở Kho nguồn
+                  </Link>
+                  <Link href="/referrals" className="ckpa-btn ckpa-btn-primary ckpa-btn-sm">
+                    Tạo phiếu Chuyển xử lý
+                  </Link>
+                </div>
+              </section>
+            ) : (
+              <EmptyState
+                icon="search"
+                title="Sẵn sàng tra cứu chính sách nội bộ"
+                description="Nhập câu hỏi nghiệp vụ ở khung bên trái hoặc chọn một tình huống mẫu để nhận hướng dẫn kèm thông số chuẩn hóa và trích dẫn nguyên văn."
+                actionLabel="Nhập câu hỏi ngay"
+                onAction={() => textareaRef.current?.focus()}
+              />
+            )
           ) : (
             <>
               <AnswerPackageRenderer
@@ -822,13 +933,14 @@ export default function ChatWorkspacePage() {
                 </section>
               ) : (
                 <EffortBar
-                  taskId={answer.task_id || effortTimer.taskId || ""}
+                  taskId={answer.task_id || effortTaskId || ""}
                   answerPackageId={answer.answer_id}
-                  lookupSeconds={effortTimer.lookupSeconds}
-                  verifySeconds={effortTimer.verifySeconds}
-                  logged={effortTimer.phase === "logged"}
-                  onBeforeSubmit={effortTimer.flushAndReadSeconds}
-                  onLogged={() => effortTimer.markLogged()}
+                  lookupSeconds={lookupSeconds}
+                  verifySeconds={verifySeconds}
+                  logged={effortPhase === "logged"}
+                  isStale={answer.status === "stale"}
+                  onBeforeSubmit={flushAndReadSeconds}
+                  onLogged={markLogged}
                   onResetCase={handleNewCase}
                 />
               )}

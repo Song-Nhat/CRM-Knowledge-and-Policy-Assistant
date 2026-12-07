@@ -53,6 +53,19 @@ const MOCK_WITHDRAWN_PASSAGE: PassageSummary = {
   is_tombstoned: true,
 };
 
+const MOCK_SUPERSEDED_PASSAGE: PassageSummary = {
+  ...MOCK_PASSAGE,
+  passage_id: "PSG-SUPERSEDED-2025",
+  document_version_id: "DVER-2025",
+  clause_ref: "Điều 4.0 (phiên bản 2025)",
+  content:
+    "Phiên bản lịch sử 2025: Chiết khấu từ 8% đến 12% cho khách hàng B2B phải được Trưởng phòng Kinh doanh phê duyệt.",
+  status: "superseded",
+  effective_from: "2025-01-01",
+  effective_to: "2025-12-31",
+  is_tombstoned: false,
+};
+
 const MOCK_LINEAGE: DocumentLineageResponse = {
   document_id: "DOC-001",
   title: "Chính sách Chiết khấu Thương mại B2B",
@@ -125,7 +138,7 @@ const MOCK_ANSWER_PACKAGE: AnswerPackage = {
       policy_version_id: "PVER-001",
       document_version_id: "DVER-001",
       field_name: "Mức chiết khấu B2B",
-      field_type: "threshold",
+      field_type: "number",
       operator: "<=",
       value: "15",
       unit: "%",
@@ -174,12 +187,18 @@ const MOCK_REFERRALS: ReferralItem[] = [
     task_id: "TASK-001",
     answer_package_id: "ANS-001",
     requester_id: "sales-01",
+    owner_role: "policy_owner",
     target_owner: "Giám đốc Kinh doanh",
     policy_family: "commercial_quoting_approval",
     question_summary: "Xin ngoại lệ chiết khấu 18% cho hợp đồng B2B năm 2026.",
+    hold_reason: "Mức chiết khấu vượt ngưỡng tối đa 15%.",
     status: "referred",
     owner_response: null,
+    owner_responded_at: null,
+    responded_by: null,
     resolution_note: null,
+    closed_at: null,
+    closed_by: null,
     created_at: "2026-12-03T08:30:00+07:00",
   },
 ];
@@ -220,20 +239,20 @@ const MOCK_ADMIN_SUMMARY: AdminOpsSummary = {
   answer_streaming_enabled: false,
   snapshot_staleness_threshold_hours: 25,
   cache_withdrawal_max_seconds: 300,
-  pilot_max_named_users: 50,
-  pilot_max_concurrent_sessions: 10,
+  pilot_max_named_users: 20,
+  pilot_max_concurrent_sessions: 5,
   corpus_max_documents: 30,
-  corpus_max_passages: 2000,
-  corpus_max_critical_fields: 500,
+  corpus_max_passages: 300,
+  corpus_max_critical_fields: 50,
 };
 
 const MOCK_USER_PROFILE = {
   user_id: "p5-anh-khoa",
   email: "anh.khoa@songnhat.vn",
-  roles: ["administrator", "policy_owner"],
+  roles: ["administrator", "privacy_security_owner"],
   company: "SongNhat",
   branch: "HCM",
-  allowed_audiences: ["sales", "steward", "administrator"],
+  allowed_audiences: ["reader", "administrator", "privacy_security_owner"],
 };
 
 const MOCK_CSV_REPORT: CsvValidationReport = {
@@ -283,8 +302,8 @@ const INITIAL_EFFORT_LOGS: PilotEffortLogItem[] = [
   },
 ];
 
-const EFFORT_NOTE_PHONE_RE = /(?:\+84|0)(?:3|5|7|8|9)(?:[\s.-]?\d){8}\b/;
-const EFFORT_NOTE_EMAIL_RE = /\b[\w.+-]+@[\w-]+\.[\w.-]+\b/;
+const EFFORT_NOTE_PHONE_RE = /(?<!\d)(?:\+?84|0)(?:[\s.-]?\d){8,10}(?!\d)/;
+const EFFORT_NOTE_EMAIL_RE = /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/;
 
 function buildEffortListResponse(items: PilotEffortLogItem[]): PilotEffortListResponse {
   const byOutcome: Record<PilotEffortOutcome, number> = {
@@ -375,6 +394,8 @@ async function setupApiMocks(page: Page) {
     disabled: false,
     reason: null,
     fallback_mode: "normal",
+    actor_id: null,
+    updated_at_vn: null,
     source: "redis",
   };
 
@@ -415,8 +436,15 @@ async function setupApiMocks(page: Page) {
     if (method === "POST" && path.endsWith("/api/v1/retrieval/search")) {
       const body = (route.request().postDataJSON() ?? {}) as {
         statuses?: PolicyLifecycleStatus[];
+        governing_date?: string;
+        allow_historical?: boolean;
       };
       const pool: PassageSummary[] = [MOCK_PASSAGE, MOCK_WITHDRAWN_PASSAGE];
+      if (body.governing_date || (Array.isArray(body.statuses) && body.statuses.includes("superseded"))) {
+        if (body.governing_date) {
+          pool.push(MOCK_SUPERSEDED_PASSAGE);
+        }
+      }
       const filtered =
         Array.isArray(body.statuses) && body.statuses.length > 0
           ? pool.filter((item) => body.statuses!.includes(item.status))
@@ -432,8 +460,11 @@ async function setupApiMocks(page: Page) {
       if (path.endsWith(`/${MOCK_WITHDRAWN_PASSAGE.passage_id}`)) {
         return route.fulfill({
           status: 409,
-          json: { detail: "Tài liệu đã bị thu hồi." },
+          json: { error_code: "POLICY_WITHDRAWN", detail: "Tài liệu đã bị thu hồi." },
         });
+      }
+      if (path.endsWith(`/${MOCK_SUPERSEDED_PASSAGE.passage_id}`)) {
+        return route.fulfill({ json: MOCK_SUPERSEDED_PASSAGE });
       }
       return route.fulfill({ json: MOCK_PASSAGE });
     }
@@ -463,7 +494,18 @@ async function setupApiMocks(page: Page) {
               ...item,
               status: body.status,
               owner_response: body.owner_response ?? item.owner_response,
+              responded_by:
+                body.status === "owner_responded"
+                  ? MOCK_USER_PROFILE.user_id
+                  : item.responded_by,
+              owner_responded_at:
+                body.status === "owner_responded"
+                  ? "2026-12-06T10:00:00+07:00"
+                  : item.owner_responded_at,
               resolution_note: body.resolution_note ?? item.resolution_note,
+              closed_by: body.status === "closed" ? MOCK_USER_PROFILE.user_id : item.closed_by,
+              closed_at:
+                body.status === "closed" ? "2026-12-06T10:30:00+07:00" : item.closed_at,
             }
           : item
       );
@@ -512,20 +554,30 @@ async function setupApiMocks(page: Page) {
       return route.fulfill({ status: 201, json: created });
     }
     if (method === "GET" && path.endsWith("/api/v1/audit/effort-logs/export.csv")) {
+      const outcomeFilter = url.searchParams.get("outcome") as PilotEffortOutcome | null;
+      const pilotArmFilter = url.searchParams.get("pilot_arm");
+      const filtered = effortLogsState.filter(
+        (item) =>
+          (!outcomeFilter || item.outcome === outcomeFilter) &&
+          (!pilotArmFilter || item.pilot_arm === pilotArmFilter)
+      );
       return route.fulfill({
         status: 200,
         contentType: "text/csv; charset=utf-8",
         headers: {
           "Content-Disposition": 'attachment; filename="ckpa-pilot-effort.csv"',
         },
-        body: buildEffortCsv(effortLogsState),
+        body: buildEffortCsv(filtered),
       });
     }
     if (method === "GET" && path.endsWith("/api/v1/audit/effort-logs")) {
       const outcomeFilter = url.searchParams.get("outcome") as PilotEffortOutcome | null;
-      const filtered = outcomeFilter
-        ? effortLogsState.filter((item) => item.outcome === outcomeFilter)
-        : effortLogsState;
+      const pilotArmFilter = url.searchParams.get("pilot_arm");
+      const filtered = effortLogsState.filter(
+        (item) =>
+          (!outcomeFilter || item.outcome === outcomeFilter) &&
+          (!pilotArmFilter || item.pilot_arm === pilotArmFilter)
+      );
       return route.fulfill({ json: buildEffortListResponse(filtered) });
     }
     if (method === "GET" && path.endsWith("/api/v1/admin/ops-summary")) {
@@ -557,6 +609,7 @@ async function setupApiMocks(page: Page) {
         reason: body.reason,
         fallback_mode: body.disabled ? "manual_search_and_referral" : "normal",
         actor_id: MOCK_USER_PROFILE.user_id,
+        updated_at_vn: "2026-12-08T02:45:00+07:00",
         source: "redis",
       };
       return route.fulfill({ json: emergencyState });
@@ -743,7 +796,7 @@ test("Admin page exercises all 4 tabs, 2-step ConfirmDialogs, and Pilot Effort C
 
   await page.getByRole("button", { name: "Tải cấu hình vận hành" }).click();
   await expect(page.getByRole("main").getByText("Asia/Ho_Chi_Minh")).toBeVisible();
-  await expect(page.getByText("30 tài liệu · 2000 đoạn")).toBeVisible();
+  await expect(page.getByText("30 tài liệu · 300 đoạn")).toBeVisible();
 
   // CSV import defaults to full_snapshot, Manifest CSV label, and supports real drag-and-drop
   await expect(page.getByLabel("Chế độ nhập dữ liệu")).toHaveValue("full_snapshot");
@@ -919,7 +972,6 @@ test("RBAC: independent_evaluator lands directly on Pilot Effort tab without ops
     const reqUrl = req.url();
     if (
       reqUrl.includes("/api/v1/admin/ops-summary") ||
-      reqUrl.includes("/api/v1/admin/emergency-disable") ||
       reqUrl.includes("/api/v1/ingestion/quarantine") ||
       reqUrl.includes("/api/v1/knowledge/snapshot-age")
     ) {
@@ -999,10 +1051,10 @@ test("Responsive layouts (Desktop & Mobile), A11y checks, and Hold/Stale states 
     }
   }
 
-  // 2. HOLD state on /chat
+  // 2. HOLD state on /chat (including empty guidance_text defense-in-depth fallback)
   await page.setViewportSize({ width: 1280, height: 800 });
   await page.route("**/api/v1/answer", async (route) => {
-    await route.fulfill({ json: MOCK_HOLD_ANSWER_PACKAGE });
+    await route.fulfill({ json: { ...MOCK_HOLD_ANSWER_PACKAGE, guidance_text: "" } });
   });
 
   await page.goto("/chat");
@@ -1010,8 +1062,11 @@ test("Responsive layouts (Desktop & Mobile), A11y checks, and Hold/Stale states 
   await page.getByRole("button", { name: "Tra cứu chính sách" }).click();
 
   await expect(page.getByTestId("answer-status-badge")).toHaveText("Tạm dừng & Chuyển xử lý");
+  await expect(page.getByTestId("ai-guidance-box")).toContainText(
+    MOCK_HOLD_ANSWER_PACKAGE.hold_reason!
+  );
   await expect(page.getByTestId("no-citations-notice")).toBeVisible();
-  await expect(page.getByText(MOCK_HOLD_ANSWER_PACKAGE.hold_reason!)).toBeVisible();
+  await expect(page.getByText(MOCK_HOLD_ANSWER_PACKAGE.hold_reason!).first()).toBeVisible();
 
   // 3. STALE state on /chat via active-view verification returning stale: true
   await page.unroute("**/api/v1/answer");
@@ -1118,4 +1173,274 @@ test("Hardening: keyboard dropzone clear, withdrawn snippet fail-closed, and ind
   await expect(page.getByRole("button", { name: "Giải quyết được" })).toHaveCount(0);
   await expect(page.getByRole("button", { name: "Cần chuyển Referral" })).toHaveCount(0);
   await expect(page.getByRole("button", { name: "Phải tra tay thêm" })).toHaveCount(0);
+});
+
+test("INV-06 active-view containment: EvidenceDrawer 409 & stale close, and /evidence 409 searchResults redaction + polling stop", async ({
+  page,
+}) => {
+  await seedAuthSession(page);
+
+  // (a) EvidenceDrawer open on /chat: 409 on focus immediately clears passage content fail-closed
+  let passageWithdrawn = false;
+  await page.route("**/api/v1/knowledge/passages/PSG-001*", async (route) => {
+    if (passageWithdrawn) {
+      return route.fulfill({
+        status: 409,
+        json: { error_code: "POLICY_WITHDRAWN", detail: "Chính sách vừa bị thu hồi." },
+      });
+    }
+    return route.fulfill({ json: MOCK_PASSAGE });
+  });
+
+  await page.goto("/chat");
+  await page.getByRole("button", { name: "Chiết khấu 12% B2B" }).click();
+  await page.getByRole("button", { name: "Tra cứu chính sách" }).click();
+  await page.getByTestId("open-evidence-drawer").click();
+  const drawer = page.locator(".ckpa-drawer");
+  await expect(drawer).toBeVisible();
+  await expect(drawer).toContainText(MOCK_PASSAGE.content);
+
+  passageWithdrawn = true;
+  const drawer409 = page.waitForResponse(
+    (res) => res.url().includes("/api/v1/knowledge/passages/PSG-001") && res.status() === 409
+  );
+  await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+  await drawer409;
+  await expect(drawer).not.toContainText(MOCK_PASSAGE.content);
+  await expect(drawer.getByRole("alert")).toContainText(/thu hồi/i);
+  await page.keyboard.press("Escape");
+
+  // (b) When /chat verify returns stale:true while drawer is open, drawer closes & Copy/fields/citations vanish
+  passageWithdrawn = false;
+  await page.getByTestId("open-evidence-drawer").click();
+  await expect(drawer).toBeVisible();
+  await page.route("**/api/v1/validation/verify", async (route) => {
+    await route.fulfill({
+      json: {
+        is_valid: false,
+        stale: true,
+        verified_citations_count: 0,
+        errors: ["Nguồn chính sách đã bị thu hồi."],
+        active_view_refresh_interval_seconds: 60,
+      },
+    });
+  });
+  await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+  await expect(drawer).toBeHidden();
+  await expect(page.getByTestId("answer-status-badge")).toHaveText("Đã hết hiệu lực");
+  await expect(page.getByTestId("copy-internal-summary")).toHaveCount(0);
+  await expect(page.getByTestId("effort-bar").getByRole("button", { name: "Giải quyết được" })).toBeDisabled();
+  await expect(page.getByTestId("effort-stale-notice")).toBeVisible();
+  await expect(page.getByTestId("effort-bar").getByRole("button", { name: "Chưa sử dụng" })).toBeEnabled();
+
+  // (c) /evidence: clicking a search card that turns 409 redacts matching searchResults card immediately
+  await page.goto("/evidence");
+  await page.getByLabel("Từ khóa tìm trích đoạn").fill("chiết khấu B2B");
+  await page.getByRole("button", { name: "Tìm trích đoạn" }).click();
+  const activeCard = page.getByRole("button", { name: /Điều 4\.2/ });
+  await expect(activeCard).toContainText(MOCK_PASSAGE.content);
+
+  passageWithdrawn = true;
+  await activeCard.click();
+  await expect(page.getByTestId("evidence-withdrawn-banner")).toBeVisible();
+  await expect(page.getByTestId("search-result-restricted-PSG-001")).toBeVisible();
+  await expect(activeCard).not.toContainText(MOCK_PASSAGE.content);
+
+  // (d) Direct 409 passage URL stops background polling on focus
+  let direct409Count = 0;
+  await page.route("**/api/v1/knowledge/passages/PSG-DIRECT-409*", async (route) => {
+    direct409Count += 1;
+    return route.fulfill({
+      status: 409,
+      json: { error_code: "POLICY_WITHDRAWN", detail: "Tài liệu đã bị thu hồi." },
+    });
+  });
+  await page.goto("/evidence?passage_id=PSG-DIRECT-409");
+  await expect(page.getByRole("main").getByRole("alert").first()).toContainText(/thu hồi/i);
+  expect(direct409Count).toBe(1);
+  await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+  await page.waitForTimeout(200);
+  expect(direct409Count).toBe(1);
+});
+
+test("INV-02 fail-closed 503 clears prior /chat answer & OPS 05 Emergency Disable renders live Topbar badge", async ({
+  page,
+}) => {
+  await seedAuthSession(page);
+
+  await page.goto("/chat");
+  await expect(page.getByTestId("topbar-system-status")).toHaveText("Đã xác thực nguồn");
+
+  // Load valid answer first, then open drawer
+  await page.getByRole("button", { name: "Chiết khấu 12% B2B" }).click();
+  await page.getByRole("button", { name: "Tra cứu chính sách" }).click();
+  await expect(page.getByTestId("answer-status-badge")).toHaveText("Đã trả lời");
+
+  // Next query fails with 503 -> prior answer must be wiped fail-closed
+  await page.route("**/api/v1/answer", async (route) => {
+    await route.fulfill({
+      status: 503,
+      json: { detail: "AUTHORITY_UNAVAILABLE: Redis down" },
+    });
+  });
+  await page.getByRole("button", { name: "Tra cứu chính sách" }).click();
+  await expect(page.getByTestId("answer-status-badge")).toHaveCount(0);
+  const failClosedPanel = page.getByTestId("chat-fail-closed-panel");
+  await expect(failClosedPanel).toBeVisible();
+  await expect(failClosedPanel).toContainText(/fail-closed/i);
+  await expect(failClosedPanel.getByRole("link", { name: "Mở Kho nguồn" })).toBeVisible();
+  await expect(failClosedPanel.getByRole("link", { name: "Tạo phiếu Chuyển xử lý" })).toBeVisible();
+
+  // Emergency Disable live status updates Topbar badge + persistent banner
+  await page.route("**/api/v1/admin/emergency-disable", async (route) => {
+    await route.fulfill({
+      json: {
+        disabled: true,
+        reason: "Sự cố đồng bộ dữ liệu chính sách",
+        fallback_mode: "manual_search_and_referral",
+        actor_id: "s5-ngoc-duy",
+        updated_at_vn: "2026-12-08T02:45:00+07:00",
+        source: "redis",
+      },
+    });
+  });
+  await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+  await expect(page.getByTestId("topbar-system-status")).toHaveText("Đang tạm khóa khẩn cấp");
+  const banner = page.getByTestId("emergency-disable-banner");
+  await expect(banner).toBeVisible();
+  await expect(banner).toContainText("Sự cố đồng bộ dữ liệu chính sách");
+});
+
+test("RBAC & Gate G3: reader future-preview hidden, EffortBar 4th outcome & rework guard, historical superseded date, and zero 403 on /referrals", async ({
+  page,
+}) => {
+  // 1. Reader checks across /chat, /evidence (historical date), /referrals (zero 403), and /login?reason=expired
+  const feedbackAdminCalls: string[] = [];
+  page.on("request", (req) => {
+    if (
+      req.url().includes("/api/v1/feedback/candidates") ||
+      req.url().includes("/api/v1/feedback/unanswered-topics")
+    ) {
+      feedbackAdminCalls.push(req.url());
+    }
+  });
+
+  await seedAuthSession(page, {
+    ...MOCK_USER_PROFILE,
+    user_id: "p4-tra-my",
+    email: "tra.my@songnhat.vn",
+    roles: ["reader"],
+    allowed_audiences: ["reader", "sales"],
+  });
+
+  await page.goto("/chat");
+  await expect(page.getByLabel("Xem trước sắp hiệu lực")).toHaveCount(0);
+
+  // EffortBar rework validation [0, 120] + 4th outcome unused_or_abandoned
+  await page.getByRole("button", { name: "Chiết khấu 12% B2B" }).click();
+  await page.getByRole("button", { name: "Tra cứu chính sách" }).click();
+  const effortBar = page.getByTestId("effort-bar");
+  await effortBar.getByRole("button", { name: "Thêm thời gian tra tay / ghi chú" }).click();
+  await effortBar.getByLabel("Phút tra tay thêm (0–120)").fill("150");
+  await expect(page.getByTestId("effort-rework-error")).toBeVisible();
+  await expect(effortBar.getByRole("button", { name: "Chưa sử dụng" })).toBeDisabled();
+  await effortBar.getByLabel("Phút tra tay thêm (0–120)").fill("0");
+  await expect(page.getByTestId("effort-rework-error")).toHaveCount(0);
+  const abandonedReqPromise = page.waitForRequest(
+    (req) => req.method() === "POST" && req.url().includes("/api/v1/audit/effort-logs")
+  );
+  await effortBar.getByRole("button", { name: "Chưa sử dụng" }).click();
+  const abandonedReq = await abandonedReqPromise;
+  expect(abandonedReq.postDataJSON()).toMatchObject({ outcome: "unused_or_abandoned" });
+
+  // Reader historical superseded date lookup on /evidence
+  await page.goto("/evidence");
+  await page.getByTestId("evidence-status-filters").getByRole("button", { name: "Đã thay thế" }).click();
+  await expect(page.getByTestId("evidence-historical-date")).toBeVisible();
+  await page.getByTestId("evidence-historical-date").fill("2025-06-15");
+  await page.getByLabel("Từ khóa tìm trích đoạn").fill("chiết khấu B2B");
+  const histSearchPromise = page.waitForRequest(
+    (req) => req.method() === "POST" && req.url().includes("/api/v1/retrieval/search")
+  );
+  await page.getByRole("button", { name: "Tìm trích đoạn" }).click();
+  const histReq = await histSearchPromise;
+  expect(histReq.postDataJSON()).toMatchObject({
+    statuses: ["superseded"],
+    governing_date: "2025-06-15",
+    allow_historical: true,
+  });
+  await expect(page.getByText("Điều 4.0 (phiên bản 2025)")).toBeVisible();
+
+  // Reader switches to Feedback tab on /referrals -> zero 403 admin fetches
+  await page.goto("/referrals");
+  await page.getByRole("tab", { name: /Hàng đợi phản hồi/ }).click();
+  await expect(page.getByTestId("feedback-queue-restricted-note")).toBeVisible();
+  expect(feedbackAdminCalls).toEqual([]);
+});
+
+test("RBAC: steward sees read-only Emergency Disable metadata on /admin Tab 3", async ({ page }) => {
+  await seedAuthSession(page, {
+    ...MOCK_USER_PROFILE,
+    user_id: "p3-chi-kha",
+    email: "chi.kha@songnhat.vn",
+    roles: ["steward"],
+    allowed_audiences: ["reader", "steward"],
+  });
+  await page.goto("/admin");
+  await page.getByTestId("admin-tab-emergency").click();
+  await expect(page.getByTestId("emergency-status-badge")).toHaveText("Đang hoạt động");
+  await expect(page.getByTestId("emergency-readonly-notice")).toBeVisible();
+  await expect(page.getByRole("button", { name: "Bật tạm khóa" })).toHaveCount(0);
+});
+
+test("Admin: 2-step ConfirmDialog for lifecycle -> withdrawn (inline error) & Tab 4 pilot_arm filter", async ({
+  page,
+}) => {
+  await seedAuthSession(page, MOCK_USER_PROFILE);
+  await page.goto("/admin");
+  await page.getByLabel("Mã phiên bản chuyển trạng thái").fill("PVER-001");
+  await page.getByLabel("Trạng thái đích").selectOption("withdrawn");
+  await page.getByLabel("Lý do chuyển trạng thái").fill("Thu hồi do thay đổi biểu phí");
+  await page.getByRole("button", { name: "Chuyển trạng thái" }).click();
+
+  const lifecycleWithdrawDialog = page.getByRole("dialog", {
+    name: "Xác nhận chuyển phiên bản sang trạng thái thu hồi",
+  });
+  await expect(lifecycleWithdrawDialog).toBeVisible();
+  await lifecycleWithdrawDialog.getByRole("checkbox").check();
+
+  // Simulate 409 error inside ConfirmDialog -> error shows inline inside modal
+  await page.route("**/api/v1/admin/policies/PVER-001/transition", async (route) => {
+    await route.fulfill({
+      status: 409,
+      json: { detail: "Illegal lifecycle transition" },
+    });
+  });
+  await lifecycleWithdrawDialog.getByRole("button", { name: "Xác nhận chuyển thu hồi" }).click();
+  await expect(lifecycleWithdrawDialog.getByTestId("confirm-dialog-error")).toContainText(
+    "Illegal lifecycle transition"
+  );
+  await page.keyboard.press("Escape");
+  await expect(lifecycleWithdrawDialog).toBeHidden();
+
+  // Tab 4 pilot_arm filter forwards pilot_arm query param
+  await page.getByTestId("admin-tab-effort").click();
+  await expect(page.getByTestId("effort-logs-table")).toContainText("Nhánh B (CKPA)");
+  await page.getByTestId("effort-pilot-arm-filter").selectOption("arm_a_manual");
+  const armReqPromise = page.waitForRequest(
+    (req) =>
+      req.method() === "GET" &&
+      req.url().includes("/api/v1/audit/effort-logs") &&
+      req.url().includes("pilot_arm=arm_a_manual")
+  );
+  await page.getByRole("button", { name: "Áp dụng bộ lọc" }).click();
+  await armReqPromise;
+});
+
+test("Login page displays expired-session alert when redirected with ?reason=expired", async ({
+  page,
+}) => {
+  await page.goto("/login?reason=expired");
+  await expect(page.getByTestId("session-expired-banner")).toBeVisible();
+  await expect(page.getByTestId("session-expired-banner")).toContainText(/hết hạn|thu hồi/i);
 });

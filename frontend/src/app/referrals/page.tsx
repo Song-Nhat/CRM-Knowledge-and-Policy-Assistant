@@ -20,7 +20,7 @@ import {
   updateLocalReferral,
   type UserProfile,
 } from "../../lib/api";
-import { formatVnDateTime, normalizeVi } from "../../lib/format";
+import { detectSuspectedPii, formatVnDateTime, normalizeVi } from "../../lib/format";
 import type {
   FeedbackCandidateItem,
   FeedbackReason,
@@ -148,6 +148,8 @@ const REFERRAL_HANDLER_ROLES = new Set([
   "administrator",
 ]);
 
+const FEEDBACK_QUEUE_ROLES = new Set(["steward", "policy_owner", "administrator"]);
+
 function formatOwnerLabel(owner: string): string {
   return normalizeVi(OWNER_LABEL[owner] ?? owner);
 }
@@ -161,6 +163,7 @@ function parseTimestampMs(iso?: string | null): number {
 export default function ReferralsTrackerPage() {
   const { showToast } = useToast();
   const [profile, setProfile] = useState<UserProfile | null>(null);
+  const [authReady, setAuthReady] = useState(false);
   const [activeTab, setActiveTab] = useState<TabKey>("referrals");
   const [statusFilter, setStatusFilter] = useState<StatusFilter>("all");
   const [showCreateForm, setShowCreateForm] = useState(false);
@@ -182,45 +185,12 @@ export default function ReferralsTrackerPage() {
     referrals: null,
     feedback: null,
   });
-
-  const loadTab = useCallback(async (tab: TabKey) => {
-    setLoading(true);
-    setError(null);
-    if (tab === "feedback") {
-      setFeedbackAccessDenied(false);
-    }
-    try {
-      if (tab === "referrals") {
-        const items = await listLocalReferrals();
-        setReferrals(items);
-      } else {
-        const [fbItems, topicItems] = await Promise.all([
-          listFeedbackCandidates(),
-          listUnansweredTopics(),
-        ]);
-        setCandidates(fbItems);
-        setUnansweredTopics(topicItems.filter((t) => t.count >= 5));
-        setFeedbackAccessDenied(false);
-      }
-    } catch (err) {
-      if (tab === "feedback" && err instanceof ApiError && err.status === 403) {
-        setFeedbackAccessDenied(true);
-        setCandidates([]);
-        setUnansweredTopics([]);
-        setError(
-          "Bạn không có quyền xem hàng đợi phản hồi nội bộ. Chỉ Quản trị viên, Steward hoặc Chủ sở hữu chính sách mới có quyền truy cập danh sách này."
-        );
-      } else {
-        setError(formatApiError(err, "Không thể tải dữ liệu."));
-      }
-    } finally {
-      setLoading(false);
-    }
-  }, []);
+  const requestSeqRef = useRef(0);
 
   useEffect(() => {
     const syncProfile = () => {
       setProfile(getStoredUserProfile());
+      setAuthReady(true);
     };
     syncProfile();
     return subscribeAuthChange(syncProfile);
@@ -229,10 +199,66 @@ export default function ReferralsTrackerPage() {
   const isReferralHandler = Boolean(
     profile?.roles.some((role) => REFERRAL_HANDLER_ROLES.has(role))
   );
+  const canViewFeedbackQueue = Boolean(
+    profile?.roles.some((role) => FEEDBACK_QUEUE_ROLES.has(role))
+  );
+
+  const loadTab = useCallback(
+    async (tab: TabKey) => {
+      const reqId = ++requestSeqRef.current;
+      setError(null);
+      if (tab === "feedback" && !canViewFeedbackQueue) {
+        setFeedbackAccessDenied(true);
+        setCandidates([]);
+        setUnansweredTopics([]);
+        setLoading(false);
+        return;
+      }
+
+      setLoading(true);
+      if (tab === "feedback") {
+        setFeedbackAccessDenied(false);
+      }
+      try {
+        if (tab === "referrals") {
+          const items = await listLocalReferrals();
+          if (reqId !== requestSeqRef.current) return;
+          setReferrals(items);
+        } else {
+          const [fbItems, topicItems] = await Promise.all([
+            listFeedbackCandidates(),
+            listUnansweredTopics(),
+          ]);
+          if (reqId !== requestSeqRef.current) return;
+          setCandidates(fbItems);
+          setUnansweredTopics(topicItems.filter((t) => t.count >= 5));
+          setFeedbackAccessDenied(false);
+        }
+      } catch (err) {
+        if (reqId !== requestSeqRef.current) return;
+        if (tab === "feedback" && err instanceof ApiError && err.status === 403) {
+          setFeedbackAccessDenied(true);
+          setCandidates([]);
+          setUnansweredTopics([]);
+          setError(
+            "Bạn không có quyền xem hàng đợi phản hồi nội bộ. Chỉ Quản trị viên, Steward hoặc Chủ sở hữu chính sách mới có quyền truy cập danh sách này."
+          );
+        } else {
+          setError(formatApiError(err, "Không thể tải dữ liệu."));
+        }
+      } finally {
+        if (reqId === requestSeqRef.current) {
+          setLoading(false);
+        }
+      }
+    },
+    [canViewFeedbackQueue]
+  );
 
   useEffect(() => {
+    if (!authReady) return;
     void loadTab(activeTab);
-  }, [activeTab, loadTab]);
+  }, [authReady, activeTab, loadTab]);
 
   function handleTabKeyDown(event: KeyboardEvent<HTMLButtonElement>, currentTab: TabKey) {
     const currentIndex = TAB_ORDER.indexOf(currentTab);
@@ -680,6 +706,29 @@ export default function ReferralsTrackerPage() {
                   }
                 />
               </label>
+              {(() => {
+                const piiHits = referralForm.question_summary.trim()
+                  ? detectSuspectedPii(referralForm.question_summary)
+                  : [];
+                if (piiHits.length === 0) return null;
+                return (
+                  <div
+                    role="alert"
+                    data-testid="referral-create-pii-warning"
+                    style={{
+                      padding: "8px 10px",
+                      borderRadius: "var(--radius-sm)",
+                      background: "var(--warn-bg)",
+                      border: "1px solid var(--warn-border)",
+                      color: "var(--warn-fg)",
+                      fontSize: 12.5,
+                    }}
+                  >
+                    <strong>Cảnh báo bảo mật dữ liệu (SEC 02):</strong> Phát hiện thông tin nhạy
+                    cảm ({piiHits.join(", ")}). Vui lòng ẩn danh trước khi gửi phiếu.
+                  </div>
+                );
+              })()}
               <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
                 <button
                   type="submit"
@@ -815,11 +864,22 @@ export default function ReferralsTrackerPage() {
                       <span>
                         Người xử lý: <strong>{formatOwnerLabel(ref.target_owner)}</strong>
                       </span>
+                      {ref.owner_role && ref.owner_role !== ref.target_owner && (
+                        <span>
+                          Vai trò phụ trách: <strong>{formatOwnerLabel(ref.owner_role)}</strong>
+                        </span>
+                      )}
                       <span>
                         Mã yêu cầu: <code className="mono">{ref.task_id}</code>
                       </span>
                       <span>Tạo lúc: {formatVnDateTime(ref.created_at)}</span>
                     </div>
+
+                    {ref.hold_reason && (
+                      <div style={{ fontSize: 12.5, color: "var(--warn-fg)" }}>
+                        Lý do tạm dừng: {normalizeVi(ref.hold_reason)}
+                      </div>
+                    )}
 
                     {ref.owner_response && (
                       <div
@@ -829,14 +889,42 @@ export default function ReferralsTrackerPage() {
                           backgroundColor: "var(--bg-subtle)",
                           borderRadius: "var(--radius-sm)",
                           padding: "8px 10px",
+                          display: "grid",
+                          gap: 4,
                         }}
                       >
-                        Phản hồi xử lý: {normalizeVi(ref.owner_response)}
+                        <div>Phản hồi xử lý: {normalizeVi(ref.owner_response)}</div>
+                        {(ref.responded_by || ref.owner_responded_at) && (
+                          <div
+                            data-testid={`referral-responded-audit-${ref.id}`}
+                            className="mono"
+                            style={{ fontSize: 11.5, color: "var(--text-muted)" }}
+                          >
+                            {ref.responded_by ? `Người phản hồi: ${ref.responded_by}` : ""}
+                            {ref.responded_by && ref.owner_responded_at ? " · " : ""}
+                            {ref.owner_responded_at
+                              ? `Lúc: ${formatVnDateTime(ref.owner_responded_at)}`
+                              : ""}
+                          </div>
+                        )}
                       </div>
                     )}
-                    {ref.resolution_note && (
-                      <div style={{ fontSize: 12.5, color: "var(--text-secondary)" }}>
-                        Ghi chú đóng phiếu: {normalizeVi(ref.resolution_note)}
+                    {(ref.resolution_note || ref.closed_by || ref.closed_at) && (
+                      <div style={{ fontSize: 12.5, color: "var(--text-secondary)", display: "grid", gap: 2 }}>
+                        {ref.resolution_note && (
+                          <div>Ghi chú đóng phiếu: {normalizeVi(ref.resolution_note)}</div>
+                        )}
+                        {(ref.closed_by || ref.closed_at) && (
+                          <div
+                            data-testid={`referral-closed-audit-${ref.id}`}
+                            className="mono"
+                            style={{ fontSize: 11.5, color: "var(--text-muted)" }}
+                          >
+                            {ref.closed_by ? `Người đóng phiếu: ${ref.closed_by}` : ""}
+                            {ref.closed_by && ref.closed_at ? " · " : ""}
+                            {ref.closed_at ? `Đóng lúc: ${formatVnDateTime(ref.closed_at)}` : ""}
+                          </div>
+                        )}
                       </div>
                     )}
 
@@ -846,74 +934,97 @@ export default function ReferralsTrackerPage() {
                       ref.requester_id !== profile.user_id &&
                       (() => {
                         const draft = getReferralDraft(ref);
+                        const draftText =
+                          draft.status === "owner_responded"
+                            ? draft.owner_response
+                            : draft.resolution_note;
+                        const draftPiiHits = draftText.trim()
+                          ? detectSuspectedPii(draftText)
+                          : [];
                         return (
-                          <div
-                            style={{
-                              display: "flex",
-                              gap: 8,
-                              flexWrap: "wrap",
-                              alignItems: "center",
-                              marginTop: 4,
-                              paddingTop: 10,
-                              borderTop: "1px solid var(--border-subtle)",
-                            }}
-                          >
-                            <select
-                              className="ckpa-input"
-                              aria-label={`Trạng thái mới cho ${ref.id}`}
-                              value={draft.status}
-                              disabled={isUpdating}
-                              onChange={(event) =>
-                                setReferralDraft(ref, {
-                                  status: event.target.value as "owner_responded" | "closed",
-                                })
-                              }
-                              style={{ width: "auto", minWidth: 160 }}
+                          <div style={{ display: "grid", gap: 6, marginTop: 4, paddingTop: 10, borderTop: "1px solid var(--border-subtle)" }}>
+                            <div
+                              style={{
+                                display: "flex",
+                                gap: 8,
+                                flexWrap: "wrap",
+                                alignItems: "center",
+                              }}
                             >
-                              {ref.status === "referred" && (
-                                <option value="owner_responded">Chủ chính sách đã phản hồi</option>
-                              )}
-                              {ref.status === "owner_responded" && (
-                                <option value="closed">Đã đóng</option>
-                              )}
-                            </select>
+                              <select
+                                className="ckpa-input"
+                                aria-label={`Trạng thái mới cho ${ref.id}`}
+                                value={draft.status}
+                                disabled={isUpdating}
+                                onChange={(event) =>
+                                  setReferralDraft(ref, {
+                                    status: event.target.value as "owner_responded" | "closed",
+                                  })
+                                }
+                                style={{ width: "auto", minWidth: 160 }}
+                              >
+                                {ref.status === "referred" && (
+                                  <option value="owner_responded">Chủ chính sách đã phản hồi</option>
+                                )}
+                                {ref.status === "owner_responded" && (
+                                  <option value="closed">Đã đóng</option>
+                                )}
+                              </select>
 
-                            {draft.status === "owner_responded" ? (
-                              <input
-                                type="text"
-                                className="ckpa-input"
-                                aria-label={`Phản hồi xử lý cho ${ref.id}`}
-                                placeholder="Phản hồi của người xử lý (tối thiểu 3 ký tự)..."
-                                value={draft.owner_response}
+                              {draft.status === "owner_responded" ? (
+                                <input
+                                  type="text"
+                                  className="ckpa-input"
+                                  aria-label={`Phản hồi xử lý cho ${ref.id}`}
+                                  placeholder="Phản hồi của người xử lý (tối thiểu 3 ký tự)..."
+                                  value={draft.owner_response}
+                                  disabled={isUpdating}
+                                  onChange={(event) =>
+                                    setReferralDraft(ref, { owner_response: event.target.value })
+                                  }
+                                  style={{ flex: "1 1 220px" }}
+                                />
+                              ) : (
+                                <input
+                                  type="text"
+                                  className="ckpa-input"
+                                  aria-label={`Ghi chú đóng phiếu cho ${ref.id}`}
+                                  placeholder="Ghi chú đóng phiếu (tùy chọn)..."
+                                  value={draft.resolution_note}
+                                  disabled={isUpdating}
+                                  onChange={(event) =>
+                                    setReferralDraft(ref, { resolution_note: event.target.value })
+                                  }
+                                  style={{ flex: "1 1 220px" }}
+                                />
+                              )}
+
+                              <button
+                                type="button"
                                 disabled={isUpdating}
-                                onChange={(event) =>
-                                  setReferralDraft(ref, { owner_response: event.target.value })
-                                }
-                                style={{ flex: "1 1 220px" }}
-                              />
-                            ) : (
-                              <input
-                                type="text"
-                                className="ckpa-input"
-                                aria-label={`Ghi chú đóng phiếu cho ${ref.id}`}
-                                placeholder="Ghi chú đóng phiếu (tùy chọn)..."
-                                value={draft.resolution_note}
-                                disabled={isUpdating}
-                                onChange={(event) =>
-                                  setReferralDraft(ref, { resolution_note: event.target.value })
-                                }
-                                style={{ flex: "1 1 220px" }}
-                              />
+                                onClick={() => void handleUpdateReferral(ref)}
+                                className="ckpa-btn ckpa-btn-secondary"
+                              >
+                                {isUpdating ? "Đang lưu..." : "Cập nhật"}
+                              </button>
+                            </div>
+                            {draftPiiHits.length > 0 && (
+                              <div
+                                role="alert"
+                                data-testid={`referral-update-pii-warning-${ref.id}`}
+                                style={{
+                                  padding: "6px 10px",
+                                  borderRadius: "var(--radius-sm)",
+                                  background: "var(--warn-bg)",
+                                  border: "1px solid var(--warn-border)",
+                                  color: "var(--warn-fg)",
+                                  fontSize: 12,
+                                }}
+                              >
+                                <strong>Cảnh báo SEC 02:</strong> Phát hiện thông tin nhạy cảm (
+                                {draftPiiHits.join(", ")}). Vui lòng ẩn danh trước khi lưu phản hồi.
+                              </div>
                             )}
-
-                            <button
-                              type="button"
-                              disabled={isUpdating}
-                              onClick={() => void handleUpdateReferral(ref)}
-                              className="ckpa-btn ckpa-btn-secondary"
-                            >
-                              {isUpdating ? "Đang lưu..." : "Cập nhật"}
-                            </button>
                           </div>
                         );
                       })()}
@@ -1014,6 +1125,29 @@ export default function ReferralsTrackerPage() {
                 }
               />
             </label>
+            {(() => {
+              const fbPiiHits = detectSuspectedPii(
+                `${feedbackForm.comment} ${feedbackForm.unanswered_topic}`
+              );
+              if (fbPiiHits.length === 0) return null;
+              return (
+                <div
+                  role="alert"
+                  data-testid="feedback-create-pii-warning"
+                  style={{
+                    padding: "8px 10px",
+                    borderRadius: "var(--radius-sm)",
+                    background: "var(--warn-bg)",
+                    border: "1px solid var(--warn-border)",
+                    color: "var(--warn-fg)",
+                    fontSize: 12.5,
+                  }}
+                >
+                  <strong>Cảnh báo bảo mật dữ liệu (SEC 02):</strong> Phát hiện thông tin nhạy cảm
+                  ({fbPiiHits.join(", ")}). Vui lòng ẩn danh trước khi gửi phản hồi.
+                </div>
+              );
+            })()}
             <div>
               <button
                 type="submit"
@@ -1024,6 +1158,23 @@ export default function ReferralsTrackerPage() {
               </button>
             </div>
           </form>
+
+          {feedbackAccessDenied && (
+            <section
+              role="note"
+              data-testid="feedback-queue-restricted-note"
+              className="ckpa-card"
+              style={{
+                background: "var(--bg-subtle)",
+                color: "var(--text-secondary)",
+                fontSize: 13,
+                padding: "12px 16px",
+              }}
+            >
+              Bạn vẫn có thể gửi phản hồi ở biểu mẫu phía trên. Danh sách hàng đợi rà soát nội bộ
+              chỉ hiển thị với Quản trị viên, Quản trị tri thức (Steward) hoặc Chủ sở hữu chính sách.
+            </section>
+          )}
 
           {!feedbackAccessDenied && (
             <>

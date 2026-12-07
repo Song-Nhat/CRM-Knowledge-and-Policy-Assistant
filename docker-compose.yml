@@ -181,12 +181,15 @@ services:
       context: ./frontend
       dockerfile: Dockerfile
       args:
-        NEXT_PUBLIC_API_URL: "http://localhost:${BACKEND_PORT:-8000}"
+        NEXT_PUBLIC_API_URL: "${NEXT_PUBLIC_API_URL:-}"
+        NEXT_PUBLIC_ENABLE_DEV_LOGIN: "${NEXT_PUBLIC_ENABLE_DEV_LOGIN:-false}"
+        BACKEND_INTERNAL_URL: "${BACKEND_INTERNAL_URL:-http://backend:8000}"
     restart: unless-stopped
     env_file: .env
     environment:
       TZ: Asia/Ho_Chi_Minh
-      NEXT_PUBLIC_API_URL: http://localhost:${BACKEND_PORT:-8000}
+      NEXT_PUBLIC_API_URL: "${NEXT_PUBLIC_API_URL:-}"
+      BACKEND_INTERNAL_URL: http://backend:8000
     security_opt:
       - no-new-privileges:true
     ports:

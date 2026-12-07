@@ -11,7 +11,7 @@ from src.config import settings
 engine = create_async_engine(
     settings.DATABASE_URL,
     pool_size=settings.DATABASE_POOL_SIZE,
-    echo=settings.APP_ENV == "development",
+    echo=settings.SQL_ECHO,
 )
 
 AsyncSessionLocal = async_sessionmaker(

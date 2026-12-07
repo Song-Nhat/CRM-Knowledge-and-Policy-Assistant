@@ -232,6 +232,60 @@ async def test_knw05_pii_sanitized_in_question_and_minimal_context() -> None:
     assert "a@b.vn" not in str(ref.minimal_context)
 
 
+@pytest.mark.asyncio
+async def test_knw05_update_referral_redacts_pii_in_owner_response_and_resolution_note() -> None:
+    """SEC 02: PATCH /referral redacts PII in owner_response and resolution_note."""
+    _, db = _make_db()
+    requester = _reader()
+    owner = _policy_owner()
+
+    ref = await service.create_referral(
+        cast(AsyncSession, db),
+        requester,
+        ReferralCreateRequest(
+            task_id="TASK-PII-PATCH-01",
+            owner_role="policy_owner",
+            target_owner="p2-huu-tai",
+            policy_family=PolicyFamily.COMMERCIAL_QUOTING_APPROVAL,
+            question_summary="Kiểm tra ẩn danh PII khi chủ chính sách phản hồi.",
+            hold_reason="HOLD_ANS07",
+        ),
+    )
+
+    responded = await service.update_referral(
+        cast(AsyncSession, db),
+        ref.id,
+        ReferralUpdateRequest(
+            status=ReferralStatus.OWNER_RESPONDED,
+            owner_response=(
+                "Duyệt hạn mức 1000000000 VND; không liên hệ 024-3825-1234 hay khach@songnhat.vn."
+            ),
+        ),
+        owner,
+    )
+    assert responded.owner_response is not None
+    assert "024-3825-1234" not in responded.owner_response
+    assert "khach@songnhat.vn" not in responded.owner_response
+    assert "[REDACTED_PHONE]" in responded.owner_response
+    assert "[REDACTED_EMAIL]" in responded.owner_response
+    assert "1000000000" in responded.owner_response
+
+    closed = await service.update_referral(
+        cast(AsyncSession, db),
+        ref.id,
+        ReferralUpdateRequest(
+            status=ReferralStatus.CLOSED,
+            resolution_note="Đã xử lý hồ sơ CCCD 079090001234, gọi 0912345678 để xác nhận.",
+        ),
+        owner,
+    )
+    assert closed.resolution_note is not None
+    assert "079090001234" not in closed.resolution_note
+    assert "0912345678" not in closed.resolution_note
+    assert "[REDACTED_ID]" in closed.resolution_note
+    assert "[REDACTED_PHONE]" in closed.resolution_note
+
+
 def test_knw05_requires_non_empty_owner_response_on_transition() -> None:
     """KNW 05: transitioning to owner_responded without owner_response raises ValidationError."""
     with pytest.raises(ValidationError):

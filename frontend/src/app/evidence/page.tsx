@@ -6,7 +6,8 @@
  */
 
 import Link from "next/link";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useSearchParams } from "next/navigation";
+import { Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { FormEvent } from "react";
 
 import { EmptyState } from "../../components/ui/EmptyState";
@@ -111,14 +112,16 @@ function mapStatusToFilterKey(status: PolicyLifecycleStatus): LifecycleFilterKey
   return "all";
 }
 
-export default function EvidenceViewerPage() {
+function EvidenceViewerContent() {
   const { showToast } = useToast();
+  const searchParams = useSearchParams();
 
   const [profile, setProfile] = useState<UserProfile | null>(null);
   const [passageId, setPassageId] = useState<string | null>(null);
   const [allowHistorical, setAllowHistorical] = useState(false);
   const [passage, setPassage] = useState<PassageSummary | null>(null);
   const [withdrawnFailClosed, setWithdrawnFailClosed] = useState(false);
+  const [terminalLoadError, setTerminalLoadError] = useState(false);
   const [lineage, setLineage] = useState<DocumentLineageResponse | null>(null);
   const [snapshotAge, setSnapshotAge] = useState<SnapshotAgeResponse | null>(null);
   const [loading, setLoading] = useState(false);
@@ -127,6 +130,7 @@ export default function EvidenceViewerPage() {
 
   const [searchQuery, setSearchQuery] = useState("");
   const [statusFilter, setStatusFilter] = useState<LifecycleFilterKey>("all");
+  const [governingDate, setGoverningDate] = useState("");
   const [searching, setSearching] = useState(false);
   const [searchResults, setSearchResults] = useState<PassageSummary[]>([]);
   const [hasSearched, setHasSearched] = useState(false);
@@ -134,7 +138,47 @@ export default function EvidenceViewerPage() {
   const searchRequestSeqRef = useRef(0);
   const selectedSummaryRef = useRef<PassageSummary | null>(null);
   const passageRef = useRef<PassageSummary | null>(null);
+  const lastSearchContextRef = useRef<{
+    query: string;
+    filterKey: LifecycleFilterKey;
+    governingDate?: string;
+  } | null>(null);
   passageRef.current = passage;
+
+  const sanitizeSearchResults = useCallback((items: PassageSummary[]): PassageSummary[] => {
+    return items.map((item) =>
+      item.status === "withdrawn" || item.status === "quarantined" || item.is_tombstoned
+        ? { ...item, content: "" }
+        : item
+    );
+  }, []);
+
+  const redactPassageInSearchResults = useCallback(
+    (targetPassageId: string, targetDocumentVersionId?: string | null) => {
+      setSearchResults((prev) => {
+        let changed = false;
+        const next = prev.map((item) => {
+          const matches =
+            item.passage_id === targetPassageId ||
+            (Boolean(targetDocumentVersionId) &&
+              item.document_version_id === targetDocumentVersionId);
+          if (!matches) return item;
+          if (item.status === "withdrawn" && item.is_tombstoned && item.content === "") {
+            return item;
+          }
+          changed = true;
+          return {
+            ...item,
+            content: "",
+            status: "withdrawn" as PolicyLifecycleStatus,
+            is_tombstoned: true,
+          };
+        });
+        return changed ? next : prev;
+      });
+    },
+    []
+  );
 
   useEffect(() => {
     const syncProfile = () => {
@@ -166,10 +210,13 @@ export default function EvidenceViewerPage() {
   }, [isPrivileged, statusFilter]);
 
   useEffect(() => {
-    if (typeof window === "undefined") return;
-    const params = new URLSearchParams(window.location.search);
-    setPassageId(params.get("passage_id"));
-    setAllowHistorical(params.get("allow_historical") === "true");
+    const nextPassageId = searchParams.get("passage_id");
+    const nextHistorical = searchParams.get("allow_historical") === "true";
+    setPassageId(nextPassageId);
+    setAllowHistorical(nextHistorical);
+  }, [searchParams]);
+
+  useEffect(() => {
     void getSnapshotAge()
       .then((snap) => setSnapshotAge(snap))
       .catch(() => null);
@@ -181,6 +228,7 @@ export default function EvidenceViewerPage() {
     setLoading(true);
     setError(null);
     setWithdrawnFailClosed(false);
+    setTerminalLoadError(false);
 
     const selectedSummary =
       selectedSummaryRef.current?.passage_id === passageId ? selectedSummaryRef.current : null;
@@ -188,9 +236,12 @@ export default function EvidenceViewerPage() {
     const applyWithdrawnFallback = async (summary: PassageSummary) => {
       const withdrawnSummary: PassageSummary = {
         ...summary,
+        content: "",
         status: "withdrawn",
         is_tombstoned: true,
       };
+      selectedSummaryRef.current = null;
+      redactPassageInSearchResults(summary.passage_id, summary.document_version_id);
       const [lin, snap] = await Promise.all([
         getDocumentLineage(summary.document_id).catch(() => null),
         getSnapshotAge().catch(() => null),
@@ -198,6 +249,7 @@ export default function EvidenceViewerPage() {
       if (cancelled) return;
       setPassage(withdrawnSummary);
       setWithdrawnFailClosed(true);
+      setTerminalLoadError(true);
       setLineage(lin);
       if (snap) setSnapshotAge(snap);
       setError(null);
@@ -218,8 +270,22 @@ export default function EvidenceViewerPage() {
     Promise.all([getPassageById(passageId, allowHistorical), getSnapshotAge().catch(() => null)])
       .then(async ([p, snap]) => {
         if (cancelled) return;
-        setPassage(p);
-        setWithdrawnFailClosed(p.status === "withdrawn" || p.is_tombstoned);
+        const isWithdrawn = p.status === "withdrawn" || p.is_tombstoned;
+        if (isWithdrawn) {
+          selectedSummaryRef.current = null;
+          redactPassageInSearchResults(p.passage_id, p.document_version_id);
+          setPassage({
+            ...p,
+            content: "",
+            status: "withdrawn",
+            is_tombstoned: true,
+          });
+          setWithdrawnFailClosed(true);
+          setTerminalLoadError(true);
+        } else {
+          setPassage(p);
+          setWithdrawnFailClosed(false);
+        }
         if (snap) setSnapshotAge(snap);
         try {
           const lin = await getDocumentLineage(p.document_id);
@@ -230,9 +296,23 @@ export default function EvidenceViewerPage() {
       })
       .catch(async (err) => {
         if (cancelled) return;
-        if (err instanceof ApiError && err.status === 409 && selectedSummary) {
-          await applyWithdrawnFallback(selectedSummary);
+        if (err instanceof ApiError && err.status === 409) {
+          redactPassageInSearchResults(passageId, selectedSummary?.document_version_id);
+          if (selectedSummary) {
+            await applyWithdrawnFallback(selectedSummary);
+            return;
+          }
+          selectedSummaryRef.current = null;
+          setPassage(null);
+          setLineage(null);
+          setWithdrawnFailClosed(true);
+          setTerminalLoadError(true);
+          setError(formatApiError(err, "Tài liệu đã bị thu hồi."));
           return;
+        }
+        if (err instanceof ApiError && (err.status === 403 || err.status === 404)) {
+          selectedSummaryRef.current = null;
+          setTerminalLoadError(true);
         }
         setPassage(null);
         setLineage(null);
@@ -246,19 +326,32 @@ export default function EvidenceViewerPage() {
     return () => {
       cancelled = true;
     };
-  }, [passageId, allowHistorical]);
+  }, [passageId, allowHistorical, redactPassageInSearchResults]);
 
   useEffect(() => {
-    if (!passageId || withdrawnFailClosed) return;
+    if (!passageId || withdrawnFailClosed || terminalLoadError) return;
     let cancelled = false;
     const refreshPassage = async () => {
       try {
         const latest = await getPassageById(passageId, allowHistorical);
-        if (!cancelled) {
-          setPassage(latest);
-          setWithdrawnFailClosed(latest.status === "withdrawn" || latest.is_tombstoned);
+        if (cancelled) return;
+        if (latest.status === "withdrawn" || latest.is_tombstoned) {
+          selectedSummaryRef.current = null;
+          redactPassageInSearchResults(latest.passage_id, latest.document_version_id);
+          setPassage({
+            ...latest,
+            content: "",
+            status: "withdrawn",
+            is_tombstoned: true,
+          });
+          setWithdrawnFailClosed(true);
+          setTerminalLoadError(true);
           setError(null);
+          return;
         }
+        setPassage(latest);
+        setWithdrawnFailClosed(false);
+        setError(null);
       } catch (err) {
         if (cancelled) return;
         if (err instanceof ApiError && err.status === 409) {
@@ -268,9 +361,17 @@ export default function EvidenceViewerPage() {
               : passageRef.current?.passage_id === passageId
                 ? passageRef.current
                 : null;
+          selectedSummaryRef.current = null;
+          redactPassageInSearchResults(passageId, fallback?.document_version_id);
+          setWithdrawnFailClosed(true);
+          setTerminalLoadError(true);
           if (fallback) {
-            setPassage({ ...fallback, status: "withdrawn", is_tombstoned: true });
-            setWithdrawnFailClosed(true);
+            setPassage({
+              ...fallback,
+              content: "",
+              status: "withdrawn",
+              is_tombstoned: true,
+            });
             setError(null);
             void getDocumentLineage(fallback.document_id)
               .then((lin) => {
@@ -279,6 +380,14 @@ export default function EvidenceViewerPage() {
               .catch(() => null);
             return;
           }
+          setPassage(null);
+          setLineage(null);
+          setError(formatApiError(err, "Tài liệu đã bị thu hồi."));
+          return;
+        }
+        if (err instanceof ApiError && (err.status === 403 || err.status === 404)) {
+          selectedSummaryRef.current = null;
+          setTerminalLoadError(true);
         }
         setPassage(null);
         setLineage(null);
@@ -286,26 +395,43 @@ export default function EvidenceViewerPage() {
       }
     };
     const onFocus = () => void refreshPassage();
+    const onVisibilityChange = () => {
+      if (document.visibilityState === "visible") {
+        void refreshPassage();
+      }
+    };
     const intervalId = window.setInterval(
       () => void refreshPassage(),
       ACTIVE_VIEW_REFRESH_INTERVAL_MS
     );
     window.addEventListener("focus", onFocus);
+    document.addEventListener("visibilitychange", onVisibilityChange);
     return () => {
       cancelled = true;
       window.clearInterval(intervalId);
       window.removeEventListener("focus", onFocus);
+      document.removeEventListener("visibilitychange", onVisibilityChange);
     };
-  }, [passageId, allowHistorical, withdrawnFailClosed]);
+  }, [
+    passageId,
+    allowHistorical,
+    withdrawnFailClosed,
+    terminalLoadError,
+    redactPassageInSearchResults,
+  ]);
 
   const runSearch = useCallback(
-    async (rawQuery: string, filterKey: LifecycleFilterKey) => {
+    async (rawQuery: string, filterKey: LifecycleFilterKey, dateOverride?: string) => {
       const trimmed = rawQuery.trim();
       if (!trimmed) return;
       const chip = LIFECYCLE_FILTER_CHIPS.find((c) => c.key === filterKey);
       const effectiveKey: LifecycleFilterKey =
         !isPrivileged && chip?.privilegedOnly ? "all" : filterKey;
       const effectiveChip = LIFECYCLE_FILTER_CHIPS.find((c) => c.key === effectiveKey);
+      const supportsHistoricalDate = effectiveKey === "all" || effectiveKey === "superseded";
+      const effectiveDate = supportsHistoricalDate
+        ? (dateOverride ?? governingDate).trim() || undefined
+        : undefined;
 
       const reqId = ++searchRequestSeqRef.current;
       setSearching(true);
@@ -316,15 +442,22 @@ export default function EvidenceViewerPage() {
         const res = await searchPassages(trimmed, {
           topK: 8,
           statuses: effectiveKey === "all" ? undefined : effectiveChip?.statuses,
+          governingDate: effectiveDate,
           allowHistorical: effectiveKey === "all" || effectiveKey === "superseded",
           allowFuturePreview:
             isPrivileged && (effectiveKey === "all" || effectiveKey === "scheduled"),
         });
         if (reqId === searchRequestSeqRef.current) {
-          setSearchResults(res.passages);
+          lastSearchContextRef.current = {
+            query: trimmed,
+            filterKey: effectiveKey,
+            governingDate: effectiveDate,
+          };
+          setSearchResults(sanitizeSearchResults(res.passages));
         }
       } catch (err) {
         if (reqId === searchRequestSeqRef.current) {
+          lastSearchContextRef.current = null;
           setSearchResults([]);
           const msg = formatApiError(err, "Không thể tìm kiếm trích đoạn tài liệu.");
           setError(msg);
@@ -336,8 +469,66 @@ export default function EvidenceViewerPage() {
         }
       }
     },
-    [isPrivileged, showToast]
+    [governingDate, isPrivileged, sanitizeSearchResults, showToast]
   );
+
+  // INV-06 active-view revalidation for visible search result cards (60s + focus + visibilitychange).
+  const hasVisibleActiveSearchResults = useMemo(
+    () =>
+      searchResults.some(
+        (item) =>
+          item.status !== "withdrawn" && item.status !== "quarantined" && !item.is_tombstoned
+      ),
+    [searchResults]
+  );
+
+  useEffect(() => {
+    if (!hasVisibleActiveSearchResults || !lastSearchContextRef.current) return;
+    let cancelled = false;
+    const revalidateSearchResults = async () => {
+      const ctx = lastSearchContextRef.current;
+      if (!ctx) return;
+      const chip = LIFECYCLE_FILTER_CHIPS.find((c) => c.key === ctx.filterKey);
+      const effectiveKey: LifecycleFilterKey =
+        !isPrivileged && chip?.privilegedOnly ? "all" : ctx.filterKey;
+      const effectiveChip = LIFECYCLE_FILTER_CHIPS.find((c) => c.key === effectiveKey);
+      try {
+        const res = await searchPassages(ctx.query, {
+          topK: 8,
+          statuses: effectiveKey === "all" ? undefined : effectiveChip?.statuses,
+          governingDate: ctx.governingDate,
+          allowHistorical: effectiveKey === "all" || effectiveKey === "superseded",
+          allowFuturePreview:
+            isPrivileged && (effectiveKey === "all" || effectiveKey === "scheduled"),
+        });
+        if (!cancelled) {
+          setSearchResults(sanitizeSearchResults(res.passages));
+        }
+      } catch {
+        if (!cancelled) {
+          setSearchResults([]);
+        }
+      }
+    };
+    const onFocus = () => void revalidateSearchResults();
+    const onVisibilityChange = () => {
+      if (document.visibilityState === "visible") {
+        void revalidateSearchResults();
+      }
+    };
+    const intervalId = window.setInterval(
+      () => void revalidateSearchResults(),
+      ACTIVE_VIEW_REFRESH_INTERVAL_MS
+    );
+    window.addEventListener("focus", onFocus);
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    return () => {
+      cancelled = true;
+      window.clearInterval(intervalId);
+      window.removeEventListener("focus", onFocus);
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+    };
+  }, [hasVisibleActiveSearchResults, isPrivileged, sanitizeSearchResults]);
 
   function handleSearch(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -410,6 +601,8 @@ export default function EvidenceViewerPage() {
       const res = await searchPassages(queryTitle, {
         topK: 8,
         statuses: [targetVersion.status],
+        governingDate:
+          targetVersion.status === "superseded" ? targetVersion.effective_from : undefined,
         allowHistorical: targetVersion.status === "superseded",
         allowFuturePreview: isPrivileged && targetVersion.status === "scheduled",
       });
@@ -604,6 +797,60 @@ export default function EvidenceViewerPage() {
               );
             })}
           </div>
+
+          {(statusFilter === "superseded" || statusFilter === "all") && (
+            <div
+              data-testid="evidence-historical-date-row"
+              style={{
+                display: "flex",
+                alignItems: "center",
+                gap: 10,
+                flexWrap: "wrap",
+                paddingTop: 4,
+              }}
+            >
+              <label
+                style={{
+                  display: "inline-flex",
+                  alignItems: "center",
+                  gap: 8,
+                  fontSize: 12.5,
+                  fontWeight: 600,
+                  color: "var(--text-secondary)",
+                }}
+              >
+                <span>Ngày tra cứu lịch sử</span>
+                <input
+                  type="date"
+                  aria-label="Ngày tra cứu lịch sử"
+                  data-testid="evidence-historical-date"
+                  className="ckpa-input"
+                  value={governingDate}
+                  onChange={(event) => setGoverningDate(event.target.value)}
+                  style={{ width: "auto", padding: "5px 10px", fontSize: 12.5 }}
+                />
+              </label>
+              {governingDate && (
+                <button
+                  type="button"
+                  className="ckpa-btn ckpa-btn-ghost ckpa-btn-sm"
+                  onClick={() => {
+                    setGoverningDate("");
+                    if (searchQuery.trim()) {
+                      void runSearch(searchQuery, statusFilter, "");
+                    }
+                  }}
+                >
+                  Xóa ngày lịch sử
+                </button>
+              )}
+              <span style={{ fontSize: 12, color: "var(--text-muted)" }}>
+                {statusFilter === "superseded" && !governingDate && !isPrivileged
+                  ? "Chọn ngày giao dịch trong quá khứ để tra cứu phiên bản Đã thay thế."
+                  : "Để trống để tra cứu theo ngày hiện tại (giờ VN)."}
+              </span>
+            </div>
+          )}
 
           {!isPrivileged && (
             <p style={{ margin: 0, fontSize: 12, color: "var(--text-muted)" }}>
@@ -1097,5 +1344,13 @@ export default function EvidenceViewerPage() {
         </>
       )}
     </div>
+  );
+}
+
+export default function EvidenceViewerPage() {
+  return (
+    <Suspense fallback={<SkeletonCard lines={4} label="Đang tải kho nguồn chính sách" />}>
+      <EvidenceViewerContent />
+    </Suspense>
   );
 }

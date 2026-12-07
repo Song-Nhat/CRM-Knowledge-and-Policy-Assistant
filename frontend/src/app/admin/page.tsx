@@ -45,6 +45,7 @@ import type {
   CsvValidationReport,
   EmergencyDisableState,
   OpenExportBundle,
+  PilotArm,
   PilotEffortListResponse,
   PilotEffortOutcome,
   PolicyLifecycleStatus,
@@ -85,6 +86,11 @@ const EFFORT_OUTCOME_META: Record<PilotEffortOutcome, { label: string; tone: Sta
   needs_referral: { label: "Cần chuyển Referral", tone: "warn" },
   manual_lookup_needed: { label: "Phải tra tay thêm", tone: "err" },
   unused_or_abandoned: { label: "Chưa sử dụng", tone: "neutral" },
+};
+
+const PILOT_ARM_LABELS: Record<PilotArm, string> = {
+  arm_a_manual: "Nhánh A (Tra cứu thủ công)",
+  arm_b_ckpa: "Nhánh B (CKPA)",
 };
 
 const EMERGENCY_CONFIRM_CHECK =
@@ -134,6 +140,8 @@ export default function AdminConsolePage() {
     useState<PolicyLifecycleStatus>("owner_reviewed");
   const [lifecycleReason, setLifecycleReason] = useState("");
   const [transitionBusy, setTransitionBusy] = useState(false);
+  const [lifecycleWithdrawDialogOpen, setLifecycleWithdrawDialogOpen] = useState(false);
+  const [lifecycleWithdrawError, setLifecycleWithdrawError] = useState<string | null>(null);
 
   const [changeImpacts, setChangeImpacts] = useState<ChangeImpactReportItem[]>([]);
   const [changeImpactsLoaded, setChangeImpactsLoaded] = useState(false);
@@ -141,7 +149,11 @@ export default function AdminConsolePage() {
   const [withdrawVersionId, setWithdrawVersionId] = useState("");
   const [withdrawReason, setWithdrawReason] = useState("");
   const [withdrawDialogOpen, setWithdrawDialogOpen] = useState(false);
+  const [withdrawDialogError, setWithdrawDialogError] = useState<string | null>(null);
   const [withdrawBusy, setWithdrawBusy] = useState(false);
+
+  const csvFileInputRef = useRef<HTMLInputElement | null>(null);
+  const manifestFileInputRef = useRef<HTMLInputElement | null>(null);
 
   // Tab 2: Cost Meter & Open Handover Export
   const [costMeter, setCostMeter] = useState<CostMeterSummary | null>(null);
@@ -154,6 +166,7 @@ export default function AdminConsolePage() {
   const [emergencyLoading, setEmergencyLoading] = useState(false);
   const [emergencyReason, setEmergencyReason] = useState("");
   const [emergencyDialogOpen, setEmergencyDialogOpen] = useState(false);
+  const [emergencyDialogError, setEmergencyDialogError] = useState<string | null>(null);
   const [emergencyBusy, setEmergencyBusy] = useState(false);
 
   // Tab 4: Pilot Effort Log
@@ -162,6 +175,7 @@ export default function AdminConsolePage() {
   const [effortDateFrom, setEffortDateFrom] = useState("");
   const [effortDateTo, setEffortDateTo] = useState("");
   const [effortOutcome, setEffortOutcome] = useState<PilotEffortOutcome | "">("");
+  const [effortPilotArm, setEffortPilotArm] = useState<PilotArm | "">("");
   const [exportingCsv, setExportingCsv] = useState(false);
 
   const reportSuccess = useCallback(
@@ -225,8 +239,9 @@ export default function AdminConsolePage() {
       ...(effortDateFrom ? { date_from: effortDateFrom } : {}),
       ...(effortDateTo ? { date_to: effortDateTo } : {}),
       ...(effortOutcome ? { outcome: effortOutcome } : {}),
+      ...(effortPilotArm ? { pilot_arm: effortPilotArm } : {}),
     };
-  }, [effortDateFrom, effortDateTo, effortOutcome]);
+  }, [effortDateFrom, effortDateTo, effortOutcome, effortPilotArm]);
 
   // Prevent browser from opening dropped files if user misses the dropzone by a few pixels
   useEffect(() => {
@@ -306,9 +321,9 @@ export default function AdminConsolePage() {
     };
   }, [canManageOps, canManagePolicies, activeTab, costMeter, reportError]);
 
-  // Auto-load Emergency Disable state for privileged roles (Tab 3)
+  // Auto-load Emergency Disable state for all Ops roles including steward read-only view (Tab 3)
   useEffect(() => {
-    if (!canManageOps || !canManagePolicies || activeTab !== "emergency" || emergencyState) return;
+    if (!canManageOps || activeTab !== "emergency" || emergencyState) return;
     let active = true;
     setEmergencyLoading(true);
     void getEmergencyDisableState()
@@ -326,7 +341,7 @@ export default function AdminConsolePage() {
     return () => {
       active = false;
     };
-  }, [canManageOps, canManagePolicies, activeTab, emergencyState, reportError]);
+  }, [canManageOps, activeTab, emergencyState, reportError]);
 
   // Auto-load Pilot Effort Logs on Tab 4 open
   useEffect(() => {
@@ -511,6 +526,31 @@ export default function AdminConsolePage() {
     }
   }
 
+  async function executeLifecycleTransition() {
+    const versionId = lifecycleVersionId.trim();
+    const reason = lifecycleReason.trim();
+    setLifecycleWithdrawError(null);
+    setTransitionBusy(true);
+    try {
+      const res = await transitionPolicyLifecycle(versionId, {
+        target_status: lifecycleTargetStatus,
+        reason,
+      });
+      setLifecycleVersionId("");
+      setLifecycleReason("");
+      setLifecycleWithdrawDialogOpen(false);
+      reportSuccess(
+        `Đã chuyển phiên bản ${res.policy_version_id} từ ${res.previous_status} sang ${res.current_status}.`
+      );
+    } catch (err) {
+      const msg = formatApiError(err, "Không thể chuyển trạng thái vòng đời chính sách.");
+      setLifecycleWithdrawError(msg);
+      reportError(msg);
+    } finally {
+      setTransitionBusy(false);
+    }
+  }
+
   async function handleLifecycleTransition() {
     setError(null);
     setNotice(null);
@@ -524,22 +564,12 @@ export default function AdminConsolePage() {
       reportError("Lý do chuyển trạng thái phải có ít nhất 3 ký tự.");
       return;
     }
-    setTransitionBusy(true);
-    try {
-      const res = await transitionPolicyLifecycle(versionId, {
-        target_status: lifecycleTargetStatus,
-        reason,
-      });
-      setLifecycleVersionId("");
-      setLifecycleReason("");
-      reportSuccess(
-        `Đã chuyển phiên bản ${res.policy_version_id} từ ${res.previous_status} sang ${res.current_status}.`
-      );
-    } catch (err) {
-      reportError(formatApiError(err, "Không thể chuyển trạng thái vòng đời chính sách."));
-    } finally {
-      setTransitionBusy(false);
+    if (lifecycleTargetStatus === "withdrawn") {
+      setLifecycleWithdrawError(null);
+      setLifecycleWithdrawDialogOpen(true);
+      return;
     }
+    await executeLifecycleTransition();
   }
 
   async function loadChangeImpacts() {
@@ -564,12 +594,14 @@ export default function AdminConsolePage() {
       reportError("Lý do thu hồi phải có ít nhất 5 ký tự.");
       return;
     }
+    setWithdrawDialogError(null);
     setWithdrawDialogOpen(true);
   }
 
   async function executeInstantWithdraw() {
     const versionId = withdrawVersionId.trim();
     const reason = withdrawReason.trim();
+    setWithdrawDialogError(null);
     setWithdrawBusy(true);
     try {
       const result = await withdrawPolicyImmediately(versionId, reason);
@@ -580,7 +612,9 @@ export default function AdminConsolePage() {
         `Đã thu hồi ngay phiên bản ${versionId} (đánh dấu hết hiệu lực ${result.stale_answers_marked} câu trả lời liên quan).`
       );
     } catch (err) {
-      reportError(formatApiError(err, "Không thể thu hồi chính sách."));
+      const msg = formatApiError(err, "Không thể thu hồi chính sách.");
+      setWithdrawDialogError(msg);
+      reportError(msg);
     } finally {
       setWithdrawBusy(false);
     }
@@ -606,25 +640,32 @@ export default function AdminConsolePage() {
       reportError("Lý do thay đổi chế độ tạm khóa phải có ít nhất 5 ký tự.");
       return;
     }
+    setEmergencyDialogError(null);
     setEmergencyDialogOpen(true);
   }
 
   async function executeEmergencyToggle() {
     const reason = emergencyReason.trim();
     const nextDisabled = !(emergencyState?.disabled ?? false);
+    setEmergencyDialogError(null);
     setEmergencyBusy(true);
     try {
       const updated = await setEmergencyDisable({ disabled: nextDisabled, reason });
       setEmergencyState(updated);
       setEmergencyReason("");
       setEmergencyDialogOpen(false);
+      if (typeof window !== "undefined") {
+        window.dispatchEvent(new Event("ckpa-emergency-change"));
+      }
       reportSuccess(
         updated.disabled
           ? "Đã bật chế độ tạm khóa khẩn cấp (chuyển sang tra cứu thủ công & chuyển xử lý)."
           : "Đã tắt chế độ tạm khóa khẩn cấp, hệ thống hoạt động bình thường."
       );
     } catch (err) {
-      reportError(formatApiError(err, "Không thể cập nhật chế độ tạm khóa khẩn cấp."));
+      const msg = formatApiError(err, "Không thể cập nhật chế độ tạm khóa khẩn cấp.");
+      setEmergencyDialogError(msg);
+      reportError(msg);
     } finally {
       setEmergencyBusy(false);
     }
@@ -1008,6 +1049,7 @@ export default function AdminConsolePage() {
                   className="ckpa-input"
                   placeholder="VD: BATCH-2026-12-01"
                   value={idempotencyKey}
+                  maxLength={128}
                   onChange={(e) => setIdempotencyKey(e.target.value)}
                 />
               </label>
@@ -1015,6 +1057,18 @@ export default function AdminConsolePage() {
 
             <div className={styles.dropZoneGrid}>
               <div className={styles.dropZoneItem}>
+                <input
+                  ref={csvFileInputRef}
+                  type="file"
+                  accept=".csv"
+                  tabIndex={-1}
+                  aria-hidden="true"
+                  className={styles.dropZoneInput}
+                  onChange={(e) => {
+                    selectCsvUploadFile("csv", e.target.files?.[0] ?? null);
+                    e.currentTarget.value = "";
+                  }}
+                />
                 <div
                   role="button"
                   tabIndex={0}
@@ -1022,16 +1076,12 @@ export default function AdminConsolePage() {
                   className={`${styles.dropZone} ${
                     dragTarget === "csv" ? styles.dropZoneActive : ""
                   } ${csvFile ? styles.dropZoneFilled : ""}`}
-                  onClick={(e) => {
-                    const input = e.currentTarget.querySelector<HTMLInputElement>('input[type="file"]');
-                    input?.click();
-                  }}
+                  onClick={() => csvFileInputRef.current?.click()}
                   onKeyDown={(e) => {
                     if (e.target !== e.currentTarget) return;
                     if (e.key === "Enter" || e.key === " ") {
                       e.preventDefault();
-                      const input = e.currentTarget.querySelector<HTMLInputElement>('input[type="file"]');
-                      input?.click();
+                      csvFileInputRef.current?.click();
                     }
                   }}
                   onDragEnter={(e) => handleFileDragEnter("csv", e)}
@@ -1045,18 +1095,6 @@ export default function AdminConsolePage() {
                   data-testid="csv-dropzone"
                 >
                   <span className={styles.dropZoneTitle}>Tệp dữ liệu CSV</span>
-                  <input
-                    type="file"
-                    accept=".csv"
-                    tabIndex={-1}
-                    aria-label="Chọn tệp dữ liệu CSV"
-                    className={styles.dropZoneInput}
-                    onClick={(e) => e.stopPropagation()}
-                    onChange={(e) => {
-                      selectCsvUploadFile("csv", e.target.files?.[0] ?? null);
-                      e.currentTarget.value = "";
-                    }}
-                  />
                   {csvFile ? (
                     <span className={styles.dropZoneFileRow}>
                       <span className={styles.dropZoneFileName} title={csvFile.name}>
@@ -1085,6 +1123,18 @@ export default function AdminConsolePage() {
               </div>
 
               <div className={styles.dropZoneItem}>
+                <input
+                  ref={manifestFileInputRef}
+                  type="file"
+                  accept=".csv"
+                  tabIndex={-1}
+                  aria-hidden="true"
+                  className={styles.dropZoneInput}
+                  onChange={(e) => {
+                    selectCsvUploadFile("manifest", e.target.files?.[0] ?? null);
+                    e.currentTarget.value = "";
+                  }}
+                />
                 <div
                   role="button"
                   tabIndex={0}
@@ -1092,16 +1142,12 @@ export default function AdminConsolePage() {
                   className={`${styles.dropZone} ${
                     dragTarget === "manifest" ? styles.dropZoneActive : ""
                   } ${manifestFile ? styles.dropZoneFilled : ""}`}
-                  onClick={(e) => {
-                    const input = e.currentTarget.querySelector<HTMLInputElement>('input[type="file"]');
-                    input?.click();
-                  }}
+                  onClick={() => manifestFileInputRef.current?.click()}
                   onKeyDown={(e) => {
                     if (e.target !== e.currentTarget) return;
                     if (e.key === "Enter" || e.key === " ") {
                       e.preventDefault();
-                      const input = e.currentTarget.querySelector<HTMLInputElement>('input[type="file"]');
-                      input?.click();
+                      manifestFileInputRef.current?.click();
                     }
                   }}
                   onDragEnter={(e) => handleFileDragEnter("manifest", e)}
@@ -1115,18 +1161,6 @@ export default function AdminConsolePage() {
                   data-testid="manifest-dropzone"
                 >
                   <span className={styles.dropZoneTitle}>Tệp đối chiếu nguồn (Manifest CSV)</span>
-                  <input
-                    type="file"
-                    accept=".csv"
-                    tabIndex={-1}
-                    aria-label="Chọn tệp đối chiếu nguồn (Manifest CSV)"
-                    className={styles.dropZoneInput}
-                    onClick={(e) => e.stopPropagation()}
-                    onChange={(e) => {
-                      selectCsvUploadFile("manifest", e.target.files?.[0] ?? null);
-                      e.currentTarget.value = "";
-                    }}
-                  />
                   {manifestFile ? (
                     <span className={styles.dropZoneFileRow}>
                       <span className={styles.dropZoneFileName} title={manifestFile.name}>
@@ -1269,6 +1303,7 @@ export default function AdminConsolePage() {
                       className="ckpa-input"
                       placeholder="Tối thiểu 3 ký tự..."
                       value={lifecycleReason}
+                      maxLength={1000}
                       onChange={(e) => setLifecycleReason(e.target.value)}
                     />
                   </label>
@@ -1326,6 +1361,7 @@ export default function AdminConsolePage() {
                       className="ckpa-input"
                       placeholder="Tối thiểu 5 ký tự..."
                       value={withdrawReason}
+                      maxLength={1000}
                       onChange={(e) => setWithdrawReason(e.target.value)}
                     />
                   </label>
@@ -1647,63 +1683,76 @@ export default function AdminConsolePage() {
           aria-labelledby="admin-tab-emergency"
           style={{ display: "grid", gap: 16, minWidth: 0 }}
         >
-          {canManagePolicies ? (
-            <section className={styles.dangerZone} style={{ minWidth: 0 }}>
-              <div className={styles.panelHeader} style={{ marginBottom: 0 }}>
-                <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
-                  <h2 className={styles.panelTitle}>Chế độ tạm khóa khẩn cấp</h2>
-                  {emergencyState ? (
-                    <StatusBadge
-                      tone={emergencyState.disabled ? "err" : "ok"}
-                      label={emergencyState.disabled ? "Đang tạm khóa" : "Đang hoạt động"}
-                      data-testid="emergency-status-badge"
-                    />
-                  ) : (
-                    <StatusBadge tone="neutral" label="Đang kiểm tra" />
-                  )}
-                </div>
-                <button
-                  type="button"
-                  onClick={() => void loadEmergencyState()}
-                  disabled={emergencyLoading}
-                  className="ckpa-btn ckpa-btn-secondary ckpa-btn-sm"
-                >
-                  Kiểm tra trạng thái
-                </button>
+          <section
+            className={canManagePolicies ? styles.dangerZone : "ckpa-card"}
+            style={{ minWidth: 0, display: "grid", gap: 12 }}
+          >
+            <div className={styles.panelHeader} style={{ marginBottom: 0 }}>
+              <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
+                <h2 className={styles.panelTitle}>Chế độ tạm khóa khẩn cấp</h2>
+                {emergencyState ? (
+                  <StatusBadge
+                    tone={emergencyState.disabled ? "err" : "ok"}
+                    label={emergencyState.disabled ? "Đang tạm khóa" : "Đang hoạt động"}
+                    data-testid="emergency-status-badge"
+                  />
+                ) : (
+                  <StatusBadge tone="neutral" label="Đang kiểm tra" />
+                )}
               </div>
+              <button
+                type="button"
+                onClick={() => void loadEmergencyState()}
+                disabled={emergencyLoading}
+                className="ckpa-btn ckpa-btn-secondary ckpa-btn-sm"
+              >
+                Kiểm tra trạng thái
+              </button>
+            </div>
 
-              {emergencyLoading && !emergencyState ? (
-                <SkeletonCard lines={2} showHeader={false} label="Đang tải trạng thái tạm khóa" />
-              ) : (
-                <>
-                  <p className={styles.panelDesc} style={{ marginTop: 0 }}>
-                    Khi bật tạm khóa, hệ thống dừng sinh câu trả lời tự động và hướng dẫn nhân viên
-                    dùng kho CSV dự phòng hoặc tạo phiếu chuyển xử lý. Thao tác yêu cầu xác nhận 2
-                    bước.
-                  </p>
+            {emergencyLoading && !emergencyState ? (
+              <SkeletonCard lines={2} showHeader={false} label="Đang tải trạng thái tạm khóa" />
+            ) : (
+              <>
+                <p className={styles.panelDesc} style={{ marginTop: 0 }}>
+                  Khi bật tạm khóa, hệ thống dừng sinh câu trả lời tự động và hướng dẫn nhân viên
+                  dùng kho CSV dự phòng hoặc tạo phiếu chuyển xử lý. Thao tác bật/tắt yêu cầu xác
+                  nhận 2 bước.
+                </p>
 
-                  {emergencyState?.reason && (
-                    <div
-                      className="ckpa-card"
-                      style={{
-                        background: "var(--bg-canvas)",
-                        padding: "10px 12px",
-                        fontSize: 13,
-                        display: "grid",
-                        gap: 4,
-                      }}
-                    >
+                {(emergencyState?.reason ||
+                  emergencyState?.updated_at_vn ||
+                  emergencyState?.actor_id) && (
+                  <div
+                    className="ckpa-card"
+                    data-testid="emergency-audit-metadata"
+                    style={{
+                      background: "var(--bg-canvas)",
+                      padding: "10px 12px",
+                      fontSize: 13,
+                      display: "grid",
+                      gap: 4,
+                    }}
+                  >
+                    {emergencyState.reason && (
                       <div>
                         <strong>Lý do gần nhất:</strong> {emergencyState.reason}
                       </div>
-                      {emergencyState.updated_at_vn && (
-                        <div className="mono" style={{ fontSize: 12, color: "var(--text-muted)" }}>
-                          Cập nhật: {formatVnDateTime(emergencyState.updated_at_vn)}
-                        </div>
-                      )}
-                    </div>
-                  )}
+                    )}
+                    {emergencyState.updated_at_vn && (
+                      <div className="mono" style={{ fontSize: 12, color: "var(--text-muted)" }}>
+                        Cập nhật: {formatVnDateTime(emergencyState.updated_at_vn)}
+                      </div>
+                    )}
+                    {emergencyState.actor_id && (
+                      <div className="mono" style={{ fontSize: 12, color: "var(--text-muted)" }}>
+                        Người thực hiện: {emergencyState.actor_id}
+                      </div>
+                    )}
+                  </div>
+                )}
 
+                {canManagePolicies ? (
                   <div className={styles.formGrid} style={{ maxWidth: 600 }}>
                     <label className={styles.filterField}>
                       <span>Lý do tạm khóa khẩn cấp</span>
@@ -1712,6 +1761,7 @@ export default function AdminConsolePage() {
                         className="ckpa-input"
                         placeholder="Nhập lý do bật/tắt tạm khóa (tối thiểu 5 ký tự)..."
                         value={emergencyReason}
+                        maxLength={500}
                         onChange={(e) => setEmergencyReason(e.target.value)}
                       />
                     </label>
@@ -1731,17 +1781,18 @@ export default function AdminConsolePage() {
                       </button>
                     </div>
                   </div>
-                </>
-              )}
-            </section>
-          ) : (
-            <section className="ckpa-card">
-              <p style={{ margin: 0, fontSize: 13.5, color: "var(--text-secondary)" }}>
-                Chỉ Quản trị viên hoặc Chủ sở hữu chính sách mới có quyền bật hoặc tắt chế độ tạm
-                khóa khẩn cấp.
-              </p>
-            </section>
-          )}
+                ) : (
+                  <p
+                    data-testid="emergency-readonly-notice"
+                    style={{ margin: 0, fontSize: 13, color: "var(--text-secondary)" }}
+                  >
+                    Bạn đang xem ở chế độ chỉ đọc. Chỉ Quản trị viên hoặc Chủ sở hữu chính sách mới
+                    có quyền bật hoặc tắt chế độ tạm khóa khẩn cấp.
+                  </p>
+                )}
+              </>
+            )}
+          </section>
         </div>
       )}
 
@@ -1857,6 +1908,20 @@ export default function AdminConsolePage() {
                     </select>
                   </label>
 
+                  <label className={styles.filterField}>
+                    <span>Nhánh Pilot</span>
+                    <select
+                      className="ckpa-select"
+                      data-testid="effort-pilot-arm-filter"
+                      value={effortPilotArm}
+                      onChange={(e) => setEffortPilotArm(e.target.value as PilotArm | "")}
+                    >
+                      <option value="">Tất cả nhánh</option>
+                      <option value="arm_a_manual">Nhánh A (Tra cứu thủ công)</option>
+                      <option value="arm_b_ckpa">Nhánh B (CKPA)</option>
+                    </select>
+                  </label>
+
                   <button
                     type="submit"
                     disabled={effortLoading}
@@ -1875,6 +1940,7 @@ export default function AdminConsolePage() {
                         <tr>
                           <th scope="col">Mã ca</th>
                           <th scope="col">Nhân viên</th>
+                          <th scope="col">Nhánh Pilot</th>
                           <th scope="col">Kết quả</th>
                           <th scope="col">Tra cứu</th>
                           <th scope="col">Đối chiếu</th>
@@ -1895,6 +1961,11 @@ export default function AdminConsolePage() {
                             <tr key={item.id}>
                               <td className="mono">{item.task_id}</td>
                               <td className="mono">{item.actor_id}</td>
+                              <td>
+                                <span className="ckpa-chip">
+                                  {PILOT_ARM_LABELS[item.pilot_arm] ?? item.pilot_arm}
+                                </span>
+                              </td>
                               <td>
                                 <StatusBadge tone={meta.tone} label={meta.label} />
                               </td>
@@ -1934,6 +2005,26 @@ export default function AdminConsolePage() {
         </div>
       )}
 
+      {/* 2-Step ConfirmDialog: Lifecycle Transition -> withdrawn */}
+      <ConfirmDialog
+        open={lifecycleWithdrawDialogOpen}
+        title="Xác nhận chuyển phiên bản sang trạng thái thu hồi"
+        description={`Bạn sắp chuyển phiên bản ${lifecycleVersionId.trim()} sang trạng thái Đã thu hồi (withdrawn) với lý do "${lifecycleReason.trim()}". Tài liệu sẽ bị loại khỏi tra cứu hiện hành và đánh dấu hết hiệu lực các câu trả lời liên quan.`}
+        tone="danger"
+        requireCheckLabel="Tôi xác nhận chuyển phiên bản này sang trạng thái thu hồi (withdrawn)."
+        confirmLabel="Xác nhận chuyển thu hồi"
+        cancelLabel="Hủy"
+        busy={transitionBusy}
+        errorMessage={lifecycleWithdrawError}
+        onCancel={() => {
+          if (!transitionBusy) {
+            setLifecycleWithdrawError(null);
+            setLifecycleWithdrawDialogOpen(false);
+          }
+        }}
+        onConfirm={() => void executeLifecycleTransition()}
+      />
+
       {/* 2-Step ConfirmDialog: Instant Withdrawal */}
       <ConfirmDialog
         open={withdrawDialogOpen}
@@ -1944,8 +2035,12 @@ export default function AdminConsolePage() {
         confirmLabel="Xác nhận thu hồi"
         cancelLabel="Hủy"
         busy={withdrawBusy}
+        errorMessage={withdrawDialogError}
         onCancel={() => {
-          if (!withdrawBusy) setWithdrawDialogOpen(false);
+          if (!withdrawBusy) {
+            setWithdrawDialogError(null);
+            setWithdrawDialogOpen(false);
+          }
         }}
         onConfirm={() => void executeInstantWithdraw()}
       />
@@ -1968,8 +2063,12 @@ export default function AdminConsolePage() {
         confirmLabel={nextEmergencyDisabled ? "Xác nhận tạm khóa" : "Xác nhận mở lại"}
         cancelLabel="Hủy"
         busy={emergencyBusy}
+        errorMessage={emergencyDialogError}
         onCancel={() => {
-          if (!emergencyBusy) setEmergencyDialogOpen(false);
+          if (!emergencyBusy) {
+            setEmergencyDialogError(null);
+            setEmergencyDialogOpen(false);
+          }
         }}
         onConfirm={() => void executeEmergencyToggle()}
       />

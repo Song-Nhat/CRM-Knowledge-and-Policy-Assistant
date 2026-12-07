@@ -468,6 +468,7 @@ class AnswerOrchestratorService:
         emergency_disabled: bool = False,
         emergency_disable_checker: Callable[[], Awaitable[bool]] | None = None,
         is_regenerate: bool = False,
+        snapshot_age_hours: float | None = None,
     ) -> AnswerPackage:
         """Execute 5-layer Modular Monolith + Deterministic Policy Gate + Constrained RAG flow."""
         pkg, _timings = await self.execute_pipeline_with_timings(
@@ -479,6 +480,7 @@ class AnswerOrchestratorService:
             emergency_disabled=emergency_disabled,
             emergency_disable_checker=emergency_disable_checker,
             is_regenerate=is_regenerate,
+            snapshot_age_hours=snapshot_age_hours,
         )
         return pkg
 
@@ -493,6 +495,7 @@ class AnswerOrchestratorService:
         emergency_disabled: bool = False,
         emergency_disable_checker: Callable[[], Awaitable[bool]] | None = None,
         is_regenerate: bool = False,
+        snapshot_age_hours: float | None = None,
     ) -> tuple[AnswerPackage, PipelineStageTimings]:
         """Execute 5-layer flow and return (AnswerPackage, PipelineStageTimings) [CKPA-105]."""
         t_start = time.perf_counter()
@@ -585,6 +588,7 @@ class AnswerOrchestratorService:
                     "— không stream nội dung chưa kiểm chứng."
                 ),
                 pii_warning=pii_warning,
+                snapshot_age_hours=snapshot_age_hours,
             )
             tp_s = time.perf_counter()
             out = await self._record_and_return(db, user, pkg)
@@ -615,6 +619,7 @@ class AnswerOrchestratorService:
                 hold_reason="OPS 05 Emergency Disable active; fail-closed HOLD enforced.",
                 uncertainty_note="Chế độ Manual Search & Local Referral vẫn hoạt động (<5s).",
                 pii_warning=pii_warning,
+                snapshot_age_hours=snapshot_age_hours,
             )
             tp_s = time.perf_counter()
             out = await self._record_and_return(db, user, pkg)
@@ -642,6 +647,7 @@ class AnswerOrchestratorService:
                 hold_reason=refusal_reason,
                 uncertainty_note="Ngoài ranh giới nghiệp vụ Base Scope (`ANS 07`).",
                 pii_warning=pii_warning,
+                snapshot_age_hours=snapshot_age_hours,
             )
             tp_s = time.perf_counter()
             out = await self._record_and_return(db, user, pkg)
@@ -668,6 +674,7 @@ class AnswerOrchestratorService:
                 ),
                 hold_reason=quota.reason or "Common Bid Basis monthly quota exceeded.",
                 pii_warning=pii_warning,
+                snapshot_age_hours=snapshot_age_hours,
             )
             tp_s = time.perf_counter()
             out = await self._record_and_return(db, user, pkg)
@@ -727,28 +734,36 @@ class AnswerOrchestratorService:
 
         scope_dims = self._build_scope_dimensions(request, effective_scope, o1_record)
         gate_scope_filter = _format_scope_from_dimensions(scope_dims)
+        is_snapshot_stale = bool(
+            snapshot_age_hours is not None
+            and snapshot_age_hours > settings.IMPORT_SNAPSHOT_STALENESS_HOURS
+        )
         if isinstance(self._policy_gate, PolicyService):
             gate = self._policy_gate.evaluate_policy_gate(
                 resolved_candidates or [],
                 requested_date=effective_requested_date,
                 allow_future_preview=request.allow_future_preview,
                 critical_fields=resolved_critical_fields,
-                scope_filter=gate_scope_filter,
-            )
-        elif "scope_filter" in inspect.signature(self._policy_gate.evaluate_policy_gate).parameters:
-            gate = cast(Any, self._policy_gate).evaluate_policy_gate(
-                resolved_candidates or [],
-                requested_date=effective_requested_date,
-                allow_future_preview=request.allow_future_preview,
-                critical_fields=resolved_critical_fields,
+                snapshot_age_hours=snapshot_age_hours,
+                is_snapshot_stale=is_snapshot_stale,
                 scope_filter=gate_scope_filter,
             )
         else:
-            gate = self._policy_gate.evaluate_policy_gate(
+            gate_params = inspect.signature(self._policy_gate.evaluate_policy_gate).parameters
+            gate_kwargs: dict[str, Any] = {
+                "requested_date": effective_requested_date,
+                "allow_future_preview": request.allow_future_preview,
+                "critical_fields": resolved_critical_fields,
+            }
+            if "snapshot_age_hours" in gate_params:
+                gate_kwargs["snapshot_age_hours"] = snapshot_age_hours
+            if "is_snapshot_stale" in gate_params:
+                gate_kwargs["is_snapshot_stale"] = is_snapshot_stale
+            if "scope_filter" in gate_params:
+                gate_kwargs["scope_filter"] = gate_scope_filter
+            gate = cast(Any, self._policy_gate).evaluate_policy_gate(
                 resolved_candidates or [],
-                requested_date=effective_requested_date,
-                allow_future_preview=request.allow_future_preview,
-                critical_fields=resolved_critical_fields,
+                **gate_kwargs,
             )
         selection = self._selection_service.run_selection(
             task_id=task_id,
@@ -1134,6 +1149,14 @@ class AnswerOrchestratorService:
         else:
             resolved_status = AnswerStatus.ANSWERED
 
+        resolved_guidance = gen_res.guidance_text
+        if resolved_status == AnswerStatus.HOLD and not (resolved_guidance or "").strip():
+            resolved_guidance = (
+                "Chưa đủ điều kiện sinh hướng dẫn tự động từ kho chính sách hiệu lực. "
+                "Vui lòng kiểm tra lý do tạm dừng phía trên, đối chiếu trực tiếp tại "
+                "Kho nguồn hoặc chuyển Chủ sở hữu chính sách."
+            )
+
         candidate_pkg = self._build_answer_package(
             answer_id=answer_id,
             task_id=task_id,
@@ -1145,7 +1168,7 @@ class AnswerOrchestratorService:
             governing_date=gate.governing_date,
             is_historical=gate.is_historical,
             is_future_preview=gate.is_future_preview,
-            guidance_text=gen_res.guidance_text,
+            guidance_text=resolved_guidance,
             verbatim_quotes=list(gen_res.verbatim_quotes),
             citations=list(gen_res.citations),
             critical_fields=list(effective_critical_fields),
@@ -1154,7 +1177,11 @@ class AnswerOrchestratorService:
             uncertainty_note=gen_res.uncertainty_note,
             referral_target="policy_owner" if gen_res.hold_reason else None,
             pii_warning=pii_warning,
-            snapshot_age_hours=gate.snapshot_age_hours,
+            snapshot_age_hours=(
+                gate.snapshot_age_hours
+                if gate.snapshot_age_hours is not None
+                else snapshot_age_hours
+            ),
             llm_calls_used=gen_res.llm_calls_used,
         )
 

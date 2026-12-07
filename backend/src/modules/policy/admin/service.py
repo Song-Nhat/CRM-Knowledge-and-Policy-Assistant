@@ -84,6 +84,8 @@ class AdminService:
     def __init__(self) -> None:
         self._emergency_disabled: bool = False
         self._emergency_disable_reason: str | None = None
+        self._emergency_disable_actor_id: str | None = None
+        self._emergency_disable_updated_at_vn: str | None = None
         self._change_impact = ChangeImpactService()
         self._redis_lock = threading.Lock()
         self._redis_client: Any = None
@@ -690,6 +692,8 @@ class AdminService:
 
         self._emergency_disabled = disabled
         self._emergency_disable_reason = reason
+        self._emergency_disable_actor_id = user.user_id
+        self._emergency_disable_updated_at_vn = now_vn_iso
 
         if db is not None:
             db.add(
@@ -758,6 +762,8 @@ class AdminService:
                     return {
                         "disabled": disabled,
                         "reason": parsed.get("reason"),
+                        "actor_id": parsed.get("actor_id"),
+                        "updated_at_vn": parsed.get("updated_at_vn"),
                         "fallback_mode": (
                             "manual_search_and_referral" if disabled else "normal"
                         ),
@@ -770,6 +776,8 @@ class AdminService:
                     return {
                         "disabled": disabled,
                         "reason": self._emergency_disable_reason,
+                        "actor_id": self._emergency_disable_actor_id,
+                        "updated_at_vn": self._emergency_disable_updated_at_vn,
                         "fallback_mode": (
                             "manual_search_and_referral" if disabled else "normal"
                         ),
@@ -782,6 +790,8 @@ class AdminService:
                 return {
                     "disabled": True,
                     "reason": "OPS 05 fail-closed: Redis unavailable in production/staging.",
+                    "actor_id": None,
+                    "updated_at_vn": None,
                     "fallback_mode": "manual_search_and_referral",
                     "manual_search_endpoint": "/api/v1/retrieval/search",
                     "referral_endpoint": "/api/v1/referral",
@@ -791,6 +801,8 @@ class AdminService:
         return {
             "disabled": self._emergency_disabled,
             "reason": self._emergency_disable_reason,
+            "actor_id": self._emergency_disable_actor_id,
+            "updated_at_vn": self._emergency_disable_updated_at_vn,
             "fallback_mode": (
                 "manual_search_and_referral" if self._emergency_disabled else "normal"
             ),

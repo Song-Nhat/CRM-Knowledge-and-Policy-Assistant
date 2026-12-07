@@ -143,17 +143,23 @@ export function formatScopeValueVi(value: string): string {
   return SCOPE_LABELS_VI[trimmed] ?? trimmed;
 }
 
-const VN_PHONE_REGEX = /(?:\+84|0)(?:3|5|7|8|9)(?:[\s.-]?\d){8}\b/;
-const EMAIL_REGEX = /\b[\w.+-]+@[\w-]+\.[\w.-]+\b/;
-const VN_ID_REGEX = /\b\d{9,12}\b/;
+// Aligned with backend/src/shared/pii_guard.py (VN mobile, landlines 024/028, email, 9/12-digit IDs).
+const VN_PHONE_REGEX = /(?<!\d)(?:\+?84|0)(?:[\s.-]?\d){8,10}(?!\d)/;
+const VN_PHONE_REGEX_GLOBAL = /(?<!\d)(?:\+?84|0)(?:[\s.-]?\d){8,10}(?!\d)/g;
+const EMAIL_REGEX = /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/;
+const VN_ID_REGEX = /\b\d{9}\b|\b\d{12}\b/;
 
-/** Detect client-side Vietnamese phone, email, or 9-12 digit CCCD/CMND/MST strings (SEC 02). */
+/** Detect client-side Vietnamese phone (mobile + landline), email, or 9/12-digit CCCD/CMND strings (SEC 02). */
 export function detectSuspectedPii(text: string): string[] {
   const normalized = normalizeVi(text);
   const hits: string[] = [];
-  if (VN_PHONE_REGEX.test(normalized)) hits.push("SĐT");
-  if (EMAIL_REGEX.test(normalized)) hits.push("Email");
-  if (VN_ID_REGEX.test(normalized)) hits.push("CCCD/MST");
+  let remaining = normalized;
+  if (VN_PHONE_REGEX.test(remaining)) {
+    hits.push("SĐT");
+    remaining = remaining.replace(VN_PHONE_REGEX_GLOBAL, " ");
+  }
+  if (EMAIL_REGEX.test(remaining)) hits.push("Email");
+  if (VN_ID_REGEX.test(remaining)) hits.push("CCCD/MST");
   return hits;
 }
 
@@ -173,9 +179,11 @@ export function buildInternalCopyText(pkg: AnswerPackage): string {
   if (pkg.critical_fields.length > 0) {
     lines.push("", "Thông số trọng yếu:");
     for (const cf of pkg.critical_fields) {
-      const valueText = [cf.operator, cf.value, cf.unit ?? cf.currency ?? ""]
-        .filter(Boolean)
-        .join(" ");
+      const unitParts =
+        cf.unit && cf.currency && cf.unit !== cf.currency
+          ? [cf.unit, cf.currency]
+          : [cf.unit ?? cf.currency ?? ""];
+      const valueText = [cf.operator, cf.value, ...unitParts].filter(Boolean).join(" ");
       const parts = [
         `${normalizeVi(cf.field_name)}: ${normalizeVi(valueText)}`,
         `Duyệt: ${normalizeVi(cf.approval_role)}`,
