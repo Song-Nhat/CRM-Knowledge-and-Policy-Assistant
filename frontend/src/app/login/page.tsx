@@ -18,7 +18,7 @@ const SHOW_DEV_LOGIN =
 const G1_DEV_ACCOUNTS = [
   { id: "p4-tra-my", label: "Trà My (Nhân viên tra cứu)", role: "reader" },
   { id: "p2-huu-tai", label: "Hữu Tài (Chủ sở hữu chính sách)", role: "policy_owner" },
-  { id: "p3-chi-kha", label: "Chí Kha (Quản lý tri thức)", role: "knowledge_steward" },
+  { id: "p3-chi-kha", label: "Chí Kha (Quản lý tri thức)", role: "steward" },
   { id: "s5-ngoc-duy", label: "Ngọc Duy (Quản trị viên)", role: "administrator" },
   { id: "p5-anh-khoa", label: "Anh Khoa (Quản trị & Bảo mật)", role: "administrator" },
 ];

@@ -118,28 +118,61 @@ export function formatApiError(
       return "Hệ thống đang đạt giới hạn phiên đồng thời. Vui lòng thử lại sau.";
     }
     const rawBody = err.message.replace(/^API \d+:\s*/, "").trim();
+    let parsedDetail: string | null = null;
     if (rawBody) {
       try {
-        const parsed = JSON.parse(rawBody) as { detail?: unknown };
-        if (typeof parsed.detail === "string" && parsed.detail.trim()) {
-          return parsed.detail.trim();
-        }
-        if (Array.isArray(parsed.detail)) {
-          const messages = parsed.detail
-            .map((item) =>
-              item && typeof item === "object" && "msg" in item && typeof item.msg === "string"
-                ? item.msg
-                : null
-            )
+        const parsed = JSON.parse(rawBody) as {
+          detail?: unknown;
+          message?: unknown;
+          reason?: unknown;
+          error?: unknown;
+        };
+        const detail = parsed.detail !== undefined ? parsed.detail : parsed;
+        if (typeof detail === "string" && detail.trim()) {
+          parsedDetail = detail.trim();
+        } else if (Array.isArray(detail)) {
+          const messages = detail
+            .map((item) => {
+              if (typeof item === "string" && item.trim()) return item.trim();
+              if (item && typeof item === "object") {
+                const obj = item as Record<string, unknown>;
+                for (const key of ["msg", "message", "reason", "error"] as const) {
+                  if (typeof obj[key] === "string" && obj[key].trim()) {
+                    return obj[key].trim();
+                  }
+                }
+              }
+              return null;
+            })
             .filter((msg): msg is string => Boolean(msg));
           if (messages.length > 0) {
-            return messages.join("; ");
+            parsedDetail = messages.join("; ");
+          }
+        } else if (detail && typeof detail === "object") {
+          const obj = detail as Record<string, unknown>;
+          for (const key of ["message", "reason", "error"] as const) {
+            if (typeof obj[key] === "string" && obj[key].trim()) {
+              parsedDetail = obj[key].trim();
+              break;
+            }
           }
         }
       } catch {
-        // Non-JSON error body
+        // Non-JSON error body: do not expose raw payloads
       }
-      return rawBody;
+    }
+    if (err.status === 409) {
+      return parsedDetail
+        ? `Tài liệu đã bị thu hồi hoặc xảy ra xung đột dữ liệu: ${parsedDetail}`
+        : "Tài liệu đã bị thu hồi hoặc xảy ra xung đột dữ liệu. Vui lòng kiểm tra lại nguồn hiện hành.";
+    }
+    if (err.status === 503) {
+      return parsedDetail
+        ? `Dịch vụ tạm thời gián đoạn: ${parsedDetail}`
+        : "Hệ thống đang tạm ngưng hoặc quá tải. Vui lòng thử lại sau.";
+    }
+    if (parsedDetail) {
+      return parsedDetail;
     }
     return fallback;
   }
@@ -161,7 +194,9 @@ async function requestJson<T>(path: string, init?: RequestInit): Promise<T> {
   });
 
   if (response.status === 401 && path !== "/identity/token") {
-    clearStoredAuth();
+    if (!token || token === getStoredAccessToken()) {
+      clearStoredAuth();
+    }
   }
   if (!response.ok) {
     const text = await response.text();
@@ -261,26 +296,38 @@ export interface AnswerQueryPayload {
 }
 
 /** Synchronous verified Q&A endpoint; never streams unverified LLM tokens. */
-export async function askPolicyQuestion(payload: AnswerQueryPayload): Promise<AnswerPackage> {
+export async function askPolicyQuestion(
+  payload: AnswerQueryPayload,
+  signal?: AbortSignal
+): Promise<AnswerPackage> {
   return requestJson<AnswerPackage>("/answer", {
     method: "POST",
     body: JSON.stringify(payload),
+    signal,
   });
 }
 
 /** Clarified follow-up preserving original task_id. */
-export async function askFollowUpQuestion(payload: AnswerQueryPayload): Promise<AnswerPackage> {
+export async function askFollowUpQuestion(
+  payload: AnswerQueryPayload,
+  signal?: AbortSignal
+): Promise<AnswerPackage> {
   return requestJson<AnswerPackage>("/answer/follow-up", {
     method: "POST",
     body: JSON.stringify(payload),
+    signal,
   });
 }
 
 /** Regenerate AnswerPackage preserving task_id after source updates/clarification. */
-export async function regenerateAnswerPackage(payload: AnswerQueryPayload): Promise<AnswerPackage> {
+export async function regenerateAnswerPackage(
+  payload: AnswerQueryPayload,
+  signal?: AbortSignal
+): Promise<AnswerPackage> {
   return requestJson<AnswerPackage>("/answer/regenerate", {
     method: "POST",
     body: JSON.stringify(payload),
+    signal,
   });
 }
 
@@ -529,7 +576,7 @@ export async function importCsvBatch(params: {
     headers: token ? { Authorization: `Bearer ${token}` } : undefined,
     body: form,
   });
-  if (response.status === 401) {
+  if (response.status === 401 && (!token || token === getStoredAccessToken())) {
     clearStoredAuth();
   }
   if (!response.ok) {
@@ -587,7 +634,7 @@ export async function downloadPilotEffortCsv(
     method: "GET",
     headers: token ? { Authorization: `Bearer ${token}` } : undefined,
   });
-  if (response.status === 401) {
+  if (response.status === 401 && (!token || token === getStoredAccessToken())) {
     clearStoredAuth();
   }
   if (!response.ok) {

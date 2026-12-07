@@ -29,9 +29,12 @@ import {
   askPolicyQuestion,
   createLocalReferral,
   formatApiError,
+  getStoredUserProfile,
   regenerateAnswerPackage,
   submitKNW01Flag,
+  subscribeAuthChange,
   verifyAnswerCurrentState,
+  type UserProfile,
 } from "../../lib/api";
 import { detectSuspectedPii, formatScopeValueVi } from "../../lib/format";
 import styles from "../../styles/Workspace.module.css";
@@ -44,7 +47,7 @@ const STALE_GUIDANCE_MESSAGE =
   "Nội dung hướng dẫn trước đó đã bị vô hiệu hóa vì nguồn chính sách vừa thay đổi hoặc bị thu hồi. Vui lòng tạo lại câu trả lời để kiểm tra nguồn hiệu lực hiện tại.";
 
 const DEFAULT_SCOPE =
-  "company:SN;branch:all;role:sales;customer_category:all;product:all;transaction_scope:all";
+  "company:SN;branch:all;role:all;customer_category:all;product:all;transaction_scope:all";
 
 type ScopeDimKey =
   | "company"
@@ -65,8 +68,8 @@ const SCOPE_DIMENSIONS: {
   {
     key: "role",
     label: "Vai trò",
-    options: ["sales", "cs", "warranty", "manager", "all"],
-    defaultValue: "sales",
+    options: ["all", "sales", "crm", "cskh", "cs", "warranty", "manager"],
+    defaultValue: "all",
   },
   {
     key: "customer_category",
@@ -77,13 +80,22 @@ const SCOPE_DIMENSIONS: {
   {
     key: "product",
     label: "Sản phẩm",
-    options: ["all", "software", "hardware", "service"],
+    options: ["all", "industrial", "software", "hardware", "service"],
     defaultValue: "all",
   },
   {
     key: "transaction_scope",
     label: "Phạm vi GD",
-    options: ["all", "quote", "discount", "warranty", "data_export"],
+    options: [
+      "all",
+      "all_commercial",
+      "standard_quotation",
+      "standard_discount",
+      "warranty",
+      "data_export",
+      "quote",
+      "discount",
+    ],
     defaultValue: "all",
   },
 ];
@@ -167,6 +179,7 @@ export default function ChatWorkspacePage() {
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [lastLatencyMs, setLastLatencyMs] = useState<number | null>(null);
   const [referralSubmitting, setReferralSubmitting] = useState(false);
+  const [profile, setProfile] = useState<UserProfile | null>(null);
 
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const pollRef = useRef<ReturnType<typeof setInterval> | null>(null);
@@ -174,7 +187,21 @@ export default function ChatWorkspacePage() {
   const reqSeqRef = useRef(0);
   const queryBusyRef = useRef(false);
   const referralBusyRef = useRef(false);
+  const activeAbortRef = useRef<AbortController | null>(null);
   answerRef.current = answer;
+
+  useEffect(() => {
+    const syncAuth = () => setProfile(getStoredUserProfile());
+    syncAuth();
+    return subscribeAuthChange(syncAuth);
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      activeAbortRef.current?.abort();
+      activeAbortRef.current = null;
+    };
+  }, []);
 
   // Advance 3-step synchronous verification progress indicator smoothly over elapsed time.
   useEffect(() => {
@@ -198,12 +225,13 @@ export default function ChatWorkspacePage() {
     }
     try {
       const verification = await verifyAnswerCurrentState(current);
+      if (answerRef.current?.answer_id !== current.answer_id) return;
       if (!verification.is_valid || verification.stale) {
         const reason =
           verification.errors.join(" ") ||
           "Nguồn chính sách đã thay đổi trong lúc trang đang mở.";
         setAnswer((prev) =>
-          prev
+          prev && prev.answer_id === current.answer_id
             ? {
                 ...prev,
                 status: "stale",
@@ -213,7 +241,7 @@ export default function ChatWorkspacePage() {
                 critical_fields: [],
                 hold_reason: reason,
               }
-            : null
+            : prev
         );
         setErrorMessage(
           "Nguồn chính sách hoặc quyền truy cập vừa thay đổi. Không sử dụng hướng dẫn cũ; vui lòng tra cứu lại."
@@ -224,12 +252,13 @@ export default function ChatWorkspacePage() {
         });
       }
     } catch (err) {
+      if (answerRef.current?.answer_id !== current.answer_id) return;
       const message =
         err instanceof ApiError && err.status === 409
           ? "Nguồn chính sách vừa bị thu hồi (HTTP 409)."
           : "Không thể xác minh trạng thái nguồn hiện tại.";
       setAnswer((prev) =>
-        prev
+        prev && prev.answer_id === current.answer_id
           ? {
               ...prev,
               status: "stale",
@@ -239,7 +268,7 @@ export default function ChatWorkspacePage() {
               critical_fields: [],
               hold_reason: message,
             }
-          : null
+          : prev
       );
       setErrorMessage(`${message} Tạm ngưng sử dụng hướng dẫn cũ và tra cứu lại.`);
     }
@@ -289,13 +318,17 @@ export default function ChatWorkspacePage() {
         allow_future_preview: allowFuture,
       };
 
+      activeAbortRef.current?.abort();
+      const controller = new AbortController();
+      activeAbortRef.current = controller;
+
       try {
         const pkg =
           mode === "follow_up"
-            ? await askFollowUpQuestion(payload)
+            ? await askFollowUpQuestion(payload, controller.signal)
             : mode === "regenerate"
-              ? await regenerateAnswerPackage(payload)
-              : await askPolicyQuestion(payload);
+              ? await regenerateAnswerPackage(payload, controller.signal)
+              : await askPolicyQuestion(payload, controller.signal);
 
         if (reqId !== reqSeqRef.current) return;
         setLastLatencyMs(Math.round(performance.now() - startedAt));
@@ -303,6 +336,9 @@ export default function ChatWorkspacePage() {
         setTaskId(pkg.task_id);
         effortTimer.markAnswerArrived(pkg.task_id);
       } catch (err) {
+        if ((err instanceof Error && err.name === "AbortError") || controller.signal.aborted) {
+          return;
+        }
         if (reqId !== reqSeqRef.current) return;
         setLastLatencyMs(Math.round(performance.now() - startedAt));
         const friendlyError = formatApiError(
@@ -316,6 +352,9 @@ export default function ChatWorkspacePage() {
           effortTimer.resetCase();
         }
       } finally {
+        if (activeAbortRef.current === controller) {
+          activeAbortRef.current = null;
+        }
         if (reqId === reqSeqRef.current) {
           queryBusyRef.current = false;
           setLoading(false);
@@ -404,6 +443,8 @@ export default function ChatWorkspacePage() {
   );
 
   const handleNewCase = useCallback(() => {
+    activeAbortRef.current?.abort();
+    activeAbortRef.current = null;
     reqSeqRef.current += 1;
     queryBusyRef.current = false;
     if (pollRef.current) clearInterval(pollRef.current);
@@ -423,6 +464,7 @@ export default function ChatWorkspacePage() {
   const scopeDims = parseScope(scope);
   const activeTaskId = answer?.task_id ?? taskId ?? effortTimer.taskId ?? undefined;
   const hasActiveCase = Boolean(answer || activeTaskId);
+  const isIndependentEvaluator = Boolean(profile?.roles.includes("independent_evaluator"));
 
   return (
     <div className={styles.workspace}>
@@ -768,16 +810,28 @@ export default function ChatWorkspacePage() {
                 onOpenEvidence={handleOpenEvidence}
               />
 
-              <EffortBar
-                taskId={answer.task_id || effortTimer.taskId || ""}
-                answerPackageId={answer.answer_id}
-                lookupSeconds={effortTimer.lookupSeconds}
-                verifySeconds={effortTimer.verifySeconds}
-                logged={effortTimer.phase === "logged"}
-                onBeforeSubmit={effortTimer.flushAndReadSeconds}
-                onLogged={() => effortTimer.markLogged()}
-                onResetCase={handleNewCase}
-              />
+              {isIndependentEvaluator ? (
+                <section
+                  className={styles.effortSaved}
+                  aria-label="Phân tách nhiệm vụ đánh giá độc lập"
+                  data-testid="effort-bar-sod-notice"
+                >
+                  <span style={{ fontSize: 12.5, color: "var(--text-secondary)" }}>
+                    Tài khoản Đánh giá độc lập (SoD): chỉ xem kết quả tra cứu, không ghi nhận nhật ký nỗ lực ca.
+                  </span>
+                </section>
+              ) : (
+                <EffortBar
+                  taskId={answer.task_id || effortTimer.taskId || ""}
+                  answerPackageId={answer.answer_id}
+                  lookupSeconds={effortTimer.lookupSeconds}
+                  verifySeconds={effortTimer.verifySeconds}
+                  logged={effortTimer.phase === "logged"}
+                  onBeforeSubmit={effortTimer.flushAndReadSeconds}
+                  onLogged={() => effortTimer.markLogged()}
+                  onResetCase={handleNewCase}
+                />
+              )}
             </>
           )}
         </section>
