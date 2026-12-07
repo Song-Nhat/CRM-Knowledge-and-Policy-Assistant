@@ -147,6 +147,19 @@ class Settings(BaseSettings):
                         f"SEC 06 violation: {env_norm} environment cannot allow "
                         f"CORS origin {origin!r}."
                     )
+            if not self.OIDC_ISSUER.strip():
+                raise ValueError(
+                    f"SEC 06 violation: {env_norm} environment requires non-empty OIDC_ISSUER."
+                )
+            if not self.OIDC_AUDIENCE.strip():
+                raise ValueError(
+                    f"SEC 06 violation: {env_norm} environment requires non-empty OIDC_AUDIENCE."
+                )
+            if not (self.OIDC_JWKS_JSON.strip() or self.OIDC_SHARED_SECRET.strip()):
+                raise ValueError(
+                    f"SEC 06 violation: {env_norm} environment requires "
+                    "OIDC_JWKS_JSON or OIDC_SHARED_SECRET."
+                )
         if env_norm != "production":
             for prod_host in self.PROD_DATABASE_HOST_DENYLIST:
                 if prod_host.lower() in db_lower:

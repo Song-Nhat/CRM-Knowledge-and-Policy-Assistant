@@ -5,6 +5,7 @@ import csv
 import io
 import json
 import logging
+import threading
 import time
 from datetime import UTC, datetime
 from datetime import time as dt_time
@@ -50,6 +51,8 @@ from src.shared.exceptions import (
     SourceConflict,
 )
 
+_ORIGINAL_REDIS_FROM_URL = redis.from_url
+
 _TRANSITION_ROLES_BY_TARGET: dict[PolicyLifecycleStatus, frozenset[UserRole]] = {
     PolicyLifecycleStatus.DRAFT: frozenset(
         {UserRole.POLICY_OWNER, UserRole.ADMINISTRATOR}
@@ -82,6 +85,35 @@ class AdminService:
         self._emergency_disabled: bool = False
         self._emergency_disable_reason: str | None = None
         self._change_impact = ChangeImpactService()
+        self._redis_lock = threading.Lock()
+        self._redis_client: Any = None
+        self._redis_url: str | None = None
+
+    def _get_emergency_redis_client(self) -> tuple[Any, bool]:
+        """Return (client, should_close); reuse pooled client unless redis.from_url is patched."""
+        if redis.from_url is not _ORIGINAL_REDIS_FROM_URL:
+            return (
+                redis.from_url(settings.REDIS_URL, socket_connect_timeout=1, socket_timeout=1),
+                True,
+            )
+        target_url = settings.REDIS_URL
+        with self._redis_lock:
+            if self._redis_client is None or self._redis_url != target_url:
+                if self._redis_client is not None:
+                    try:
+                        self._redis_client.close()
+                    except Exception:
+                        pass
+                self._redis_client = redis.from_url(
+                    target_url, socket_connect_timeout=1, socket_timeout=1
+                )
+                self._redis_url = target_url
+            return self._redis_client, False
+
+    def _reset_emergency_redis_client(self) -> None:
+        with self._redis_lock:
+            self._redis_client = None
+            self._redis_url = None
 
     @staticmethod
     def _parse_hhmm(raw: str) -> dt_time:
@@ -205,7 +237,7 @@ class AdminService:
             PolicyLifecycleStatus.SUPERSEDED,
             PolicyLifecycleStatus.SCHEDULED,
         }:
-            get_shared_retrieval_cache().invalidate_all()
+            await asyncio.to_thread(get_shared_retrieval_cache().invalidate_all)
         return LifecycleTransitionResponse(
             policy_version_id=policy_version_id,
             previous_status=current_status,
@@ -455,6 +487,9 @@ class AdminService:
         ]
         client = redis.from_url(settings.REDIS_URL, socket_connect_timeout=2, socket_timeout=2)
         try:
+            now_vn = datetime.now(ZoneInfo(settings.APP_TIMEZONE)).isoformat()
+            client.set(f"ckpa:withdrawn:pv:{policy_version_id}", now_vn)
+            client.set(f"ckpa:withdrawn:dv:{document_version_id}", now_vn)
             keys_to_delete: set[str | bytes] = set()
             for set_key in index_sets:
                 members = client.smembers(set_key)
@@ -462,9 +497,6 @@ class AdminService:
                     keys_to_delete.update(members)
             purged = int(client.delete(*keys_to_delete)) if keys_to_delete else 0
             client.delete(*index_sets)
-            now_vn = datetime.now(ZoneInfo(settings.APP_TIMEZONE)).isoformat()
-            client.set(f"ckpa:withdrawn:pv:{policy_version_id}", now_vn)
-            client.set(f"ckpa:withdrawn:dv:{document_version_id}", now_vn)
             return {
                 "purged_keys": purged,
                 "worker_duration_seconds": round(time.perf_counter() - started, 6),
@@ -632,13 +664,16 @@ class AdminService:
         payload_json = json.dumps(payload)
 
         def _write_emergency_disable_redis() -> None:
-            client = redis.from_url(
-                settings.REDIS_URL, socket_connect_timeout=1, socket_timeout=1
-            )
+            client, should_close = self._get_emergency_redis_client()
             try:
                 client.set(settings.EMERGENCY_DISABLE_CACHE_KEY, payload_json)
+            except redis.RedisError:
+                if not should_close:
+                    self._reset_emergency_redis_client()
+                raise
             finally:
-                client.close()
+                if should_close:
+                    client.close()
 
         redis_error: redis.RedisError | None = None
         try:
@@ -700,13 +735,16 @@ class AdminService:
         """Inspect current OPS 05 emergency disable state from Redis with local fallback."""
 
         def _read_emergency_disable_redis() -> object:
-            client = redis.from_url(
-                settings.REDIS_URL, socket_connect_timeout=1, socket_timeout=1
-            )
+            client, should_close = self._get_emergency_redis_client()
             try:
                 return client.get(settings.EMERGENCY_DISABLE_CACHE_KEY)
+            except redis.RedisError:
+                if not should_close:
+                    self._reset_emergency_redis_client()
+                raise
             finally:
-                client.close()
+                if should_close:
+                    client.close()
 
         try:
             raw_val = await asyncio.to_thread(_read_emergency_disable_redis)

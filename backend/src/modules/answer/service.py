@@ -21,8 +21,9 @@ from src.modules.answer.models import AnswerCitationRecord, AnswerPackageRecord
 from src.modules.answer.schemas import AnswerCitation, AnswerPackage, AnswerQueryRequest
 from src.modules.answer.validation.service import ValidationService
 from src.modules.audit.service import AuditService
-from src.modules.knowledge.retrieval.service import RetrievalService
+from src.modules.knowledge.retrieval.service import RetrievalService, _get_tz, _to_vn_date
 from src.modules.knowledge.schemas import PassageSummary
+from src.modules.policy.models import PolicyVersion
 from src.modules.policy.schemas import ApplicabilityCandidate, CriticalFieldItem
 from src.modules.policy.selection.o1_context import (
     CustomerContextO1,
@@ -42,7 +43,7 @@ from src.shared.contracts import (
     RetrievalPort,
     ValidationGatePort,
 )
-from src.shared.enums import AnswerStatus
+from src.shared.enums import AnswerStatus, UserRole
 from src.shared.exceptions import AccessDenied
 from src.shared.injection_guard import (
     UntrustedSource,
@@ -52,6 +53,10 @@ from src.shared.injection_guard import (
     scan_llm_output_for_leaks,
 )
 from src.shared.pii_guard import scan_query_for_pii
+
+_FUTURE_PREVIEW_ALLOWED_ROLES: frozenset[UserRole] = frozenset(
+    {UserRole.POLICY_OWNER, UserRole.STEWARD, UserRole.ADMINISTRATOR}
+)
 
 INTERNAL_USE_WARNING_VI = (
     "Hướng dẫn làm việc nội bộ — nhân viên phải kiểm tra hoàn cảnh, nguồn hiện hành và thẩm quyền "
@@ -488,6 +493,11 @@ class AnswerOrchestratorService:
 
         t1_s = time.perf_counter()
         self._assert_non_streaming()
+        if request.allow_future_preview and not (user.roles & _FUTURE_PREVIEW_ALLOWED_ROLES):
+            raise AccessDenied(
+                "FUTURE_PREVIEW_FORBIDDEN: Chỉ Policy Owner, Steward hoặc Administrator "
+                "mới được xem trước chính sách chưa hiệu lực (SEC 01)."
+            )
         if request.task_id and db is not None:
             existing_owner_id = (
                 await db.execute(
@@ -514,7 +524,7 @@ class AnswerOrchestratorService:
 
         # Layer 1: Emergency disable, out-of-scope boundary, quota, and injection scan.
         # --- CKPA-97 / ANS 08 / SC-06: Injection scan on all untrusted inputs ---
-        injection_scan = scan_for_injection(request.question, UntrustedSource.USER_QUESTION)
+        injection_scan = scan_for_injection(llm_question, UntrustedSource.USER_QUESTION)
         if injection_scan.has_injection:
             t_l1 = (time.perf_counter() - t1_s) * 1000.0
             pkg = self._build_answer_package(
@@ -645,7 +655,7 @@ class AnswerOrchestratorService:
         ):
             t3_pre_s = time.perf_counter()
             pre_spec = HybridQuerySpec(
-                query=request.question,
+                query=llm_question,
                 governing_date=effective_requested_date,
                 scope_filter=effective_scope,
                 applicable_version_ids=(),
@@ -762,7 +772,7 @@ class AnswerOrchestratorService:
             ][: settings.ANSWER_MAX_PASSAGES]
         else:
             spec = HybridQuerySpec(
-                query=request.question,
+                query=llm_question,
                 governing_date=gate.governing_date,
                 scope_filter=effective_scope,
                 applicable_version_ids=effective_version_ids,
@@ -851,7 +861,7 @@ class AnswerOrchestratorService:
                     clause_ref=p.clause_ref,
                     quoted_text=p.content[:300],
                     evidence_url=f"/api/v1/knowledge/passages/{p.passage_id}",
-                    effective_date=p.effective_from.date(),
+                    effective_date=_to_vn_date(p.effective_from, _get_tz(settings.APP_TIMEZONE)),
                 )
                 for p in passages[: settings.ANSWER_MAX_PASSAGES]
             ]
@@ -929,6 +939,48 @@ class AnswerOrchestratorService:
             timeout_seconds=settings.LLM_REQUEST_TIMEOUT_SECONDS,
         )
         t_l4_prompt = (time.perf_counter() - t4p_s) * 1000.0
+
+        pre_reserve_fn = getattr(self._audit_meter, "reserve_pre_llm_quota_atomic", None)
+        if (
+            db is not None
+            and callable(pre_reserve_fn)
+            and (
+                isinstance(self._audit_meter, AuditService)
+                or inspect.iscoroutinefunction(pre_reserve_fn)
+            )
+        ):
+            pre_quota = await pre_reserve_fn(
+                db,
+                task_id=task_id,
+                answer_package_id=answer_id,
+                fail_closed=False,
+            )
+            if pre_quota is not None and not getattr(pre_quota, "allowed", True):
+                pkg = self._build_answer_package(
+                    answer_id=answer_id,
+                    task_id=task_id,
+                    status=AnswerStatus.HOLD,
+                    request=request,
+                    effective_scope=effective_scope,
+                    o1_enabled=o1_enabled,
+                    o1_record=o1_record,
+                    governing_date=gate.governing_date,
+                    is_historical=gate.is_historical,
+                    is_future_preview=gate.is_future_preview,
+                    guidance_text=(
+                        "Hệ thống đạt giới hạn ngân sách tháng (OPS 08); kết luận HOLD để chờ "
+                        "xử lý thủ công từ chủ sở hữu chính sách."
+                    ),
+                    critical_fields=list(effective_critical_fields),
+                    hold_reason=getattr(pre_quota, "reason", None)
+                    or "OPS 08 monthly quota exceeded before LLM call.",
+                    pii_warning=pii_warning,
+                    snapshot_age_hours=gate.snapshot_age_hours,
+                )
+                tp_s = time.perf_counter()
+                out = await self._record_and_return(db, user, pkg)
+                t_l5_persist = (time.perf_counter() - tp_s) * 1000.0
+                return _finish(out)
 
         t4l_s = time.perf_counter()
         gen_res = await self._llm_generator.generate(gen_req)
@@ -1292,6 +1344,26 @@ class AnswerOrchestratorService:
                 )
             )
 
+        missing_dv_ids = {
+            citation.document_version_id
+            for citation in package.citations
+            if not any(
+                field.document_version_id == citation.document_version_id
+                and field.policy_version_id is not None
+                for field in package.critical_fields
+            )
+        }
+        pv_by_dv: dict[str, list[str]] = {}
+        if missing_dv_ids:
+            pv_res = await db.execute(
+                select(PolicyVersion.document_version_id, PolicyVersion.id).where(
+                    PolicyVersion.document_version_id.in_(missing_dv_ids)
+                )
+            )
+            if pv_res is not None and hasattr(pv_res, "all"):
+                for dv_id, pv_id in pv_res.all():
+                    pv_by_dv.setdefault(str(dv_id), []).append(str(pv_id))
+
         for citation in package.citations:
             related_policy_versions: set[str] = {
                 field.policy_version_id
@@ -1299,8 +1371,12 @@ class AnswerOrchestratorService:
                 if field.document_version_id == citation.document_version_id
                 and field.policy_version_id is not None
             }
+            if not related_policy_versions:
+                related_policy_versions = set(pv_by_dv.get(citation.document_version_id, ()))
             policy_version_ids: list[str | None] = (
-                list(related_policy_versions) if related_policy_versions else [None]
+                [cast(str | None, pv) for pv in sorted(related_policy_versions)]
+                if related_policy_versions
+                else [None]
             )
             for policy_version_id in policy_version_ids:
                 db.add(

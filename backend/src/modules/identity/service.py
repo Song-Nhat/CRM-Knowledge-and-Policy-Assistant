@@ -415,6 +415,7 @@ class IdentityService:
     def _verify_oidc_id_token(self, id_token: str) -> dict[str, Any]:
         """Verify an OIDC/SSO JWT id_token using configured JWKS or shared secret (SEC 01)."""
         key: Any
+        raw_algs = list(settings.OIDC_ALGORITHMS)
         if settings.OIDC_JWKS_JSON.strip():
             try:
                 key = json.loads(settings.OIDC_JWKS_JSON)
@@ -431,8 +432,43 @@ class IdentityService:
                     status_code=status.HTTP_401_UNAUTHORIZED,
                     detail="OIDC JWKS configuration is invalid (fail-closed SEC 01).",
                 ) from exc
+            candidates = raw_algs if raw_algs else ["RS256"]
+            algorithms = [
+                alg
+                for alg in candidates
+                if not alg.strip().upper().startswith("HS")
+                and alg.strip().upper() != "NONE"
+            ]
+            if not algorithms:
+                self._record_sec08_audit(
+                    actor_id="anonymous",
+                    actor_role="unauthenticated",
+                    action="iam.token_exchange",
+                    resource_id="identity/token",
+                    outcome="denied",
+                    detail="No asymmetric OIDC algorithm configured for JWKS verification.",
+                )
+                raise HTTPException(
+                    status_code=status.HTTP_401_UNAUTHORIZED,
+                    detail="No asymmetric OIDC algorithm allowed for JWKS (fail-closed SEC 01).",
+                )
         elif settings.OIDC_SHARED_SECRET.strip():
             key = settings.OIDC_SHARED_SECRET
+            candidates = raw_algs if raw_algs else ["HS256"]
+            algorithms = [alg for alg in candidates if alg.strip().upper().startswith("HS")]
+            if not algorithms:
+                self._record_sec08_audit(
+                    actor_id="anonymous",
+                    actor_role="unauthenticated",
+                    action="iam.token_exchange",
+                    resource_id="identity/token",
+                    outcome="denied",
+                    detail="No HMAC OIDC algorithm configured for shared-secret verification.",
+                )
+                raise HTTPException(
+                    status_code=status.HTTP_401_UNAUTHORIZED,
+                    detail="No HMAC OIDC algorithm allowed for shared secret (fail-closed SEC 01).",
+                )
         else:
             self._record_sec08_audit(
                 actor_id="anonymous",
@@ -447,19 +483,36 @@ class IdentityService:
                 detail="Invalid organizational SSO assertion format (fail-closed SEC 01).",
             )
 
+        is_hardened = self._is_production()
+        aud = settings.OIDC_AUDIENCE.strip()
+        iss = settings.OIDC_ISSUER.strip()
+        if is_hardened and (not aud or not iss):
+            self._record_sec08_audit(
+                actor_id="anonymous",
+                actor_role="unauthenticated",
+                action="iam.token_exchange",
+                resource_id="identity/token",
+                outcome="denied",
+                detail="OIDC_ISSUER and OIDC_AUDIENCE are required in staging/production.",
+            )
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="OIDC issuer/audience configuration missing (fail-closed SEC 01).",
+            )
+
         decode_kwargs: dict[str, Any] = {
-            "algorithms": settings.OIDC_ALGORITHMS,
+            "algorithms": algorithms,
             "options": {
                 "verify_exp": True,
                 "require_exp": True,
-                "verify_aud": bool(settings.OIDC_AUDIENCE.strip()),
-                "verify_iss": bool(settings.OIDC_ISSUER.strip()),
+                "verify_aud": True if is_hardened else bool(aud),
+                "verify_iss": True if is_hardened else bool(iss),
             },
         }
-        if settings.OIDC_AUDIENCE.strip():
-            decode_kwargs["audience"] = settings.OIDC_AUDIENCE.strip()
-        if settings.OIDC_ISSUER.strip():
-            decode_kwargs["issuer"] = settings.OIDC_ISSUER.strip()
+        if aud:
+            decode_kwargs["audience"] = aud
+        if iss:
+            decode_kwargs["issuer"] = iss
 
         try:
             claims: dict[str, Any] = jwt.decode(id_token, key, **decode_kwargs)

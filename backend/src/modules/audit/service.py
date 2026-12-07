@@ -319,21 +319,137 @@ class AuditService:
         is_error: bool,
         estimated_cost_vnd: float,
     ) -> None:
-        """Persist a UsageCostMeter row and commit."""
-        db.add(
-            UsageCostMeter(
-                month_key=month_key,
-                task_id=task_id,
-                answer_package_id=answer_package_id,
-                llm_calls=llm_calls,
-                input_tokens=input_tokens,
-                output_tokens=output_tokens,
-                is_hold=is_hold,
-                is_error=is_error,
-                estimated_cost_vnd=estimated_cost_vnd,
+        """Persist or update-in-place a UsageCostMeter row and commit."""
+        existing: UsageCostMeter | None = None
+        if answer_package_id:
+            existing = (
+                await db.execute(
+                    select(UsageCostMeter)
+                    .where(
+                        UsageCostMeter.month_key == month_key,
+                        UsageCostMeter.answer_package_id == answer_package_id,
+                    )
+                    .limit(1)
+                )
+            ).scalar_one_or_none()
+        if existing is not None:
+            existing.task_id = task_id
+            existing.llm_calls = llm_calls
+            existing.input_tokens = input_tokens
+            existing.output_tokens = output_tokens
+            existing.is_hold = is_hold
+            existing.is_error = is_error
+            existing.estimated_cost_vnd = estimated_cost_vnd
+        else:
+            db.add(
+                UsageCostMeter(
+                    month_key=month_key,
+                    task_id=task_id,
+                    answer_package_id=answer_package_id,
+                    llm_calls=llm_calls,
+                    input_tokens=input_tokens,
+                    output_tokens=output_tokens,
+                    is_hold=is_hold,
+                    is_error=is_error,
+                    estimated_cost_vnd=estimated_cost_vnd,
+                )
             )
-        )
         await db.commit()
+
+    async def reserve_pre_llm_quota_atomic(
+        self,
+        db: AsyncSession | None,
+        *,
+        task_id: str,
+        answer_package_id: str,
+        month_key: str | None = None,
+        fail_closed: bool = False,
+    ) -> QuotaStatus:
+        """Atomically reserve 1 package + 1 LLM call slot before invoking Layer 4 LLM."""
+        target_month = month_key or datetime.now(ZoneInfo(settings.APP_TIMEZONE)).strftime("%Y-%m")
+        pkg_quota = settings.ANSWER_MAX_PACKAGES_PER_MONTH
+        call_quota = settings.LLM_MAX_CALLS_PER_MONTH
+        if db is None:
+            status = QuotaStatus(
+                month_key=target_month,
+                packages_used=0,
+                package_quota=pkg_quota,
+                llm_calls_used=0,
+                llm_call_quota=call_quota,
+                allowed=False,
+                reason="Authoritative database session required for atomic OPS 08 quota check.",
+            )
+            if fail_closed:
+                raise QuotaExceeded(status.reason or "Authoritative DB required.")
+            return status
+
+        await self._acquire_postgres_month_lock(db, target_month)
+        agg_row = (
+            await db.execute(
+                select(
+                    func.count(UsageCostMeter.id),
+                    func.coalesce(func.sum(UsageCostMeter.llm_calls), 0),
+                ).where(UsageCostMeter.month_key == target_month)
+            )
+        ).one()
+        used_packages = int(agg_row[0] or 0)
+        used_calls = int(agg_row[1] or 0)
+
+        if used_packages + 1 > pkg_quota:
+            reason = (
+                f"OPS 08 monthly package cap reached ({used_packages}/{pkg_quota}, "
+                "including holds and failures)."
+            )
+            if fail_closed:
+                raise QuotaExceeded(reason)
+            return QuotaStatus(
+                month_key=target_month,
+                packages_used=used_packages,
+                package_quota=pkg_quota,
+                llm_calls_used=used_calls,
+                llm_call_quota=call_quota,
+                allowed=False,
+                reason=reason,
+            )
+
+        if used_calls + 1 > call_quota:
+            reason = (
+                f"OPS 08 monthly LLM call cap exceeded "
+                f"({used_calls + 1}/{call_quota})."
+            )
+            if fail_closed:
+                raise QuotaExceeded(reason)
+            return QuotaStatus(
+                month_key=target_month,
+                packages_used=used_packages,
+                package_quota=pkg_quota,
+                llm_calls_used=used_calls,
+                llm_call_quota=call_quota,
+                allowed=False,
+                reason=reason,
+            )
+
+        await self._persist_usage_row(
+            db,
+            month_key=target_month,
+            task_id=task_id,
+            answer_package_id=answer_package_id,
+            llm_calls=1,
+            input_tokens=0,
+            output_tokens=0,
+            is_hold=False,
+            is_error=False,
+            estimated_cost_vnd=0.0,
+        )
+        return QuotaStatus(
+            month_key=target_month,
+            packages_used=used_packages + 1,
+            package_quota=pkg_quota,
+            llm_calls_used=used_calls + 1,
+            llm_call_quota=call_quota,
+            allowed=True,
+            reason=None,
+        )
 
     async def reserve_and_record_usage_atomic(
         self,
@@ -429,25 +545,47 @@ class AuditService:
             )
 
         await self._acquire_postgres_month_lock(db, target_month)
-        lock_stmt = (
-            select(UsageCostMeter)
-            .where(UsageCostMeter.month_key == target_month)
-            .with_for_update()
-        )
-        locked_rows = (await db.execute(lock_stmt)).scalars().all()
-        used_packages = len(locked_rows)
-        used_calls = sum(int(row.llm_calls) for row in locked_rows)
+        agg_row = (
+            await db.execute(
+                select(
+                    func.count(UsageCostMeter.id),
+                    func.coalesce(func.sum(UsageCostMeter.llm_calls), 0),
+                ).where(UsageCostMeter.month_key == target_month)
+            )
+        ).one()
+        used_packages = int(agg_row[0] or 0)
+        used_calls = int(agg_row[1] or 0)
+
+        existing_calls = 0
+        has_existing = False
+        if answer_package_id:
+            existing_calls_val = (
+                await db.execute(
+                    select(UsageCostMeter.llm_calls)
+                    .where(
+                        UsageCostMeter.month_key == target_month,
+                        UsageCostMeter.answer_package_id == answer_package_id,
+                    )
+                    .limit(1)
+                )
+            ).scalar_one_or_none()
+            if existing_calls_val is not None:
+                has_existing = True
+                existing_calls = int(existing_calls_val)
+
+        pkg_delta = 0 if has_existing else 1
+        calls_delta = llm_calls - existing_calls
 
         pkg_quota = settings.ANSWER_MAX_PACKAGES_PER_MONTH
         call_quota = settings.LLM_MAX_CALLS_PER_MONTH
-        if used_packages + 1 > pkg_quota:
+        if used_packages + pkg_delta > pkg_quota:
             reason = (
                 f"OPS 08 monthly package cap reached ({used_packages}/{pkg_quota}, "
                 "including holds and failures)."
             )
             if fail_closed:
                 raise QuotaExceeded(reason)
-            if llm_calls > 0:
+            if llm_calls > 0 or has_existing:
                 await self._persist_usage_row(
                     db,
                     month_key=target_month,
@@ -462,22 +600,22 @@ class AuditService:
                 )
             return QuotaStatus(
                 month_key=target_month,
-                packages_used=used_packages + (1 if llm_calls > 0 else 0),
+                packages_used=used_packages + (pkg_delta if llm_calls > 0 else 0),
                 package_quota=pkg_quota,
-                llm_calls_used=used_calls + llm_calls,
+                llm_calls_used=used_calls + calls_delta,
                 llm_call_quota=call_quota,
                 allowed=False,
                 reason=reason,
             )
 
-        if used_calls + llm_calls > call_quota:
+        if used_calls + calls_delta > call_quota:
             reason = (
                 f"OPS 08 monthly LLM call cap exceeded "
-                f"({used_calls + llm_calls}/{call_quota})."
+                f"({used_calls + calls_delta}/{call_quota})."
             )
             if fail_closed:
                 raise QuotaExceeded(reason)
-            if llm_calls > 0:
+            if llm_calls > 0 or has_existing:
                 await self._persist_usage_row(
                     db,
                     month_key=target_month,
@@ -492,9 +630,9 @@ class AuditService:
                 )
             return QuotaStatus(
                 month_key=target_month,
-                packages_used=used_packages + (1 if llm_calls > 0 else 0),
+                packages_used=used_packages + (pkg_delta if llm_calls > 0 else 0),
                 package_quota=pkg_quota,
-                llm_calls_used=used_calls + llm_calls,
+                llm_calls_used=used_calls + calls_delta,
                 llm_call_quota=call_quota,
                 allowed=False,
                 reason=reason,
@@ -514,9 +652,9 @@ class AuditService:
         )
         return QuotaStatus(
             month_key=target_month,
-            packages_used=used_packages + 1,
+            packages_used=used_packages + pkg_delta,
             package_quota=pkg_quota,
-            llm_calls_used=used_calls + llm_calls,
+            llm_calls_used=used_calls + calls_delta,
             llm_call_quota=call_quota,
             allowed=True,
             reason=None,

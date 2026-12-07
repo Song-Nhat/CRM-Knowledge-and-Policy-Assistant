@@ -17,7 +17,9 @@ import json
 import os
 import re
 import weakref
+from datetime import date, datetime
 from typing import Any
+from zoneinfo import ZoneInfo
 
 import httpx
 
@@ -31,6 +33,14 @@ DEFAULT_OPENAI_BASE_URL = "https://api.openai.com/v1"
 MAX_INPUT_TOKENS_CEILING = 6000
 MAX_OUTPUT_TOKENS_CEILING = 900
 MAX_TIMEOUT_SECONDS_CEILING = 20
+
+def _to_vn_date(dt: datetime | date) -> date:
+    if isinstance(dt, datetime):
+        tz = ZoneInfo(settings.APP_TIMEZONE)
+        localized = dt.astimezone(tz) if dt.tzinfo is not None else dt.replace(tzinfo=tz)
+        return localized.date()
+    return dt
+
 
 _RETRIEVED_PASSAGES_RE = re.compile(
     r"(<retrieved_passages\b[^>]*>)(.*?)(</retrieved_passages>)",
@@ -264,7 +274,7 @@ class OpenAICompatibleGateway:
                 clause_ref=passage.clause_ref,
                 quoted_text=quote_text,
                 evidence_url=f"/api/v1/knowledge/passages/{passage.passage_id}",
-                effective_date=passage.effective_from.date(),
+                effective_date=_to_vn_date(passage.effective_from),
                 owner=None,
             )
 

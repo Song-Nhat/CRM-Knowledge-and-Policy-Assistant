@@ -1,5 +1,7 @@
 """Identity & 4-Role IAM HTTP router (/api/v1/identity/*)."""
 
+import asyncio
+
 from fastapi import APIRouter, Depends
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -62,4 +64,4 @@ async def get_iam_and_environment_isolation_status(
     ),
 ) -> IamEnvironmentStatusResponse:
     """Inspect SEC 06 Test/Prod isolation, SEC 04 training lock, and 4-role IAM telemetry."""
-    return service.get_iam_environment_status(current_user)
+    return await asyncio.to_thread(service.get_iam_environment_status, current_user)

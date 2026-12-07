@@ -29,6 +29,9 @@ def _hardened_settings_kwargs(env: str, **overrides: object) -> dict[str, object
         "CELERY_BROKER_URL": "redis://:StrongRedis99!@redis.internal:6379/1",
         "CELERY_RESULT_BACKEND": "redis://:StrongRedis99!@redis.internal:6379/2",
         "CORS_ORIGINS": ["https://crm.songnhat.vn"],
+        "OIDC_ISSUER": "https://sso.songnhat.vn/oauth2",
+        "OIDC_AUDIENCE": "ckpa-crm-api",
+        "OIDC_JWKS_JSON": '{"keys":[{"kty":"RSA","kid":"k1"}]}',
     }
     base.update(overrides)
     return base
@@ -144,6 +147,21 @@ def test_staging_and_production_reject_unsafe_cors_origins(
     cfg = Settings(**_hardened_settings_kwargs(env, CORS_ORIGINS=bad_cors))
     with pytest.raises(ValueError, match="SEC 06 violation"):
         cfg.verify_sec06_test_prod_isolation()
+
+
+    for field_name, bad_val in (
+        ("OIDC_ISSUER", "   "),
+        ("OIDC_AUDIENCE", ""),
+    ):
+        cfg = Settings(**_hardened_settings_kwargs("production", **{field_name: bad_val}))
+        with pytest.raises(ValueError, match="SEC 06 violation"):
+            cfg.verify_sec06_test_prod_isolation()
+
+    cfg_no_verifier = Settings(
+        **_hardened_settings_kwargs("staging", OIDC_JWKS_JSON="", OIDC_SHARED_SECRET="")
+    )
+    with pytest.raises(ValueError, match="SEC 06 violation"):
+        cfg_no_verifier.verify_sec06_test_prod_isolation()
 
 
 def test_security_headers_middleware_and_api_no_store() -> None:

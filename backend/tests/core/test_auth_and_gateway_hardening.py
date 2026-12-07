@@ -44,6 +44,9 @@ def test_staging_rejects_weak_app_secret_key() -> None:
         CELERY_BROKER_URL="redis://:staging_redis_pass@redis.staging.internal:6379/1",
         CELERY_RESULT_BACKEND="redis://:staging_redis_pass@redis.staging.internal:6379/2",
         CORS_ORIGINS=["https://staging.songnhat.vn"],
+        OIDC_ISSUER="https://sso.staging.songnhat.vn/oauth2",
+        OIDC_AUDIENCE="ckpa-staging-api",
+        OIDC_JWKS_JSON='{"keys":[{"kty":"RSA","kid":"staging-k1"}]}',
     )
     iso = strong.verify_sec06_test_prod_isolation()
     assert iso["app_env"] == "staging"

@@ -4,6 +4,7 @@ import re
 from decimal import Decimal, InvalidOperation
 
 from src.config import settings
+from src.modules.answer.citation_ux import count_vietnamese_words
 from src.modules.answer.schemas import AnswerPackage
 from src.modules.answer.validation.models import ValidationOutcome
 from src.modules.answer.validation.schemas import CitationCheckInput
@@ -429,6 +430,7 @@ class ValidationService:
         updates: dict[str, object] = {
             "status": status,
             "guidance_text": guidance_text,
+            "guidance_word_count": count_vietnamese_words(guidance_text),
             "verbatim_quotes": [],
             "citations": [],
             "critical_fields": [],

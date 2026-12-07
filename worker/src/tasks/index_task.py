@@ -683,6 +683,11 @@ def withdraw_and_purge_cache(
     try:
         client = redis.from_url(redis_url, socket_connect_timeout=2, socket_timeout=2)
         try:
+            now_vn_iso = datetime.now(VN_TZ).isoformat()
+            client.set(f"{WITHDRAWN_TOMBSTONE_PREFIX}pv:{policy_version_id}", now_vn_iso)
+            if document_version_id:
+                client.set(f"{WITHDRAWN_TOMBSTONE_PREFIX}dv:{document_version_id}", now_vn_iso)
+
             keys_to_delete: set[str | bytes] = set()
             for set_key in dict.fromkeys(index_sets):
                 members = client.smembers(set_key)
@@ -691,11 +696,6 @@ def withdraw_and_purge_cache(
             if keys_to_delete:
                 purged_keys = int(client.delete(*keys_to_delete))
             cleared_sets = int(client.delete(*dict.fromkeys(index_sets)))
-
-            now_vn_iso = datetime.now(VN_TZ).isoformat()
-            client.set(f"{WITHDRAWN_TOMBSTONE_PREFIX}pv:{policy_version_id}", now_vn_iso)
-            if document_version_id:
-                client.set(f"{WITHDRAWN_TOMBSTONE_PREFIX}dv:{document_version_id}", now_vn_iso)
         finally:
             client.close()
 

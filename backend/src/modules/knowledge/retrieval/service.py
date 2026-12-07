@@ -382,6 +382,8 @@ class RetrievalService:
             if not allowed_statuses:
                 return []
             stmt = stmt.where(
+                Passage.status != PolicyLifecycleStatus.WITHDRAWN.value,
+                DocumentVersion.status != PolicyLifecycleStatus.WITHDRAWN.value,
                 Passage.status.in_(allowed_statuses),
                 DocumentVersion.status.in_(allowed_statuses),
             )
