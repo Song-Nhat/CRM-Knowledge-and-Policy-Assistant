@@ -1,7 +1,10 @@
 "use client";
 
+import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useEffect, useState, type FormEvent } from "react";
+
+import { StatusBadge } from "../../components/ui/StatusBadge";
 import {
   exchangeToken,
   formatApiError,
@@ -13,11 +16,11 @@ const SHOW_DEV_LOGIN =
   process.env.NODE_ENV !== "production" || process.env.NEXT_PUBLIC_ENABLE_DEV_LOGIN === "true";
 
 const G1_DEV_ACCOUNTS = [
-  { id: "p4-tra-my", label: "Trà My (P4 · Reader)", role: "reader" },
-  { id: "p2-huu-tai", label: "Hữu Tài (P2 · Policy Owner)", role: "policy_owner" },
-  { id: "p3-chi-kha", label: "Chí Kha (P3 · Steward)", role: "knowledge_steward" },
-  { id: "s5-ngoc-duy", label: "Ngọc Duy (S5 · Admin)", role: "administrator" },
-  { id: "p5-anh-khoa", label: "Anh Khoa (P5 · Admin & Security)", role: "administrator" },
+  { id: "p4-tra-my", label: "Trà My (Nhân viên tra cứu)", role: "reader" },
+  { id: "p2-huu-tai", label: "Hữu Tài (Chủ sở hữu chính sách)", role: "policy_owner" },
+  { id: "p3-chi-kha", label: "Chí Kha (Quản lý tri thức)", role: "steward" },
+  { id: "s5-ngoc-duy", label: "Ngọc Duy (Quản trị viên)", role: "administrator" },
+  { id: "p5-anh-khoa", label: "Anh Khoa (Quản trị & Bảo mật)", role: "administrator" },
 ];
 
 function resolveNextPath(): string {
@@ -53,7 +56,7 @@ export default function LoginPage() {
   async function doLogin(tokenValue: string) {
     const trimmed = tokenValue.trim();
     if (trimmed.length < 16) {
-      setError("Mã xác thực phải có ít nhất 16 ký tự.");
+      setError("Mã xác thực cần ít nhất 16 ký tự.");
       return;
     }
     setLoading(true);
@@ -62,7 +65,7 @@ export default function LoginPage() {
       await exchangeToken(trimmed);
       router.push(resolveNextPath());
     } catch (err) {
-      setError(formatApiError(err, "Không kết nối được tới máy chủ xác thực. Vui lòng thử lại."));
+      setError(formatApiError(err, "Không kết nối được máy chủ xác thực. Vui lòng thử lại."));
     } finally {
       setLoading(false);
     }
@@ -74,13 +77,44 @@ export default function LoginPage() {
   }
 
   return (
-    <div style={{ maxWidth: 520, margin: "24px auto", display: "grid", gap: 16 }}>
-      <div className="ckpa-card" style={{ display: "grid", gap: 14 }}>
-        <div style={{ display: "grid", gap: 4 }}>
-          <h1 style={{ margin: 0, fontSize: 18, fontWeight: 700 }}>Đăng nhập SongNhat CKPA</h1>
-          <p style={{ margin: 0, fontSize: 13, color: "var(--text-secondary)" }}>
-            Xác thực tài khoản nội bộ để tra cứu chính sách và quy trình CRM (tối đa 5 phiên đồng
-            thời).
+    <div style={{ maxWidth: 480, margin: "16px auto", display: "grid", gap: 16 }}>
+      <div className="ckpa-card" style={{ padding: 24, display: "grid", gap: 16 }}>
+        <div style={{ display: "grid", gap: 8 }}>
+          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+            <span
+              className="ckpa-brand-mark"
+              aria-hidden="true"
+              style={{ width: 34, height: 34, borderRadius: 8 }}
+            >
+              <svg
+                width="16"
+                height="16"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                strokeWidth="2.4"
+              >
+                <path d="M12 2L2 7l10 5 10-5-10-5z" />
+                <path d="M2 17l10 5 10-5" />
+              </svg>
+            </span>
+            <StatusBadge tone="crit" label="Hệ thống nội bộ" dot={false} />
+          </div>
+
+          <h1
+            style={{
+              margin: 0,
+              fontSize: 20,
+              fontWeight: 700,
+              color: "var(--brand-primary)",
+              letterSpacing: "-0.01em",
+            }}
+          >
+            Đăng nhập SongNhat CKPA
+          </h1>
+          <p style={{ margin: 0, fontSize: 13.5, color: "var(--text-secondary)", lineHeight: 1.55 }}>
+            Dùng mã xác thực nội bộ để tra cứu chính sách và quy trình CRM. Mỗi tài khoản hỗ trợ
+            tối đa 5 phiên hoạt động cùng lúc.
           </p>
         </div>
 
@@ -88,37 +122,44 @@ export default function LoginPage() {
           <div
             style={{
               background: "var(--ok-bg)",
+              border: "1px solid var(--ok-border)",
               color: "var(--ok-fg)",
               padding: "10px 12px",
-              borderRadius: 8,
+              borderRadius: "var(--radius-sm)",
               fontSize: 13,
+              lineHeight: 1.5,
             }}
           >
-            Đang đăng nhập với tài khoản <strong>{signedInEmail}</strong>. Bạn có thể chuyển sang{" "}
-            <a href="/chat" style={{ textDecoration: "underline", fontWeight: 600 }}>
+            Bạn đang đăng nhập với tài khoản <strong>{signedInEmail}</strong>. Mở ngay{" "}
+            <Link
+              href="/chat"
+              style={{ textDecoration: "underline", fontWeight: 600, color: "var(--ok-fg)" }}
+            >
               Tra cứu chính sách
-            </a>{" "}
-            hoặc đổi tài khoản bên dưới.
+            </Link>{" "}
+            hoặc đổi sang tài khoản khác bên dưới.
           </div>
         )}
 
-        <form onSubmit={handleSubmit} style={{ display: "grid", gap: 12 }}>
-          <label style={{ display: "grid", gap: 6, fontSize: 13, fontWeight: 600 }}>
+        <form onSubmit={handleSubmit} style={{ display: "grid", gap: 14 }}>
+          <label
+            style={{
+              display: "grid",
+              gap: 6,
+              fontSize: 13,
+              fontWeight: 600,
+              color: "var(--text-primary)",
+            }}
+          >
             <span>Mã xác thực SSO / OIDC</span>
             <input
               type="password"
+              className="ckpa-input"
               value={idToken}
               onChange={(e) => setIdToken(e.target.value)}
-              placeholder="Nhập mã SSO hoặc chọn bên dưới"
+              placeholder="Nhập mã SSO hoặc chọn tài khoản thử nghiệm bên dưới"
               autoComplete="off"
               disabled={loading}
-              style={{
-                width: "100%",
-                padding: "9px 12px",
-                borderRadius: 8,
-                border: "1px solid var(--border-subtle, #d1d5db)",
-                fontSize: 13.5,
-              }}
             />
           </label>
 
@@ -126,11 +167,12 @@ export default function LoginPage() {
             <div
               role="alert"
               style={{
-                background: "var(--err-bg, #fef2f2)",
-                color: "var(--err-fg, #b91c1c)",
-                padding: "9px 12px",
-                borderRadius: 8,
-                fontSize: 12.5,
+                background: "var(--err-bg)",
+                border: "1px solid var(--err-border)",
+                color: "var(--err-fg)",
+                padding: "10px 12px",
+                borderRadius: "var(--radius-sm)",
+                fontSize: 13,
                 wordBreak: "break-word",
               }}
             >
@@ -141,17 +183,8 @@ export default function LoginPage() {
           <button
             type="submit"
             disabled={loading || idToken.trim().length < 16}
-            style={{
-              padding: "10px 14px",
-              borderRadius: 8,
-              border: "none",
-              background: "var(--accent-primary, #1d4ed8)",
-              color: "#fff",
-              fontWeight: 600,
-              fontSize: 13.5,
-              cursor: loading || idToken.trim().length < 16 ? "not-allowed" : "pointer",
-              opacity: loading || idToken.trim().length < 16 ? 0.6 : 1,
-            }}
+            className="ckpa-btn ckpa-btn-primary"
+            style={{ width: "100%", minHeight: 40 }}
           >
             {loading ? "Đang xác thực..." : "Đăng nhập"}
           </button>
@@ -161,7 +194,7 @@ export default function LoginPage() {
       {SHOW_DEV_LOGIN && (
         <div className="ckpa-card" style={{ display: "grid", gap: 10 }}>
           <div style={{ fontSize: 12.5, fontWeight: 600, color: "var(--text-secondary)" }}>
-            Đăng nhập nhanh (môi trường thử nghiệm nội bộ)
+            Chọn nhanh tài khoản (môi trường thử nghiệm nội bộ)
           </div>
           <div style={{ display: "flex", flexWrap: "wrap", gap: 8 }}>
             {G1_DEV_ACCOUNTS.map((acc) => (
@@ -175,7 +208,7 @@ export default function LoginPage() {
                   void doLogin(assertion);
                 }}
                 className="ckpa-chip"
-                style={{ cursor: "pointer", padding: "6px 10px" }}
+                style={{ borderColor: "var(--border-subtle)" }}
               >
                 {acc.label}
               </button>

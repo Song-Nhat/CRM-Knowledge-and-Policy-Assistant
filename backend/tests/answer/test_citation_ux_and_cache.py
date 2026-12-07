@@ -447,16 +447,20 @@ def test_frontend_workspace_ux_citation_refinements() -> None:
     evidence_page = (REPO_ROOT / "frontend" / "src" / "app" / "evidence" / "page.tsx").read_text(
         encoding="utf-8"
     )
+    format_lib = (REPO_ROOT / "frontend" / "src" / "lib" / "format.ts").read_text(
+        encoding="utf-8"
+    )
 
     assert "resolveDefaultConfidenceNote" in renderer
     assert "getEmptyCitationMessage" in renderer
     assert 'allow_historical=true' in renderer
-    assert '.normalize("NFC")' in renderer
+    assert "normalizeVi" in renderer
     assert "memo(" in renderer
     assert 'data-testid="workspace-latency-badge"' in chat_page
-    assert "onOpenEvidence={setDrawerPassageId}" in chat_page
+    assert "onOpenEvidence={handleOpenEvidence}" in chat_page
     assert "onOpenEvidence={(id)" not in chat_page
-    assert '.normalize("NFC")' in evidence_page
+    assert "normalizeVi" in evidence_page
+    assert '.normalize("NFC")' in format_lib
 
 
 # ---------------------------------------------------------------------------

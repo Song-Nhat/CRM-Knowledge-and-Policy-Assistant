@@ -4,14 +4,18 @@ Gate: G1 | SRS: Mục 4.3, Mục 7.2, SRS-FR-06.1 | RFP: ANS03, ANS04, DEL02
 Responsible: P1..P5 (Platform & Policy Engineering), S1..S5 (Service & Retrieval Engineering)
 """
 
-from collections.abc import AsyncIterator
+import asyncio
+from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 
-from fastapi import APIRouter, FastAPI, Request, status
+import redis
+from fastapi import APIRouter, FastAPI, Request, Response, status
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
+from sqlalchemy import text
 
 from src.config import settings
+from src.db import AsyncSessionLocal
 from src.modules.answer.router import router as answer_router
 from src.modules.answer.router import service as answer_service
 from src.modules.answer.validation.router import router as validation_router
@@ -56,20 +60,15 @@ async def lifespan(_application: FastAPI) -> AsyncIterator[None]:
                 pass
 
 
-app = FastAPI(
-    title="SongNhat CRM Knowledge & Policy Assistant API",
-    version="0.1.0",
-    description="Grounded Vietnamese CRM policy assistant strictly scoped to SongNhat RFP.",
-    lifespan=lifespan,
-)
+_HARDENED_ENVS = frozenset({"staging", "production"})
 
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=settings.CORS_ORIGINS,
-    allow_credentials=True,
-    allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE"],
-    allow_headers=["Authorization", "Content-Type"],
-)
+
+def _build_app_docs_urls(env: str) -> dict[str, str | None]:
+    """Disable OpenAPI/Swagger endpoints in staging and production (SEC 06)."""
+    if env.strip().lower() in _HARDENED_ENVS:
+        return {"docs_url": None, "redoc_url": None, "openapi_url": None}
+    return {"docs_url": "/docs", "redoc_url": "/redoc", "openapi_url": "/openapi.json"}
+
 
 _EXCEPTION_STATUS_MAP: tuple[tuple[type[Exception], int, str], ...] = (
     (PolicyNotFound, status.HTTP_404_NOT_FOUND, "POLICY_NOT_FOUND"),
@@ -104,8 +103,6 @@ def _register_exception_handlers(application: FastAPI) -> None:
         application.add_exception_handler(exc_cls, _handler)
 
 
-_register_exception_handlers(app)
-
 API = "/api/v1"
 _MOUNTED_ROUTERS: tuple[tuple[APIRouter, str, str], ...] = (
     (identity_router, f"{API}/identity", "Identity"),
@@ -122,17 +119,111 @@ _MOUNTED_ROUTERS: tuple[tuple[APIRouter, str, str], ...] = (
     (selection_router, f"{API}/selection", "Selection"),
     (admin_router, f"{API}/admin", "Admin"),
 )
-for _router, _prefix, _tag in _MOUNTED_ROUTERS:
-    app.include_router(_router, prefix=_prefix, tags=[_tag])
 
 
-@app.get("/health", tags=["Health"])
-async def health() -> dict[str, object]:
-    """Liveness and governance-flag telemetry endpoint."""
-    return {
-        "status": "ok",
-        "version": "0.1.0",
-        "timezone": settings.APP_TIMEZONE,
-        "streaming_enabled": settings.ENABLE_ANSWER_STREAMING,
-        "mounted_modules": len(_MOUNTED_ROUTERS),
-    }
+async def _probe_runtime_dependencies() -> dict[str, str]:
+    """Probe database (SELECT 1) and Redis (PING) dependencies with short timeouts."""
+    db_status = "unavailable"
+    try:
+        async with AsyncSessionLocal() as session:
+            await asyncio.wait_for(session.execute(text("SELECT 1")), timeout=1.5)
+        db_status = "ok"
+    except Exception:
+        db_status = "unavailable"
+
+    def _ping_redis() -> str:
+        client = redis.from_url(settings.REDIS_URL, socket_connect_timeout=1, socket_timeout=1)
+        try:
+            return "ok" if client.ping() else "unavailable"
+        except Exception:
+            return "unavailable"
+        finally:
+            try:
+                client.close()
+            except Exception:
+                pass
+
+    redis_status = await asyncio.to_thread(_ping_redis)
+    return {"database": db_status, "redis": redis_status}
+
+
+def create_app(app_env: str | None = None) -> FastAPI:
+    """Build the FastAPI application with SEC 06 runtime headers and docs controls."""
+    docs_urls = _build_app_docs_urls(app_env if app_env is not None else settings.APP_ENV)
+    application = FastAPI(
+        title="SongNhat CRM Knowledge & Policy Assistant API",
+        version="0.1.0",
+        description="Grounded Vietnamese CRM policy assistant strictly scoped to SongNhat RFP.",
+        lifespan=lifespan,
+        docs_url=docs_urls["docs_url"],
+        redoc_url=docs_urls["redoc_url"],
+        openapi_url=docs_urls["openapi_url"],
+    )
+
+    application.add_middleware(
+        CORSMiddleware,
+        allow_origins=settings.CORS_ORIGINS,
+        allow_credentials=True,
+        allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE"],
+        allow_headers=["Authorization", "Content-Type"],
+    )
+
+    @application.middleware("http")
+    async def add_security_headers(
+        request: Request,
+        call_next: Callable[[Request], Awaitable[Response]],
+    ) -> Response:
+        response = await call_next(request)
+        response.headers.setdefault("X-Content-Type-Options", "nosniff")
+        response.headers.setdefault("X-Frame-Options", "DENY")
+        response.headers.setdefault("Referrer-Policy", "no-referrer")
+        if request.url.path.startswith("/api/"):
+            response.headers.setdefault("Cache-Control", "no-store")
+        effective_env = (app_env if app_env is not None else settings.APP_ENV).strip().lower()
+        if effective_env in _HARDENED_ENVS:
+            response.headers.setdefault(
+                "Strict-Transport-Security", "max-age=31536000; includeSubDomains"
+            )
+        return response
+
+    _register_exception_handlers(application)
+    for _router, _prefix, _tag in _MOUNTED_ROUTERS:
+        application.include_router(_router, prefix=_prefix, tags=[_tag])
+
+    @application.get("/health", tags=["Health"])
+    async def health() -> JSONResponse:
+        """Liveness and dependency-status telemetry endpoint."""
+        dependencies = await _probe_runtime_dependencies()
+        all_ok = all(val == "ok" for val in dependencies.values())
+        is_hardened = settings.APP_ENV.strip().lower() in _HARDENED_ENVS
+        healthy = all_ok or not is_hardened
+        payload: dict[str, object] = {
+            "status": "ok" if healthy else "degraded",
+            "version": "0.1.0",
+            "timezone": settings.APP_TIMEZONE,
+            "streaming_enabled": settings.ENABLE_ANSWER_STREAMING,
+            "mounted_modules": len(_MOUNTED_ROUTERS),
+            "dependencies": dependencies,
+        }
+        return JSONResponse(
+            status_code=status.HTTP_200_OK if healthy else status.HTTP_503_SERVICE_UNAVAILABLE,
+            content=payload,
+        )
+
+    @application.get("/ready", tags=["Health"])
+    async def ready() -> JSONResponse:
+        """Readiness probe verifying live database (SELECT 1) and Redis (PING)."""
+        dependencies = await _probe_runtime_dependencies()
+        all_ok = all(val == "ok" for val in dependencies.values())
+        return JSONResponse(
+            status_code=status.HTTP_200_OK if all_ok else status.HTTP_503_SERVICE_UNAVAILABLE,
+            content={
+                "status": "ready" if all_ok else "degraded",
+                "dependencies": dependencies,
+            },
+        )
+
+    return application
+
+
+app = create_app()

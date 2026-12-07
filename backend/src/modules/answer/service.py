@@ -5,6 +5,7 @@ import inspect
 import re
 import time
 import uuid
+from collections.abc import Awaitable, Callable
 from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import date
@@ -20,8 +21,9 @@ from src.modules.answer.models import AnswerCitationRecord, AnswerPackageRecord
 from src.modules.answer.schemas import AnswerCitation, AnswerPackage, AnswerQueryRequest
 from src.modules.answer.validation.service import ValidationService
 from src.modules.audit.service import AuditService
-from src.modules.knowledge.retrieval.service import RetrievalService
+from src.modules.knowledge.retrieval.service import RetrievalService, _get_tz, _to_vn_date
 from src.modules.knowledge.schemas import PassageSummary
+from src.modules.policy.models import PolicyVersion
 from src.modules.policy.schemas import ApplicabilityCandidate, CriticalFieldItem
 from src.modules.policy.selection.o1_context import (
     CustomerContextO1,
@@ -41,7 +43,7 @@ from src.shared.contracts import (
     RetrievalPort,
     ValidationGatePort,
 )
-from src.shared.enums import AnswerStatus
+from src.shared.enums import AnswerStatus, UserRole
 from src.shared.exceptions import AccessDenied
 from src.shared.injection_guard import (
     UntrustedSource,
@@ -51,6 +53,10 @@ from src.shared.injection_guard import (
     scan_llm_output_for_leaks,
 )
 from src.shared.pii_guard import scan_query_for_pii
+
+_FUTURE_PREVIEW_ALLOWED_ROLES: frozenset[UserRole] = frozenset(
+    {UserRole.POLICY_OWNER, UserRole.STEWARD, UserRole.ADMINISTRATOR}
+)
 
 INTERNAL_USE_WARNING_VI = (
     "Hướng dẫn làm việc nội bộ — nhân viên phải kiểm tra hoàn cảnh, nguồn hiện hành và thẩm quyền "
@@ -117,7 +123,7 @@ def parse_scope_dimensions_6dim(scope_str: str) -> dict[str, str]:
 
 @dataclass(frozen=True, slots=True)
 class PipelineStageTimings:
-    """Measured per-stage durations (ms) for OPS 02 latency diagnostics."""
+    """Measured per-stage durations (ms) and token usage for OPS 02/06 telemetry."""
 
     layer1_guard_quota_ms: float = 0.0
     layer2_policy_gate_ms: float = 0.0
@@ -127,6 +133,21 @@ class PipelineStageTimings:
     layer5_validation_ms: float = 0.0
     layer5_persist_audit_ms: float = 0.0
     total_ms: float = 0.0
+    input_tokens: int = 0
+    output_tokens: int = 0
+
+    def as_dict(self) -> dict[str, float]:
+        """Return stage duration timings (ms) as a JSON-serializable dict."""
+        return {
+            "layer1_guard_quota_ms": self.layer1_guard_quota_ms,
+            "layer2_policy_gate_ms": self.layer2_policy_gate_ms,
+            "layer3_retrieval_ms": self.layer3_retrieval_ms,
+            "layer4_prompt_build_ms": self.layer4_prompt_build_ms,
+            "layer4_llm_ms": self.layer4_llm_ms,
+            "layer5_validation_ms": self.layer5_validation_ms,
+            "layer5_persist_audit_ms": self.layer5_persist_audit_ms,
+            "total_ms": self.total_ms,
+        }
 
 
 _LAST_STAGE_TIMINGS: ContextVar[PipelineStageTimings | None] = ContextVar(
@@ -412,6 +433,7 @@ class AnswerOrchestratorService:
         candidates: list[ApplicabilityCandidate] | None = None,
         critical_fields: list[CriticalFieldItem] | None = None,
         emergency_disabled: bool = False,
+        emergency_disable_checker: Callable[[], Awaitable[bool]] | None = None,
         is_regenerate: bool = False,
     ) -> AnswerPackage:
         """Execute 5-layer Modular Monolith + Deterministic Policy Gate + Constrained RAG flow."""
@@ -422,6 +444,7 @@ class AnswerOrchestratorService:
             candidates=candidates,
             critical_fields=critical_fields,
             emergency_disabled=emergency_disabled,
+            emergency_disable_checker=emergency_disable_checker,
             is_regenerate=is_regenerate,
         )
         return pkg
@@ -435,6 +458,7 @@ class AnswerOrchestratorService:
         candidates: list[ApplicabilityCandidate] | None = None,
         critical_fields: list[CriticalFieldItem] | None = None,
         emergency_disabled: bool = False,
+        emergency_disable_checker: Callable[[], Awaitable[bool]] | None = None,
         is_regenerate: bool = False,
     ) -> tuple[AnswerPackage, PipelineStageTimings]:
         """Execute 5-layer flow and return (AnswerPackage, PipelineStageTimings) [CKPA-105]."""
@@ -446,6 +470,8 @@ class AnswerOrchestratorService:
         t_l4_llm = 0.0
         t_l5_val = 0.0
         t_l5_persist = 0.0
+        in_tokens = 0
+        out_tokens = 0
 
         def _finish(
             pkg_out: AnswerPackage,
@@ -459,12 +485,19 @@ class AnswerOrchestratorService:
                 layer5_validation_ms=round(t_l5_val, 3),
                 layer5_persist_audit_ms=round(t_l5_persist, 3),
                 total_ms=round((time.perf_counter() - t_start) * 1000.0, 3),
+                input_tokens=in_tokens,
+                output_tokens=out_tokens,
             )
             _LAST_STAGE_TIMINGS.set(timings)
             return pkg_out, timings
 
         t1_s = time.perf_counter()
         self._assert_non_streaming()
+        if request.allow_future_preview and not (user.roles & _FUTURE_PREVIEW_ALLOWED_ROLES):
+            raise AccessDenied(
+                "FUTURE_PREVIEW_FORBIDDEN: Chỉ Policy Owner, Steward hoặc Administrator "
+                "mới được xem trước chính sách chưa hiệu lực (SEC 01)."
+            )
         if request.task_id and db is not None:
             existing_owner_id = (
                 await db.execute(
@@ -491,7 +524,7 @@ class AnswerOrchestratorService:
 
         # Layer 1: Emergency disable, out-of-scope boundary, quota, and injection scan.
         # --- CKPA-97 / ANS 08 / SC-06: Injection scan on all untrusted inputs ---
-        injection_scan = scan_for_injection(request.question, UntrustedSource.USER_QUESTION)
+        injection_scan = scan_for_injection(llm_question, UntrustedSource.USER_QUESTION)
         if injection_scan.has_injection:
             t_l1 = (time.perf_counter() - t1_s) * 1000.0
             pkg = self._build_answer_package(
@@ -622,7 +655,7 @@ class AnswerOrchestratorService:
         ):
             t3_pre_s = time.perf_counter()
             pre_spec = HybridQuerySpec(
-                query=request.question,
+                query=llm_question,
                 governing_date=effective_requested_date,
                 scope_filter=effective_scope,
                 applicable_version_ids=(),
@@ -739,7 +772,7 @@ class AnswerOrchestratorService:
             ][: settings.ANSWER_MAX_PASSAGES]
         else:
             spec = HybridQuerySpec(
-                query=request.question,
+                query=llm_question,
                 governing_date=gate.governing_date,
                 scope_filter=effective_scope,
                 applicable_version_ids=effective_version_ids,
@@ -828,7 +861,7 @@ class AnswerOrchestratorService:
                     clause_ref=p.clause_ref,
                     quoted_text=p.content[:300],
                     evidence_url=f"/api/v1/knowledge/passages/{p.passage_id}",
-                    effective_date=p.effective_from.date(),
+                    effective_date=_to_vn_date(p.effective_from, _get_tz(settings.APP_TIMEZONE)),
                 )
                 for p in passages[: settings.ANSWER_MAX_PASSAGES]
             ]
@@ -907,9 +940,53 @@ class AnswerOrchestratorService:
         )
         t_l4_prompt = (time.perf_counter() - t4p_s) * 1000.0
 
+        pre_reserve_fn = getattr(self._audit_meter, "reserve_pre_llm_quota_atomic", None)
+        if (
+            db is not None
+            and callable(pre_reserve_fn)
+            and (
+                isinstance(self._audit_meter, AuditService)
+                or inspect.iscoroutinefunction(pre_reserve_fn)
+            )
+        ):
+            pre_quota = await pre_reserve_fn(
+                db,
+                task_id=task_id,
+                answer_package_id=answer_id,
+                fail_closed=False,
+            )
+            if pre_quota is not None and not getattr(pre_quota, "allowed", True):
+                pkg = self._build_answer_package(
+                    answer_id=answer_id,
+                    task_id=task_id,
+                    status=AnswerStatus.HOLD,
+                    request=request,
+                    effective_scope=effective_scope,
+                    o1_enabled=o1_enabled,
+                    o1_record=o1_record,
+                    governing_date=gate.governing_date,
+                    is_historical=gate.is_historical,
+                    is_future_preview=gate.is_future_preview,
+                    guidance_text=(
+                        "Hệ thống đạt giới hạn ngân sách tháng (OPS 08); kết luận HOLD để chờ "
+                        "xử lý thủ công từ chủ sở hữu chính sách."
+                    ),
+                    critical_fields=list(effective_critical_fields),
+                    hold_reason=getattr(pre_quota, "reason", None)
+                    or "OPS 08 monthly quota exceeded before LLM call.",
+                    pii_warning=pii_warning,
+                    snapshot_age_hours=gate.snapshot_age_hours,
+                )
+                tp_s = time.perf_counter()
+                out = await self._record_and_return(db, user, pkg)
+                t_l5_persist = (time.perf_counter() - tp_s) * 1000.0
+                return _finish(out)
+
         t4l_s = time.perf_counter()
         gen_res = await self._llm_generator.generate(gen_req)
         t_l4_llm = (time.perf_counter() - t4l_s) * 1000.0
+        in_tokens = gen_res.input_tokens
+        out_tokens = gen_res.output_tokens
 
         # --- CKPA-97 / SEC 05 / SC-09: Final Non-Streaming Gate ---
         # LLM output đã được buffer hoàn toàn ở server (không stream). Kiểm tra leak TRƯỚC
@@ -1041,6 +1118,8 @@ class AnswerOrchestratorService:
         authoritative_passages = await self._retrieval_port.fetch_authoritative_passages(
             user, passage_ids, db
         )
+        if not emergency_disabled and emergency_disable_checker is not None:
+            emergency_disabled = bool(await emergency_disable_checker())
         verified = self._validation_gate.verify_final_delivery(
             user,
             candidate_pkg,
@@ -1134,8 +1213,6 @@ class AnswerOrchestratorService:
         output_tokens: int = 0,
         is_error: bool = False,
     ) -> AnswerPackage:
-        if db is not None:
-            await self._persist_answer_package(db, user, package)
         is_hold = package.status in {
             AnswerStatus.HOLD,
             AnswerStatus.HOLD_AND_REFER,
@@ -1164,8 +1241,13 @@ class AnswerOrchestratorService:
             if (
                 quota_status is not None
                 and not getattr(quota_status, "allowed", True)
-                and package.status == AnswerStatus.ANSWERED
+                and package.status
+                in {AnswerStatus.ANSWERED, AnswerStatus.ANSWERED_WITH_CONDITIONS}
             ):
+                hold_guidance = (
+                    "Đã đạt giới hạn định mức sử dụng hàng tháng; "
+                    "hệ thống tạm dừng an toàn."
+                )
                 package = package.model_copy(
                     update={
                         "status": AnswerStatus.HOLD,
@@ -1175,14 +1257,15 @@ class AnswerOrchestratorService:
                         ),
                         "citations": [],
                         "verbatim_quotes": [],
-                        "guidance_text": (
-                            "Đã đạt giới hạn định mức sử dụng hàng tháng; "
-                            "hệ thống tạm dừng an toàn."
-                        ),
+                        "guidance_text": hold_guidance,
+                        "guidance_word_count": count_vietnamese_words(hold_guidance),
+                        "referral_target": package.referral_target or "policy_owner",
                     }
                 )
-                await self._persist_answer_package(db, user, package)
+            await self._persist_answer_package(db, user, package)
         else:
+            if db is not None:
+                await self._persist_answer_package(db, user, package)
             await self._audit_meter.record_usage_meter(
                 db,
                 task_id=package.task_id,
@@ -1261,6 +1344,26 @@ class AnswerOrchestratorService:
                 )
             )
 
+        missing_dv_ids = {
+            citation.document_version_id
+            for citation in package.citations
+            if not any(
+                field.document_version_id == citation.document_version_id
+                and field.policy_version_id is not None
+                for field in package.critical_fields
+            )
+        }
+        pv_by_dv: dict[str, list[str]] = {}
+        if missing_dv_ids:
+            pv_res = await db.execute(
+                select(PolicyVersion.document_version_id, PolicyVersion.id).where(
+                    PolicyVersion.document_version_id.in_(missing_dv_ids)
+                )
+            )
+            if pv_res is not None and hasattr(pv_res, "all"):
+                for dv_id, pv_id in pv_res.all():
+                    pv_by_dv.setdefault(str(dv_id), []).append(str(pv_id))
+
         for citation in package.citations:
             related_policy_versions: set[str] = {
                 field.policy_version_id
@@ -1268,8 +1371,12 @@ class AnswerOrchestratorService:
                 if field.document_version_id == citation.document_version_id
                 and field.policy_version_id is not None
             }
+            if not related_policy_versions:
+                related_policy_versions = set(pv_by_dv.get(citation.document_version_id, ()))
             policy_version_ids: list[str | None] = (
-                list(related_policy_versions) if related_policy_versions else [None]
+                [cast(str | None, pv) for pv in sorted(related_policy_versions)]
+                if related_policy_versions
+                else [None]
             )
             for policy_version_id in policy_version_ids:
                 db.add(

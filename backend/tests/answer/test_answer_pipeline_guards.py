@@ -243,7 +243,7 @@ async def test_pipeline_passes_scope_filter_to_policy_service_and_supports_legac
     )
     req = AnswerQueryRequest(
         question="Ngưỡng đơn hàng lớn là bao nhiêu?",
-        governing_date=date(2026, 12, 6),
+        governing_date=None,
         scope="company:SN;customer_group:b2b",
     )
     pkg = await svc.execute_pipeline(_user(), req, db=None, candidates=candidates)

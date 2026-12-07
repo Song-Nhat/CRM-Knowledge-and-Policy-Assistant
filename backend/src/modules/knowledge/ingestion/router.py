@@ -19,6 +19,29 @@ from src.shared.enums import BatchType, UserRole
 
 router = APIRouter()
 service = IngestionService()
+MAX_CSV_UPLOAD_BYTES = 10 * 1024 * 1024
+_UPLOAD_CHUNK_BYTES = 64 * 1024
+
+
+async def _read_bounded_upload(
+    upload: UploadFile, *, max_bytes: int | None = None
+) -> bytes:
+    """Read an UploadFile in bounded chunks, failing closed with HTTP 413 if > max_bytes."""
+    limit = MAX_CSV_UPLOAD_BYTES if max_bytes is None else max_bytes
+    chunks: list[bytes] = []
+    total = 0
+    while True:
+        chunk = await upload.read(_UPLOAD_CHUNK_BYTES)
+        if not chunk:
+            break
+        total += len(chunk)
+        if total > limit:
+            raise HTTPException(
+                status_code=413,
+                detail=f"Uploaded file exceeds maximum allowed size of {limit} bytes.",
+            )
+        chunks.append(chunk)
+    return b"".join(chunks)
 
 
 @router.post("/csv/validate", response_model=CsvValidationReport)
@@ -34,8 +57,10 @@ async def validate_csv_batch(
 ) -> CsvValidationReport:
     """Dry-run validate a UTF-8 passages or critical_fields CSV batch with DAT 08 quarantine."""
     _ = current_user
-    raw_bytes = await file.read()
-    manifest_bytes = await manifest_file.read() if manifest_file is not None else None
+    raw_bytes = await _read_bounded_upload(file)
+    manifest_bytes = (
+        await _read_bounded_upload(manifest_file) if manifest_file is not None else None
+    )
     return service.validate_csv_bytes(
         raw_bytes,
         source_type=source_type,
@@ -61,13 +86,15 @@ async def import_csv_batch(
 ) -> CsvValidationReport:
     """Validate and durably stage accepted rows and quarantine issues for one CSV batch."""
     try:
+        raw_bytes = await _read_bounded_upload(file)
+        manifest_bytes = await _read_bounded_upload(manifest_file)
         return await service.import_csv_bytes(
             db,
-            await file.read(),
+            raw_bytes,
             source_type=source_type,
             batch_type=batch_type,
             expected_rows=expected_rows,
-            manifest_bytes=await manifest_file.read(),
+            manifest_bytes=manifest_bytes,
             idempotency_key=idempotency_key,
             submitted_by=current_user.user_id,
             batch_timestamp=batch_timestamp,

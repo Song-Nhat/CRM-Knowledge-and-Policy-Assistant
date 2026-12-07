@@ -22,6 +22,8 @@ import re
 from dataclasses import dataclass, field
 from enum import StrEnum
 
+from src.shared.pii_guard import scan_query_for_pii
+
 logger = logging.getLogger(__name__)
 
 # ---------------------------------------------------------------------------
@@ -245,7 +247,7 @@ def scan_for_injection(text: str, source: UntrustedSource) -> InjectionScanResul
                 "source": source.value,
                 "matched_patterns": matched,
                 "has_suspicious_base64": has_b64,
-                "text_preview": text[:200],
+                "text_preview": scan_query_for_pii(text).redacted_preview[:200],
             },
         )
     else:

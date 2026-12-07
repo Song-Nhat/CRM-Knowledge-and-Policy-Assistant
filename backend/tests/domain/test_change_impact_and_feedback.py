@@ -15,6 +15,7 @@ from src.modules.collaboration.feedback.schemas import FeedbackCreateRequest
 from src.modules.collaboration.feedback.service import FeedbackService
 from src.modules.knowledge.change_impact import ChangeImpactService
 from src.modules.knowledge.models import ChangeImpactReport
+from src.modules.policy.models import PolicyVersion
 from src.shared.auth import AuthenticatedUser
 from src.shared.enums import AnswerStatus, FeedbackReason, UserRole
 from src.shared.exceptions import AccessDenied
@@ -54,6 +55,7 @@ async def test_answer_citations_are_persisted_and_change_impact_marks_answer_sta
         AnswerPackageRecord.__table__,
         AnswerCitationRecord.__table__,
         ChangeImpactReport.__table__,
+        PolicyVersion.__table__,
     ]
     engine, session = _create_session(tables)
     try:
@@ -121,6 +123,7 @@ async def test_change_impact_marks_each_matching_answer_once_across_both_version
         AnswerPackageRecord.__table__,
         AnswerCitationRecord.__table__,
         ChangeImpactReport.__table__,
+        PolicyVersion.__table__,
     ]
     engine, session = _create_session(tables)
     try:
@@ -214,6 +217,7 @@ async def test_stale_answer_is_blocked_and_reports_active_view_refresh_limit() -
         AnswerPackageRecord.__table__,
         AnswerCitationRecord.__table__,
         ChangeImpactReport.__table__,
+        PolicyVersion.__table__,
     ]
     engine, session = _create_session(tables)
     try:

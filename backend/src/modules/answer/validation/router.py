@@ -111,13 +111,21 @@ async def verify_authoritative_state(
     policy_version_ids = {
         link.policy_version_id for link in stored_links if link.policy_version_id
     }
+    missing_dv_ids = {
+        link.document_version_id
+        for link in stored_links
+        if link.policy_version_id is None and link.document_version_id
+    }
 
-    if policy_version_ids:
-        policy_versions = (
-            await db.execute(
-                select(PolicyVersion).where(PolicyVersion.id.in_(policy_version_ids))
-            )
-        ).scalars().all()
+    if policy_version_ids or missing_dv_ids:
+        filters = []
+        if policy_version_ids:
+            filters.append(PolicyVersion.id.in_(policy_version_ids))
+        if missing_dv_ids:
+            filters.append(PolicyVersion.document_version_id.in_(missing_dv_ids))
+        pv_where = filters[0] if len(filters) == 1 else (filters[0] | filters[1])
+        policy_versions = (await db.execute(select(PolicyVersion).where(pv_where))).scalars().all()
+        policy_version_ids.update(pv.id for pv in policy_versions)
         for policy_version in policy_versions:
             status = PolicyLifecycleStatus(policy_version.status)
             if status in {
@@ -155,30 +163,33 @@ async def verify_authoritative_state(
                     active_view_refresh_interval_seconds=ACTIVE_VIEW_REFRESH_INTERVAL_SECONDS,
                 )
 
-        invalid_fields = (
-            await db.execute(
-                select(CriticalField).where(
-                    CriticalField.policy_version_id.in_(policy_version_ids),
-                    (
-                        CriticalField.is_tombstoned.is_(True)
-                        | CriticalField.status.in_(
-                            {
-                                PolicyLifecycleStatus.WITHDRAWN.value,
-                                PolicyLifecycleStatus.QUARANTINED.value,
-                            }
-                        )
-                    ),
+        if policy_version_ids:
+            invalid_fields = (
+                await db.execute(
+                    select(CriticalField).where(
+                        CriticalField.policy_version_id.in_(policy_version_ids),
+                        (
+                            CriticalField.is_tombstoned.is_(True)
+                            | CriticalField.status.in_(
+                                {
+                                    PolicyLifecycleStatus.WITHDRAWN.value,
+                                    PolicyLifecycleStatus.QUARANTINED.value,
+                                }
+                            )
+                        ),
+                    )
                 )
-            )
-        ).scalars().all()
-        if invalid_fields:
-            return FinalValidationResponse(
-                is_valid=False,
-                stale=True,
-                verified_citations_count=0,
-                errors=["One or more authoritative critical fields are withdrawn or quarantined."],
-                active_view_refresh_interval_seconds=ACTIVE_VIEW_REFRESH_INTERVAL_SECONDS,
-            )
+            ).scalars().all()
+            if invalid_fields:
+                return FinalValidationResponse(
+                    is_valid=False,
+                    stale=True,
+                    verified_citations_count=0,
+                    errors=[
+                        "One or more authoritative critical fields are withdrawn or quarantined."
+                    ],
+                    active_view_refresh_interval_seconds=ACTIVE_VIEW_REFRESH_INTERVAL_SECONDS,
+                )
 
     passage_ids = [citation.passage_id for citation in citations]
     try:

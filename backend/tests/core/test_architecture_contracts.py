@@ -926,6 +926,7 @@ async def test_orchestrator_with_openai_gateway_answers_and_marks_stale_on_withd
     from src.modules.audit.models import AuditLog, UsageCostMeter
     from src.modules.knowledge.change_impact import ChangeImpactService
     from src.modules.knowledge.models import ChangeImpactReport
+    from src.modules.policy.models import PolicyVersion
 
     class _SessionAdapter:
         def __init__(self, session: Session) -> None:
@@ -998,6 +999,7 @@ async def test_orchestrator_with_openai_gateway_answers_and_marks_stale_on_withd
             ChangeImpactReport.__table__,
             UsageCostMeter.__table__,
             AuditLog.__table__,
+            PolicyVersion.__table__,
         ],
     )
     with Session(engine) as session:

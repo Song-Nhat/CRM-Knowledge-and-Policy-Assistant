@@ -11,6 +11,11 @@ import type {
   FeedbackCandidateItem,
   LifecycleTransitionResponse,
   PassageSummary,
+  PilotEffortCreateRequest,
+  PilotEffortListResponse,
+  PilotEffortLogItem,
+  PilotEffortOutcome,
+  PolicyLifecycleStatus,
   ReferralItem,
   SnapshotAgeResponse,
   UnansweredTopicCount,
@@ -37,6 +42,17 @@ const MOCK_PASSAGE: PassageSummary = {
   is_tombstoned: false,
 };
 
+const MOCK_WITHDRAWN_PASSAGE: PassageSummary = {
+  ...MOCK_PASSAGE,
+  passage_id: "PSG-WITHDRAWN-000",
+  document_version_id: "DVER-000",
+  clause_ref: "Điều 4.1 (bản cũ)",
+  status: "withdrawn",
+  effective_from: "2025-01-01",
+  effective_to: "2025-12-31",
+  is_tombstoned: true,
+};
+
 const MOCK_LINEAGE: DocumentLineageResponse = {
   document_id: "DOC-001",
   title: "Chính sách Chiết khấu Thương mại B2B",
@@ -50,6 +66,14 @@ const MOCK_LINEAGE: DocumentLineageResponse = {
       recorded_at: "2026-01-01T08:00:00+07:00",
       effective_from: "2026-01-01",
       effective_to: null,
+      supersedes: "DVER-000",
+    },
+    {
+      document_version_id: "DVER-000",
+      status: "withdrawn",
+      recorded_at: "2025-01-01T08:00:00+07:00",
+      effective_from: "2025-01-01",
+      effective_to: "2025-12-31",
       supersedes: null,
     },
   ],
@@ -118,11 +142,30 @@ const MOCK_ANSWER_PACKAGE: AnswerPackage = {
   hold_reason: null,
   uncertainty_note: null,
   referral_target: null,
-  internal_use_warning: "Hướng dẫn nội bộ — kiểm tra nguồn hiện hành và thẩm quyền trước khi thực thi.",
+  internal_use_warning:
+    "Hướng dẫn nội bộ — kiểm tra nguồn hiện hành và thẩm quyền trước khi thực thi.",
   o1_enabled: false,
   o1_record: null,
   snapshot_age_hours: 2,
   llm_calls_used: 1,
+};
+
+const MOCK_HOLD_ANSWER_PACKAGE: AnswerPackage = {
+  ...MOCK_ANSWER_PACKAGE,
+  answer_id: "ANS-HOLD-001",
+  task_id: "TASK-HOLD-001",
+  status: "hold_and_refer",
+  original_question: "Báo giá chiết khấu ngoại lệ 25% cho khách B2B cần hồ sơ gì?",
+  guidance_text:
+    "Chưa đủ căn cứ chính sách hiệu lực cho mức chiết khấu 25%; hệ thống tạm dừng kết luận và đề nghị chuyển Chủ sở hữu chính sách.",
+  guidance_word_count: 24,
+  verbatim_quotes: [],
+  citations: [],
+  critical_fields: [],
+  missing_facts: ["Phê duyệt ngoại lệ của Ban Giám đốc"],
+  hold_reason: "Mức chiết khấu 25% vượt ngưỡng tối đa 15% trong chính sách hiện hành.",
+  uncertainty_note: "Không suy đoán ngoại lệ ngoài phạm vi văn bản hiệu lực.",
+  referral_target: "policy_owner",
 };
 
 const MOCK_REFERRALS: ReferralItem[] = [
@@ -222,15 +265,112 @@ const MOCK_CHANGE_IMPACTS: ChangeImpactReportItem[] = [
   },
 ];
 
-async function seedAuthSession(page: Page) {
-  await page.addInitScript((profile) => {
+const INITIAL_EFFORT_LOGS: PilotEffortLogItem[] = [
+  {
+    id: "EFF-001",
+    task_id: "TASK-001",
+    answer_package_id: "ANS-001",
+    actor_id: MOCK_USER_PROFILE.user_id,
+    pilot_arm: "arm_b_ckpa",
+    outcome: "resolved",
+    lookup_seconds: 12,
+    verify_seconds: 18,
+    manual_rework_seconds: 0,
+    total_seconds: 30,
+    is_lost_effort: false,
+    note: "Đã đối chiếu điều khoản chiết khấu B2B",
+    created_at: "2026-12-06T09:30:00+07:00",
+  },
+];
+
+const EFFORT_NOTE_PHONE_RE = /(?:\+84|0)(?:3|5|7|8|9)(?:[\s.-]?\d){8}\b/;
+const EFFORT_NOTE_EMAIL_RE = /\b[\w.+-]+@[\w-]+\.[\w.-]+\b/;
+
+function buildEffortListResponse(items: PilotEffortLogItem[]): PilotEffortListResponse {
+  const byOutcome: Record<PilotEffortOutcome, number> = {
+    resolved: 0,
+    needs_referral: 0,
+    manual_lookup_needed: 0,
+    unused_or_abandoned: 0,
+  };
+  let totalSeconds = 0;
+  let lostEffortCount = 0;
+  let totalLostSeconds = 0;
+
+  for (const item of items) {
+    byOutcome[item.outcome] = (byOutcome[item.outcome] ?? 0) + 1;
+    totalSeconds += item.total_seconds;
+    if (item.is_lost_effort) {
+      lostEffortCount += 1;
+      totalLostSeconds += item.total_seconds;
+    }
+  }
+
+  return {
+    timezone: "Asia/Ho_Chi_Minh",
+    summary: {
+      distinct_tasks: new Set(items.map((item) => item.task_id)).size,
+      total_logs: items.length,
+      avg_total_seconds: items.length > 0 ? totalSeconds / items.length : 0,
+      resolved_count: byOutcome.resolved,
+      resolved_rate: items.length > 0 ? byOutcome.resolved / items.length : 0,
+      lost_effort_count: lostEffortCount,
+      total_lost_seconds: totalLostSeconds,
+      by_outcome: byOutcome,
+    },
+    items,
+  };
+}
+
+function buildEffortCsv(items: PilotEffortLogItem[]): string {
+  const headers = [
+    "id",
+    "task_id",
+    "answer_package_id",
+    "actor_id",
+    "pilot_arm",
+    "outcome",
+    "lookup_seconds",
+    "verify_seconds",
+    "manual_rework_seconds",
+    "total_seconds",
+    "is_lost_effort",
+    "note",
+    "created_at_vn",
+  ];
+  const rows = items.map((item) =>
+    [
+      item.id,
+      item.task_id,
+      item.answer_package_id ?? "",
+      item.actor_id,
+      item.pilot_arm,
+      item.outcome,
+      item.lookup_seconds,
+      item.verify_seconds,
+      item.manual_rework_seconds,
+      item.total_seconds,
+      item.is_lost_effort ? "true" : "false",
+      `"${(item.note ?? "").replace(/"/g, '""')}"`,
+      item.created_at,
+    ].join(",")
+  );
+  return `\uFEFF${headers.join(",")}\n${rows.join("\n")}\n`;
+}
+
+async function seedAuthSession(
+  page: Page,
+  profile: typeof MOCK_USER_PROFILE = MOCK_USER_PROFILE
+) {
+  await page.addInitScript((userProfile) => {
     window.sessionStorage.setItem("ckpa_access_token", "mock-jwt-token-for-e2e-tests");
-    window.sessionStorage.setItem("ckpa_user_profile", JSON.stringify(profile));
-  }, MOCK_USER_PROFILE);
+    window.sessionStorage.setItem("ckpa_user_profile", JSON.stringify(userProfile));
+  }, profile);
 }
 
 async function setupApiMocks(page: Page) {
   let referralsState: ReferralItem[] = MOCK_REFERRALS.map((item) => ({ ...item }));
+  let effortLogsState: PilotEffortLogItem[] = INITIAL_EFFORT_LOGS.map((item) => ({ ...item }));
   let emergencyState: EmergencyDisableState = {
     disabled: false,
     reason: null,
@@ -272,10 +412,36 @@ async function setupApiMocks(page: Page) {
         },
       });
     }
+    if (method === "POST" && path.endsWith("/api/v1/retrieval/search")) {
+      const body = (route.request().postDataJSON() ?? {}) as {
+        statuses?: PolicyLifecycleStatus[];
+      };
+      const pool: PassageSummary[] = [MOCK_PASSAGE, MOCK_WITHDRAWN_PASSAGE];
+      const filtered =
+        Array.isArray(body.statuses) && body.statuses.length > 0
+          ? pool.filter((item) => body.statuses!.includes(item.status))
+          : pool;
+      return route.fulfill({
+        json: {
+          passages: filtered,
+          total_candidates_filtered: filtered.length,
+        },
+      });
+    }
     if (method === "GET" && path.includes("/api/v1/knowledge/passages/")) {
+      if (path.endsWith(`/${MOCK_WITHDRAWN_PASSAGE.passage_id}`)) {
+        return route.fulfill({
+          status: 409,
+          json: { detail: "Tài liệu đã bị thu hồi." },
+        });
+      }
       return route.fulfill({ json: MOCK_PASSAGE });
     }
-    if (method === "GET" && path.includes("/api/v1/knowledge/documents/") && path.endsWith("/lineage")) {
+    if (
+      method === "GET" &&
+      path.includes("/api/v1/knowledge/documents/") &&
+      path.endsWith("/lineage")
+    ) {
       return route.fulfill({ json: MOCK_LINEAGE });
     }
     if (method === "GET" && path.endsWith("/api/v1/knowledge/snapshot-age")) {
@@ -312,6 +478,55 @@ async function setupApiMocks(page: Page) {
     }
     if (method === "GET" && path.endsWith("/api/v1/audit/cost-meter")) {
       return route.fulfill({ json: MOCK_COST_METER });
+    }
+    if (method === "POST" && path.endsWith("/api/v1/audit/effort-logs")) {
+      const body = route.request().postDataJSON() as PilotEffortCreateRequest;
+      const note = body.note?.trim() ?? "";
+      if (note && (EFFORT_NOTE_PHONE_RE.test(note) || EFFORT_NOTE_EMAIL_RE.test(note))) {
+        return route.fulfill({
+          status: 422,
+          json: {
+            detail: "Ghi chú chứa dữ liệu nhạy cảm (SĐT/Email). Vui lòng ẩn danh trước khi lưu.",
+          },
+        });
+      }
+      const lookupSeconds = Math.max(0, Math.round(body.lookup_seconds ?? 0));
+      const verifySeconds = Math.max(0, Math.round(body.verify_seconds ?? 0));
+      const reworkSeconds = Math.max(0, Math.round(body.manual_rework_seconds ?? 0));
+      const created: PilotEffortLogItem = {
+        id: `EFF-${String(effortLogsState.length + 1).padStart(3, "0")}`,
+        task_id: body.task_id,
+        answer_package_id: body.answer_package_id ?? null,
+        actor_id: MOCK_USER_PROFILE.user_id,
+        pilot_arm: body.pilot_arm ?? "arm_b_ckpa",
+        outcome: body.outcome,
+        lookup_seconds: lookupSeconds,
+        verify_seconds: verifySeconds,
+        manual_rework_seconds: reworkSeconds,
+        total_seconds: lookupSeconds + verifySeconds + reworkSeconds,
+        is_lost_effort: body.outcome !== "resolved" || reworkSeconds > 0,
+        note: note || null,
+        created_at: "2026-12-06T10:15:00+07:00",
+      };
+      effortLogsState = [created, ...effortLogsState];
+      return route.fulfill({ status: 201, json: created });
+    }
+    if (method === "GET" && path.endsWith("/api/v1/audit/effort-logs/export.csv")) {
+      return route.fulfill({
+        status: 200,
+        contentType: "text/csv; charset=utf-8",
+        headers: {
+          "Content-Disposition": 'attachment; filename="ckpa-pilot-effort.csv"',
+        },
+        body: buildEffortCsv(effortLogsState),
+      });
+    }
+    if (method === "GET" && path.endsWith("/api/v1/audit/effort-logs")) {
+      const outcomeFilter = url.searchParams.get("outcome") as PilotEffortOutcome | null;
+      const filtered = outcomeFilter
+        ? effortLogsState.filter((item) => item.outcome === outcomeFilter)
+        : effortLogsState;
+      return route.fulfill({ json: buildEffortListResponse(filtered) });
     }
     if (method === "GET" && path.endsWith("/api/v1/admin/ops-summary")) {
       return route.fulfill({ json: MOCK_ADMIN_SUMMARY });
@@ -407,9 +622,11 @@ test("Home page renders AppShell sidebar links, manual fallback banner, and 4 la
   await expect(page.locator('a[href="/admin"].ckpa-card')).toBeVisible();
 });
 
-test("Chat workspace tests 6-dim scope selects, PII warning, Answer Package, and EvidenceDrawer", async ({
+test("Chat workspace tests 6-dim scope, PII guard, 3-layer Answer Package, copy, EvidenceDrawer highlight, and EffortBar", async ({
   page,
+  context,
 }) => {
+  await context.grantPermissions(["clipboard-read", "clipboard-write"]);
   await seedAuthSession(page);
   await page.goto("/chat");
 
@@ -424,7 +641,7 @@ test("Chat workspace tests 6-dim scope selects, PII warning, Answer Package, and
   await expect(customerSelect).toHaveValue("B2B");
 
   // 2. Client PII warning triggers on phone/email input
-  const questionInput = page.getByPlaceholder("Ví dụ: Báo giá chiết khấu 12% cho khách B2B cần ai duyệt?");
+  const questionInput = page.locator("form textarea").first();
   await questionInput.fill("Khách hàng 0912345678 email khach@songnhat.vn hỏi chiết khấu");
   await expect(page.getByTestId("client-pii-warning")).toBeVisible();
 
@@ -438,14 +655,53 @@ test("Chat workspace tests 6-dim scope selects, PII warning, Answer Package, and
   await expect(page.getByTestId("guidance-word-count")).toContainText("32 từ");
   await expect(page.getByRole("table")).toContainText("Mức chiết khấu B2B");
 
-  // 4. Open EvidenceDrawer with mocked GET /api/v1/knowledge/passages/...
+  // 4. Copy internal summary button
+  const copyButton = page.getByTestId("copy-internal-summary");
+  await expect(copyButton).toBeVisible();
+  await expect(copyButton).toContainText("Sao chép tham khảo nội bộ");
+  await copyButton.click();
+
+  // 5. Open EvidenceDrawer -> verify passage content, <mark> highlight & Esc close
   await page.getByTestId("open-evidence-drawer").click();
   const drawer = page.locator(".ckpa-drawer");
   await expect(drawer).toBeVisible();
   await expect(drawer).toContainText(MOCK_PASSAGE.content);
+  await expect(drawer.locator("mark").first()).toContainText(
+    "Chiết khấu từ 10% đến 15% cho khách hàng B2B phải được Giám đốc Kinh doanh phê duyệt"
+  );
+  await page.keyboard.press("Escape");
+  await expect(drawer).toBeHidden();
+
+  // 6. EffortBar client PII guard blocks submit, then clean note logs to POST /api/v1/audit/effort-logs
+  const effortBar = page.getByTestId("effort-bar");
+  await expect(effortBar).toBeVisible();
+  await effortBar.getByRole("button", { name: "Thêm thời gian tra tay / ghi chú" }).click();
+  const effortNoteInput = effortBar.getByLabel("Ghi chú ngắn (tối đa 300 ký tự)");
+  await effortNoteInput.fill("Liên hệ 0912345678 hoặc khach@songnhat.vn");
+  await expect(page.getByTestId("effort-pii-warning")).toBeVisible();
+  await expect(effortBar.getByRole("button", { name: "Giải quyết được" })).toBeDisabled();
+  await expect(effortBar.getByRole("button", { name: "Cần chuyển Referral" })).toBeDisabled();
+  await expect(effortBar.getByRole("button", { name: "Phải tra tay thêm" })).toBeDisabled();
+
+  await effortNoteInput.fill("Đã đối chiếu quy định B2B");
+  await expect(page.getByTestId("effort-pii-warning")).toBeHidden();
+  await expect(effortBar.getByRole("button", { name: "Giải quyết được" })).toBeEnabled();
+
+  const effortRequestPromise = page.waitForRequest(
+    (req) => req.method() === "POST" && req.url().includes("/api/v1/audit/effort-logs")
+  );
+  await effortBar.getByRole("button", { name: "Giải quyết được" }).click();
+  const effortRequest = await effortRequestPromise;
+  expect(effortRequest.postDataJSON()).toMatchObject({
+    task_id: "TASK-001",
+    outcome: "resolved",
+    note: "Đã đối chiếu quy định B2B",
+  });
+  await expect(page.getByTestId("effort-bar-saved")).toBeVisible();
+  await expect(page.getByTestId("effort-bar-saved")).toContainText("Đã ghi nhận ca");
 });
 
-test("Referrals page updates referral status via PATCH and switches to Feedback Candidates tab", async ({
+test("Referrals page filters by status chips, updates via PATCH, and switches to Feedback Candidates tab", async ({
   page,
 }) => {
   await seedAuthSession(page);
@@ -454,9 +710,18 @@ test("Referrals page updates referral status via PATCH and switches to Feedback 
   await expect(page.getByText("REF-001")).toBeVisible();
   await expect(page.getByText(MOCK_REFERRALS[0].question_summary)).toBeVisible();
 
+  // Verify status filter chips
+  await page.getByRole("button", { name: "Đã đóng" }).click();
+  await expect(page.getByText("REF-001")).toBeHidden();
+  await page.getByRole("button", { name: /Tất cả/ }).click();
+  await expect(page.getByText("REF-001")).toBeVisible();
+
+  // Smooth PATCH update
   await page.getByLabel("Phản hồi xử lý cho REF-001").fill("Đã duyệt ngoại lệ chiết khấu 18%");
   await page.getByRole("button", { name: "Cập nhật" }).click();
-  await expect(page.getByRole("status")).toContainText("Đã cập nhật trạng thái phiếu REF-001.");
+  await expect(
+    page.getByRole("status").filter({ hasText: "Đã cập nhật trạng thái phiếu REF-001." }).first()
+  ).toBeVisible();
   await expect(page.getByText("Phản hồi xử lý: Đã duyệt ngoại lệ chiết khấu 18%")).toBeVisible();
 
   await page.getByRole("tab", { name: /Hàng đợi phản hồi/ }).click();
@@ -465,25 +730,37 @@ test("Referrals page updates referral status via PATCH and switches to Feedback 
   await expect(page.getByText("Chiết khấu thanh toán sớm", { exact: true })).toBeVisible();
 });
 
-test("Admin page aligns CSV full_snapshot contract and exercises WP05 governance panels", async ({
+test("Admin page exercises all 4 tabs, 2-step ConfirmDialogs, and Pilot Effort CSV export", async ({
   page,
 }) => {
   await seedAuthSession(page);
   await page.goto("/admin");
 
-  await page.getByRole("button", { name: "Tải định mức" }).click();
-  await expect(page.getByText("120 / 500")).toBeVisible();
-  await expect(page.getByText("85 / 1000")).toBeVisible();
+  // --- Tab 1: Độ mới dữ liệu & Vận hành ---
+  await expect(page.getByTestId("admin-tab-ops")).toHaveAttribute("aria-selected", "true");
+  await expect(page.getByTestId("snapshot-age-card")).toBeVisible();
+  await expect(page.getByTestId("snapshot-age-status")).toHaveText("Dữ liệu mới");
 
   await page.getByRole("button", { name: "Tải cấu hình vận hành" }).click();
   await expect(page.getByRole("main").getByText("Asia/Ho_Chi_Minh")).toBeVisible();
   await expect(page.getByText("30 tài liệu · 2000 đoạn")).toBeVisible();
 
-  // Verify CSV import defaults to full_snapshot and Manifest CSV label
+  // CSV import defaults to full_snapshot, Manifest CSV label, and supports real drag-and-drop
   await expect(page.getByLabel("Chế độ nhập dữ liệu")).toHaveValue("full_snapshot");
   await expect(page.getByText("Tệp đối chiếu nguồn (Manifest CSV)")).toBeVisible();
 
-  // 1. Lifecycle transition panel
+  await page.evaluate(() => {
+    const dt = new DataTransfer();
+    dt.items.add(new File(["passage_id\nPAS-1"], "passages.csv", { type: "text/csv" }));
+    const zone = document.querySelector('[data-testid="csv-dropzone"]');
+    if (!zone) throw new Error("Missing csv-dropzone");
+    zone.dispatchEvent(new DragEvent("dragenter", { bubbles: true, cancelable: true, dataTransfer: dt }));
+    zone.dispatchEvent(new DragEvent("dragover", { bubbles: true, cancelable: true, dataTransfer: dt }));
+    zone.dispatchEvent(new DragEvent("drop", { bubbles: true, cancelable: true, dataTransfer: dt }));
+  });
+  await expect(page.getByTestId("csv-dropzone")).toContainText("passages.csv");
+
+  // Lifecycle transition
   await page.getByLabel("Mã phiên bản chuyển trạng thái").fill("PVER-001");
   await page.getByLabel("Trạng thái đích").selectOption("approved");
   await page.getByLabel("Lý do chuyển trạng thái").fill("Phê duyệt chính sách mới");
@@ -492,24 +769,353 @@ test("Admin page aligns CSV full_snapshot contract and exercises WP05 governance
     "Đã chuyển phiên bản PVER-001 từ draft sang approved."
   );
 
-  // 2. Emergency disable panel
-  await expect(page.getByText("Đang hoạt động")).toBeVisible();
-  await page.getByLabel("Lý do tạm khóa khẩn cấp").fill("Bảo trì khẩn cấp hệ thống");
-  await page.getByRole("button", { name: "Bật tạm khóa" }).click();
-  await expect(page.getByText("Đang tạm khóa")).toBeVisible();
-  await expect(page.getByRole("button", { name: "Tắt tạm khóa" })).toBeVisible();
-
-  // 3. Change impacts panel
+  // Change impacts
   await page.getByRole("button", { name: "Tải báo cáo tác động" }).click();
   await expect(page.getByText("lifecycle_effective")).toBeVisible();
   await expect(page.getByText("Phát hành chính sách chiết khấu B2B năm 2026")).toBeVisible();
 
-  // 4. Instant withdrawal panel
+  // Instant Withdraw via 2-step ConfirmDialog
   await page.getByLabel("Mã phiên bản chính sách").fill("PVER-001");
   await page.getByLabel("Lý do thu hồi bắt buộc").fill("Cập nhật biểu phí mới");
   await page.getByRole("button", { name: /Thu hồi ngay/ }).click();
 
+  const withdrawDialog = page.getByRole("dialog", { name: "Xác nhận thu hồi khẩn cấp chính sách" });
+  await expect(withdrawDialog).toBeVisible();
+  const withdrawConfirmBtn = withdrawDialog.getByRole("button", { name: "Xác nhận thu hồi" });
+  await expect(withdrawConfirmBtn).toBeDisabled();
+  await withdrawDialog.getByRole("checkbox").check();
+  await expect(withdrawConfirmBtn).toBeEnabled();
+  await withdrawConfirmBtn.click();
+  await expect(withdrawDialog).toBeHidden();
   await expect(page.getByRole("status")).toContainText(
     "Đã thu hồi ngay phiên bản PVER-001 (đánh dấu hết hiệu lực 3 câu trả lời liên quan)."
   );
+
+  // --- Tab 2: Định mức & Chi phí ---
+  await page.getByTestId("admin-tab-cost").click();
+  await expect(page.getByText("120 / 500")).toBeVisible();
+  await expect(page.getByText("85 / 1000")).toBeVisible();
+  const progressBars = page.getByRole("progressbar");
+  await expect(progressBars).toHaveCount(2);
+  await expect(progressBars.nth(0)).toHaveAttribute("aria-valuenow", "120");
+  await expect(progressBars.nth(1)).toHaveAttribute("aria-valuenow", "85");
+
+  // --- Tab 3: Tạm khóa khẩn cấp ---
+  await page.getByTestId("admin-tab-emergency").click();
+  await expect(page.getByTestId("emergency-status-badge")).toHaveText("Đang hoạt động");
+  await page.getByLabel("Lý do tạm khóa khẩn cấp").fill("Bảo trì khẩn cấp hệ thống");
+  await page.getByRole("button", { name: "Bật tạm khóa" }).click();
+
+  const emergencyDialog = page.getByRole("dialog", { name: "Xác nhận bật tạm khóa khẩn cấp" });
+  await expect(emergencyDialog).toBeVisible();
+  const emergencyConfirmBtn = emergencyDialog.getByRole("button", { name: "Xác nhận tạm khóa" });
+  await expect(emergencyConfirmBtn).toBeDisabled();
+  await emergencyDialog.getByRole("checkbox").check();
+  await expect(emergencyConfirmBtn).toBeEnabled();
+  await emergencyConfirmBtn.click();
+  await expect(emergencyDialog).toBeHidden();
+
+  await expect(page.getByTestId("emergency-status-badge")).toHaveText("Đang tạm khóa");
+  await expect(page.getByRole("button", { name: "Tắt tạm khóa" })).toBeVisible();
+
+  // --- Tab 4: Nhật ký nỗ lực Pilot ---
+  await page.getByTestId("admin-tab-effort").click();
+  await expect(page.getByTestId("effort-kpi-grid")).toBeVisible();
+  await expect(page.getByTestId("effort-kpi-tasks")).toHaveText("1");
+  await expect(page.getByTestId("effort-kpi-resolved")).toHaveText("100%");
+  const effortTable = page.getByTestId("effort-logs-table");
+  await expect(effortTable).toContainText("TASK-001");
+  await expect(effortTable).toContainText("Giải quyết được");
+
+  const csvRequestPromise = page.waitForRequest(
+    (req) => req.method() === "GET" && req.url().includes("/api/v1/audit/effort-logs/export.csv")
+  );
+  await page.getByTestId("export-effort-csv").click();
+  await csvRequestPromise;
+  await expect(page.getByRole("status")).toContainText("Đã xuất tệp CSV nhật ký nỗ lực Pilot (UTF-8).");
+});
+
+test("Evidence page supports 7-state lifecycle filters, search, VN date formatting, and passage detail", async ({
+  page,
+}) => {
+  await seedAuthSession(page);
+  await page.goto("/evidence");
+
+  const filterGroup = page.getByTestId("evidence-status-filters");
+  await expect(filterGroup).toBeVisible();
+  // Privileged roles see "Tất cả" + 7 lifecycle filter groups covering all policy states
+  await expect(filterGroup.getByRole("button")).toHaveCount(8);
+
+  const effectiveChip = filterGroup.getByRole("button", { name: "Đang hiệu lực" });
+  await effectiveChip.click();
+  await expect(effectiveChip).toHaveAttribute("aria-pressed", "true");
+
+  const searchRequestPromise = page.waitForRequest(
+    (req) => req.method() === "POST" && req.url().includes("/api/v1/retrieval/search")
+  );
+  await page.getByLabel("Từ khóa tìm trích đoạn").fill("chiết khấu B2B");
+  await page.getByRole("button", { name: "Tìm trích đoạn" }).click();
+  const searchReq = await searchRequestPromise;
+  expect(searchReq.postDataJSON()).toMatchObject({
+    query: "chiết khấu B2B",
+    statuses: ["effective"],
+  });
+
+  await expect(page.getByText("Tìm thấy 1 trích đoạn phù hợp")).toBeVisible();
+  await page.getByRole("button", { name: /Chính sách Chiết khấu Thương mại B2B/ }).click();
+
+  await expect(page.locator("blockquote")).toContainText(MOCK_PASSAGE.content);
+  await expect(page.getByRole("main")).toContainText("01/01/2026");
+  await expect(page.locator("#lineage-table")).toContainText("DVER-001");
+
+  // Withdrawn search result stays fail-closed while rendering red Withdrawn Banner + lineage jump button
+  await filterGroup.getByRole("button", { name: "Đã thu hồi" }).click();
+  await expect(page.getByText("Điều 4.1 (bản cũ)")).toBeVisible();
+  await page.getByRole("button", { name: /Điều 4\.1 \(bản cũ\)/ }).click();
+
+  const withdrawnBanner = page.getByTestId("evidence-withdrawn-banner");
+  await expect(withdrawnBanner).toBeVisible();
+  await expect(withdrawnBanner).toContainText("Tài liệu này đã bị thu hồi");
+  await expect(withdrawnBanner).toContainText("Điều 4.1 (bản cũ)");
+  await expect(withdrawnBanner).toContainText("01/01/2025");
+  await withdrawnBanner.getByRole("button", { name: /Mở bản đang hiệu lực \(DVER-001\)/ }).click();
+  await expect(page.locator("blockquote")).toContainText(MOCK_PASSAGE.content);
+});
+
+test("RBAC: reader sees 403 on /admin and 3 non-privileged filter chips on /evidence", async ({
+  page,
+}) => {
+  await seedAuthSession(page, {
+    ...MOCK_USER_PROFILE,
+    user_id: "reader-01",
+    email: "reader@songnhat.vn",
+    roles: ["reader"],
+    allowed_audiences: ["sales"],
+  });
+
+  await page.goto("/admin");
+  await expect(page.getByRole("heading", { name: "Không có quyền truy cập" })).toBeVisible();
+  await expect(page.getByTestId("admin-tab-ops")).toHaveCount(0);
+  await expect(page.getByTestId("admin-tab-effort")).toHaveCount(0);
+  await expect(page.getByLabel("Điều hướng chính").getByRole("link", { name: "Quản trị" })).toHaveCount(0);
+
+  await page.goto("/evidence");
+  const filterGroup = page.getByTestId("evidence-status-filters");
+  await expect(filterGroup).toBeVisible();
+  const chips = filterGroup.getByRole("button");
+  await expect(chips).toHaveCount(3);
+  await expect(chips.nth(0)).toHaveText("Tất cả");
+  await expect(chips.nth(1)).toHaveText("Đang hiệu lực");
+  await expect(chips.nth(2)).toHaveText("Đã thay thế");
+  await expect(filterGroup.getByRole("button", { name: "Đã thu hồi" })).toHaveCount(0);
+  await expect(filterGroup.getByRole("button", { name: "Bản nháp" })).toHaveCount(0);
+});
+
+test("RBAC: independent_evaluator lands directly on Pilot Effort tab without ops fetches and exports CSV", async ({
+  page,
+}) => {
+  const skippedOpsCalls: string[] = [];
+  page.on("request", (req) => {
+    const reqUrl = req.url();
+    if (
+      reqUrl.includes("/api/v1/admin/ops-summary") ||
+      reqUrl.includes("/api/v1/admin/emergency-disable") ||
+      reqUrl.includes("/api/v1/ingestion/quarantine") ||
+      reqUrl.includes("/api/v1/knowledge/snapshot-age")
+    ) {
+      skippedOpsCalls.push(reqUrl);
+    }
+  });
+
+  await seedAuthSession(page, {
+    ...MOCK_USER_PROFILE,
+    user_id: "eval-s4",
+    email: "evaluator@songnhat.vn",
+    roles: ["independent_evaluator"],
+    allowed_audiences: ["sales"],
+  });
+
+  await page.goto("/admin");
+  await expect(page.getByTestId("admin-tab-effort")).toBeVisible();
+  await expect(page.getByTestId("admin-tab-effort")).toHaveAttribute("aria-selected", "true");
+  await expect(page.getByTestId("admin-tab-ops")).toHaveCount(0);
+  await expect(page.getByTestId("admin-tab-cost")).toHaveCount(0);
+  await expect(page.getByTestId("admin-tab-emergency")).toHaveCount(0);
+
+  await expect(page.getByTestId("effort-kpi-grid")).toBeVisible();
+  await expect(page.getByTestId("effort-kpi-grid")).toContainText("Nỗ lực phát sinh thêm");
+  await expect(page.getByTestId("effort-kpi-grid")).toContainText(
+    "Ca cần chuyển Referral, tra tay thêm hoặc chưa sử dụng"
+  );
+
+  const csvRequestPromise = page.waitForRequest(
+    (req) => req.method() === "GET" && req.url().includes("/api/v1/audit/effort-logs/export.csv")
+  );
+  await page.getByTestId("export-effort-csv").click();
+  await csvRequestPromise;
+  await expect(page.getByRole("status")).toContainText(
+    "Đã xuất tệp CSV nhật ký nỗ lực Pilot (UTF-8)."
+  );
+  expect(skippedOpsCalls).toEqual([]);
+});
+
+test("Responsive layouts (Desktop & Mobile), A11y checks, and Hold/Stale states on /chat", async ({
+  page,
+}) => {
+  const consoleErrors: string[] = [];
+  const pageErrors: string[] = [];
+  const apiErrors: string[] = [];
+
+  page.on("console", (msg) => {
+    if (msg.type() === "error") consoleErrors.push(msg.text());
+  });
+  page.on("pageerror", (err) => pageErrors.push(err.message));
+  page.on("response", (res) => {
+    if (res.url().includes("/api/v1/") && res.status() >= 400) {
+      apiErrors.push(`${res.status()} ${res.url()}`);
+    }
+  });
+
+  await seedAuthSession(page);
+
+  // 1. Desktop (1280x800, 1440x900) and Mobile (390x844) viewport checks on /chat & /admin
+  const viewports = [
+    { width: 1280, height: 800 },
+    { width: 1440, height: 900 },
+    { width: 390, height: 844 },
+  ];
+  for (const vp of viewports) {
+    await page.setViewportSize(vp);
+    for (const routePath of ["/chat", "/admin"]) {
+      await page.goto(routePath);
+      await expect(page.locator("h1").first()).toBeVisible();
+      const hasOverflow = await page.evaluate(
+        () => document.documentElement.scrollWidth > window.innerWidth + 1
+      );
+      expect(
+        hasOverflow,
+        `Horizontal overflow detected on ${routePath} at ${vp.width}x${vp.height}`
+      ).toBe(false);
+    }
+  }
+
+  // 2. HOLD state on /chat
+  await page.setViewportSize({ width: 1280, height: 800 });
+  await page.route("**/api/v1/answer", async (route) => {
+    await route.fulfill({ json: MOCK_HOLD_ANSWER_PACKAGE });
+  });
+
+  await page.goto("/chat");
+  await page.getByRole("button", { name: "Chiết khấu 12% B2B" }).click();
+  await page.getByRole("button", { name: "Tra cứu chính sách" }).click();
+
+  await expect(page.getByTestId("answer-status-badge")).toHaveText("Tạm dừng & Chuyển xử lý");
+  await expect(page.getByTestId("no-citations-notice")).toBeVisible();
+  await expect(page.getByText(MOCK_HOLD_ANSWER_PACKAGE.hold_reason!)).toBeVisible();
+
+  // 3. STALE state on /chat via active-view verification returning stale: true
+  await page.unroute("**/api/v1/answer");
+  await page.route("**/api/v1/validation/verify", async (route) => {
+    await route.fulfill({
+      json: {
+        is_valid: false,
+        stale: true,
+        verified_citations_count: 0,
+        errors: ["Nguồn chính sách đã bị thu hồi trong lúc đang xem."],
+        active_view_refresh_interval_seconds: 60,
+      },
+    });
+  });
+
+  await page.goto("/chat");
+  await page.getByRole("button", { name: "Chiết khấu 12% B2B" }).click();
+  await page.getByRole("button", { name: "Tra cứu chính sách" }).click();
+  await expect(page.getByTestId("open-evidence-drawer")).toHaveCount(1);
+
+  const verifyPromise = page.waitForResponse(
+    (res) => res.url().includes("/api/v1/validation/verify") && res.status() === 200
+  );
+  await page.evaluate(() => {
+    window.dispatchEvent(new Event("focus"));
+  });
+  await verifyPromise;
+
+  await expect(page.getByTestId("answer-status-badge")).toHaveText("Đã hết hiệu lực");
+  await expect(
+    page.getByRole("alert").filter({ hasText: /Hết hiệu lực|thu hồi/i }).first()
+  ).toBeVisible();
+  await expect(page.getByTestId("open-evidence-drawer")).toHaveCount(0);
+  await expect(page.getByTestId("no-citations-notice")).toBeVisible();
+
+  expect(consoleErrors, `Unexpected console errors: ${consoleErrors.join("; ")}`).toEqual([]);
+  expect(pageErrors, `Unexpected page errors: ${pageErrors.join("; ")}`).toEqual([]);
+  expect(apiErrors, `Unexpected API >=400 errors: ${apiErrors.join("; ")}`).toEqual([]);
+});
+
+test("Hardening: keyboard dropzone clear, withdrawn snippet fail-closed, and independent_evaluator SoD on /chat", async ({
+  page,
+}) => {
+  // (a) Keyboard "Bỏ chọn" (Enter / Space) on CSV dropzone clears file without opening file chooser
+  await seedAuthSession(page);
+  await page.goto("/admin");
+  await expect(page.getByTestId("csv-dropzone")).toBeVisible();
+
+  let fileChooserOpened = false;
+  page.on("filechooser", () => {
+    fileChooserOpened = true;
+  });
+
+  const dropCsv = async () => {
+    await page.evaluate(() => {
+      const dt = new DataTransfer();
+      dt.items.add(new File(["passage_id\nPAS-1"], "passages.csv", { type: "text/csv" }));
+      const zone = document.querySelector('[data-testid="csv-dropzone"]');
+      if (!zone) throw new Error("Missing csv-dropzone");
+      zone.dispatchEvent(new DragEvent("drop", { bubbles: true, cancelable: true, dataTransfer: dt }));
+    });
+    await expect(page.getByTestId("csv-dropzone")).toContainText("passages.csv");
+  };
+
+  await dropCsv();
+  const clearCsvBtn = page.getByRole("button", { name: "Bỏ chọn tệp dữ liệu CSV" });
+  await clearCsvBtn.focus();
+  await page.keyboard.press("Enter");
+  await expect(page.getByTestId("csv-dropzone")).not.toContainText("passages.csv");
+  expect(fileChooserOpened).toBe(false);
+
+  await dropCsv();
+  await clearCsvBtn.focus();
+  await page.keyboard.press("Space");
+  await expect(page.getByTestId("csv-dropzone")).not.toContainText("passages.csv");
+  expect(fileChooserOpened).toBe(false);
+
+  // (b) Withdrawn item in /evidence search results hides content snippet fail-closed
+  await page.goto("/evidence");
+  await page.getByTestId("evidence-status-filters").getByRole("button", { name: "Đã thu hồi" }).click();
+  await page.getByLabel("Từ khóa tìm trích đoạn").fill("chiết khấu B2B");
+  await page.getByRole("button", { name: "Tìm trích đoạn" }).click();
+  const withdrawnCard = page.getByRole("button", { name: /Điều 4\.1 \(bản cũ\)/ });
+  await expect(withdrawnCard).toBeVisible();
+  await expect(withdrawnCard).not.toContainText(MOCK_WITHDRAWN_PASSAGE.content);
+  await expect(page.getByTestId("search-result-restricted-PSG-WITHDRAWN-000")).toContainText(
+    "Nội dung đã bị thu hồi hoặc vô hiệu hóa — không hiển thị trích đoạn."
+  );
+
+  // (c) independent_evaluator does not see active EffortBar submit controls on /chat
+  await seedAuthSession(page, {
+    ...MOCK_USER_PROFILE,
+    user_id: "eval-s4",
+    email: "evaluator@songnhat.vn",
+    roles: ["independent_evaluator"],
+    allowed_audiences: ["sales"],
+  });
+  await page.goto("/chat");
+  await page.getByRole("button", { name: "Chiết khấu 12% B2B" }).click();
+  await page.getByRole("button", { name: "Tra cứu chính sách" }).click();
+  await expect(page.getByTestId("answer-status-badge")).toHaveText("Đã trả lời");
+  await expect(page.getByTestId("effort-bar")).toHaveCount(0);
+  await expect(page.getByTestId("effort-bar-sod-notice")).toBeVisible();
+  await expect(page.getByRole("button", { name: "Giải quyết được" })).toHaveCount(0);
+  await expect(page.getByRole("button", { name: "Cần chuyển Referral" })).toHaveCount(0);
+  await expect(page.getByRole("button", { name: "Phải tra tay thêm" })).toHaveCount(0);
 });

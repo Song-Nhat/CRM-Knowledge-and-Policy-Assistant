@@ -60,7 +60,7 @@ _IAM_REDIS_CLIENTS: dict[str, Any] = {}
 
 
 def _is_production_env() -> bool:
-    return settings.APP_ENV.strip().lower() == "production"
+    return settings.APP_ENV.strip().lower() in {"production", "staging"}
 
 
 def get_iam_redis_client() -> Any:
@@ -378,7 +378,7 @@ def verify_access_token(token: str) -> AuthenticatedUser:
     if _is_production_env() and not jti:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Bearer token missing required jti claim in production (SEC 01).",
+            detail=f"Bearer token missing required jti claim in {current_env} (SEC 01).",
         )
     if jti and is_token_revoked(jti):
         raise HTTPException(

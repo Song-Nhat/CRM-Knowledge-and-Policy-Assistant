@@ -1,5 +1,6 @@
 """UTF-8 CSV validators and DAT 08 quarantine enforcement for Base Scope imports."""
 
+import asyncio
 import csv
 import hashlib
 import io
@@ -30,8 +31,10 @@ from src.modules.knowledge.ingestion.schemas import (
     QuarantineItemResponse,
 )
 from src.modules.knowledge.models import Document, DocumentVersion, Passage
+from src.modules.knowledge.retrieval.cache import get_shared_retrieval_cache
 from src.modules.policy.models import CriticalField, Policy, PolicyVersion
 from src.shared.enums import (
+    AuthorityTier,
     BatchType,
     ComparisonOperator,
     CriticalFieldType,
@@ -341,6 +344,7 @@ class IngestionService:
             ]
         )
         await db.commit()
+        await asyncio.to_thread(get_shared_retrieval_cache().invalidate_all)
         return report
 
     async def process_staged_batch(
@@ -1144,6 +1148,7 @@ class IngestionService:
                 existing_by_id = {obj.id: obj for obj in prefetched_fields}
 
         seen_documents: set[str] = set()
+        existing_documents: dict[str, Document] = {}
         seen_doc_versions: set[str] = set()
         seen_policies: set[str] = set()
         seen_policy_versions: set[str] = set()
@@ -1193,11 +1198,15 @@ class IngestionService:
                     )
 
             if doc_ids:
-                seen_documents = set(
-                    (await db.execute(select(Document.id).where(Document.id.in_(doc_ids))))
-                    .scalars()
-                    .all()
-                )
+                existing_doc_rows = (
+                    await db.execute(select(Document).where(Document.id.in_(doc_ids)))
+                ).scalars().all()
+                for item in existing_doc_rows:
+                    if isinstance(item, Document):
+                        existing_documents[item.id] = item
+                        seen_documents.add(item.id)
+                    elif isinstance(item, str):
+                        seen_documents.add(item)
             if doc_ver_pks:
                 seen_doc_versions = set(
                     (
@@ -1279,6 +1288,7 @@ class IngestionService:
                         current=cast(Passage | None, current),
                         seen_documents=seen_documents,
                         seen_doc_versions=seen_doc_versions,
+                        existing_documents=existing_documents,
                     )
                     existing_by_id[record_id] = updated_row
                 else:
@@ -1311,6 +1321,7 @@ class IngestionService:
                         seen_policy_versions=seen_policy_versions,
                         document_id=resolved_document_id,
                         resolved_document_version_id=resolved_version_id,
+                        existing_documents=existing_documents,
                     )
                     existing_by_id[record_id] = updated_row
                 updated_values = self._authoritative_source_values(updated_row)
@@ -1544,6 +1555,25 @@ class IngestionService:
         return PolicyFamily.COMMERCIAL_QUOTING_APPROVAL.value
 
     @staticmethod
+    def _infer_authority_tier(
+        identifier: str = "", title: str = "", source_ref: str = ""
+    ) -> str:
+        """Infer DAT 03 authority tier from document identifier, title, and source_ref."""
+        id_upper = identifier.upper()
+        if any(token in id_upper for token in ("DOC-001", "DOC-002", "DOC-003")):
+            return AuthorityTier.POLICY.value
+        hints = f"{identifier} {title} {source_ref}".upper()
+        if any(token in hints for token in ("DOC-010", "OEM-TERMS", "OEM_TERMS")):
+            return AuthorityTier.MANUFACTURER_TERMS.value
+        if any(token in hints for token in ("DOC-006", "DOC-008", "HDNT", "DPA")):
+            return AuthorityTier.CUSTOMER_CONTRACT.value
+        if any(token in hints for token in ("DOC-004", "DOC-005", "DOC-009", "SOP-")):
+            return AuthorityTier.SOP.value
+        if any(token in hints for token in ("DOC-007", "DOC-011", "STAFF-NOTES", "STAFF_NOTE")):
+            return AuthorityTier.STAFF_NOTE.value
+        return AuthorityTier.POLICY.value
+
+    @staticmethod
     def _normalize_timestamp(value: datetime | None) -> datetime:
         tz = ZoneInfo(settings.APP_TIMEZONE)
         ts = value or datetime.now(tz)
@@ -1580,6 +1610,7 @@ class IngestionService:
         current: Passage | None,
         seen_documents: set[str],
         seen_doc_versions: set[str],
+        existing_documents: dict[str, Document] | None = None,
     ) -> Passage:
         recorded_at = self._parse_datetime(row.get("recorded_at")) or batch_timestamp
         effective_from = self._parse_datetime(row.get("effective_from")) or batch_timestamp
@@ -1594,22 +1625,35 @@ class IngestionService:
             if raw_supersedes_id
             else None
         )
+        inferred_tier = self._infer_authority_tier(
+            identifier=document_id,
+            title=row.get("title") or "",
+            source_ref=row.get("source_ref") or "",
+        )
         if document_id not in seen_documents:
-            db.add(
-                Document(
-                    id=document_id,
-                    title=(row.get("title") or "")[:500],
-                    policy_family=self._infer_policy_family(
-                        identifier=document_id,
-                        title=row.get("title") or "",
-                        scope=row.get("scope") or "",
-                    ),
-                    authority_tier="policy",
-                    owner=row.get("owner") or "",
-                    source_ref=row.get("source_ref") or "",
-                )
+            doc = Document(
+                id=document_id,
+                title=(row.get("title") or "")[:500],
+                policy_family=self._infer_policy_family(
+                    identifier=document_id,
+                    title=row.get("title") or "",
+                    scope=row.get("scope") or "",
+                ),
+                authority_tier=inferred_tier,
+                owner=row.get("owner") or "",
+                source_ref=row.get("source_ref") or "",
             )
+            db.add(doc)
+            if existing_documents is not None:
+                existing_documents[document_id] = doc
             seen_documents.add(document_id)
+        elif existing_documents is not None and document_id in existing_documents:
+            existing_doc = existing_documents[document_id]
+            if (
+                existing_doc.authority_tier == AuthorityTier.POLICY.value
+                and inferred_tier != AuthorityTier.POLICY.value
+            ):
+                existing_doc.authority_tier = inferred_tier
         if doc_ver_pk not in seen_doc_versions:
             db.add(
                 DocumentVersion(
@@ -1670,6 +1714,7 @@ class IngestionService:
         seen_policy_versions: set[str],
         document_id: str,
         resolved_document_version_id: str,
+        existing_documents: dict[str, Document] | None = None,
     ) -> CriticalField:
         policy_id = row.get("policy_id") or ""
         policy_version_id = row.get("policy_version_id") or ""
@@ -1688,21 +1733,34 @@ class IngestionService:
             title=row.get("field_name") or "",
             scope=scope,
         )
+        inferred_tier = self._infer_authority_tier(
+            identifier=doc_id,
+            title=row.get("field_name") or "",
+            source_ref=row.get("source_clause") or "",
+        )
 
         if doc_id not in seen_documents:
-            db.add(
-                Document(
-                    id=doc_id,
-                    title=(row.get("field_name") or doc_id)[:500],
-                    policy_family=policy_family,
-                    authority_tier="policy",
-                    owner=owner,
-                    source_ref=row.get("source_clause") or "",
-                )
+            doc = Document(
+                id=doc_id,
+                title=(row.get("field_name") or doc_id)[:500],
+                policy_family=policy_family,
+                authority_tier=inferred_tier,
+                owner=owner,
+                source_ref=row.get("source_clause") or "",
             )
+            db.add(doc)
             if hasattr(db, "flush"):
                 await db.flush()
+            if existing_documents is not None:
+                existing_documents[doc_id] = doc
             seen_documents.add(doc_id)
+        elif existing_documents is not None and doc_id in existing_documents:
+            existing_doc = existing_documents[doc_id]
+            if (
+                existing_doc.authority_tier == AuthorityTier.POLICY.value
+                and inferred_tier != AuthorityTier.POLICY.value
+            ):
+                existing_doc.authority_tier = inferred_tier
 
         if doc_ver_pk not in seen_doc_versions:
             db.add(

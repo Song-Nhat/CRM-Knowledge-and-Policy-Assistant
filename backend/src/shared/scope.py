@@ -7,6 +7,18 @@ import re
 SCOPE_WILDCARDS: frozenset[str] = frozenset({"", "all", "*", "any", "unspecified", "tất cả"})
 _SCOPE_KEY_ALIASES: dict[str, str] = {"customer_category": "customer_group"}
 _COMPANY_VALUE_ALIASES: dict[str, str] = {"songnhat": "sn"}
+_ROLE_VALUE_ALIASES: dict[str, str] = {"cs": "crm", "warranty": "cskh"}
+
+
+def normalize_scope_value(key: str, value: str) -> str:
+    """Normalize a single scope dimension value using canonical company/role aliases."""
+    norm_key = _SCOPE_KEY_ALIASES.get(key.strip().lower(), key.strip().lower())
+    norm_val = value.strip().lower()
+    if norm_key == "company":
+        return _COMPANY_VALUE_ALIASES.get(norm_val, norm_val)
+    if norm_key == "role":
+        return _ROLE_VALUE_ALIASES.get(norm_val, norm_val)
+    return norm_val
 
 
 def parse_scope_6dim(raw_scope: str) -> dict[str, set[str]]:
@@ -14,7 +26,7 @@ def parse_scope_6dim(raw_scope: str) -> dict[str, set[str]]:
 
     Supports both ``:`` and ``=`` delimiters, multi-value tokens separated by ``,``,
     ``/``, or ``|``, wildcard filtering, ``customer_category`` -> ``customer_group``
-    key aliasing, and ``company=songnhat`` -> ``sn`` value aliasing.
+    key aliasing, and canonical ``company`` / ``role`` value aliasing.
     """
     if not raw_scope:
         return {}
@@ -33,8 +45,7 @@ def parse_scope_6dim(raw_scope: str) -> dict[str, set[str]]:
             item = raw_item.strip().lower()
             if item in SCOPE_WILDCARDS:
                 continue
-            if key == "company":
-                item = _COMPANY_VALUE_ALIASES.get(item, item)
+            item = normalize_scope_value(key, item)
             vals.add(item)
         if vals:
             dims.setdefault(key, set()).update(vals)
@@ -56,6 +67,10 @@ def scope_matches_filter(candidate_scope: str, scope_filter: str) -> bool:
         return True
 
     cand_dims = parse_scope_6dim(candidate_scope)
+    if not cand_dims:
+        if ":" not in clean_candidate and "=" not in clean_candidate:
+            return all(any(v in clean_candidate for v in vals) for vals in req_dims.values())
+        return True
     for key, req_vals in req_dims.items():
         cand_vals = cand_dims.get(key)
         if cand_vals is None:

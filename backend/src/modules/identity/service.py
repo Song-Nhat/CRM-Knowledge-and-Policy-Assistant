@@ -53,7 +53,7 @@ class IdentityService:
 
     @staticmethod
     def _is_production() -> bool:
-        return settings.APP_ENV.strip().lower() == "production"
+        return settings.APP_ENV.strip().lower() in {"staging", "production"}
 
     def _prune_expired_sessions(self) -> None:
         """Remove in-memory sessions whose JWT expiry timestamp has elapsed."""
@@ -73,23 +73,24 @@ class IdentityService:
         detail: str,
     ) -> None:
         tz = ZoneInfo(settings.APP_TIMEZONE)
-        self._audit_events.append(
-            {
-                "actor_id": actor_id,
-                "actor_role": actor_role,
-                "action": action,
-                "resource_type": "iam_environment",
-                "resource_id": resource_id,
-                "outcome": outcome,
-                "detail": detail,
-                "app_env": settings.APP_ENV,
-                "created_at": datetime.now(tz).isoformat(),
-            }
-        )
+        event: dict[str, object] = {
+            "actor_id": actor_id,
+            "actor_role": actor_role,
+            "action": action,
+            "resource_type": "iam_environment",
+            "resource_id": resource_id,
+            "outcome": outcome,
+            "detail": detail,
+            "app_env": settings.APP_ENV,
+            "created_at": datetime.now(tz).isoformat(),
+        }
+        with self._sessions_lock:
+            self._audit_events.append(event)
 
     def get_recent_audit_events(self) -> list[dict[str, object]]:
         """Return recorded SEC 08 IAM and environment isolation audit events."""
-        return list(self._audit_events)
+        with self._sessions_lock:
+            return list(self._audit_events)
 
     async def _persist_sec08_audit(
         self,
@@ -297,6 +298,8 @@ class IdentityService:
                     detail="IAM session store (Redis) unavailable (fail-closed SEC 01).",
                 ) from exc
 
+        # Release lock before raising so _record_sec08_audit cannot deadlock on _sessions_lock.
+        cap_reached = False
         with self._sessions_lock:
             self._prune_expired_sessions()
             active_users = {self._member_user_id(k) for k in self._active_sessions}
@@ -304,19 +307,22 @@ class IdentityService:
                 user.user_id not in active_users
                 and len(active_users) >= settings.PILOT_MAX_CONCURRENT_SESSIONS
             ):
-                self._raise_session_cap_reached(user)
-            local_user_members = sorted(
-                (
-                    (k, exp)
-                    for k, exp in self._active_sessions.items()
-                    if self._member_user_id(k) == user.user_id and k != member_key
-                ),
-                key=lambda item: item[1],
-            )
-            excess = len(local_user_members) - MAX_SESSIONS_PER_USER + 1
-            for old_key, _ in local_user_members[: max(0, excess)]:
-                self._active_sessions.pop(old_key, None)
-            self._active_sessions[member_key] = expiry
+                cap_reached = True
+            else:
+                local_user_members = sorted(
+                    (
+                        (k, exp)
+                        for k, exp in self._active_sessions.items()
+                        if self._member_user_id(k) == user.user_id and k != member_key
+                    ),
+                    key=lambda item: item[1],
+                )
+                excess = len(local_user_members) - MAX_SESSIONS_PER_USER + 1
+                for old_key, _ in local_user_members[: max(0, excess)]:
+                    self._active_sessions.pop(old_key, None)
+                self._active_sessions[member_key] = expiry
+        if cap_reached:
+            self._raise_session_cap_reached(user)
 
     def logout(self, user: AuthenticatedUser) -> dict[str, object]:
         """Revoke JWT first (fail-closed), then release active session slot and record audit."""
@@ -333,6 +339,22 @@ class IdentityService:
             detail="Released active session slot and revoked JWT via logout.",
         )
         return {"status": "logged_out", "user_id": user.user_id}
+
+    async def logout_async(
+        self, user: AuthenticatedUser, db: AsyncSession | None = None
+    ) -> dict[str, object]:
+        """Revoke JWT, release active session slot, and persist SEC 08 logout audit to DB."""
+        result = await asyncio.to_thread(self.logout, user)
+        await self._persist_sec08_audit(
+            db,
+            actor_id=user.user_id,
+            actor_role=",".join(sorted(r.value for r in user.roles)),
+            action="iam.logout",
+            resource_id=user.user_id,
+            outcome="success",
+            detail="Released active session slot and revoked JWT via logout.",
+        )
+        return result
 
     def _resolve_g1_prefix_user(self, cleaned: str) -> AuthenticatedUser:
         """Resolve static Gate G1 SSO prefix assertion (allowed only in development/test)."""
@@ -393,6 +415,7 @@ class IdentityService:
     def _verify_oidc_id_token(self, id_token: str) -> dict[str, Any]:
         """Verify an OIDC/SSO JWT id_token using configured JWKS or shared secret (SEC 01)."""
         key: Any
+        raw_algs = list(settings.OIDC_ALGORITHMS)
         if settings.OIDC_JWKS_JSON.strip():
             try:
                 key = json.loads(settings.OIDC_JWKS_JSON)
@@ -409,8 +432,43 @@ class IdentityService:
                     status_code=status.HTTP_401_UNAUTHORIZED,
                     detail="OIDC JWKS configuration is invalid (fail-closed SEC 01).",
                 ) from exc
+            candidates = raw_algs if raw_algs else ["RS256"]
+            algorithms = [
+                alg
+                for alg in candidates
+                if not alg.strip().upper().startswith("HS")
+                and alg.strip().upper() != "NONE"
+            ]
+            if not algorithms:
+                self._record_sec08_audit(
+                    actor_id="anonymous",
+                    actor_role="unauthenticated",
+                    action="iam.token_exchange",
+                    resource_id="identity/token",
+                    outcome="denied",
+                    detail="No asymmetric OIDC algorithm configured for JWKS verification.",
+                )
+                raise HTTPException(
+                    status_code=status.HTTP_401_UNAUTHORIZED,
+                    detail="No asymmetric OIDC algorithm allowed for JWKS (fail-closed SEC 01).",
+                )
         elif settings.OIDC_SHARED_SECRET.strip():
             key = settings.OIDC_SHARED_SECRET
+            candidates = raw_algs if raw_algs else ["HS256"]
+            algorithms = [alg for alg in candidates if alg.strip().upper().startswith("HS")]
+            if not algorithms:
+                self._record_sec08_audit(
+                    actor_id="anonymous",
+                    actor_role="unauthenticated",
+                    action="iam.token_exchange",
+                    resource_id="identity/token",
+                    outcome="denied",
+                    detail="No HMAC OIDC algorithm configured for shared-secret verification.",
+                )
+                raise HTTPException(
+                    status_code=status.HTTP_401_UNAUTHORIZED,
+                    detail="No HMAC OIDC algorithm allowed for shared secret (fail-closed SEC 01).",
+                )
         else:
             self._record_sec08_audit(
                 actor_id="anonymous",
@@ -425,19 +483,36 @@ class IdentityService:
                 detail="Invalid organizational SSO assertion format (fail-closed SEC 01).",
             )
 
+        is_hardened = self._is_production()
+        aud = settings.OIDC_AUDIENCE.strip()
+        iss = settings.OIDC_ISSUER.strip()
+        if is_hardened and (not aud or not iss):
+            self._record_sec08_audit(
+                actor_id="anonymous",
+                actor_role="unauthenticated",
+                action="iam.token_exchange",
+                resource_id="identity/token",
+                outcome="denied",
+                detail="OIDC_ISSUER and OIDC_AUDIENCE are required in staging/production.",
+            )
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="OIDC issuer/audience configuration missing (fail-closed SEC 01).",
+            )
+
         decode_kwargs: dict[str, Any] = {
-            "algorithms": settings.OIDC_ALGORITHMS,
+            "algorithms": algorithms,
             "options": {
                 "verify_exp": True,
                 "require_exp": True,
-                "verify_aud": bool(settings.OIDC_AUDIENCE.strip()),
-                "verify_iss": bool(settings.OIDC_ISSUER.strip()),
+                "verify_aud": True if is_hardened else bool(aud),
+                "verify_iss": True if is_hardened else bool(iss),
             },
         }
-        if settings.OIDC_AUDIENCE.strip():
-            decode_kwargs["audience"] = settings.OIDC_AUDIENCE.strip()
-        if settings.OIDC_ISSUER.strip():
-            decode_kwargs["issuer"] = settings.OIDC_ISSUER.strip()
+        if aud:
+            decode_kwargs["audience"] = aud
+        if iss:
+            decode_kwargs["issuer"] = iss
 
         try:
             claims: dict[str, Any] = jwt.decode(id_token, key, **decode_kwargs)
@@ -650,7 +725,23 @@ class IdentityService:
             user = await self._resolve_oidc_user(cleaned, db)
         if not user.jti:
             user = replace(user, jti=uuid.uuid4().hex)
-        await asyncio.to_thread(self._acquire_session_slot, user)
+        try:
+            await asyncio.to_thread(self._acquire_session_slot, user)
+        except HTTPException as exc:
+            if exc.status_code == status.HTTP_429_TOO_MANY_REQUESTS:
+                await self._persist_sec08_audit(
+                    db,
+                    actor_id=user.user_id,
+                    actor_role=",".join(sorted(r.value for r in user.roles)),
+                    action="iam.session_cap_exceeded",
+                    resource_id="identity/token",
+                    outcome="denied",
+                    detail=(
+                        "Concurrent session cap "
+                        f"({settings.PILOT_MAX_CONCURRENT_SESSIONS}) reached."
+                    ),
+                )
+            raise
         response = self._finalize_jwt_for_user(user, iso)
         await self._persist_sec08_audit(
             db,
@@ -724,6 +815,8 @@ class IdentityService:
             if isinstance(layers_raw, dict)
             else {"vpc": True, "db": True, "storage": True, "keys": True}
         )
+        with self._sessions_lock:
+            audit_events_count = len(self._audit_events)
         return IamEnvironmentStatusResponse(
             app_env=str(iso["app_env"]),
             isolated_from_production=bool(iso["isolated_from_production"]),
@@ -736,7 +829,7 @@ class IdentityService:
             max_named_users=settings.PILOT_MAX_NAMED_USERS,
             active_sessions_count=active_sessions_count,
             max_concurrent_sessions=settings.PILOT_MAX_CONCURRENT_SESSIONS,
-            audit_events_count=len(self._audit_events),
+            audit_events_count=audit_events_count,
         )
 
     def exchange_token_not_configured(self) -> NoReturn:

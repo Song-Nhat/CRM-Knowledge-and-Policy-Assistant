@@ -62,6 +62,14 @@ OUTPUT_USD_PER_1M = 10.00
 USD_TO_VND = 25_400.0
 
 
+def _estimate_cost_usd(input_tokens: int, output_tokens: int) -> float:
+    """Estimate reference USD cost from total input and output token counts."""
+    return (
+        (input_tokens / 1_000_000.0) * INPUT_USD_PER_1M
+        + (output_tokens / 1_000_000.0) * OUTPUT_USD_PER_1M
+    )
+
+
 @dataclass(frozen=True, slots=True)
 class WorkloadCase:
     case_id: str
@@ -555,10 +563,7 @@ async def _run_pipeline_benchmark(cases: list[WorkloadCase]) -> tuple[
                 or out_tok_actual > settings.LLM_MAX_OUTPUT_TOKENS
                 or bool(pkg.pii_warning and "cắt ngắn" in pkg.pii_warning.lower())
             )
-            cost_usd = (
-                (in_tok_actual / 1_000_000.0) * INPUT_USD_PER_1M
-                + (out_tok_actual / 1_000_000.0) * OUTPUT_USD_PER_1M
-            )
+            cost_usd = _estimate_cost_usd(in_tok_actual, out_tok_actual)
             cost_vnd = cost_usd * USD_TO_VND
 
             stage_times_ms = {
@@ -604,6 +609,41 @@ async def _run_pipeline_benchmark(cases: list[WorkloadCase]) -> tuple[
     return all_records, round(wall_s, 6)
 
 
+def _parse_int_header(headers: httpx.Headers | None, name: str) -> int:
+    if headers is None:
+        return 0
+    raw = headers.get(name, "").strip()
+    if not raw:
+        return 0
+    try:
+        return max(0, int(raw))
+    except ValueError:
+        return 0
+
+
+def _parse_stage_timings_header(headers: httpx.Headers | None) -> dict[str, float]:
+    if headers is None:
+        return {}
+    raw = headers.get("X-CKPA-Stage-Timings-Ms", "").strip()
+    if not raw:
+        return {}
+    try:
+        parsed = json.loads(raw)
+    except ValueError:
+        return {}
+    if not isinstance(parsed, dict):
+        return {}
+    timings: dict[str, float] = {}
+    for key, val in parsed.items():
+        if (
+            isinstance(val, int | float)
+            and not isinstance(val, bool)
+            and math.isfinite(float(val))
+        ):
+            timings[str(key)] = round(float(val), 3)
+    return timings
+
+
 async def _run_http_benchmark(
     cases: list[WorkloadCase],
     *,
@@ -630,6 +670,7 @@ async def _run_http_benchmark(
             throttled = False
             failed = False
             body: dict[str, Any] = {}
+            resp_headers: httpx.Headers | None = None
             try:
                 resp = await client.post(
                     f"{root_url}/api/v1/answer",
@@ -642,8 +683,9 @@ async def _run_http_benchmark(
                     headers=headers,
                     timeout=30.0,
                 )
+                resp_headers = resp.headers
                 throttled = resp.status_code == 429
-                failed = resp.status_code >= 500
+                failed = resp.status_code >= 400 and resp.status_code != 429
                 if resp.status_code == 200:
                     parsed = resp.json()
                     if isinstance(parsed, dict):
@@ -659,6 +701,17 @@ async def _run_http_benchmark(
                 (len(str(c.get("quoted_text", ""))) for c in citations if isinstance(c, dict)),
                 default=0,
             )
+            input_tokens = _parse_int_header(resp_headers, "X-CKPA-Input-Tokens")
+            output_tokens = _parse_int_header(resp_headers, "X-CKPA-Output-Tokens")
+            stage_times_ms = _parse_stage_timings_header(resp_headers)
+            stage_times_ms["http_end_to_end"] = round(latency_s * 1000.0, 3)
+            silent_truncation = (
+                resp_headers.get("X-CKPA-Silent-Truncation", "").strip().lower() == "true"
+                if resp_headers is not None
+                else False
+            )
+            cost_usd = _estimate_cost_usd(input_tokens, output_tokens)
+            cost_vnd = round(cost_usd * USD_TO_VND, 2)
             records.append(
                 RequestTelemetry(
                     case_id=case.case_id,
@@ -666,18 +719,18 @@ async def _run_http_benchmark(
                     scenario=case.scenario,
                     status=status_val,
                     latency_s=round(latency_s, 6),
-                    stage_times_ms={"http_end_to_end": round(latency_s * 1000.0, 3)},
+                    stage_times_ms=stage_times_ms,
                     passages_count=len(citations),
                     max_passage_chars=max_chars,
                     llm_calls_used=calls,
-                    input_tokens=0,
+                    input_tokens=input_tokens,
                     instruction_tokens=0,
-                    output_tokens=0,
-                    silent_truncation=False,
+                    output_tokens=output_tokens,
+                    silent_truncation=silent_truncation,
                     throttled=throttled,
                     failed=failed,
-                    cost_usd=0.0,
-                    cost_vnd=0.0,
+                    cost_usd=round(cost_usd, 6),
+                    cost_vnd=cost_vnd,
                 )
             )
         return records
@@ -761,6 +814,12 @@ def _summarize_results(
     total_usd = round(sum(r.cost_usd for r in records), 4)
     total_vnd = round(sum(r.cost_vnd for r in records), 2)
 
+    telemetry_complete = not (
+        mode == "http" and total_calls > 0 and total_in_tok == 0 and total_out_tok == 0
+    )
+    http_failures_ok = mode != "http" or failed_cnt == 0
+    p95_passed = p95_s <= float(settings.OPS_LATENCY_P95_SECONDS)
+
     limits_ok = (
         max_passages <= settings.ANSWER_MAX_PASSAGES
         and max_chars <= settings.PASSAGE_MAX_CHARS
@@ -768,13 +827,17 @@ def _summarize_results(
         and max_in_tok <= settings.LLM_MAX_INPUT_TOKENS
         and max_out_tok <= settings.LLM_MAX_OUTPUT_TOKENS
         and truncation_cnt == 0
+        and telemetry_complete
+        and http_failures_ok
     )
+    ops02_passed = p95_passed and limits_ok
 
     return {
         "ticket": "CKPA-99",
         "requirement": "OPS 02 / G2-AC03 / Section 2 Limits",
         "target_release_tag": "v0.3.0-g2-rc",
         "mode": mode,
+        "ops02_passed": ops02_passed,
         "execution_scope": (
             "in_memory_pipeline_simulation (non-DB/non-HTTP; unit/smoke & boundary check)"
             if mode == "pipeline"
@@ -795,7 +858,7 @@ def _summarize_results(
             "max": round(latencies[-1], 6),
             "mean": round(statistics.mean(latencies), 6),
             "sla_p95_max_s": float(settings.OPS_LATENCY_P95_SECONDS),
-            "p95_passed": p95_s <= float(settings.OPS_LATENCY_P95_SECONDS),
+            "p95_passed": p95_passed,
         },
         "stage_times_ms": stage_summary,
         "outcomes": {
@@ -817,6 +880,7 @@ def _summarize_results(
             "max_output_tokens_observed": max_out_tok,
             "max_output_tokens_limit": settings.LLM_MAX_OUTPUT_TOKENS,
             "silent_truncation_count": truncation_cnt,
+            "telemetry_complete": telemetry_complete,
             "all_limits_passed": limits_ok,
         },
         "cost": {
@@ -877,7 +941,8 @@ def render_markdown_report(summary: dict[str, Any]) -> str:
             f"{lim['max_input_tokens_limit']}`",
             f"- Output tokens: `{lim['max_output_tokens_observed']} <= "
             f"{lim['max_output_tokens_limit']}`",
-            f"- Silent truncation: `{lim['silent_truncation_count']}` -> "
+            f"- Silent truncation: `{lim['silent_truncation_count']}` | "
+            f"Telemetry complete: `{lim['telemetry_complete']}` -> "
             f"**{'PASS' if lim['all_limits_passed'] else 'FAIL'}**",
             "",
             "## 5. Chi Phí & Hạn Mức Tháng (`OPS 02` / `OPS 08`)",
@@ -943,9 +1008,7 @@ def main() -> int:
         md_out=args.md_out,
     )
     print(json.dumps(summary, indent=2, ensure_ascii=False))
-    passed = bool(
-        summary["latency_s"]["p95_passed"] and summary["section2_limits"]["all_limits_passed"]
-    )
+    passed = bool(summary["ops02_passed"])
     return 0 if passed else 1
 
 
