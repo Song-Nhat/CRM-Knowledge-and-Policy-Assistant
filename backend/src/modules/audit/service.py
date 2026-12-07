@@ -577,7 +577,7 @@ class AuditService:
         payload: PilotEffortCreateRequest,
     ) -> PilotEffortLogItem:
         """Persist a Gate G3 pilot effort record after SoD and SEC 02 PII validation."""
-        if user.roles == {UserRole.INDEPENDENT_EVALUATOR}:
+        if UserRole.INDEPENDENT_EVALUATOR in user.roles:
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail="Independent evaluator cannot submit pilot effort logs (SoD RULE-11-05).",

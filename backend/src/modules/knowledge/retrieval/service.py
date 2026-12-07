@@ -89,6 +89,15 @@ def _to_vn_date(dt: datetime | date, tz: ZoneInfo) -> date:
     return dt
 
 
+def _within_effective_window(passage: PassageSummary, target_date: date, tz: ZoneInfo) -> bool:
+    """Return True when target_date falls inside [effective_from, effective_to] in VN TZ."""
+    if target_date < _to_vn_date(passage.effective_from, tz):
+        return False
+    if passage.effective_to is not None and target_date > _to_vn_date(passage.effective_to, tz):
+        return False
+    return True
+
+
 class RetrievalService:
     """Filters by permission/lifecycle before ranking and preserves Vietnamese negations."""
 
@@ -218,6 +227,12 @@ class RetrievalService:
             if privileged_status_mode and status_filter is not None:
                 if p.status not in status_filter:
                     continue
+                if governing_date is not None and p.status in {
+                    PolicyLifecycleStatus.EFFECTIVE,
+                    PolicyLifecycleStatus.SUPERSEDED,
+                }:
+                    if not _within_effective_window(p, target_date, tz):
+                        continue
             else:
                 # Withdrawn is STRICT FAIL-CLOSED for non-privileged / default retrieval
                 if p.status == PolicyLifecycleStatus.WITHDRAWN:
@@ -245,25 +260,13 @@ class RetrievalService:
                 elif p.status == PolicyLifecycleStatus.SUPERSEDED:
                     if not allow_historical:
                         continue
-                    if target_date is not None:
-                        eff_start = _to_vn_date(p.effective_from, tz)
-                        if target_date < eff_start:
-                            continue
-                        if p.effective_to is not None:
-                            eff_end = _to_vn_date(p.effective_to, tz)
-                            if target_date > eff_end:
-                                continue
+                    if not _within_effective_window(p, target_date, tz):
+                        continue
 
                 # 5e. Effective policies (current active)
                 elif p.status == PolicyLifecycleStatus.EFFECTIVE:
-                    if target_date is not None:
-                        eff_start = _to_vn_date(p.effective_from, tz)
-                        if target_date < eff_start:
-                            continue
-                        if p.effective_to is not None:
-                            eff_end = _to_vn_date(p.effective_to, tz)
-                            if target_date > eff_end:
-                                continue
+                    if not _within_effective_window(p, target_date, tz):
+                        continue
 
                 if status_filter and p.status not in status_filter:
                     continue

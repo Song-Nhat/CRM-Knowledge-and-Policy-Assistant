@@ -19,7 +19,7 @@ from src.db import Base, get_db
 from src.main import app
 from src.modules.audit.models import PilotEffortLog
 from src.modules.knowledge.models import Document, DocumentVersion, Passage
-from src.shared.auth import AuthenticatedUser, create_access_token
+from src.shared.auth import AuthenticatedUser, create_access_token, get_current_user
 from src.shared.enums import PolicyLifecycleStatus, UserRole
 
 VN_TZ = ZoneInfo("Asia/Ho_Chi_Minh")
@@ -480,3 +480,165 @@ async def test_retrieval_search_privileged_7_state_filter_and_reader_fail_closed
             )
             assert reader_effective.status_code == 200
             assert [p["passage_id"] for p in reader_effective.json()["passages"]] == ["PAS-EFF"]
+
+
+@pytest.mark.asyncio
+async def test_privileged_status_filter_enforces_governing_date_window() -> None:
+    """Privileged statuses=['effective'/'superseded'] still enforce governing_date window."""
+    tables = [Document.__table__, DocumentVersion.__table__, Passage.__table__]
+    with _override_sqlite_db(tables) as session:
+        session.add(
+            Document(
+                id="DOC-WIN",
+                title="Quy chế cửa sổ hiệu lực",
+                policy_family="commercial_quoting_approval",
+                authority_tier="policy",
+                owner="policy-owner",
+                source_ref="QC-WIN-2026",
+            )
+        )
+        session.add(
+            DocumentVersion(
+                id="VER-EFF-WIN",
+                document_id="DOC-WIN",
+                recorded_at=datetime(2026, 12, 1, 8, 0, tzinfo=UTC),
+                effective_from=datetime(2026, 12, 1, 0, 0, tzinfo=VN_TZ),
+                effective_to=datetime(2026, 12, 31, 23, 59, tzinfo=VN_TZ),
+                status=PolicyLifecycleStatus.EFFECTIVE.value,
+            )
+        )
+        session.add(
+            Passage(
+                id="PAS-EFF-WIN",
+                document_id="DOC-WIN",
+                document_version_id="VER-EFF-WIN",
+                title="Chính sách chiết khấu tháng 12",
+                content="Quy định chiết khấu áp dụng trong tháng 12/2026.",
+                source_ref="QC-WIN-2026",
+                page_number=1,
+                clause_ref="Điều 3",
+                language="vi",
+                scope="all",
+                audience="reader,policy_owner",
+                status=PolicyLifecycleStatus.EFFECTIVE.value,
+                has_essential_attachments=True,
+                is_tombstoned=False,
+            )
+        )
+        session.commit()
+
+        owner_headers = _auth_headers("owner-win", UserRole.POLICY_OWNER)
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            # Out-of-range governing_date before effective_from -> []
+            before_resp = await client.post(
+                "/api/v1/retrieval/search",
+                headers=owner_headers,
+                json={
+                    "query": "chiết khấu tháng 12",
+                    "governing_date": date(2026, 11, 15).isoformat(),
+                    "statuses": ["effective"],
+                },
+            )
+            assert before_resp.status_code == 200
+            assert before_resp.json()["passages"] == []
+
+            # Out-of-range governing_date after effective_to -> []
+            after_resp = await client.post(
+                "/api/v1/retrieval/search",
+                headers=owner_headers,
+                json={
+                    "query": "chiết khấu tháng 12",
+                    "governing_date": date(2027, 1, 5).isoformat(),
+                    "statuses": ["effective"],
+                },
+            )
+            assert after_resp.status_code == 200
+            assert after_resp.json()["passages"] == []
+
+            # Matching governing_date inside window -> returns PAS-EFF-WIN
+            in_range_resp = await client.post(
+                "/api/v1/retrieval/search",
+                headers=owner_headers,
+                json={
+                    "query": "chiết khấu tháng 12",
+                    "governing_date": date(2026, 12, 10).isoformat(),
+                    "statuses": ["effective"],
+                },
+            )
+            assert in_range_resp.status_code == 200
+            assert [p["passage_id"] for p in in_range_resp.json()["passages"]] == ["PAS-EFF-WIN"]
+
+
+@pytest.mark.asyncio
+async def test_effort_logs_date_filter_uses_vn_timezone_midnight_boundary() -> None:
+    """UTC 2026-12-06T18:00:00Z == VN 2026-12-07T01:00:00+07:00 matches date_from=2026-12-07."""
+    with _override_sqlite_db([PilotEffortLog.__table__]) as session:
+        session.add(
+            PilotEffortLog(
+                id="EFF-VN-MIDNIGHT",
+                task_id="TASK-VN-TZ",
+                answer_package_id=None,
+                actor_id="reader-tz",
+                pilot_arm="arm_b_ckpa",
+                outcome="resolved",
+                lookup_seconds=20,
+                verify_seconds=10,
+                manual_rework_seconds=0,
+                total_seconds=30,
+                is_lost_effort=False,
+                note=None,
+                created_at=datetime(2026, 12, 6, 18, 0, 0, tzinfo=UTC),
+            )
+        )
+        session.commit()
+
+        admin_headers = _auth_headers("admin-tz", UserRole.ADMINISTRATOR)
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            matched = await client.get(
+                "/api/v1/audit/effort-logs",
+                headers=admin_headers,
+                params={"date_from": date(2026, 12, 7).isoformat()},
+            )
+            assert matched.status_code == 200
+            assert [item["id"] for item in matched.json()["items"]] == ["EFF-VN-MIDNIGHT"]
+            assert matched.json()["items"][0]["created_at"].startswith("2026-12-07T01:00:00+07:00")
+
+            excluded = await client.get(
+                "/api/v1/audit/effort-logs",
+                headers=admin_headers,
+                params={"date_to": date(2026, 12, 6).isoformat()},
+            )
+            assert excluded.status_code == 200
+            assert excluded.json()["items"] == []
+
+
+@pytest.mark.asyncio
+async def test_multi_role_independent_evaluator_denied_effort_log_post() -> None:
+    """SoD RULE-11-05: multi-role user carrying INDEPENDENT_EVALUATOR gets 403 on POST."""
+    multi_role_user = AuthenticatedUser(
+        user_id="eval-multi",
+        email="eval-multi@songnhat.vn",
+        roles=frozenset({UserRole.READER, UserRole.INDEPENDENT_EVALUATOR}),
+        allowed_audiences=frozenset({"reader", "independent_evaluator"}),
+    )
+
+    async def _override_current_user() -> AuthenticatedUser:
+        return multi_role_user
+
+    with _override_sqlite_db([PilotEffortLog.__table__]):
+        app.dependency_overrides[get_current_user] = _override_current_user
+        try:
+            async with AsyncClient(
+                transport=ASGITransport(app=app), base_url="http://test"
+            ) as client:
+                resp = await client.post(
+                    "/api/v1/audit/effort-logs",
+                    json={
+                        "task_id": "TASK-SOD-MULTI",
+                        "outcome": "resolved",
+                        "lookup_seconds": 15,
+                    },
+                )
+                assert resp.status_code == 403
+        finally:
+            app.dependency_overrides.pop(get_current_user, None)
