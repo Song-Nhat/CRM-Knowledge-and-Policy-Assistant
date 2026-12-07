@@ -14,6 +14,7 @@ import { SkeletonCard } from "../../components/ui/Skeleton";
 import { StatusBadge } from "../../components/ui/StatusBadge";
 import { useToast } from "../../components/ui/ToastProvider";
 import {
+  ApiError,
   formatApiError,
   getDocumentLineage,
   getPassageById,
@@ -117,6 +118,7 @@ export default function EvidenceViewerPage() {
   const [passageId, setPassageId] = useState<string | null>(null);
   const [allowHistorical, setAllowHistorical] = useState(false);
   const [passage, setPassage] = useState<PassageSummary | null>(null);
+  const [withdrawnFailClosed, setWithdrawnFailClosed] = useState(false);
   const [lineage, setLineage] = useState<DocumentLineageResponse | null>(null);
   const [snapshotAge, setSnapshotAge] = useState<SnapshotAgeResponse | null>(null);
   const [loading, setLoading] = useState(false);
@@ -130,6 +132,9 @@ export default function EvidenceViewerPage() {
   const [hasSearched, setHasSearched] = useState(false);
 
   const searchRequestSeqRef = useRef(0);
+  const selectedSummaryRef = useRef<PassageSummary | null>(null);
+  const passageRef = useRef<PassageSummary | null>(null);
+  passageRef.current = passage;
 
   useEffect(() => {
     const syncProfile = () => {
@@ -175,11 +180,46 @@ export default function EvidenceViewerPage() {
     let cancelled = false;
     setLoading(true);
     setError(null);
+    setWithdrawnFailClosed(false);
+
+    const selectedSummary =
+      selectedSummaryRef.current?.passage_id === passageId ? selectedSummaryRef.current : null;
+
+    const applyWithdrawnFallback = async (summary: PassageSummary) => {
+      const withdrawnSummary: PassageSummary = {
+        ...summary,
+        status: "withdrawn",
+        is_tombstoned: true,
+      };
+      const [lin, snap] = await Promise.all([
+        getDocumentLineage(summary.document_id).catch(() => null),
+        getSnapshotAge().catch(() => null),
+      ]);
+      if (cancelled) return;
+      setPassage(withdrawnSummary);
+      setWithdrawnFailClosed(true);
+      setLineage(lin);
+      if (snap) setSnapshotAge(snap);
+      setError(null);
+    };
+
+    if (
+      selectedSummary &&
+      (selectedSummary.status === "withdrawn" || selectedSummary.is_tombstoned)
+    ) {
+      void applyWithdrawnFallback(selectedSummary).finally(() => {
+        if (!cancelled) setLoading(false);
+      });
+      return () => {
+        cancelled = true;
+      };
+    }
 
     Promise.all([getPassageById(passageId, allowHistorical), getSnapshotAge().catch(() => null)])
       .then(async ([p, snap]) => {
         if (cancelled) return;
         setPassage(p);
+        setWithdrawnFailClosed(p.status === "withdrawn" || p.is_tombstoned);
         if (snap) setSnapshotAge(snap);
         try {
           const lin = await getDocumentLineage(p.document_id);
@@ -188,12 +228,16 @@ export default function EvidenceViewerPage() {
           if (!cancelled) setLineage(null);
         }
       })
-      .catch((err) => {
-        if (!cancelled) {
-          setPassage(null);
-          setLineage(null);
-          setError(formatApiError(err, "Không thể tải trích đoạn tài liệu."));
+      .catch(async (err) => {
+        if (cancelled) return;
+        if (err instanceof ApiError && err.status === 409 && selectedSummary) {
+          await applyWithdrawnFallback(selectedSummary);
+          return;
         }
+        setPassage(null);
+        setLineage(null);
+        setWithdrawnFailClosed(false);
+        setError(formatApiError(err, "Không thể tải trích đoạn tài liệu."));
       })
       .finally(() => {
         if (!cancelled) setLoading(false);
@@ -205,21 +249,40 @@ export default function EvidenceViewerPage() {
   }, [passageId, allowHistorical]);
 
   useEffect(() => {
-    if (!passageId) return;
+    if (!passageId || withdrawnFailClosed) return;
     let cancelled = false;
     const refreshPassage = async () => {
       try {
         const latest = await getPassageById(passageId, allowHistorical);
         if (!cancelled) {
           setPassage(latest);
+          setWithdrawnFailClosed(latest.status === "withdrawn" || latest.is_tombstoned);
           setError(null);
         }
       } catch (err) {
-        if (!cancelled) {
-          setPassage(null);
-          setLineage(null);
-          setError(formatApiError(err, "Không thể xác minh trạng thái tài liệu hiện tại."));
+        if (cancelled) return;
+        if (err instanceof ApiError && err.status === 409) {
+          const fallback =
+            selectedSummaryRef.current?.passage_id === passageId
+              ? selectedSummaryRef.current
+              : passageRef.current?.passage_id === passageId
+                ? passageRef.current
+                : null;
+          if (fallback) {
+            setPassage({ ...fallback, status: "withdrawn", is_tombstoned: true });
+            setWithdrawnFailClosed(true);
+            setError(null);
+            void getDocumentLineage(fallback.document_id)
+              .then((lin) => {
+                if (!cancelled) setLineage(lin);
+              })
+              .catch(() => null);
+            return;
+          }
         }
+        setPassage(null);
+        setLineage(null);
+        setError(formatApiError(err, "Không thể xác minh trạng thái tài liệu hiện tại."));
       }
     };
     const onFocus = () => void refreshPassage();
@@ -233,7 +296,7 @@ export default function EvidenceViewerPage() {
       window.clearInterval(intervalId);
       window.removeEventListener("focus", onFocus);
     };
-  }, [passageId, allowHistorical]);
+  }, [passageId, allowHistorical, withdrawnFailClosed]);
 
   const runSearch = useCallback(
     async (rawQuery: string, filterKey: LifecycleFilterKey) => {
@@ -290,6 +353,7 @@ export default function EvidenceViewerPage() {
 
   const handleSelectPassage = useCallback((selected: PassageSummary) => {
     const needsHistorical = selected.status === "superseded";
+    selectedSummaryRef.current = selected;
     setPassageId(selected.passage_id);
     setAllowHistorical(needsHistorical);
     setError(null);
@@ -306,9 +370,11 @@ export default function EvidenceViewerPage() {
   }, []);
 
   function handleClosePassageDetail() {
+    selectedSummaryRef.current = null;
     setPassageId(null);
     setAllowHistorical(false);
     setPassage(null);
+    setWithdrawnFailClosed(false);
     setLineage(null);
     setError(null);
     if (typeof window !== "undefined") {
@@ -707,6 +773,7 @@ export default function EvidenceViewerPage() {
           {isWithdrawnOrStale && (
             <div
               role="alert"
+              data-testid="evidence-withdrawn-banner"
               className="ckpa-card"
               style={{
                 backgroundColor: "var(--err-bg)",
@@ -749,6 +816,13 @@ export default function EvidenceViewerPage() {
                       ? ` Phiên bản mới hơn hiện có: ${activeSupersedingVersion.document_version_id}.`
                       : ""}
                   </span>
+                  {(passage.status === "withdrawn" || passage.is_tombstoned) && (
+                    <span style={{ fontSize: 12.5 }}>
+                      {normalizeVi(passage.title)} · {normalizeVi(passage.clause_ref)} (tr.{" "}
+                      {passage.page_number}) · Hiệu lực: {formatVnDate(passage.effective_from)}
+                      {passage.effective_to ? ` → ${formatVnDate(passage.effective_to)}` : ""}
+                    </span>
+                  )}
                 </div>
               </div>
 
@@ -809,21 +883,39 @@ export default function EvidenceViewerPage() {
                 <LifecycleBadge status={passage.status} />
               </div>
 
-              <blockquote
-                style={{
-                  margin: 0,
-                  padding: "12px 14px",
-                  borderLeft: "3px solid var(--brand-accent)",
-                  backgroundColor: "var(--brand-accent-soft)",
-                  borderRadius: "0 8px 8px 0",
-                  whiteSpace: "pre-wrap",
-                  lineHeight: 1.7,
-                  fontSize: 13.5,
-                  color: "var(--text-primary)",
-                }}
-              >
-                {normalizeVi(passage.content)}
-              </blockquote>
+              {withdrawnFailClosed || passage.status === "withdrawn" || passage.is_tombstoned ? (
+                <div
+                  style={{
+                    padding: "12px 14px",
+                    borderLeft: "3px solid var(--err-border)",
+                    backgroundColor: "var(--err-bg)",
+                    color: "var(--err-fg)",
+                    borderRadius: "0 8px 8px 0",
+                    lineHeight: 1.65,
+                    fontSize: 13.5,
+                  }}
+                >
+                  Nội dung nguyên văn không được hiển thị do phiên bản tài liệu này đã bị thu hồi
+                  (fail-closed). Vui lòng đối chiếu metadata nguồn bên cạnh hoặc mở phiên bản đang
+                  hiệu lực trong Lịch sử phiên bản bên dưới.
+                </div>
+              ) : (
+                <blockquote
+                  style={{
+                    margin: 0,
+                    padding: "12px 14px",
+                    borderLeft: "3px solid var(--brand-accent)",
+                    backgroundColor: "var(--brand-accent-soft)",
+                    borderRadius: "0 8px 8px 0",
+                    whiteSpace: "pre-wrap",
+                    lineHeight: 1.7,
+                    fontSize: 13.5,
+                    color: "var(--text-primary)",
+                  }}
+                >
+                  {normalizeVi(passage.content)}
+                </blockquote>
+              )}
             </section>
 
             <section className="ckpa-card" style={{ display: "grid", gap: 10 }}>

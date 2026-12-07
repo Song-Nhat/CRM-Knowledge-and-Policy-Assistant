@@ -60,7 +60,14 @@ const ADMIN_TABS: { id: AdminTabId; label: string; testId: string }[] = [
   { id: "effort", label: "Nhật ký nỗ lực Pilot", testId: "admin-tab-effort" },
 ];
 
-const ADMIN_ALLOWED_ROLES = new Set(["administrator", "steward", "policy_owner"]);
+const OPS_MANAGE_ROLES = new Set(["administrator", "steward", "policy_owner"]);
+const ADMIN_ALLOWED_ROLES = new Set([
+  "administrator",
+  "steward",
+  "policy_owner",
+  "privacy_security_owner",
+  "independent_evaluator",
+]);
 
 const LIFECYCLE_STATUS_OPTIONS: { value: PolicyLifecycleStatus; label: string }[] = [
   { value: "draft", label: "Bản nháp (draft)" },
@@ -175,19 +182,41 @@ export default function AdminConsolePage() {
 
   useEffect(() => {
     const syncProfile = () => {
-      setProfile(getStoredUserProfile());
+      const nextProfile = getStoredUserProfile();
+      setProfile(nextProfile);
+      const nextCanManageOps = Boolean(
+        nextProfile?.roles.some((role) => OPS_MANAGE_ROLES.has(role))
+      );
+      const nextCanAccessAdmin = Boolean(
+        nextProfile?.roles.some((role) => ADMIN_ALLOWED_ROLES.has(role))
+      );
+      if (nextCanAccessAdmin && !nextCanManageOps) {
+        setActiveTab("effort");
+      }
       setAuthReady(true);
     };
     syncProfile();
     return subscribeAuthChange(syncProfile);
   }, []);
 
-  const hasAdminAccess = Boolean(
+  const canManageOps = Boolean(
+    profile?.roles.some((role) => OPS_MANAGE_ROLES.has(role))
+  );
+  const canAccessAdmin = Boolean(
     profile?.roles.some((role) => ADMIN_ALLOWED_ROLES.has(role))
   );
   const canManagePolicies = Boolean(
     profile?.roles.some((r) => r === "administrator" || r === "policy_owner")
   );
+  const visibleTabs = canManageOps
+    ? ADMIN_TABS
+    : ADMIN_TABS.filter((tab) => tab.id === "effort");
+
+  useEffect(() => {
+    if (authReady && canAccessAdmin && !canManageOps && activeTab !== "effort") {
+      setActiveTab("effort");
+    }
+  }, [authReady, canAccessAdmin, canManageOps, activeTab]);
 
   const buildEffortFilters = useCallback((): PilotEffortFilterParams => {
     return {
@@ -197,9 +226,9 @@ export default function AdminConsolePage() {
     };
   }, [effortDateFrom, effortDateTo, effortOutcome]);
 
-  // Initial mount loads for Tab 1 (Snapshot Age, Ops Summary, Quarantine)
+  // Initial mount loads for Tab 1 (Snapshot Age, Ops Summary, Quarantine) — Ops roles only
   useEffect(() => {
-    if (!hasAdminAccess) return;
+    if (!canManageOps) return;
     let active = true;
 
     setSnapshotLoading(true);
@@ -240,11 +269,11 @@ export default function AdminConsolePage() {
     return () => {
       active = false;
     };
-  }, [hasAdminAccess]);
+  }, [canManageOps]);
 
   // Auto-load Cost Meter on Tab 2 open
   useEffect(() => {
-    if (!hasAdminAccess || !canManagePolicies || activeTab !== "cost" || costMeter) return;
+    if (!canManageOps || !canManagePolicies || activeTab !== "cost" || costMeter) return;
     let active = true;
     setCostLoading(true);
     void getMonthlyCostMeter()
@@ -260,11 +289,11 @@ export default function AdminConsolePage() {
     return () => {
       active = false;
     };
-  }, [hasAdminAccess, canManagePolicies, activeTab, costMeter, reportError]);
+  }, [canManageOps, canManagePolicies, activeTab, costMeter, reportError]);
 
-  // Auto-load Emergency Disable state for privileged roles (mount + Tab 3)
+  // Auto-load Emergency Disable state for privileged roles (Tab 3)
   useEffect(() => {
-    if (!canManagePolicies || activeTab !== "emergency" || emergencyState) return;
+    if (!canManageOps || !canManagePolicies || activeTab !== "emergency" || emergencyState) return;
     let active = true;
     setEmergencyLoading(true);
     void getEmergencyDisableState()
@@ -282,11 +311,11 @@ export default function AdminConsolePage() {
     return () => {
       active = false;
     };
-  }, [canManagePolicies, activeTab, emergencyState, reportError]);
+  }, [canManageOps, canManagePolicies, activeTab, emergencyState, reportError]);
 
   // Auto-load Pilot Effort Logs on Tab 4 open
   useEffect(() => {
-    if (!hasAdminAccess || activeTab !== "effort" || effortData) return;
+    if (!canAccessAdmin || activeTab !== "effort" || effortData) return;
     let active = true;
     setEffortLoading(true);
     void listPilotEffortLogs()
@@ -302,27 +331,27 @@ export default function AdminConsolePage() {
     return () => {
       active = false;
     };
-  }, [hasAdminAccess, activeTab, effortData, reportError]);
+  }, [canAccessAdmin, activeTab, effortData, reportError]);
 
   function handleTabKeyDown(event: KeyboardEvent<HTMLDivElement>) {
-    const currentIdx = ADMIN_TABS.findIndex((t) => t.id === activeTab);
+    const currentIdx = visibleTabs.findIndex((t) => t.id === activeTab);
     if (currentIdx === -1) return;
 
     let nextIdx = -1;
     if (event.key === "ArrowRight") {
-      nextIdx = (currentIdx + 1) % ADMIN_TABS.length;
+      nextIdx = (currentIdx + 1) % visibleTabs.length;
     } else if (event.key === "ArrowLeft") {
-      nextIdx = (currentIdx - 1 + ADMIN_TABS.length) % ADMIN_TABS.length;
+      nextIdx = (currentIdx - 1 + visibleTabs.length) % visibleTabs.length;
     } else if (event.key === "Home") {
       nextIdx = 0;
     } else if (event.key === "End") {
-      nextIdx = ADMIN_TABS.length - 1;
+      nextIdx = visibleTabs.length - 1;
     } else {
       return;
     }
 
     event.preventDefault();
-    const nextTab = ADMIN_TABS[nextIdx];
+    const nextTab = visibleTabs[nextIdx];
     setActiveTab(nextTab.id);
     tabRefs.current[nextTab.id]?.focus();
   }
@@ -566,7 +595,9 @@ export default function AdminConsolePage() {
       const url = URL.createObjectURL(blob);
       const anchor = document.createElement("a");
       anchor.href = url;
-      const dateStamp = new Date().toISOString().slice(0, 10);
+      const dateStamp = new Intl.DateTimeFormat("en-CA", {
+        timeZone: "Asia/Ho_Chi_Minh",
+      }).format(new Date());
       anchor.download = `ckpa-pilot-effort-${dateStamp}.csv`;
       document.body.appendChild(anchor);
       anchor.click();
@@ -591,7 +622,7 @@ export default function AdminConsolePage() {
     );
   }
 
-  if (!hasAdminAccess) {
+  if (!canAccessAdmin) {
     return (
       <div className={styles.adminPage}>
         <h1 style={{ margin: 0, fontSize: 20, fontWeight: 700, color: "var(--brand-primary)" }}>
@@ -611,7 +642,8 @@ export default function AdminConsolePage() {
         >
           <h2 style={{ margin: 0, fontSize: 16, fontWeight: 600 }}>Không có quyền truy cập</h2>
           <p style={{ margin: 0, fontSize: 13.5, lineHeight: 1.6 }}>
-            Trang này chỉ dành cho Quản trị viên, Steward hoặc Chủ sở hữu chính sách.
+            Trang này chỉ dành cho Quản trị viên, Steward, Chủ sở hữu chính sách, Quản trị Bảo
+            mật/Quyền riêng tư hoặc Đánh giá độc lập.
           </p>
           <div>
             <Link href="/chat" className="ckpa-btn ckpa-btn-primary">
@@ -686,7 +718,7 @@ export default function AdminConsolePage() {
         className={styles.tabBar}
         onKeyDown={handleTabKeyDown}
       >
-        {ADMIN_TABS.map((tab) => {
+        {visibleTabs.map((tab) => {
           const isActive = activeTab === tab.id;
           return (
             <button
@@ -711,7 +743,7 @@ export default function AdminConsolePage() {
       </div>
 
       {/* TAB 1: Độ mới dữ liệu & Vận hành */}
-      {activeTab === "ops" && (
+      {canManageOps && activeTab === "ops" && (
         <div
           id="admin-panel-ops"
           role="tabpanel"
@@ -1191,7 +1223,7 @@ export default function AdminConsolePage() {
       )}
 
       {/* TAB 2: Định mức & Chi phí */}
-      {activeTab === "cost" && (
+      {canManageOps && activeTab === "cost" && (
         <div
           id="admin-panel-cost"
           role="tabpanel"
@@ -1427,7 +1459,7 @@ export default function AdminConsolePage() {
       )}
 
       {/* TAB 3: Tạm khóa khẩn cấp */}
-      {activeTab === "emergency" && (
+      {canManageOps && activeTab === "emergency" && (
         <div
           id="admin-panel-emergency"
           role="tabpanel"
@@ -1575,12 +1607,14 @@ export default function AdminConsolePage() {
                 </div>
 
                 <div className={styles.kpiCard}>
-                  <span className={styles.kpiLabel}>Lost Effort</span>
+                  <span className={styles.kpiLabel}>Nỗ lực phát sinh thêm</span>
                   <span className={`${styles.kpiValue} mono`} data-testid="effort-kpi-lost">
                     {effortData?.summary.lost_effort_count ?? 0} ca ·{" "}
                     {formatDurationMmSs(effortData?.summary.total_lost_seconds ?? 0)}
                   </span>
-                  <span className={styles.kpiSub}>Ca phải tra tay thêm hoặc chưa sử dụng</span>
+                  <span className={styles.kpiSub}>
+                    Ca cần chuyển Referral, tra tay thêm hoặc chưa sử dụng
+                  </span>
                 </div>
               </div>
 
@@ -1665,7 +1699,7 @@ export default function AdminConsolePage() {
                           <th scope="col">Đối chiếu</th>
                           <th scope="col">Tra tay</th>
                           <th scope="col">Tổng</th>
-                          <th scope="col">Lost Effort</th>
+                          <th scope="col">Nỗ lực phát sinh thêm</th>
                           <th scope="col">Ghi chú</th>
                           <th scope="col">Thời điểm</th>
                         </tr>

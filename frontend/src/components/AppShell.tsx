@@ -19,7 +19,13 @@ const NAV_ITEMS = [
   { href: "/admin", label: "Quản trị", key: "admin" },
 ];
 
-const ADMIN_NAV_ROLES = new Set(["administrator", "steward", "policy_owner"]);
+const ADMIN_NAV_ROLES = new Set([
+  "administrator",
+  "steward",
+  "policy_owner",
+  "privacy_security_owner",
+  "independent_evaluator",
+]);
 
 const ROUTE_TITLES: Record<string, string> = {
   "/": "Tổng quan",
