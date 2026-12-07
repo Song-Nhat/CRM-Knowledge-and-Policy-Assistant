@@ -9,6 +9,7 @@ from urllib.request import Request
 from zoneinfo import ZoneInfo
 
 import pytest
+
 from src.tasks import import_task, index_task
 
 VN_TZ = ZoneInfo("Asia/Ho_Chi_Minh")

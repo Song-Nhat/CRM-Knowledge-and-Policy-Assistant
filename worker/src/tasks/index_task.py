@@ -290,7 +290,9 @@ async def _index_passages_async(
                     f"Expected {dim}-dim embedding for passage {passage['id']}, got {len(vector)}."
                 )
             if not all(math.isfinite(value) for value in vector):
-                raise ValueError(f"Embedding for passage {passage['id']} contains non-finite values.")
+                raise ValueError(
+                    f"Embedding for passage {passage['id']} contains non-finite values."
+                )
             prepared.append(
                 {
                     "pid": str(passage["id"]),

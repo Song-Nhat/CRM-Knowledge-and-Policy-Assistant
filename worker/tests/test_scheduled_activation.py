@@ -6,6 +6,7 @@ from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
 import pytest
+
 from src.tasks import index_task
 
 VN_TZ = ZoneInfo("Asia/Ho_Chi_Minh")

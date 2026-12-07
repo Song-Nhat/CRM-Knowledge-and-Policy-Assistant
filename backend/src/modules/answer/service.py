@@ -5,7 +5,7 @@ import inspect
 import re
 import time
 import uuid
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import date
@@ -15,6 +15,7 @@ from typing import Any, cast
 from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from src.ai_gateway.embeddings import embed_query_safe
 from src.config import settings
 from src.modules.answer.citation_ux import count_vietnamese_words, normalize_vietnamese_nfc
 from src.modules.answer.models import AnswerCitationRecord, AnswerPackageRecord
@@ -193,6 +194,34 @@ def _format_scope_from_dimensions(dims: ScopeDimensions) -> str:
     return ";".join(f"{k}:{data.get(k) or 'all'}" for k in _SCOPE_DIMENSION_KEYS)
 
 
+def _port_supports_db(port: RetrievalPort) -> bool:
+    """Return True when a RetrievalPort implementation accepts a DB session argument."""
+    params = inspect.signature(port.search_hybrid).parameters
+    return "db" in params or any(
+        p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()
+    )
+
+
+async def _invoke_retrieval_search(
+    port: RetrievalPort,
+    user: AuthenticatedUser,
+    spec: HybridQuerySpec,
+    *,
+    db: AsyncSession | None = None,
+    query_embedding: Sequence[float] | None = None,
+) -> list[PassageSummary]:
+    """Dispatch RetrievalPort.search_hybrid via signature inspection (supports 2-arg stubs)."""
+    params = inspect.signature(port.search_hybrid).parameters
+    accepts_var_kw = any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
+    kwargs: dict[str, object] = {}
+    if db is not None and (accepts_var_kw or "db" in params):
+        kwargs["db"] = db
+    if query_embedding is not None and (accepts_var_kw or "query_embedding" in params):
+        kwargs["query_embedding"] = query_embedding
+    search_fn = cast(Callable[..., Awaitable[list[PassageSummary]]], port.search_hybrid)
+    return await search_fn(user, spec, **kwargs)
+
+
 class AnswerOrchestratorService:
     """Produces non-streamed, post-validated 7-part AnswerPackages bounded by RFP limits."""
 
@@ -204,6 +233,7 @@ class AnswerOrchestratorService:
         validation_gate: ValidationGatePort | None = None,
         audit_meter: AuditMeterPort | None = None,
         selection_service: SelectionService | None = None,
+        query_embedder: Callable[[str], Awaitable[Sequence[float] | None]] | None = None,
     ) -> None:
         self._policy_service = PolicyService()
         self._policy_gate: PolicyGatePort = policy_gate or self._policy_service
@@ -217,6 +247,9 @@ class AnswerOrchestratorService:
         self._llm_generator: LLMGeneratorPort | None = llm_generator
         self._validation_gate: ValidationGatePort = validation_gate or ValidationService()
         self._audit_meter: AuditMeterPort = audit_meter or AuditService()
+        self._query_embedder: Callable[[str], Awaitable[Sequence[float] | None]] = (
+            query_embedder or embed_query_safe
+        )
         self._prompt_cache: dict[str, tuple[int, int, str]] = {}
 
     @property
@@ -651,7 +684,7 @@ class AnswerOrchestratorService:
         if (
             db is not None
             and resolved_candidates is None
-            and isinstance(self._retrieval_port, RetrievalService)
+            and _port_supports_db(self._retrieval_port)
         ):
             t3_pre_s = time.perf_counter()
             pre_spec = HybridQuerySpec(
@@ -663,8 +696,17 @@ class AnswerOrchestratorService:
                 allow_future_preview=is_future_preview,
                 top_k=settings.ANSWER_MAX_PASSAGES,
             )
-            pre_retrieved_passages = await self._retrieval_port.search_hybrid(
-                user, pre_spec, db=db
+            pre_query_embedding: Sequence[float] | None = None
+            try:
+                pre_query_embedding = await self._query_embedder(llm_question)
+            except Exception:
+                pre_query_embedding = None
+            pre_retrieved_passages = await _invoke_retrieval_search(
+                self._retrieval_port,
+                user,
+                pre_spec,
+                db=db,
+                query_embedding=pre_query_embedding,
             )
             t_l3 += (time.perf_counter() - t3_pre_s) * 1000.0
             if pre_retrieved_passages:
@@ -780,10 +822,18 @@ class AnswerOrchestratorService:
                 allow_future_preview=gate.is_future_preview,
                 top_k=settings.ANSWER_MAX_PASSAGES,
             )
-            if db is not None and isinstance(self._retrieval_port, RetrievalService):
-                passages = await self._retrieval_port.search_hybrid(user, spec, db=db)
-            else:
-                passages = await self._retrieval_port.search_hybrid(user, spec)
+            query_embedding: Sequence[float] | None = None
+            try:
+                query_embedding = await self._query_embedder(llm_question)
+            except Exception:
+                query_embedding = None
+            passages = await _invoke_retrieval_search(
+                self._retrieval_port,
+                user,
+                spec,
+                db=db,
+                query_embedding=query_embedding,
+            )
         t_l3 += (time.perf_counter() - t3_s) * 1000.0
 
         # --- CKPA-97 / SC-06: Scan retrieved policy chunks for injection patterns ---

@@ -10,6 +10,7 @@ from zoneinfo import ZoneInfo
 import pytest
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import create_async_engine
+
 from src.tasks import index_task
 
 VN_TZ = ZoneInfo("Asia/Ho_Chi_Minh")

@@ -587,6 +587,10 @@ def test_admin_direct_redis_purge_writes_tombstone_before_delete() -> None:
             ops.append(f"del:{','.join(keys)}")
             return len(keys)
 
+        def incr(self, key: str) -> int:
+            ops.append(f"incr:{key}")
+            return 1
+
         def close(self) -> None:
             pass
 
@@ -595,6 +599,7 @@ def test_admin_direct_redis_purge_writes_tombstone_before_delete() -> None:
     first_del = next(i for i, o in enumerate(ops) if o.startswith("del:"))
     assert ops.index("set:ckpa:withdrawn:pv:PV-1") < first_del
     assert ops.index("set:ckpa:withdrawn:dv:DV-1") < first_del
+    assert ops.index("incr:ckpa:retrieval_cache:epoch") > first_del
 
 
 @pytest.mark.asyncio

@@ -18,16 +18,16 @@ from src.modules.knowledge.retrieval.cache import (
     PermissionScopedRetrievalCache,
     get_shared_retrieval_cache,
 )
-from src.modules.knowledge.retrieval.models import (
-    VIETNAMESE_CRM_SYNONYMS,
-    VIETNAMESE_NEGATIONS,
-    VIETNAMESE_UNACCENT_MAPPINGS,
-)
 from src.modules.knowledge.schemas import PassageSummary
 from src.shared.auth import AuthenticatedUser, check_policy_audience
 from src.shared.contracts import HybridQuerySpec
 from src.shared.enums import PolicyLifecycleStatus, UserRole
 from src.shared.scope import scope_matches_filter
+from src.shared.vn_glossary import (
+    VIETNAMESE_CRM_SYNONYMS,
+    VIETNAMESE_NEGATIONS,
+    VIETNAMESE_UNACCENT_MAPPINGS,
+)
 
 logger = logging.getLogger(__name__)
 

@@ -29,11 +29,6 @@ from functools import lru_cache
 from zoneinfo import ZoneInfo
 
 from src.config import settings
-from src.modules.knowledge.retrieval.models import (
-    VIETNAMESE_CRM_SYNONYMS,
-    VIETNAMESE_TECHNICAL_TERMS,
-    VIETNAMESE_UNACCENT_MAPPINGS,
-)
 from src.modules.policy.schemas import ApplicabilityCandidate, CriticalFieldItem
 from src.modules.policy.selection.schemas import (
     CriticalFieldLookupRequest,
@@ -53,6 +48,11 @@ from src.shared.enums import (
     PolicyLifecycleStatus,
 )
 from src.shared.scope import normalize_scope_value
+from src.shared.vn_glossary import (
+    VIETNAMESE_CRM_SYNONYMS,
+    VIETNAMESE_TECHNICAL_TERMS,
+    VIETNAMESE_UNACCENT_MAPPINGS,
+)
 
 # ---------------------------------------------------------------------------
 # Internal helpers
@@ -575,7 +575,12 @@ class SelectionService:
                 AuthorityTier.CUSTOMER_CONTRACT in tiers
                 and AuthorityTier.POLICY in tiers
             )
-            multiple_versions = len(non_note) > 1
+            by_policy_tier: dict[tuple[str, AuthorityTier], list[ApplicabilityCandidate]] = {}
+            for c in non_note:
+                by_policy_tier.setdefault(
+                    (c.policy_id or "__default__", c.authority_tier), []
+                ).append(c)
+            multiple_versions = any(len(group) > 1 for group in by_policy_tier.values())
             has_conflict = contract_vs_policy or multiple_versions
         else:
             has_conflict = gate_decision.has_conflict

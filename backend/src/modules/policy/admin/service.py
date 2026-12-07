@@ -497,8 +497,10 @@ class AdminService:
                     keys_to_delete.update(members)
             purged = int(client.delete(*keys_to_delete)) if keys_to_delete else 0
             client.delete(*index_sets)
+            cache_epoch = int(client.incr("ckpa:retrieval_cache:epoch"))
             return {
                 "purged_keys": purged,
+                "cache_epoch": cache_epoch,
                 "worker_duration_seconds": round(time.perf_counter() - started, 6),
                 "completed_at": now_vn,
                 "source": "direct_redis_fallback",
