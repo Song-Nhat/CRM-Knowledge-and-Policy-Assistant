@@ -11,6 +11,7 @@ from uuid import uuid4
 
 import pytest
 import redis
+
 from src.tasks import index_task
 
 
