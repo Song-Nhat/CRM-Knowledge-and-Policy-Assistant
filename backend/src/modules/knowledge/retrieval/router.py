@@ -3,6 +3,7 @@
 from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from src.ai_gateway.embeddings import embed_query_safe
 from src.db import get_db
 from src.modules.knowledge.retrieval.schemas import RetrievalSearchRequest, RetrievalSearchResponse
 from src.modules.knowledge.retrieval.service import RetrievalService
@@ -47,10 +48,15 @@ async def search_curated_knowledge(
         top_k=payload.top_k,
     )
     status_filter = set(payload.statuses) if payload.statuses else None
-    passages = await service.search_hybrid(
-        current_user, spec, db=db, status_filter=status_filter
-    )
     normalized, expanded = service.normalize_query_vi(payload.query)
+    query_embedding = await embed_query_safe(normalized)
+    passages = await service.search_hybrid(
+        current_user,
+        spec,
+        db=db,
+        query_embedding=query_embedding,
+        status_filter=status_filter,
+    )
     negations = service.detect_preserved_negations(payload.query)
     return RetrievalSearchResponse(
         normalized_query=normalized,
