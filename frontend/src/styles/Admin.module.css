@@ -153,6 +153,17 @@
   gap: 12px;
 }
 
+.dropZoneItem {
+  display: grid;
+  gap: 6px;
+  align-content: start;
+}
+
+.dropZoneActions {
+  display: flex;
+  justify-content: flex-end;
+}
+
 .dropZone {
   position: relative;
   display: grid;

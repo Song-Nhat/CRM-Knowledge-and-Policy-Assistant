@@ -1014,135 +1014,143 @@ export default function AdminConsolePage() {
             </div>
 
             <div className={styles.dropZoneGrid}>
-              <div
-                role="button"
-                tabIndex={0}
-                aria-label="Tệp dữ liệu CSV"
-                className={`${styles.dropZone} ${
-                  dragTarget === "csv" ? styles.dropZoneActive : ""
-                } ${csvFile ? styles.dropZoneFilled : ""}`}
-                onClick={(e) => {
-                  const input = e.currentTarget.querySelector<HTMLInputElement>('input[type="file"]');
-                  input?.click();
-                }}
-                onKeyDown={(e) => {
-                  if (e.key === "Enter" || e.key === " ") {
-                    e.preventDefault();
+              <div className={styles.dropZoneItem}>
+                <div
+                  role="button"
+                  tabIndex={0}
+                  aria-label="Tệp dữ liệu CSV"
+                  className={`${styles.dropZone} ${
+                    dragTarget === "csv" ? styles.dropZoneActive : ""
+                  } ${csvFile ? styles.dropZoneFilled : ""}`}
+                  onClick={(e) => {
                     const input = e.currentTarget.querySelector<HTMLInputElement>('input[type="file"]');
                     input?.click();
-                  }
-                }}
-                onDragEnter={(e) => handleFileDragEnter("csv", e)}
-                onDragOver={(e) => handleFileDragOver("csv", e)}
-                onDragLeave={(e) => {
-                  if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
-                    setDragTarget((curr) => (curr === "csv" ? null : curr));
-                  }
-                }}
-                onDrop={(e) => handleFileDrop("csv", e)}
-                data-testid="csv-dropzone"
-              >
-                <span className={styles.dropZoneTitle}>Tệp dữ liệu CSV</span>
-                <input
-                  type="file"
-                  accept=".csv"
-                  tabIndex={-1}
-                  aria-label="Chọn tệp dữ liệu CSV"
-                  className={styles.dropZoneInput}
-                  onClick={(e) => e.stopPropagation()}
-                  onChange={(e) => {
-                    selectCsvUploadFile("csv", e.target.files?.[0] ?? null);
-                    e.currentTarget.value = "";
                   }}
-                />
-                {csvFile ? (
-                  <span className={styles.dropZoneFileRow}>
-                    <span className={styles.dropZoneFileName} title={csvFile.name}>
-                      {csvFile.name} ({formatFileSizeKb(csvFile.size)})
+                  onKeyDown={(e) => {
+                    if (e.target !== e.currentTarget) return;
+                    if (e.key === "Enter" || e.key === " ") {
+                      e.preventDefault();
+                      const input = e.currentTarget.querySelector<HTMLInputElement>('input[type="file"]');
+                      input?.click();
+                    }
+                  }}
+                  onDragEnter={(e) => handleFileDragEnter("csv", e)}
+                  onDragOver={(e) => handleFileDragOver("csv", e)}
+                  onDragLeave={(e) => {
+                    if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+                      setDragTarget((curr) => (curr === "csv" ? null : curr));
+                    }
+                  }}
+                  onDrop={(e) => handleFileDrop("csv", e)}
+                  data-testid="csv-dropzone"
+                >
+                  <span className={styles.dropZoneTitle}>Tệp dữ liệu CSV</span>
+                  <input
+                    type="file"
+                    accept=".csv"
+                    tabIndex={-1}
+                    aria-label="Chọn tệp dữ liệu CSV"
+                    className={styles.dropZoneInput}
+                    onClick={(e) => e.stopPropagation()}
+                    onChange={(e) => {
+                      selectCsvUploadFile("csv", e.target.files?.[0] ?? null);
+                      e.currentTarget.value = "";
+                    }}
+                  />
+                  {csvFile ? (
+                    <span className={styles.dropZoneFileRow}>
+                      <span className={styles.dropZoneFileName} title={csvFile.name}>
+                        {csvFile.name} ({formatFileSizeKb(csvFile.size)})
+                      </span>
                     </span>
+                  ) : (
+                    <span className={styles.dropZoneHint}>
+                      Kéo thả tệp .csv vào đây hoặc bấm để chọn từ máy
+                    </span>
+                  )}
+                </div>
+                {csvFile && (
+                  <div className={styles.dropZoneActions}>
                     <button
                       type="button"
                       className="ckpa-btn ckpa-btn-ghost"
                       style={{ padding: "2px 8px", fontSize: 11.5 }}
-                      onClick={(e) => {
-                        e.preventDefault();
-                        e.stopPropagation();
-                        setCsvFile(null);
-                      }}
+                      aria-label="Bỏ chọn tệp dữ liệu CSV"
+                      onClick={() => setCsvFile(null)}
                     >
                       Bỏ chọn
                     </button>
-                  </span>
-                ) : (
-                  <span className={styles.dropZoneHint}>
-                    Kéo thả tệp .csv vào đây hoặc bấm để chọn từ máy
-                  </span>
+                  </div>
                 )}
               </div>
 
-              <div
-                role="button"
-                tabIndex={0}
-                aria-label="Tệp đối chiếu nguồn (Manifest CSV)"
-                className={`${styles.dropZone} ${
-                  dragTarget === "manifest" ? styles.dropZoneActive : ""
-                } ${manifestFile ? styles.dropZoneFilled : ""}`}
-                onClick={(e) => {
-                  const input = e.currentTarget.querySelector<HTMLInputElement>('input[type="file"]');
-                  input?.click();
-                }}
-                onKeyDown={(e) => {
-                  if (e.key === "Enter" || e.key === " ") {
-                    e.preventDefault();
+              <div className={styles.dropZoneItem}>
+                <div
+                  role="button"
+                  tabIndex={0}
+                  aria-label="Tệp đối chiếu nguồn (Manifest CSV)"
+                  className={`${styles.dropZone} ${
+                    dragTarget === "manifest" ? styles.dropZoneActive : ""
+                  } ${manifestFile ? styles.dropZoneFilled : ""}`}
+                  onClick={(e) => {
                     const input = e.currentTarget.querySelector<HTMLInputElement>('input[type="file"]');
                     input?.click();
-                  }
-                }}
-                onDragEnter={(e) => handleFileDragEnter("manifest", e)}
-                onDragOver={(e) => handleFileDragOver("manifest", e)}
-                onDragLeave={(e) => {
-                  if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
-                    setDragTarget((curr) => (curr === "manifest" ? null : curr));
-                  }
-                }}
-                onDrop={(e) => handleFileDrop("manifest", e)}
-                data-testid="manifest-dropzone"
-              >
-                <span className={styles.dropZoneTitle}>Tệp đối chiếu nguồn (Manifest CSV)</span>
-                <input
-                  type="file"
-                  accept=".csv"
-                  tabIndex={-1}
-                  aria-label="Chọn tệp đối chiếu nguồn (Manifest CSV)"
-                  className={styles.dropZoneInput}
-                  onClick={(e) => e.stopPropagation()}
-                  onChange={(e) => {
-                    selectCsvUploadFile("manifest", e.target.files?.[0] ?? null);
-                    e.currentTarget.value = "";
                   }}
-                />
-                {manifestFile ? (
-                  <span className={styles.dropZoneFileRow}>
-                    <span className={styles.dropZoneFileName} title={manifestFile.name}>
-                      {manifestFile.name} ({formatFileSizeKb(manifestFile.size)})
+                  onKeyDown={(e) => {
+                    if (e.target !== e.currentTarget) return;
+                    if (e.key === "Enter" || e.key === " ") {
+                      e.preventDefault();
+                      const input = e.currentTarget.querySelector<HTMLInputElement>('input[type="file"]');
+                      input?.click();
+                    }
+                  }}
+                  onDragEnter={(e) => handleFileDragEnter("manifest", e)}
+                  onDragOver={(e) => handleFileDragOver("manifest", e)}
+                  onDragLeave={(e) => {
+                    if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+                      setDragTarget((curr) => (curr === "manifest" ? null : curr));
+                    }
+                  }}
+                  onDrop={(e) => handleFileDrop("manifest", e)}
+                  data-testid="manifest-dropzone"
+                >
+                  <span className={styles.dropZoneTitle}>Tệp đối chiếu nguồn (Manifest CSV)</span>
+                  <input
+                    type="file"
+                    accept=".csv"
+                    tabIndex={-1}
+                    aria-label="Chọn tệp đối chiếu nguồn (Manifest CSV)"
+                    className={styles.dropZoneInput}
+                    onClick={(e) => e.stopPropagation()}
+                    onChange={(e) => {
+                      selectCsvUploadFile("manifest", e.target.files?.[0] ?? null);
+                      e.currentTarget.value = "";
+                    }}
+                  />
+                  {manifestFile ? (
+                    <span className={styles.dropZoneFileRow}>
+                      <span className={styles.dropZoneFileName} title={manifestFile.name}>
+                        {manifestFile.name} ({formatFileSizeKb(manifestFile.size)})
+                      </span>
                     </span>
+                  ) : (
+                    <span className={styles.dropZoneHint}>
+                      Kéo thả tệp Manifest .csv vào đây hoặc bấm để chọn
+                    </span>
+                  )}
+                </div>
+                {manifestFile && (
+                  <div className={styles.dropZoneActions}>
                     <button
                       type="button"
                       className="ckpa-btn ckpa-btn-ghost"
                       style={{ padding: "2px 8px", fontSize: 11.5 }}
-                      onClick={(e) => {
-                        e.preventDefault();
-                        e.stopPropagation();
-                        setManifestFile(null);
-                      }}
+                      aria-label="Bỏ chọn tệp đối chiếu nguồn (Manifest CSV)"
+                      onClick={() => setManifestFile(null)}
                     >
                       Bỏ chọn
                     </button>
-                  </span>
-                ) : (
-                  <span className={styles.dropZoneHint}>
-                    Kéo thả tệp Manifest .csv vào đây hoặc bấm để chọn
-                  </span>
+                  </div>
                 )}
               </div>
             </div>

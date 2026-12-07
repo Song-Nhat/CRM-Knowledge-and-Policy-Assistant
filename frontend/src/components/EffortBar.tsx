@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 
 import { createPilotEffortLog, formatApiError } from "../lib/api";
 import { detectSuspectedPii, formatDurationMmSs } from "../lib/format";
@@ -53,8 +53,12 @@ export function EffortBar({
   const [note, setNote] = useState("");
   const [submitting, setSubmitting] = useState<PilotEffortOutcome | null>(null);
   const [savedLog, setSavedLog] = useState<PilotEffortLogItem | null>(null);
+  const submittingRef = useRef(false);
+  const caseSeqRef = useRef(0);
 
   useEffect(() => {
+    caseSeqRef.current += 1;
+    submittingRef.current = false;
     setSavedLog(null);
     setExtrasOpen(false);
     setReworkMinutes("");
@@ -68,7 +72,9 @@ export function EffortBar({
   const isSaved = Boolean(savedLog) || logged;
 
   async function handleSubmit(outcome: PilotEffortOutcome) {
-    if (submitting || isSaved || hasPii) return;
+    if (submittingRef.current || submitting || isSaved || hasPii) return;
+    submittingRef.current = true;
+    const submitSeq = caseSeqRef.current;
 
     const parsedMinutes = reworkMinutes.trim() ? Number(reworkMinutes.trim()) : 0;
     const manualReworkSeconds =
@@ -91,6 +97,7 @@ export function EffortBar({
         manual_rework_seconds: manualReworkSeconds,
         note: note.trim() || null,
       });
+      if (submitSeq !== caseSeqRef.current) return;
       setSavedLog(saved);
       onLogged?.(saved);
       showToast({
@@ -98,12 +105,16 @@ export function EffortBar({
         message: `Đã ghi nhận ca (${OUTCOME_LABELS[outcome]}) · ${formatDurationMmSs(saved.total_seconds)}.`,
       });
     } catch (err) {
+      if (submitSeq !== caseSeqRef.current) return;
       showToast({
         tone: "error",
         message: formatApiError(err, "Không thể ghi nhận thời lượng ca tra cứu."),
       });
     } finally {
-      setSubmitting(null);
+      if (submitSeq === caseSeqRef.current) {
+        submittingRef.current = false;
+        setSubmitting(null);
+      }
     }
   }
 

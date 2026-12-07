@@ -1051,3 +1051,71 @@ test("Responsive layouts (Desktop & Mobile), A11y checks, and Hold/Stale states 
   expect(pageErrors, `Unexpected page errors: ${pageErrors.join("; ")}`).toEqual([]);
   expect(apiErrors, `Unexpected API >=400 errors: ${apiErrors.join("; ")}`).toEqual([]);
 });
+
+test("Hardening: keyboard dropzone clear, withdrawn snippet fail-closed, and independent_evaluator SoD on /chat", async ({
+  page,
+}) => {
+  // (a) Keyboard "Bỏ chọn" (Enter / Space) on CSV dropzone clears file without opening file chooser
+  await seedAuthSession(page);
+  await page.goto("/admin");
+  await expect(page.getByTestId("csv-dropzone")).toBeVisible();
+
+  let fileChooserOpened = false;
+  page.on("filechooser", () => {
+    fileChooserOpened = true;
+  });
+
+  const dropCsv = async () => {
+    await page.evaluate(() => {
+      const dt = new DataTransfer();
+      dt.items.add(new File(["passage_id\nPAS-1"], "passages.csv", { type: "text/csv" }));
+      const zone = document.querySelector('[data-testid="csv-dropzone"]');
+      if (!zone) throw new Error("Missing csv-dropzone");
+      zone.dispatchEvent(new DragEvent("drop", { bubbles: true, cancelable: true, dataTransfer: dt }));
+    });
+    await expect(page.getByTestId("csv-dropzone")).toContainText("passages.csv");
+  };
+
+  await dropCsv();
+  const clearCsvBtn = page.getByRole("button", { name: "Bỏ chọn tệp dữ liệu CSV" });
+  await clearCsvBtn.focus();
+  await page.keyboard.press("Enter");
+  await expect(page.getByTestId("csv-dropzone")).not.toContainText("passages.csv");
+  expect(fileChooserOpened).toBe(false);
+
+  await dropCsv();
+  await clearCsvBtn.focus();
+  await page.keyboard.press("Space");
+  await expect(page.getByTestId("csv-dropzone")).not.toContainText("passages.csv");
+  expect(fileChooserOpened).toBe(false);
+
+  // (b) Withdrawn item in /evidence search results hides content snippet fail-closed
+  await page.goto("/evidence");
+  await page.getByTestId("evidence-status-filters").getByRole("button", { name: "Đã thu hồi" }).click();
+  await page.getByLabel("Từ khóa tìm trích đoạn").fill("chiết khấu B2B");
+  await page.getByRole("button", { name: "Tìm trích đoạn" }).click();
+  const withdrawnCard = page.getByRole("button", { name: /Điều 4\.1 \(bản cũ\)/ });
+  await expect(withdrawnCard).toBeVisible();
+  await expect(withdrawnCard).not.toContainText(MOCK_WITHDRAWN_PASSAGE.content);
+  await expect(page.getByTestId("search-result-restricted-PSG-WITHDRAWN-000")).toContainText(
+    "Nội dung đã bị thu hồi hoặc vô hiệu hóa — không hiển thị trích đoạn."
+  );
+
+  // (c) independent_evaluator does not see active EffortBar submit controls on /chat
+  await seedAuthSession(page, {
+    ...MOCK_USER_PROFILE,
+    user_id: "eval-s4",
+    email: "evaluator@songnhat.vn",
+    roles: ["independent_evaluator"],
+    allowed_audiences: ["sales"],
+  });
+  await page.goto("/chat");
+  await page.getByRole("button", { name: "Chiết khấu 12% B2B" }).click();
+  await page.getByRole("button", { name: "Tra cứu chính sách" }).click();
+  await expect(page.getByTestId("answer-status-badge")).toHaveText("Đã trả lời");
+  await expect(page.getByTestId("effort-bar")).toHaveCount(0);
+  await expect(page.getByTestId("effort-bar-sod-notice")).toBeVisible();
+  await expect(page.getByRole("button", { name: "Giải quyết được" })).toHaveCount(0);
+  await expect(page.getByRole("button", { name: "Cần chuyển Referral" })).toHaveCount(0);
+  await expect(page.getByRole("button", { name: "Phải tra tay thêm" })).toHaveCount(0);
+});

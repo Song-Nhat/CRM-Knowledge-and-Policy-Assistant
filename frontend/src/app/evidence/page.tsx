@@ -716,19 +716,37 @@ export default function EvidenceViewerPage() {
                       {formatVnDate(item.effective_from)}
                       {item.effective_to ? ` đến ${formatVnDate(item.effective_to)}` : ""}
                     </div>
-                    <div
-                      style={{
-                        fontSize: 13,
-                        color: "var(--text-secondary)",
-                        lineHeight: 1.5,
-                        display: "-webkit-box",
-                        WebkitLineClamp: 2,
-                        WebkitBoxOrient: "vertical",
-                        overflow: "hidden",
-                      }}
-                    >
-                      {normalizeVi(item.content)}
-                    </div>
+                    {item.status === "withdrawn" ||
+                    item.status === "quarantined" ||
+                    item.is_tombstoned ? (
+                      <div
+                        data-testid={`search-result-restricted-${item.passage_id}`}
+                        style={{
+                          fontSize: 12.5,
+                          color: "var(--err-fg)",
+                          lineHeight: 1.45,
+                          fontStyle: "italic",
+                        }}
+                      >
+                        {item.status === "quarantined"
+                          ? "Nội dung đang bị cách ly để kiểm tra — không hiển thị trích đoạn."
+                          : "Nội dung đã bị thu hồi hoặc vô hiệu hóa — không hiển thị trích đoạn."}
+                      </div>
+                    ) : (
+                      <div
+                        style={{
+                          fontSize: 13,
+                          color: "var(--text-secondary)",
+                          lineHeight: 1.5,
+                          display: "-webkit-box",
+                          WebkitLineClamp: 2,
+                          WebkitBoxOrient: "vertical",
+                          overflow: "hidden",
+                        }}
+                      >
+                        {normalizeVi(item.content)}
+                      </div>
+                    )}
                   </button>
                 );
               })}

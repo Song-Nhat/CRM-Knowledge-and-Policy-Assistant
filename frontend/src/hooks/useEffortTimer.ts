@@ -61,6 +61,20 @@ export function useEffortTimer(initialTaskId?: string): UseEffortTimerReturn {
     return () => window.clearInterval(interval);
   }, [phase, flushActiveSegment]);
 
+  useEffect(() => {
+    if (typeof document === "undefined") return;
+    const handleVisibilityChange = () => {
+      if (document.hidden) {
+        flushActiveSegment(Date.now());
+        segmentStartRef.current = null;
+      } else if (phaseRef.current === "lookup" || phaseRef.current === "verify") {
+        segmentStartRef.current = Date.now();
+      }
+    };
+    document.addEventListener("visibilitychange", handleVisibilityChange);
+    return () => document.removeEventListener("visibilitychange", handleVisibilityChange);
+  }, [flushActiveSegment]);
+
   const startLookup = useCallback(
     (nextTaskId?: string): string => {
       const now = Date.now();
