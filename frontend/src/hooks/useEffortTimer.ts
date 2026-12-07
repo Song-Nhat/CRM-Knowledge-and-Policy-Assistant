@@ -14,6 +14,7 @@ export interface UseEffortTimerReturn {
   startLookup: (nextTaskId?: string) => string;
   markAnswerArrived: (serverTaskId?: string) => void;
   markLogged: () => void;
+  flushAndReadSeconds: () => { lookupSeconds: number; verifySeconds: number };
   resetCase: () => void;
 }
 
@@ -127,6 +128,15 @@ export function useEffortTimer(initialTaskId?: string): UseEffortTimerReturn {
     setPhase("logged");
   }, [flushActiveSegment]);
 
+  /** Flush the active elapsed segment immediately and return exact integer seconds. */
+  const flushAndReadSeconds = useCallback(() => {
+    flushActiveSegment(Date.now());
+    return {
+      lookupSeconds: Math.floor(lookupMsRef.current / 1000),
+      verifySeconds: Math.floor(verifyMsRef.current / 1000),
+    };
+  }, [flushActiveSegment]);
+
   const resetCase = useCallback(() => {
     lookupMsRef.current = 0;
     verifyMsRef.current = 0;
@@ -149,6 +159,7 @@ export function useEffortTimer(initialTaskId?: string): UseEffortTimerReturn {
     startLookup,
     markAnswerArrived,
     markLogged,
+    flushAndReadSeconds,
     resetCase,
   };
 }

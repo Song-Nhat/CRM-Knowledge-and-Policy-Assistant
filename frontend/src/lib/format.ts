@@ -151,13 +151,9 @@ export function detectSuspectedPii(text: string): string[] {
   return hits;
 }
 
-/** Return true if text likely contains Vietnamese customer PII (phone, email, or 9-12 digit ID). */
-export function hasSuspectedPii(text: string): boolean {
-  return detectSuspectedPii(text).length > 0;
-}
-
 /** Build a concise plain-text internal summary from a verified AnswerPackage (no customer export). */
 export function buildInternalCopyText(pkg: AnswerPackage): string {
+  if (pkg.status === "stale") return "";
   const lines: string[] = [
     "[TÓM TẮT NỘI BỘ CKPA]",
     `Mã ca: ${pkg.task_id}`,

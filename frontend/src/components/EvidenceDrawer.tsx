@@ -33,7 +33,7 @@ function formatEffectiveDate(iso?: string | null): string {
 
 /**
  * Safely split NFC-normalized passage content into React nodes, wrapping matching
- * quote spans in `<mark>` without using `dangerouslySetInnerHTML`.
+ * quote spans in `<mark>` without raw HTML injection.
  */
 function renderHighlightedContent(
   content: string,

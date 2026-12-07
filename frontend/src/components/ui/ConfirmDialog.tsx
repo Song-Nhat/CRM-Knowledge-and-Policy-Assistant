@@ -46,13 +46,15 @@ export function ConfirmDialog({
   const reasonInputId = useId();
   const dialogRef = useRef<HTMLDivElement | null>(null);
   const openerRef = useRef<HTMLElement | null>(null);
+  const initialReasonRef = useRef(initialReason);
+  initialReasonRef.current = initialReason;
   const [checked, setChecked] = useState(false);
   const [reason, setReason] = useState(initialReason);
 
   useEffect(() => {
     if (!open) return;
     setChecked(false);
-    setReason(initialReason);
+    setReason(initialReasonRef.current);
     openerRef.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
 
     const frame = window.requestAnimationFrame(() => {
@@ -64,10 +66,13 @@ export function ConfirmDialog({
 
     return () => {
       window.cancelAnimationFrame(frame);
-      openerRef.current?.focus();
+      const opener = openerRef.current;
       openerRef.current = null;
+      if (opener && opener.isConnected) {
+        opener.focus();
+      }
     };
-  }, [open, initialReason]);
+  }, [open]);
 
   useEffect(() => {
     if (!open) return;
@@ -86,14 +91,20 @@ export function ConfirmDialog({
       const focusables = Array.from(
         container.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR)
       ).filter((el) => el.offsetParent !== null);
-      if (focusables.length === 0) return;
+      if (focusables.length === 0) {
+        event.preventDefault();
+        return;
+      }
 
       const first = focusables[0];
       const last = focusables[focusables.length - 1];
-      if (event.shiftKey && document.activeElement === first) {
-        event.preventDefault();
-        last.focus();
-      } else if (!event.shiftKey && document.activeElement === last) {
+      const active = document.activeElement;
+      if (event.shiftKey) {
+        if (active === first || !container.contains(active)) {
+          event.preventDefault();
+          last.focus();
+        }
+      } else if (active === last || !container.contains(active)) {
         event.preventDefault();
         first.focus();
       }

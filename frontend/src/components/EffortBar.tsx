@@ -25,6 +25,7 @@ export interface EffortBarProps {
   verifySeconds: number;
   logged?: boolean;
   pilotArm?: PilotArm;
+  onBeforeSubmit?: () => { lookupSeconds: number; verifySeconds: number };
   onLogged?: (item: PilotEffortLogItem) => void;
   onResetCase?: () => void;
 }
@@ -42,6 +43,7 @@ export function EffortBar({
   verifySeconds,
   logged = false,
   pilotArm = "arm_b_ckpa",
+  onBeforeSubmit,
   onLogged,
   onResetCase,
 }: EffortBarProps) {
@@ -58,7 +60,7 @@ export function EffortBar({
     setReworkMinutes("");
     setNote("");
     setSubmitting(null);
-  }, [taskId]);
+  }, [taskId, answerPackageId]);
 
   const piiHits = note.trim() ? detectSuspectedPii(note) : [];
   const hasPii = piiHits.length > 0;
@@ -76,13 +78,16 @@ export function EffortBar({
 
     setSubmitting(outcome);
     try {
+      const flushed = onBeforeSubmit?.();
+      const finalLookupSeconds = clampSeconds(flushed?.lookupSeconds ?? lookupSeconds);
+      const finalVerifySeconds = clampSeconds(flushed?.verifySeconds ?? verifySeconds);
       const saved = await createPilotEffortLog({
         task_id: taskId,
         answer_package_id: answerPackageId,
         pilot_arm: pilotArm,
         outcome,
-        lookup_seconds: clampSeconds(lookupSeconds),
-        verify_seconds: clampSeconds(verifySeconds),
+        lookup_seconds: finalLookupSeconds,
+        verify_seconds: finalVerifySeconds,
         manual_rework_seconds: manualReworkSeconds,
         note: note.trim() || null,
       });
