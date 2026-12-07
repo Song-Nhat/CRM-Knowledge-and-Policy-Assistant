@@ -745,9 +745,20 @@ test("Admin page exercises all 4 tabs, 2-step ConfirmDialogs, and Pilot Effort C
   await expect(page.getByRole("main").getByText("Asia/Ho_Chi_Minh")).toBeVisible();
   await expect(page.getByText("30 tài liệu · 2000 đoạn")).toBeVisible();
 
-  // CSV import defaults to full_snapshot and Manifest CSV label
+  // CSV import defaults to full_snapshot, Manifest CSV label, and supports real drag-and-drop
   await expect(page.getByLabel("Chế độ nhập dữ liệu")).toHaveValue("full_snapshot");
   await expect(page.getByText("Tệp đối chiếu nguồn (Manifest CSV)")).toBeVisible();
+
+  await page.evaluate(() => {
+    const dt = new DataTransfer();
+    dt.items.add(new File(["passage_id\nPAS-1"], "passages.csv", { type: "text/csv" }));
+    const zone = document.querySelector('[data-testid="csv-dropzone"]');
+    if (!zone) throw new Error("Missing csv-dropzone");
+    zone.dispatchEvent(new DragEvent("dragenter", { bubbles: true, cancelable: true, dataTransfer: dt }));
+    zone.dispatchEvent(new DragEvent("dragover", { bubbles: true, cancelable: true, dataTransfer: dt }));
+    zone.dispatchEvent(new DragEvent("drop", { bubbles: true, cancelable: true, dataTransfer: dt }));
+  });
+  await expect(page.getByTestId("csv-dropzone")).toContainText("passages.csv");
 
   // Lifecycle transition
   await page.getByLabel("Mã phiên bản chuyển trạng thái").fill("PVER-001");

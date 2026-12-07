@@ -228,6 +228,19 @@ export default function AdminConsolePage() {
     };
   }, [effortDateFrom, effortDateTo, effortOutcome]);
 
+  // Prevent browser from opening dropped files if user misses the dropzone by a few pixels
+  useEffect(() => {
+    const preventWindowDrop = (e: globalThis.DragEvent) => {
+      e.preventDefault();
+    };
+    window.addEventListener("dragover", preventWindowDrop);
+    window.addEventListener("drop", preventWindowDrop);
+    return () => {
+      window.removeEventListener("dragover", preventWindowDrop);
+      window.removeEventListener("drop", preventWindowDrop);
+    };
+  }, []);
+
   // Initial mount loads for Tab 1 (Snapshot Age, Ops Summary, Quarantine) — Ops roles only
   useEffect(() => {
     if (!canManageOps) return;
@@ -423,16 +436,26 @@ export default function AdminConsolePage() {
     else setManifestFile(file);
   }
 
-  function handleFileDragOver(target: "csv" | "manifest", e: DragEvent<HTMLLabelElement>) {
+  function handleFileDragEnter(target: "csv" | "manifest", e: DragEvent<HTMLDivElement>) {
     e.preventDefault();
+    e.stopPropagation();
+    e.dataTransfer.dropEffect = "copy";
+    setDragTarget(target);
+  }
+
+  function handleFileDragOver(target: "csv" | "manifest", e: DragEvent<HTMLDivElement>) {
+    e.preventDefault();
+    e.stopPropagation();
     e.dataTransfer.dropEffect = "copy";
     if (dragTarget !== target) setDragTarget(target);
   }
 
-  function handleFileDrop(target: "csv" | "manifest", e: DragEvent<HTMLLabelElement>) {
+  function handleFileDrop(target: "csv" | "manifest", e: DragEvent<HTMLDivElement>) {
     e.preventDefault();
+    e.stopPropagation();
     setDragTarget(null);
-    const dropped = e.dataTransfer.files?.[0] ?? null;
+    const dropped =
+      e.dataTransfer.files?.[0] ?? e.dataTransfer.items?.[0]?.getAsFile() ?? null;
     selectCsvUploadFile(target, dropped);
   }
 
@@ -991,10 +1014,25 @@ export default function AdminConsolePage() {
             </div>
 
             <div className={styles.dropZoneGrid}>
-              <label
+              <div
+                role="button"
+                tabIndex={0}
+                aria-label="Tệp dữ liệu CSV"
                 className={`${styles.dropZone} ${
                   dragTarget === "csv" ? styles.dropZoneActive : ""
                 } ${csvFile ? styles.dropZoneFilled : ""}`}
+                onClick={(e) => {
+                  const input = e.currentTarget.querySelector<HTMLInputElement>('input[type="file"]');
+                  input?.click();
+                }}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter" || e.key === " ") {
+                    e.preventDefault();
+                    const input = e.currentTarget.querySelector<HTMLInputElement>('input[type="file"]');
+                    input?.click();
+                  }
+                }}
+                onDragEnter={(e) => handleFileDragEnter("csv", e)}
                 onDragOver={(e) => handleFileDragOver("csv", e)}
                 onDragLeave={(e) => {
                   if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
@@ -1008,7 +1046,10 @@ export default function AdminConsolePage() {
                 <input
                   type="file"
                   accept=".csv"
+                  tabIndex={-1}
+                  aria-label="Chọn tệp dữ liệu CSV"
                   className={styles.dropZoneInput}
+                  onClick={(e) => e.stopPropagation()}
                   onChange={(e) => {
                     selectCsvUploadFile("csv", e.target.files?.[0] ?? null);
                     e.currentTarget.value = "";
@@ -1037,12 +1078,27 @@ export default function AdminConsolePage() {
                     Kéo thả tệp .csv vào đây hoặc bấm để chọn từ máy
                   </span>
                 )}
-              </label>
+              </div>
 
-              <label
+              <div
+                role="button"
+                tabIndex={0}
+                aria-label="Tệp đối chiếu nguồn (Manifest CSV)"
                 className={`${styles.dropZone} ${
                   dragTarget === "manifest" ? styles.dropZoneActive : ""
                 } ${manifestFile ? styles.dropZoneFilled : ""}`}
+                onClick={(e) => {
+                  const input = e.currentTarget.querySelector<HTMLInputElement>('input[type="file"]');
+                  input?.click();
+                }}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter" || e.key === " ") {
+                    e.preventDefault();
+                    const input = e.currentTarget.querySelector<HTMLInputElement>('input[type="file"]');
+                    input?.click();
+                  }
+                }}
+                onDragEnter={(e) => handleFileDragEnter("manifest", e)}
                 onDragOver={(e) => handleFileDragOver("manifest", e)}
                 onDragLeave={(e) => {
                   if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
@@ -1056,7 +1112,10 @@ export default function AdminConsolePage() {
                 <input
                   type="file"
                   accept=".csv"
+                  tabIndex={-1}
+                  aria-label="Chọn tệp đối chiếu nguồn (Manifest CSV)"
                   className={styles.dropZoneInput}
+                  onClick={(e) => e.stopPropagation()}
                   onChange={(e) => {
                     selectCsvUploadFile("manifest", e.target.files?.[0] ?? null);
                     e.currentTarget.value = "";
@@ -1085,7 +1144,7 @@ export default function AdminConsolePage() {
                     Kéo thả tệp Manifest .csv vào đây hoặc bấm để chọn
                   </span>
                 )}
-              </label>
+              </div>
             </div>
 
             <div className={styles.filterRow}>
