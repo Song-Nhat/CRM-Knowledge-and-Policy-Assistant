@@ -89,6 +89,31 @@ def _to_vn_date(dt: datetime | date, tz: ZoneInfo) -> date:
     return dt
 
 
+def _effective_lifecycle_status(
+    passage_status: str, version_status: str
+) -> PolicyLifecycleStatus:
+    """Fail closed to the stricter/non-effective DocumentVersion lifecycle state."""
+    p_status = PolicyLifecycleStatus(passage_status)
+    v_status = PolicyLifecycleStatus(version_status)
+    if PolicyLifecycleStatus.WITHDRAWN in (p_status, v_status):
+        return PolicyLifecycleStatus.WITHDRAWN
+    if PolicyLifecycleStatus.QUARANTINED in (p_status, v_status):
+        return PolicyLifecycleStatus.QUARANTINED
+    unpublished = {
+        PolicyLifecycleStatus.DRAFT,
+        PolicyLifecycleStatus.OWNER_REVIEWED,
+        PolicyLifecycleStatus.APPROVED,
+        PolicyLifecycleStatus.FEEDBACK_CANDIDATE,
+    }
+    if v_status in unpublished:
+        return v_status
+    if p_status in unpublished:
+        return p_status
+    if p_status == PolicyLifecycleStatus.EFFECTIVE and v_status != PolicyLifecycleStatus.EFFECTIVE:
+        return v_status
+    return p_status
+
+
 def _within_effective_window(passage: PassageSummary, target_date: date, tz: ZoneInfo) -> bool:
     """Return True when target_date falls inside [effective_from, effective_to] in VN TZ."""
     if target_date < _to_vn_date(passage.effective_from, tz):
@@ -343,14 +368,29 @@ class RetrievalService:
             .where(Passage.is_tombstoned.is_(False))
         )
         if not include_withdrawn:
+            if is_privileged and status_filter:
+                allowed_statuses = {s.value for s in status_filter}
+            else:
+                allowed_set = {PolicyLifecycleStatus.EFFECTIVE}
+                if spec.allow_historical:
+                    allowed_set.add(PolicyLifecycleStatus.SUPERSEDED)
+                if spec.allow_future_preview:
+                    allowed_set.add(PolicyLifecycleStatus.SCHEDULED)
+                if status_filter:
+                    allowed_set &= status_filter
+                allowed_statuses = {s.value for s in allowed_set}
+            if not allowed_statuses:
+                return []
             stmt = stmt.where(
-                Passage.status != PolicyLifecycleStatus.WITHDRAWN.value,
-                DocumentVersion.status != PolicyLifecycleStatus.WITHDRAWN.value,
+                Passage.status.in_(allowed_statuses),
+                DocumentVersion.status.in_(allowed_statuses),
             )
         if spec.applicable_version_ids:
             stmt = stmt.where(Passage.document_version_id.in_(spec.applicable_version_ids))
         else:
-            stmt = stmt.limit(settings.CORPUS_MAX_PASSAGES)
+            stmt = stmt.order_by(
+                DocumentVersion.effective_from.desc(), Passage.id.asc()
+            ).limit(settings.CORPUS_MAX_PASSAGES)
 
         rows = (await db.execute(stmt)).all()  # type: ignore[attr-defined]
         raw_candidates: list[PassageSummary] = [
@@ -366,7 +406,7 @@ class RetrievalService:
                 language=passage.language,
                 scope=passage.scope,
                 audience=[a.strip() for a in passage.audience.split(",") if a.strip()],
-                status=PolicyLifecycleStatus(passage.status),
+                status=_effective_lifecycle_status(passage.status, version.status),
                 has_essential_attachments=passage.has_essential_attachments,
                 effective_from=version.effective_from,
                 effective_to=version.effective_to,
@@ -472,6 +512,14 @@ class RetrievalService:
                 except Exception:
                     vector_ranks = {}
 
+        if (
+            status_filter is None
+            and query_terms
+            and all(score == 0 for score in lexical_scores.values())
+            and not vector_ranks
+        ):
+            return []
+
         rrf_scores = {
             p.passage_id: self.compute_rrf_score(
                 vector_ranks.get(p.passage_id),
@@ -575,7 +623,7 @@ class RetrievalService:
                 language=passage.language,
                 scope=passage.scope,
                 audience=audiences,
-                status=PolicyLifecycleStatus(passage.status),
+                status=_effective_lifecycle_status(passage.status, version.status),
                 has_essential_attachments=passage.has_essential_attachments,
                 effective_from=version.effective_from,
                 effective_to=version.effective_to,

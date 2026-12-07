@@ -91,10 +91,12 @@ class PolicyService:
 
         tiers = {c.authority_tier for c in eligible if c.authority_tier != AuthorityTier.STAFF_NOTE}
         non_note = [c for c in eligible if c.authority_tier != AuthorityTier.STAFF_NOTE]
-        by_policy: dict[str, list[ApplicabilityCandidate]] = {}
+        by_policy_tier: dict[tuple[str, AuthorityTier], list[ApplicabilityCandidate]] = {}
         for c in non_note:
-            by_policy.setdefault(c.policy_id or "__default__", []).append(c)
-        multiple_same_scope = any(len(group) > 1 for group in by_policy.values())
+            by_policy_tier.setdefault(
+                (c.policy_id or "__default__", c.authority_tier), []
+            ).append(c)
+        multiple_same_scope = any(len(group) > 1 for group in by_policy_tier.values())
         contract_vs_policy = (
             AuthorityTier.CUSTOMER_CONTRACT in tiers and AuthorityTier.POLICY in tiers
         )
@@ -241,6 +243,8 @@ class PolicyService:
                     return False
             return actual in parsed_targets
         if operator == ComparisonOperator.BETWEEN:
+            if ";" not in target:
+                raise ValueError("BETWEEN threshold_value must use 'low;high' format.")
             low_s, high_s = [part.strip() for part in target.split(";", maxsplit=1)]
             return Decimal(low_s) <= actual <= Decimal(high_s)
         bound = Decimal(target.strip())
@@ -352,7 +356,6 @@ class PolicyService:
 
         all_policy_version_rows: list[tuple[PolicyVersion, AuthorityTier]] = []
         if matched_versions:
-            policy_ids = {pv.policy_id for pv in matched_versions}
             raw_rows = (
                 await db.execute(
                     select(PolicyVersion, Document.authority_tier)
@@ -362,7 +365,7 @@ class PolicyService:
                     )
                     .outerjoin(Document, DocumentVersion.document_id == Document.id)
                     .where(
-                        PolicyVersion.policy_id.in_(policy_ids),
+                        PolicyVersion.document_version_id.in_(document_version_ids),
                         PolicyVersion.status != PolicyLifecycleStatus.WITHDRAWN.value,
                     )
                 )

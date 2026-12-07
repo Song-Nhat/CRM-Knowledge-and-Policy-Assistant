@@ -11,9 +11,26 @@ from src.modules.answer.schemas import AnswerPackage, AnswerQueryRequest
 from src.modules.answer.service import AnswerOrchestratorService, PipelineStageTimings
 from src.modules.policy.admin.router import service as admin_service
 from src.shared.auth import AuthenticatedUser, get_current_user
+from src.shared.enums import UserRole
+from src.shared.exceptions import AccessDenied
 
 router = APIRouter()
 service = AnswerOrchestratorService(llm_generator=OpenAICompatibleGateway())
+
+_FUTURE_PREVIEW_ROLES: frozenset[UserRole] = frozenset(
+    {UserRole.POLICY_OWNER, UserRole.STEWARD, UserRole.ADMINISTRATOR}
+)
+
+
+def _enforce_future_preview_rbac(
+    user: AuthenticatedUser, payload: AnswerQueryRequest
+) -> None:
+    """Deny future-preview requests from non-privileged roles (SEC 01)."""
+    if payload.allow_future_preview and not (user.roles & _FUTURE_PREVIEW_ROLES):
+        raise AccessDenied(
+            "FUTURE_PREVIEW_FORBIDDEN: Chỉ Policy Owner, Steward hoặc Administrator "
+            "mới được xem trước chính sách chưa hiệu lực (SEC 01)."
+        )
 
 
 def _set_telemetry_headers(response: Response, timings: PipelineStageTimings) -> None:
@@ -32,6 +49,7 @@ async def ask_policy_question(
     current_user: AuthenticatedUser = Depends(get_current_user),
 ) -> AnswerPackage:
     """Return a validated 7-part AnswerPackage (synchronous only; no unverified stream)."""
+    _enforce_future_preview_rbac(current_user, payload)
     emergency_disabled = await admin_service.is_emergency_disabled()
     package, timings = await service.execute_pipeline_with_timings(
         current_user,
@@ -54,6 +72,7 @@ async def ask_follow_up_question(
     current_user: AuthenticatedUser = Depends(get_current_user),
 ) -> AnswerPackage:
     """Process a clarified follow-up question while preserving the original task_id."""
+    _enforce_future_preview_rbac(current_user, payload)
     emergency_disabled = await admin_service.is_emergency_disabled()
     package, timings = await service.execute_pipeline_with_timings(
         current_user,
@@ -76,6 +95,7 @@ async def regenerate_answer_package(
     current_user: AuthenticatedUser = Depends(get_current_user),
 ) -> AnswerPackage:
     """Regenerate an AnswerPackage preserving task_id after source updates/clarification."""
+    _enforce_future_preview_rbac(current_user, payload)
     emergency_disabled = await admin_service.is_emergency_disabled()
     package, timings = await service.execute_pipeline_with_timings(
         current_user,
