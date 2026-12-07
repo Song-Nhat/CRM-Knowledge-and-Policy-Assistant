@@ -1559,6 +1559,9 @@ class IngestionService:
         identifier: str = "", title: str = "", source_ref: str = ""
     ) -> str:
         """Infer DAT 03 authority tier from document identifier, title, and source_ref."""
+        id_upper = identifier.upper()
+        if any(token in id_upper for token in ("DOC-001", "DOC-002", "DOC-003")):
+            return AuthorityTier.POLICY.value
         hints = f"{identifier} {title} {source_ref}".upper()
         if any(token in hints for token in ("DOC-010", "OEM-TERMS", "OEM_TERMS")):
             return AuthorityTier.MANUFACTURER_TERMS.value

@@ -114,6 +114,10 @@ def _policy_owner() -> AuthenticatedUser:
 @pytest.mark.asyncio
 async def test_p0a_ingestion_infers_all_five_dat03_authority_tiers_and_upgrades_existing() -> None:
     svc = IngestionService()
+    assert (
+        svc._infer_authority_tier("DOC-003", "Chính sách bảo hành", "SOP-CRM-BH-01")
+        == AuthorityTier.POLICY.value
+    )
     passage_rows = [
         ("PAS-001", "DOC-001", "Chính sách báo giá", "Nội dung POL-001", "POL-001"),
         ("PAS-004", "DOC-004", "Quy trình xử lý", "Nội dung SOP", "SOP-004"),
