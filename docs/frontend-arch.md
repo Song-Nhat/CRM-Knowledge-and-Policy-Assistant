@@ -1,14 +1,14 @@
-# Kiến trúc Frontend Web App Mục tiêu (Next.js App Router + Responsive Web / PWA)
+# Kiến trúc Frontend Web App (Next.js App Router + Vanilla CSS Design System)
 
-> **Trạng thái:** Kiến trúc Mục tiêu (Target Web-App Architecture)
-> **Phạm vi áp dụng:** Ứng dụng Web nội bộ **SongNhat CRM Knowledge & Policy Assistant (CKPA)** (`frontend/`), phục vụ nhân viên tra cứu (`reader`), chủ sở hữu chính sách (`policy_owner`), điều phối tri thức (`steward`) và quản trị (`admin`) trong Base Scope (`M`).
+> **Trạng thái:** Kiến trúc Đã Triển Khai (Implemented Web-App Architecture — Base Scope `M` + Gate G3 Pilot Effort)
+> **Phạm vi áp dụng:** Ứng dụng Web nội bộ **SongNhat CRM Knowledge & Policy Assistant (CKPA)** (`frontend/`), phục vụ nhân viên tra cứu (`reader`), chủ sở hữu chính sách (`policy_owner`), điều phối tri thức (`steward`) và quản trị (`administrator`) trong Base Scope (`M`).
 > **Tài liệu liên quan:** [02-architecture.md](./02-architecture.md), [03-database-and-contracts.md](./03-database-and-contracts.md), [frontend/package.json](../frontend/package.json).
 
 ---
 
 ## 1. Mục tiêu & Ràng buộc Bắt buộc (`INV-01..06`)
 
-Kiến trúc Web App hướng tới 3 mục tiêu: **An toàn & Tuân thủ bất biến nghiệp vụ**, **Tách lớp sạch giữa Logic và Giao diện**, và **Trải nghiệm mượt trên cả Desktop lẫn trình duyệt di động (Responsive / PWA)**.
+Kiến trúc Web App ưu tiên **tối giản phụ thuộc** (Next.js 14 App Router + React 18 + TypeScript + Vanilla CSS Design Tokens & CSS Modules, không kéo theo Tailwind CSS hay TanStack Query), **bảo toàn tuyệt đối bất biến nghiệp vụ**, và **vận hành mượt trên Desktop lẫn Mobile Browser**.
 
 Mọi thành phần trên Web App bắt buộc bảo toàn `6` bất biến từ [02-architecture.md](./02-architecture.md):
 
@@ -23,123 +23,123 @@ Mọi thành phần trên Web App bắt buộc bảo toàn `6` bất biến từ
 
 ---
 
-## 2. Kiến trúc Phân tầng Mục tiêu của Web App
+## 2. Kiến trúc Phân tầng & Cấu trúc Thư mục Đã Triển Khai
 
-Ứng dụng Web (`frontend/`) được tổ chức theo mô hình **4 tầng tách biệt rõ ràng**, trong đó tầng nghiệp vụ `core/` hoàn toàn độc lập với Next.js và DOM:
+Ứng dụng Web (`frontend/src/`) được tổ chức gọn theo 4 nhóm rõ ràng, dùng hoàn toàn Native `fetch` + React hooks + CSS Modules:
 
 ```mermaid
 flowchart TB
-    subgraph Browser ["Trình duyệt Nội bộ (Desktop & Mobile Browser / PWA)"]
-        subgraph UI ["1. Tầng Giao diện & Định tuyến (Next.js App Router)"]
-            ROUTES["Routes: /, /chat, /evidence, /referrals, /admin"]
-            COMPS["UI Components: Split-Screen, CriticalFieldsTable,\nCitationPanel, HoldBanner, ProgressStepper"]
+    subgraph Browser ["Trình duyệt Nội bộ (Desktop 1280/1440 & Mobile 390)"]
+        subgraph App ["1. Next.js App Router (src/app/)"]
+            LAYOUT["layout.tsx: Be Vietnam Pro + IBM Plex Mono,\nToastProvider, AppShell, tokens.css + globals.css"]
+            PAGES["Routes: /login, /, /chat, /evidence, /referrals, /admin"]
         end
 
-        subgraph Core ["2. Tầng Logic Nghiệp vụ Độc lập (src/core — Không phụ thuộc Next/DOM)"]
-            HOOKS["Headless Hooks & State Machine\nuseAskPolicy (task_id linkage), useEvidence,\nuseReferrals, useFeedback, TanStack Query"]
-            CLIENT["API Client (createCkpaClient)\nChuẩn Fetch + Error Normalization\n(401 / 403 / 409 / 429 / 503)"]
-            CONTRACTS["Contracts & Schemas\nAuto-generated TypeScript Types từ FastAPI OpenAPI"]
-            TOKENS["Design Tokens\nMàu sắc, Typography, Semantic Status\n(answered / hold / stale / withdrawn)"]
+        subgraph Comps ["2. Components & Shared Deep UI Modules (src/components/)"]
+            DOMAIN["AnswerPackageRenderer (7 phần + Copy nội bộ),\nEvidenceDrawer (<mark> highlight + Esc),\nEffortBar (Gate G3), AppShell"]
+            UI["src/components/ui/: ToastProvider, ConfirmDialog (2-step),\nSkeleton, EmptyState, StatusBadge"]
         end
 
-        subgraph Adapters ["3. Tầng Adapter Web (src/adapters)"]
-            AUTH["Web Auth Adapter\nOIDC / BFF HttpOnly Cookie + Session Guard"]
-            ENV["Runtime Config & Telemetry\nAPI Base URL qua Nginx Proxy"]
+        subgraph Logic ["3. Hooks, API Client, Formatters & Types"]
+            HOOKS["src/hooks/useEffortTimer.ts\n(idle -> lookup -> verify -> logged, giữ task_id)"]
+            LIB["src/lib/api.ts (Native Fetch + Bearer sessionStorage + formatApiError)\nsrc/lib/format.ts (NFC, ngày VN, MM:SS, PII guard, buildInternalCopyText)"]
+            TYPES["src/types/answer.ts (1:1 với Pydantic schemas)"]
+            STYLES["src/styles/: tokens.css, Workspace.module.css,\nAdmin.module.css, Drawer.module.css"]
         end
     end
 
-    subgraph Edge ["4. Cổng Biên & Backend"]
-        NGINX["Nginx Reverse Proxy (:80/:443)"]
+    subgraph Edge ["4. Backend API"]
         BE["FastAPI Modular Monolith (/api/v1/*)"]
     end
 
-    ROUTES --> COMPS
-    ROUTES & COMPS --> HOOKS & TOKENS
-    HOOKS --> CLIENT --> CONTRACTS
-    CLIENT --> AUTH & ENV
-    CLIENT -->|HTTPS + Cookie/JWT| NGINX --> BE
+    LAYOUT --> PAGES --> DOMAIN --> UI
+    PAGES & DOMAIN --> HOOKS & LIB & STYLES
+    LIB --> TYPES
+    LIB -->|HTTPS + Bearer JWT| BE
 ```
 
-### 2.1 Cấu trúc thư mục mục tiêu trong `frontend/src/`
+### 2.1 Cấu trúc thư mục thực tế trong `frontend/src/`
 
 ```text
 frontend/src/
-├── app/                          # Next.js App Router (Layout, Pages, Error/Loading Boundaries)
-│   ├── layout.tsx                # Root Layout, Providers (QueryProvider, AuthGuard, Banner nội bộ)
-│   ├── page.tsx                  # (/) Trang chủ, ngữ cảnh xác thực, hướng dẫn tra cứu thủ công
-│   ├── chat/page.tsx             # (/chat) Split-Screen Q&A Workspace
-│   ├── evidence/page.tsx         # (/evidence) Evidence & Lineage Viewer (supersedes)
-│   ├── referrals/page.tsx        # (/referrals) LocalReferral & hàng đợi feedback_candidate
-│   └── admin/page.tsx            # (/admin) OpsSummary, nạp CSV 21/23 cột, Instant Withdrawal, Export
-├── components/                   # UI Components tái sử dụng (Tailwind CSS + Design Tokens)
-│   ├── layout/                   # AppShell, TopNav, RoleBadge, FailClosedScreen
-│   ├── answer/                   # AnswerPackage7Parts, CriticalFieldsTable, CitationCard, StaleBanner, HoldCard
-│   ├── chat/                     # QuestionForm (SEC 02 warning), ScopeSelector, GoverningDatePicker, ProgressStepper
-│   ├── referrals/                # ReferralList, FeedbackForm (5 lý do KNW 07)
-│   └── admin/                    # CsvImportPanel, WithdrawalDialog, OpsSummaryCards
-├── core/                         # Tầng lõi thuần TypeScript (ESLint chặn import 'next/*' và DOM)
-│   ├── contracts/                # Types sinh tự động từ FastAPI /openapi.json
-│   ├── api/                      # createCkpaClient() & chuẩn hóa lỗi nghiệp vụ
-│   ├── hooks/                    # useAskPolicy, useEvidence, useReferrals, useFeedback, useAdminOps
-│   └── tokens/                   # Semantic status tokens & formatters (VND/USD, giờ Asia/Ho_Chi_Minh)
-└── adapters/                     # Kết nối đặc thù trình duyệt / Next.js
-    ├── auth.ts                   # Tích hợp OIDC / BFF HttpOnly Cookie, xử lý logout & session TTL
-    └── config.ts                 # Đọc cấu hình API base URL (ưu tiên same-origin qua Nginx)
+├── app/
+│   ├── layout.tsx                # Root Layout: next/font (Be_Vietnam_Pro, IBM_Plex_Mono), ToastProvider, AppShell
+│   ├── globals.css               # Base layout, shell, cards, buttons, tables, chips, modal/toast primitives
+│   ├── login/page.tsx            # (/login) Đổi SSO/OIDC assertion lấy JWT & hồ sơ người dùng
+│   ├── page.tsx                  # (/) Trang chủ 4 khu vực làm việc theo RBAC & lưu ý dự phòng CSV
+│   ├── chat/page.tsx             # (/chat) 3-layer Workspace: Composer + AnswerPackage + EvidenceDrawer + EffortBar
+│   ├── evidence/page.tsx         # (/evidence) Kho nguồn lọc 7 trạng thái vòng đời, nguyên văn & lineage (supersedes)
+│   ├── referrals/page.tsx        # (/referrals) Hàng đợi phiếu chuyển xử lý & tab phản hồi / chủ đề chưa trả lời
+│   └── admin/page.tsx            # (/admin) 4-tab quản trị vận hành, định mức, tạm khóa & nhật ký nỗ lực Pilot
+├── components/
+│   ├── AppShell.tsx              # Sidebar RBAC, Topbar, mobile nav drawer, banner tài liệu dự phòng CSV
+│   ├── AnswerPackageRenderer.tsx # Render đủ 7 phần AnswerPackage, bảng critical_fields xác định, sao chép nội bộ, KNW 01
+│   ├── EvidenceDrawer.tsx        # Slide-over xem nhanh chứng cứ gốc, highlight <mark> an toàn, focus trap & Esc
+│   ├── EffortBar.tsx             # Thanh ghi nhận 1-click Gate G3 (Giải quyết được / Referral / Tra tay) + PII guard
+│   └── ui/
+│       ├── ToastProvider.tsx     # Global toast (aria-live="polite", không chiếm role="status" của banner trang)
+│       ├── ConfirmDialog.tsx     # Modal xác nhận 2 bước (focus trap, Esc, khôi phục focus, checkbox/lý do bắt buộc)
+│       ├── Skeleton.tsx          # SkeletonCard / loading placeholders nhất quán
+│       ├── EmptyState.tsx        # Trạng thái trống có ngữ cảnh và CTA phục hồi
+│       └── StatusBadge.tsx       # Nhãn trạng thái ngữ nghĩa (ok / warn / err / crit / neutral)
+├── hooks/
+│   └── useEffortTimer.ts         # Đồng hồ đo lookup_seconds & verify_seconds gắn vòng đời task_id
+├── lib/
+│   ├── api.ts                    # Typed Fetch client cho /api/v1/*, sessionStorage auth, chuẩn hóa lỗi TV (formatApiError)
+│   └── format.ts                 # normalizeVi, formatVnDate/DateTime, formatDurationMmSs, LIFECYCLE_STATUS_META, SCOPE_LABELS_VI, detectSuspectedPii, buildInternalCopyText
+├── styles/
+│   ├── tokens.css                # Design Tokens Light Corporate Navy & Slate (WCAG AA >= 4.5:1), spacing, z-index
+│   ├── Workspace.module.css      # Scoped styles cho không gian /chat & EffortBar
+│   ├── Admin.module.css          # Scoped styles cho 4-tab /admin, KPI grid, progress bar, danger zone
+│   └── Drawer.module.css         # Scoped styles cho slide-over EvidenceDrawer & <mark> highlight
+└── types/
+    └── answer.ts                 # TypeScript contracts đồng bộ 1:1 với Backend Pydantic schemas
 ```
 
 ---
 
 ## 3. Thiết kế Kỹ thuật Trọng tâm
 
-### 3.1 Contract-First với FastAPI (`src/core/contracts/`)
-- Thay thế việc khai báo tay [frontend/src/types/answer.ts](../frontend/src/types/answer.ts) bằng bước sinh type tự động (`openapi-typescript`) từ `/openapi.json` của Backend FastAPI.
-- Bảo đảm đồng bộ tuyệt đối cấu trúc `AnswerPackage` (`7` phần bắt buộc), `CriticalFieldItem`, `AnswerStatus`, `PolicyLifecycleStatus` và `ReferralItem` ngay tại bước CI (`npm run lint && npm run build`).
+### 3.1 Hệ thống Styling Vanilla CSS + Design Tokens + CSS Modules
+- **Không phụ thuộc CSS framework nặng**: loại bỏ Tailwind CSS và TanStack Query để giữ bundle nhỏ, thời gian build nhanh và kiểm soát hoàn toàn độ tương phản WCAG AA.
+- **Design Tokens (`src/styles/tokens.css`)**: định nghĩa bảng màu *Light Corporate Navy & Slate* (`--brand-primary`, `--brand-accent`, semantic tones `--ok-*`, `--warn-*`, `--err-*`, `--crit-*`, `--neutral-*`), thang spacing `4px`, bo góc, bóng đổ, z-index (`--z-sticky`, `--z-drawer`, `--z-modal`, `--z-toast`) và kích thước shell.
+- **Typography tiếng Việt (`src/app/layout.tsx`)**: nạp `Be_Vietnam_Pro` (`--font-sans`) và `IBM_Plex_Mono` (`--font-mono`) qua `next/font/google` với subset `vietnamese`, kết hợp `normalizeVi()` (Unicode NFC) để tránh lệch dấu tiếng Việt khi tìm kiếm hoặc highlight.
+- **CSS Modules theo miền**: `Workspace.module.css` (`/chat` & `EffortBar`), `Admin.module.css` (`/admin`), `Drawer.module.css` (`EvidenceDrawer`), kết hợp các class nền dùng chung (`ckpa-card`, `ckpa-btn`, `ckpa-chip`, `ckpa-table`, `ckpa-modal`) trong `src/app/globals.css`.
 
-### 3.2 API Client & Chuẩn hóa Lỗi Fail-Closed (`src/core/api/`)
-Thay thế lời gọi trực tiếp trong [frontend/src/lib/api.ts](../frontend/src/lib/api.ts) bằng factory `createCkpaClient(config)`:
-- **Same-Origin qua Nginx**: Trình duyệt gọi `/api/v1/*` qua Nginx Reverse Proxy (giảm cấu hình CORS, hỗ trợ `HttpOnly`, `Secure`, `SameSite=Lax` Cookie cho phiên OIDC/BFF).
-- **Xử lý lỗi tập trung theo mã trạng thái**:
-  - `401 / 501`: Xóa toàn bộ state/query cache trên trình duyệt và chuyển về trang đăng nhập tổ chức.
-  - `403`: Hiển thị thông báo từ chối theo least-privilege (`SEC 01`), không lộ sự tồn tại của tài liệu bị giới hạn.
-  - `409 POLICY_WITHDRAWN`: Xóa ngay cache liên quan, hiển thị banner cảnh báo đỏ (`STALE`) và yêu cầu truy vấn mới (`INV-06`).
-  - `429 QUOTA_EXCEEDED`: Hiển thị thông báo chạm trần gói/tháng (`OPS 06`) và hướng dẫn liên hệ quản trị.
-  - `503 AUTHORITY_UNAVAILABLE`: Kích hoạt màn hình Fail-Closed + hướng dẫn tra cứu CSV thủ công (`INV-02`, `OPS 05`).
+### 3.2 Shared Deep UI Modules
+- **`src/lib/format.ts`**: tập trung toàn bộ logic chuẩn hóa hiển thị tiếng Việt (`normalizeVi`, `formatVnDate` `dd/MM/yyyy`, `formatVnDateTime` `dd/MM/yyyy HH:mm (VN)` neo múi giờ `Asia/Ho_Chi_Minh`, `formatDurationMmSs`), từ điển 9 trạng thái vòng đời (`LIFECYCLE_STATUS_META`), nhãn 6 chiều phạm vi (`SCOPE_LABELS_VI` / `formatScopeValueVi`), bộ lọc PII phía client (`detectSuspectedPii` phát hiện SĐT VN, email, CCCD/MST 9–12 số), và hàm `buildInternalCopyText(pkg)` tạo bản tóm tắt nội bộ kèm cảnh báo không gửi khách hàng.
+- **`ToastProvider` (`src/components/ui/ToastProvider.tsx`)**: cung cấp `useToast()` hiển thị thông báo nổi tối đa 4 mục bằng `aria-live="polite"` (chủ đích không dùng `role="status"` để không xung đột selector kiểm thử với banner trạng thái trong trang).
+- **`ConfirmDialog` (`src/components/ui/ConfirmDialog.tsx`)**: hộp thoại xác nhận 2 bước (`role="dialog"`, `aria-modal="true"`) với focus trap `Tab`/`Shift+Tab`, đóng bằng `Esc` hoặc backdrop, tự khôi phục focus cho nút mở, hỗ trợ checkbox xác nhận bắt buộc (`requireCheckLabel`) và nhập lý do tối thiểu (`requireReason`).
+- **`Skeleton`, `EmptyState`, `StatusBadge`**: đồng bộ trạng thái đang tải, trạng thái rỗng có nút hành động và nhãn trạng thái có chấm màu ngữ nghĩa trên mọi màn hình.
 
-### 3.3 Quản lý Trạng thái & Chính sách Cache (`src/core/hooks/`)
-Sử dụng **TanStack Query** kết hợp React state cục bộ theo nguyên tắc an toàn dữ liệu:
-1. **Không lưu dữ liệu chính sách vào Web Storage**: Không ghi `AnswerPackage`, `Passage` hay `CriticalField` vào `localStorage`, `sessionStorage` hay `IndexedDB`.
-2. **Tái xác thực trạng thái nguồn**: Đặt `staleTime: 0` cho `/evidence`, `/referrals` và `/admin/ops-summary`; tự động `refetchOnWindowFocus: true` để phát hiện ngay chính sách vừa bị thu hồi khi người dùng quay lại tab.
-3. **Liên kết `task_id` xuyên suốt**: Hook `useAskPolicy()` quản lý vòng đời của một tác vụ hỏi đáp (giữ nguyên `task_id` khi người dùng hỏi bổ sung *follow-up* hoặc bấm *regenerate* theo quy định tính quota của RFP).
-4. **Xóa sạch bộ nhớ khi đăng xuất / hết phiên**: Gọi `queryClient.clear()` khi logout hoặc nhận `401`.
+### 3.3 API Client, Phiên Làm Việc & Bảo toàn `INV-02` / `INV-06`
+- **Client tập trung (`src/lib/api.ts`)**: dùng Native `fetch` tới `${NEXT_PUBLIC_API_URL}/api/v1/*`, đính kèm Bearer JWT từ `window.sessionStorage` (`ckpa_access_token`, `ckpa_user_profile`). Khi nhận `401` hoặc đăng xuất (`POST /api/v1/identity/logout`), xóa ngay thông tin phiên và phát sự kiện đồng bộ `ckpa-auth-change`.
+- **Không lưu nội dung chính sách vào Web Storage (`INV-06`)**: mọi `AnswerPackage`, `PassageSummary`, `CriticalFieldItem` chỉ tồn tại trong React memory state.
+- **Tái xác thực trạng thái đang mở**: cả `/chat` (`POST /api/v1/validation/verify`) và `/evidence` (`GET /api/v1/knowledge/passages/{id}`) tự kiểm tra lại mỗi `60s` và khi cửa sổ lấy lại `focus`. Nếu nguồn bị thu hồi (`stale: true` hoặc `409`), giao diện chuyển sang trạng thái `stale`, xóa sạch trích dẫn/trường trọng yếu và hiện banner cảnh báo đỏ.
+- **Chuẩn hóa thông báo lỗi tiếng Việt (`formatApiError`)**: dịch `401`, `403`, `429` và chuỗi `detail` từ FastAPI sang thông báo thân thiện, không lộ JSON thô.
 
-### 3.4 Responsive Web & PWA An toàn
-Web App đáp ứng cả màn hình Desktop văn phòng và trình duyệt điện thoại mà không cần duy trì codebase riêng:
+### 3.4 Luồng Đo Nỗ Lực Pilot — Gate G3 (`useEffortTimer` + `EffortBar` -> `/admin`)
+1. **Đo thời lượng tự động (`src/hooks/useEffortTimer.ts`)**: quản lý state machine `idle -> lookup -> verify -> logged` gắn chặt với `task_id`. Giữ nguyên `task_id` và cộng dồn thời gian khi người dùng bấm *Hỏi tiếp* hoặc *Tạo lại*; chỉ reset khi bắt đầu *Ca mới*.
+2. **Ghi nhận 1-click trên `/chat` (`src/components/EffortBar.tsx`)**: hiển thị ngay dưới kết quả trả lời với đồng hồ `MM:SS` (`Tra cứu` + `Đối chiếu`), 3 nút kết quả (`Giải quyết được`, `Cần chuyển Referral`, `Phải tra tay thêm`) và phần mở rộng nhập phút tra tay thêm / ghi chú ngắn (chặn PII ngay tại client bằng `detectSuspectedPii` và được Backend xác thực `422`). Gửi `POST /api/v1/audit/effort-logs`.
+3. **Tổng hợp & Xuất CSV trên `/admin` (Tab 4 — `Nhật ký nỗ lực Pilot`)**: gọi `GET /api/v1/audit/effort-logs` hiển thị 4 thẻ KPI (`Số ca phân biệt`, `Thời gian TB / ca`, `Tỷ lệ giải quyết`, `Lost Effort`), bộ lọc theo ngày/kết quả, bảng chi tiết nhật ký và nút **Xuất CSV (UTF-8)** gọi `GET /api/v1/audit/effort-logs/export.csv` kèm Bearer token.
 
-| Màn hình | Desktop (`>= 1024px`) | Trình duyệt Di động / Tablet (`< 1024px`) |
+### 3.5 Kiến trúc Các Màn Hình Chính & Responsive
+
+| Tuyến đường | Chức năng & Thiết kế Cốt lõi | Responsive (Desktop `1280/1440` & Mobile `390`) |
 |---|---|---|
-| `/chat` | **Split-Screen 2 cột**: Trái (Form hỏi + Diễn giải + Referral/Feedback), Phải (Trích dẫn nguyên văn + Bảng `CriticalField` + Snapshot Age). | **Bố cục 1 cột + Tabs chuyển nhanh** (*Hướng dẫn* \| *Trường trọng yếu (DB)* \| *Trích dẫn gốc*), đảm bảo đủ **7 phần `AnswerPackage`** và không cắt chữ (`truncation`) trên cột số liệu/đơn vị. |
-| `/evidence` | Split-view văn bản gốc & chuỗi lịch sử `supersedes`. | Bố cục dọc, highlight `quoted_text`, giữ nguyên kiểm tra `403/409`. |
-| `/referrals` | Bảng quản lý kết hợp bộ lọc trạng thái & hàng đợi `feedback_candidate`. | Danh sách dạng Card dễ thao tác chạm. |
-| `/admin` | Bảng điều khiển đầy đủ (`OpsSummary`, nạp CSV `21/23` cột, Instant Withdrawal, Export `OPS 08`). | Ưu tiên Desktop; hiển thị cảnh báo khuyến nghị dùng màn hình lớn cho thao tác nạp CSV. |
-
-- **Quy tắc PWA (nếu bật `manifest.json` + Service Worker)**: Service Worker chỉ cache tài nguyên tĩnh (`JS`, `CSS`, font, icon); bắt buộc đặt chiến lược **`NetworkOnly`** cho toàn bộ `/api/v1/*` để tuyệt đối không phát tán nội dung chính sách đã bị thu hồi (`INV-06`).
-
-### 3.5 Bảo vệ UX cho Chế độ Không Stream (`INV-03`)
-Khi người dùng gửi câu hỏi (`POST /api/v1/answer`), giao diện hiển thị **Progress Stepper** rõ ràng thay vì màn hình trống:
-1. *Kiểm tra quyền, phạm vi (`scope`) và ngày hiệu lực (`Asia/Ho_Chi_Minh`)...*
-2. *Truy xuất văn bản hiệu lực và trường trọng yếu (`critical_fields`)...*
-3. *Kiểm định trích dẫn nguyên văn và trạng thái thu hồi cuối...*
+| `/chat` | **Workspace 3 lớp**: (1) Composer câu hỏi có chọn 6 chiều phạm vi, ngày chi phối, chip câu hỏi mẫu, cảnh báo PII client-side (`SEC 02`), phím tắt `Ctrl+Enter`/gửi và Progress Stepper (`INV-03`); (2) `AnswerPackageRenderer` hiển thị đủ 7 phần, bảng `critical_fields` xác định (`INV-04`), nút **Sao chép tham khảo nội bộ** (`[data-testid="copy-internal-summary"]`), gắn cờ `KNW 01` & chuyển xử lý; (3) Slide-over `EvidenceDrawer` highlight nguyên văn bằng `<mark>` (tách React node an toàn, tuyệt đối không dùng `dangerouslySetInnerHTML`, `INV-05`) kèm `Esc` đóng; và thanh `EffortBar` (Gate G3). | Desktop: bố cục 2 cột + slide-over drawer. Mobile (`390x844`): xếp dọc 1 cột, bảng cuộn ngang cục bộ (`overflow-x: auto`), không tràn ngang trang. |
+| `/evidence` | Bộ lọc **7 trạng thái vòng đời** (`Tất cả`, `Đang hiệu lực`, `Đã lên lịch`, `Đã thay thế`, `Đã thu hồi`, `Bản nháp`, `Chờ duyệt / Đã duyệt`, `Cách ly` — lọc theo quyền `administrator`/`policy_owner`/`steward`) gọi `POST /api/v1/retrieval/search`, hiển thị nguyên văn, ngày giờ chuẩn VN (`dd/MM/yyyy`), bảng lịch sử phiên bản `supersedes` và nút nhảy nhanh tới phiên bản thay thế. | Thanh tìm kiếm & chip lọc tự xuống dòng, lưới chi tiết 2 cột gộp thành 1 cột trên màn hình nhỏ. |
+| `/referrals` | Hàng đợi ưu tiên xử lý `LocalReferral` theo vòng đời (`Đã chuyển -> Đã phản hồi -> Đã đóng`), bộ lọc chip theo trạng thái, cập nhật nhanh `PATCH /api/v1/referral/{id}`, kết hợp tab **Hàng đợi phản hồi & Chủ đề chưa trả lời** (`k >= 5`, không tự động sửa quy định `KNW 06`). | Thẻ phiếu chuyển xử lý co giãn mượt trên cả Desktop và Mobile. |
+| `/admin` | Bảng điều khiển **4 tab** có điều hướng bàn phím (`ArrowLeft`/`ArrowRight`/`Home`/`End`): (1) **Độ mới dữ liệu & Vận hành** (Snapshot Age, Ops Summary, nạp 2-CSV `full_snapshot` + Manifest & Quarantine, chuyển vòng đời 7 trạng thái, báo cáo tác động thay đổi, Thu hồi khẩn cấp qua `ConfirmDialog` 2 bước); (2) **Định mức & Chi phí** (Cost Meter có `role="progressbar"` + Open Handover Export); (3) **Tạm khóa khẩn cấp** (bật/tắt qua `ConfirmDialog` 2 bước); (4) **Nhật ký nỗ lực Pilot** (KPI Gate G3, lọc & xuất CSV UTF-8). | Tab bar tự bọc/cuộn, KPI grid `auto-fit`, bảng quản trị nằm trong khung `.ckpa-table-wrap` tránh tràn trang. |
 
 ---
 
-## 4. Quy chuẩn Chất lượng & Kiểm thử Frontend
+## 4. Quy chuẩn Chất lượng, A11y & Kiểm thử E2E
 
-- **Ranh giới kiến trúc tự động (ESLint)**: Cấu hình `no-restricted-imports` trong `frontend/src/core/**` cấm import `next/*`, `react-dom` hoặc truy cập trực tiếp `window`/`document`.
-- **Kiểm thử Unit & Contract (Jest / Testing Library)**:
-  - Render đầy đủ `7` phần của `AnswerPackage` và tính xác định của bảng `CriticalFieldItem` (`INV-04`).
-  - Xử lý chính xác các trạng thái `answered`, `hold`, `clarification_required`, `referred`, `stale`, `refused_out_of_scope`.
-  - Xóa cache và chặn hiển thị khi nhận `409 POLICY_WITHDRAWN` hoặc `503 AUTHORITY_UNAVAILABLE` (`INV-02`, `INV-06`).
-- **Kiểm thử E2E (Playwright)**:
-  - Luồng hỏi đáp đầy đủ trên Desktop (`1280x800`) và Mobile Viewport (`390x844`).
-  - Xác nhận banner cảnh báo PII (`SEC 02`) và cảnh báo hướng dẫn nội bộ (`internal_use_warning`) luôn hiển thị.
-  - Kiểm tra phân quyền hiển thị route `/admin` theo RBAC (`SEC 01`).
+- **Kiểm tra tĩnh bắt buộc**: `npm run lint` (`next lint`) và `npx tsc --noEmit` trong `frontend/` phải đạt exit code `0`.
+- **Chuẩn tiếp cận (A11y)**:
+  - Mọi trang có thẻ `<h1>` hiển thị rõ; landmark `<aside aria-label="Điều hướng chính">`, `<main>`, `role="tablist"`/`role="tab"`/`role="tabpanel"`, `role="progressbar"`, `role="dialog" aria-modal="true"`.
+  - Hỗ trợ đầy đủ thao tác bàn phím (`Esc` đóng `EvidenceDrawer`/`ConfirmDialog`/banner dự phòng, focus trap & focus restoration trong modal/drawer, phím mũi tên chuyển tab `/admin`).
+- **Kiểm thử E2E Playwright (`frontend/tests/e2e/ckpa-ui.spec.ts`)**:
+  - Mock đầy đủ hợp đồng `/api/v1/**` (bao gồm `POST /api/v1/retrieval/search`, `POST/GET /api/v1/audit/effort-logs` có chặn PII `422`, `GET /api/v1/audit/effort-logs/export.csv`).
+  - Bao phủ 7 nhóm kịch bản: `/login`, `/` (AppShell + banner dự phòng CSV + 4 thẻ điều hướng), `/chat` (6-dim scope, PII warning, 3-layer AnswerPackage, copy nội bộ, `EvidenceDrawer` `<mark>` + `Esc`, `EffortBar` 1-click), `/referrals` (lọc chip + PATCH + Feedback Candidates), `/admin` (đủ 4 tab + 2-step `ConfirmDialog` cho Thu hồi & Tạm khóa + xuất CSV Effort), `/evidence` (lọc 7 trạng thái + tìm kiếm + định dạng ngày VN + nội dung đoạn), và kiểm tra Responsive/A11y/Hold/Stale trên Desktop (`1280x800`, `1440x900`) & Mobile (`390x844`) với `0` lỗi console, `0` lỗi API `>= 400`, `0` tràn ngang (`scrollWidth <= innerWidth + 1`).
