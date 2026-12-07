@@ -2,17 +2,20 @@
 
 from uuid import uuid4
 
-from sqlalchemy import or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from src.modules.answer.models import AnswerCitationRecord, AnswerPackageRecord
 from src.modules.knowledge.models import ChangeImpactReport
+from src.shared.constants import ACTIVE_VIEW_REFRESH_INTERVAL_SECONDS
+from src.shared.contracts import AnswerStalePort, get_default_answer_stale_port
 
-ACTIVE_VIEW_REFRESH_INTERVAL_SECONDS = 60
+__all__ = ["ACTIVE_VIEW_REFRESH_INTERVAL_SECONDS", "ChangeImpactService"]
 
 
 class ChangeImpactService:
-    """Persist change events and synchronously mark cited answer packages stale."""
+    """Persist change events and synchronously mark cited answer packages stale via port."""
+
+    def __init__(self, answer_stale_port: AnswerStalePort | None = None) -> None:
+        self._answer_stale_port = answer_stale_port
 
     async def record_impact(
         self,
@@ -26,34 +29,15 @@ class ChangeImpactService:
         actor_id: str | None,
         reason: str,
     ) -> ChangeImpactReport:
-        answer_ids: list[str] = []
+        stale_answers_marked = 0
         if document_version_id or policy_version_id:
-            citation_filters = []
-            if document_version_id:
-                citation_filters.append(
-                    AnswerCitationRecord.document_version_id == document_version_id
+            stale_port = self._answer_stale_port or get_default_answer_stale_port()
+            if stale_port is not None:
+                stale_answers_marked = await stale_port.mark_answers_stale(
+                    db,
+                    document_version_id=document_version_id,
+                    policy_version_id=policy_version_id,
                 )
-            if policy_version_id:
-                citation_filters.append(
-                    AnswerCitationRecord.policy_version_id == policy_version_id
-                )
-            answer_ids = list(
-                (
-                    await db.execute(
-                        select(AnswerCitationRecord.answer_package_id)
-                        .where(or_(*citation_filters))
-                        .distinct()
-                    )
-                )
-                .scalars()
-                .all()
-            )
-        if answer_ids:
-            await db.execute(
-                update(AnswerPackageRecord)
-                .where(AnswerPackageRecord.id.in_(answer_ids))
-                .values(is_stale=True)
-            )
 
         report = ChangeImpactReport(
             id=f"IMP-{uuid4().hex[:16].upper()}",
@@ -64,7 +48,7 @@ class ChangeImpactService:
             policy_version_id=policy_version_id,
             actor_id=actor_id,
             reason=reason,
-            stale_answers_marked=len(answer_ids),
+            stale_answers_marked=stale_answers_marked,
             active_view_refresh_interval_seconds=ACTIVE_VIEW_REFRESH_INTERVAL_SECONDS,
         )
         db.add(report)

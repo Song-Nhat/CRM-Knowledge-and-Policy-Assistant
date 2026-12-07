@@ -42,3 +42,7 @@ class AnswerCitationRecord(TimestampMixin, Base):
     policy_version_id: Mapped[str | None] = mapped_column(String(64), nullable=True, index=True)
     page_number: Mapped[int] = mapped_column(Integer, nullable=False)
     clause_ref: Mapped[str] = mapped_column(String(255), nullable=False)
+
+
+# Register Answer BC's AnswerStalePort implementation once ORM models are bound.
+from src.modules.answer import stale as _answer_stale_registration  # noqa: E402, F401
