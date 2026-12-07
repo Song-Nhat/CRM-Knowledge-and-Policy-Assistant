@@ -1,6 +1,6 @@
 # Implementation Plan: Architecture Hardening & Boundary Cleanup
 
-**Branch**: `feat/g2-architecture-hardening-and-docs` (spec dir: `specs/001-architecture-hardening`) | **Date**: 2026-12-08 | **Spec**: [spec.md](./spec.md)
+**Branch**: `fix/hardening-and-docs` (spec dir: `specs/001-architecture-hardening`) | **Date**: 2026-12-08 | **Spec**: [spec.md](./spec.md)
 
 **Input**: Feature specification from `specs/001-architecture-hardening/spec.md`
 

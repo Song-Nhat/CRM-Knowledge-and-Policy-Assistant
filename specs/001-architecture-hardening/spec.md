@@ -1,6 +1,6 @@
 # Feature Specification: Architecture Hardening & Boundary Cleanup
 
-**Feature Branch**: `feat/g2-architecture-hardening-and-docs`
+**Feature Branch**: `fix/hardening-and-docs`
 
 **Created**: 2026-12-08
 

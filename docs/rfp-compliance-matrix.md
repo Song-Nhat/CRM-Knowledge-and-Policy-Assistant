@@ -4,7 +4,7 @@
 > - Tài liệu gốc: `SongNhat_Vietnam_CRM_Knowledge_and_Policy_Assistant_RFP.pdf` (28 trang)
 > - Dự án Jira: `CKPA` (`CKPA-3` .. `CKPA-120`, đồng bộ tới baseline `v0.3.6-g2-rc` / chuẩn bị `v0.3.7-g2-rc` sau khi xử lý Issue #78)
 > - Kho tài liệu chuẩn hóa đồng bộ từ Jira trong Build repo: [`docs/specs/g0/`](./specs/g0/) (20 tệp đặc tả G0) + [`data/eval/60_dev_tasks_nonleaking_clean_pii.csv`](../data/eval/60_dev_tasks_nonleaking_clean_pii.csv) (**21 tệp** chuẩn hóa) + báo cáo đóng băng G2-RC đầu tiên [`docs/work-packages/ckpa-101-v030-g2-rc-freeze-report.md`](./work-packages/ckpa-101-v030-g2-rc-freeze-report.md) (các hồ sơ hạn chế/thương mại/niêm phong và bản nháp trùng lặp được tách ngoài Git Build repo)
-> - Nhánh / mốc repo đánh giá: baseline tag `v0.3.6-g2-rc`, đang hoàn thiện `fix/issue-78-selection-dat05-hold` để cắt `v0.3.7-g2-rc` (G1 đã `PASS` tại `CKPA-80` / `v0.2.1-g1-offline`)
+> - Nhánh / mốc repo đánh giá: baseline tag `v0.3.6-g2-rc`, đang hoàn thiện `fix/hardening-and-docs` để cắt `v0.3.7-g2-rc` (G1 đã `PASS` tại `CKPA-80` / `v0.2.1-g1-offline`)
 >
 > **Lưu ý Chinese Wall & Phân tách Quản trị (Mục 8 RFP / `DEL 05` / `CKPA-48`):** Các tệp chứa phân vùng `sealed_100` (`CKPA-65`, `CKPA-66`), ma trận/bộ `80 Challenges` (`CKPA-30`), cùng hồ sơ thương mại/đấu thầu/chấm điểm chỉ dành cho Bên mua (`CKPA-37`, `CKPA-39`, `CKPA-41`) **cố tình lưu ngoài Build repo** (tại `sealed-eval-repo` / Jira / kho quản trị Bên mua) để giữ tính độc lập kiểm định và tuân thủ ranh giới DEL 05.
 
