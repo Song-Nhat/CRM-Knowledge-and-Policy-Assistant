@@ -4,7 +4,7 @@
 - **Chế độ chạy (`mode`):** `local`
 - **Phạm vi đo (`execution_scope`):** `local_pre_pilot_smoke (isolated SQLite + real AuditService/AdminService/Beat AST)`
 - **Thời điểm kiểm chứng (`Asia/Ho_Chi_Minh`):** `2026-12-03T14:23:48.712309+07:00`
-- **Tag dự kiến sau khi qua G2:** `v0.3.0-g2-supervised` (chỉ khóa tag sau khi `[P1]`/`[P5]`/`[S1]` nghiệm thu G2)
+- **Tag dự kiến sau khi qua G2:** `v0.3.6-g2-rc` / `v0.3.x-g2-supervised` (chỉ khóa tag sau khi `[P1]`/`[P5]`/`[S1]` nghiệm thu G2)
 - **Kết luận tổng thể:** **PASS — SẴN SÀNG TIỀN VẬN HÀNH** (`4/4` hạng mục đạt, thời gian chạy `4.147664s`)
 
 ## Chi Tiết Các Hạng Mục Kiểm Chứng
@@ -30,4 +30,4 @@
 
 ## Xác Nhận Phối Hợp Trước G3
 - `[S5]` Nguyễn Ngọc Duy: Hoàn tất smoke test đồng hồ đếm `1.000/2.000`, trần `6.000/900` tokens và probe `60s` (`OPS 06`).
-- `[P5]` Anh Khoa & `[P3]` Chí Kha: Đồng xác nhận cấu hình giám sát, loại trừ bảo trì có kế hoạch & sẵn sàng khóa tag `v0.3.0-g2-supervised` sau G2.
+- `[P5]` & `[P3]`: Chờ ký xác nhận chính thức tại phiên nghiệm thu Gate G2 sau khi chốt tag `v0.3.6-g2-rc`.
