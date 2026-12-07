@@ -17,7 +17,9 @@ import json
 import os
 import re
 import weakref
+from datetime import date, datetime
 from typing import Any
+from zoneinfo import ZoneInfo
 
 import httpx
 
@@ -31,6 +33,14 @@ DEFAULT_OPENAI_BASE_URL = "https://api.openai.com/v1"
 MAX_INPUT_TOKENS_CEILING = 6000
 MAX_OUTPUT_TOKENS_CEILING = 900
 MAX_TIMEOUT_SECONDS_CEILING = 20
+
+def _to_vn_date(dt: datetime | date) -> date:
+    if isinstance(dt, datetime):
+        tz = ZoneInfo(settings.APP_TIMEZONE)
+        localized = dt.astimezone(tz) if dt.tzinfo is not None else dt.replace(tzinfo=tz)
+        return localized.date()
+    return dt
+
 
 _RETRIEVED_PASSAGES_RE = re.compile(
     r"(<retrieved_passages\b[^>]*>)(.*?)(</retrieved_passages>)",
@@ -111,51 +121,6 @@ class OpenAICompatibleGateway:
         client = self._loop_clients.pop(loop, None)
         if client is not None and not client.is_closed:
             await client.aclose()
-
-    @staticmethod
-    def _truncate_envelope_safely(envelope: str, max_chars: int) -> str:
-        """Truncate envelope to <= max_chars without slicing mid-tag, closing open tags."""
-        if max_chars <= 0:
-            return ""
-        if len(envelope) <= max_chars:
-            return envelope
-
-        tracked_tags = ("passage", "retrieved_passages", "critical_fields", "prompt_envelope")
-        tag_pattern = re.compile(
-            r"<(/?)(" + "|".join(tracked_tags) + r")\b[^>]*>"
-        )
-
-        def _cut_without_partial_tag(text: str, limit: int) -> str:
-            snippet = text[:limit]
-            last_lt = snippet.rfind("<")
-            last_gt = snippet.rfind(">")
-            if last_lt > last_gt:
-                snippet = snippet[:last_lt]
-            return snippet
-
-        def _closing_suffix(snippet: str) -> str:
-            stack: list[str] = []
-            for match in tag_pattern.finditer(snippet):
-                is_close = bool(match.group(1))
-                tag = match.group(2)
-                if not is_close:
-                    stack.append(tag)
-                elif tag in stack:
-                    while stack:
-                        popped = stack.pop()
-                        if popped == tag:
-                            break
-            return "".join(f"</{tag}>" for tag in reversed(stack))
-
-        budget = max_chars
-        while budget > 0:
-            truncated = _cut_without_partial_tag(envelope, budget)
-            suffix = _closing_suffix(truncated)
-            if len(truncated) + len(suffix) <= max_chars:
-                return f"{truncated}{suffix}"
-            next_budget = max_chars - len(suffix)
-            budget = next_budget if next_budget < budget else budget - 1
-        return ""
 
     def _validate_policy_guards(self) -> None:
         """Fail fast on SEC 04, INV-03, or OPS 06 ceiling violations."""
@@ -309,7 +274,7 @@ class OpenAICompatibleGateway:
                 clause_ref=passage.clause_ref,
                 quoted_text=quote_text,
                 evidence_url=f"/api/v1/knowledge/passages/{passage.passage_id}",
-                effective_date=passage.effective_from.date(),
+                effective_date=_to_vn_date(passage.effective_from),
                 owner=None,
             )
 

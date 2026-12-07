@@ -1,8 +1,12 @@
 "use client";
 
-import { useCallback, useEffect, useMemo, useState } from "react";
-import type { FormEvent } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import type { FormEvent, KeyboardEvent } from "react";
 
+import { EmptyState } from "../../components/ui/EmptyState";
+import { SkeletonCard } from "../../components/ui/Skeleton";
+import { StatusBadge, type StatusTone } from "../../components/ui/StatusBadge";
+import { useToast } from "../../components/ui/ToastProvider";
 import {
   ApiError,
   createLocalReferral,
@@ -16,6 +20,7 @@ import {
   updateLocalReferral,
   type UserProfile,
 } from "../../lib/api";
+import { formatVnDateTime, normalizeVi } from "../../lib/format";
 import type {
   FeedbackCandidateItem,
   FeedbackReason,
@@ -33,32 +38,66 @@ type ReferralUpdateDraft = {
   resolution_note: string;
 };
 
-const STATUS_STYLE: Record<ReferralStatus, { bg: string; fg: string }> = {
-  referred: { bg: "var(--warn-bg)", fg: "var(--warn-fg)" },
-  owner_responded: { bg: "var(--info-bg)", fg: "var(--info-fg)" },
-  closed: { bg: "var(--ok-bg)", fg: "var(--ok-fg)" },
+const TAB_ORDER: TabKey[] = ["referrals", "feedback"];
+const STATUS_FILTERS: StatusFilter[] = ["all", "referred", "owner_responded", "closed"];
+
+const STATUS_PRIORITY: Record<ReferralStatus, number> = {
+  referred: 0,
+  owner_responded: 1,
+  closed: 2,
 };
 
-const STATUS_LABEL: Record<ReferralStatus, string> = {
-  referred: "Đã chuyển",
-  owner_responded: "Đã phản hồi",
+const REFERRAL_STATUS_META: Record<
+  ReferralStatus,
+  {
+    label: string;
+    tone: StatusTone;
+    priorityCue?: string;
+    cueStyle?: { bg: string; fg: string; border: string };
+    accentBorder?: string;
+  }
+> = {
+  referred: {
+    label: "Chờ xử lý",
+    tone: "warn",
+    priorityCue: "Cần xử lý",
+    cueStyle: {
+      bg: "var(--warn-bg)",
+      fg: "var(--warn-fg)",
+      border: "var(--warn-border)",
+    },
+    accentBorder: "3px solid var(--warn-dot)",
+  },
+  owner_responded: {
+    label: "Chủ chính sách đã phản hồi",
+    tone: "crit",
+    priorityCue: "Chờ xác nhận đóng",
+    cueStyle: {
+      bg: "var(--crit-bg)",
+      fg: "var(--crit-fg)",
+      border: "var(--crit-border)",
+    },
+    accentBorder: "3px solid var(--crit-dot)",
+  },
+  closed: {
+    label: "Đã đóng",
+    tone: "ok",
+  },
+};
+
+const STATUS_FILTER_LABEL: Record<StatusFilter, string> = {
+  all: "Tất cả",
+  referred: "Chờ xử lý",
+  owner_responded: "Chủ chính sách đã phản hồi",
   closed: "Đã đóng",
 };
 
-const REASON_STYLE: Record<FeedbackReason, { bg: string; fg: string }> = {
-  missing_source: { bg: "var(--warn-bg)", fg: "var(--warn-fg)" },
-  outdated_rule: { bg: "var(--danger-bg)", fg: "var(--danger-fg)" },
-  wrong_scope: { bg: "var(--violet-bg)", fg: "var(--violet-fg)" },
-  missing_exception: { bg: "var(--info-bg)", fg: "var(--info-fg)" },
-  rejected: { bg: "var(--danger-bg)", fg: "var(--danger-fg)" },
-};
-
-const FEEDBACK_REASON_LABEL: Record<FeedbackReason, string> = {
-  missing_source: "Thiếu nguồn căn cứ",
-  outdated_rule: "Quy định đã cũ",
-  wrong_scope: "Sai phạm vi áp dụng",
-  missing_exception: "Thiếu trường hợp ngoại lệ",
-  rejected: "Không phù hợp / Từ chối",
+const FEEDBACK_REASON_META: Record<FeedbackReason, { label: string; tone: StatusTone }> = {
+  missing_source: { label: "Thiếu nguồn căn cứ", tone: "warn" },
+  outdated_rule: { label: "Quy định đã cũ", tone: "err" },
+  wrong_scope: { label: "Sai phạm vi áp dụng", tone: "crit" },
+  missing_exception: { label: "Thiếu trường hợp ngoại lệ", tone: "crit" },
+  rejected: { label: "Không phù hợp / Từ chối", tone: "err" },
 };
 
 const POLICY_FAMILY_LABEL: Record<PolicyFamily, string> = {
@@ -110,13 +149,21 @@ const REFERRAL_HANDLER_ROLES = new Set([
 ]);
 
 function formatOwnerLabel(owner: string): string {
-  return OWNER_LABEL[owner] ?? owner;
+  return normalizeVi(OWNER_LABEL[owner] ?? owner);
+}
+
+function parseTimestampMs(iso?: string | null): number {
+  if (!iso) return 0;
+  const ms = Date.parse(iso);
+  return Number.isNaN(ms) ? 0 : ms;
 }
 
 export default function ReferralsTrackerPage() {
+  const { showToast } = useToast();
   const [profile, setProfile] = useState<UserProfile | null>(null);
   const [activeTab, setActiveTab] = useState<TabKey>("referrals");
   const [statusFilter, setStatusFilter] = useState<StatusFilter>("all");
+  const [showCreateForm, setShowCreateForm] = useState(false);
   const [referrals, setReferrals] = useState<ReferralItem[]>([]);
   const [candidates, setCandidates] = useState<FeedbackCandidateItem[]>([]);
   const [unansweredTopics, setUnansweredTopics] = useState<UnansweredTopicCount[]>([]);
@@ -130,6 +177,11 @@ export default function ReferralsTrackerPage() {
   const [referralForm, setReferralForm] = useState(INITIAL_REFERRAL);
   const [referralDrafts, setReferralDrafts] = useState<Record<string, ReferralUpdateDraft>>({});
   const [feedbackForm, setFeedbackForm] = useState(INITIAL_FEEDBACK);
+
+  const tabRefs = useRef<Record<TabKey, HTMLButtonElement | null>>({
+    referrals: null,
+    feedback: null,
+  });
 
   const loadTab = useCallback(async (tab: TabKey) => {
     setLoading(true);
@@ -182,6 +234,38 @@ export default function ReferralsTrackerPage() {
     void loadTab(activeTab);
   }, [activeTab, loadTab]);
 
+  function handleTabKeyDown(event: KeyboardEvent<HTMLButtonElement>, currentTab: TabKey) {
+    const currentIndex = TAB_ORDER.indexOf(currentTab);
+    if (currentIndex === -1) return;
+
+    let nextIndex: number | null = null;
+    if (event.key === "ArrowRight") {
+      nextIndex = (currentIndex + 1) % TAB_ORDER.length;
+    } else if (event.key === "ArrowLeft") {
+      nextIndex = (currentIndex - 1 + TAB_ORDER.length) % TAB_ORDER.length;
+    } else if (event.key === "Home") {
+      nextIndex = 0;
+    } else if (event.key === "End") {
+      nextIndex = TAB_ORDER.length - 1;
+    }
+
+    if (nextIndex !== null) {
+      event.preventDefault();
+      const nextTab = TAB_ORDER[nextIndex];
+      setActiveTab(nextTab);
+      tabRefs.current[nextTab]?.focus();
+    }
+  }
+
+  function handleToggleCreateForm() {
+    if (activeTab !== "referrals") {
+      setActiveTab("referrals");
+      setShowCreateForm(true);
+      return;
+    }
+    setShowCreateForm((current) => !current);
+  }
+
   async function handleCreateReferral(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     const payload = {
@@ -199,19 +283,27 @@ export default function ReferralsTrackerPage() {
     setNotice(null);
     try {
       const referral = await createLocalReferral(payload);
+      setReferrals((current) => [referral, ...current.filter((item) => item.id !== referral.id)]);
       setReferralForm(INITIAL_REFERRAL);
-      setNotice(`Đã tạo phiếu chuyển xử lý ${referral.id}.`);
-      await loadTab("referrals");
+      setShowCreateForm(false);
+      const message = `Đã tạo phiếu chuyển xử lý ${referral.id}.`;
+      setNotice(message);
+      showToast({ message, tone: "success" });
     } catch (err) {
-      setError(formatApiError(err, "Không thể tạo phiếu chuyển xử lý."));
+      const errMsg = formatApiError(err, "Không thể tạo phiếu chuyển xử lý.");
+      setError(errMsg);
+      showToast({ message: errMsg, tone: "error" });
     } finally {
       setCreatingReferral(false);
     }
   }
 
-  function getReferralDraft(ref: ReferralItem): ReferralUpdateDraft {
+  function getReferralDraft(
+    ref: ReferralItem,
+    drafts: Record<string, ReferralUpdateDraft> = referralDrafts
+  ): ReferralUpdateDraft {
     return (
-      referralDrafts[ref.id] ?? {
+      drafts[ref.id] ?? {
         status: ref.status === "owner_responded" ? "closed" : "owner_responded",
         owner_response: ref.owner_response ?? "",
         resolution_note: ref.resolution_note ?? "",
@@ -223,13 +315,15 @@ export default function ReferralsTrackerPage() {
     setReferralDrafts((current) => ({
       ...current,
       [ref.id]: {
-        ...getReferralDraft(ref),
+        ...getReferralDraft(ref, current),
         ...patch,
       },
     }));
   }
 
   async function handleUpdateReferral(ref: ReferralItem) {
+    if (updatingReferralId === ref.id) return;
+
     const draft = getReferralDraft(ref);
     const ownerResponse = draft.owner_response.trim();
     const resolutionNote = draft.resolution_note.trim();
@@ -243,20 +337,26 @@ export default function ReferralsTrackerPage() {
     setError(null);
     setNotice(null);
     try {
-      await updateLocalReferral(ref.id, {
+      const updated = await updateLocalReferral(ref.id, {
         status: draft.status,
         owner_response: draft.status === "owner_responded" ? ownerResponse : undefined,
         resolution_note: draft.status === "closed" && resolutionNote ? resolutionNote : undefined,
       });
+      setReferrals((current) =>
+        current.map((item) => (item.id === ref.id ? updated : item))
+      );
       setReferralDrafts((current) => {
         const next = { ...current };
         delete next[ref.id];
         return next;
       });
-      setNotice(`Đã cập nhật trạng thái phiếu ${ref.id}.`);
-      await loadTab("referrals");
+      const message = `Đã cập nhật trạng thái phiếu ${updated.id}.`;
+      setNotice(message);
+      showToast({ message, tone: "success" });
     } catch (err) {
-      setError(formatApiError(err, "Không thể cập nhật phiếu chuyển xử lý."));
+      const errMsg = formatApiError(err, "Không thể cập nhật phiếu chuyển xử lý.");
+      setError(errMsg);
+      showToast({ message: errMsg, tone: "error" });
     } finally {
       setUpdatingReferralId(null);
     }
@@ -281,88 +381,163 @@ export default function ReferralsTrackerPage() {
         unanswered_topic: feedbackForm.unanswered_topic.trim() || undefined,
       });
       setFeedbackForm(INITIAL_FEEDBACK);
-      setNotice("Đã gửi phản hồi vào hàng đợi rà soát; hệ thống không tự động thay đổi quy định.");
+      const message =
+        "Đã gửi phản hồi vào hàng đợi rà soát; hệ thống không tự động thay đổi quy định.";
+      setNotice(message);
+      showToast({ message, tone: "success" });
       if (!feedbackAccessDenied) {
         await loadTab("feedback");
       }
     } catch (err) {
-      setError(formatApiError(err, "Không thể gửi phản hồi."));
+      const errMsg = formatApiError(err, "Không thể gửi phản hồi.");
+      setError(errMsg);
+      showToast({ message: errMsg, tone: "error" });
     } finally {
       setSubmittingFeedback(false);
     }
   }
 
+  const statusCounts = useMemo(() => {
+    const counts: Record<StatusFilter, number> = {
+      all: referrals.length,
+      referred: 0,
+      owner_responded: 0,
+      closed: 0,
+    };
+    for (const item of referrals) {
+      if (item.status in counts) {
+        counts[item.status] += 1;
+      }
+    }
+    return counts;
+  }, [referrals]);
+
+  const sortedReferrals = useMemo(() => {
+    return [...referrals].sort((a, b) => {
+      const priorityDiff = (STATUS_PRIORITY[a.status] ?? 99) - (STATUS_PRIORITY[b.status] ?? 99);
+      if (priorityDiff !== 0) return priorityDiff;
+      return parseTimestampMs(b.created_at) - parseTimestampMs(a.created_at);
+    });
+  }, [referrals]);
+
   const filteredReferrals = useMemo(
     () =>
       statusFilter === "all"
-        ? referrals
-        : referrals.filter((item) => item.status === statusFilter),
-    [referrals, statusFilter]
+        ? sortedReferrals
+        : sortedReferrals.filter((item) => item.status === statusFilter),
+    [sortedReferrals, statusFilter]
   );
+
+  const isFormExpanded = activeTab === "referrals" && showCreateForm;
 
   return (
     <div style={{ display: "grid", gap: 16 }}>
-      <div
+      <header
         className="ckpa-card"
         style={{
-          display: "flex",
-          justifyContent: "space-between",
-          alignItems: "center",
-          flexWrap: "wrap",
-          gap: 12,
+          display: "grid",
+          gap: 14,
         }}
       >
-        <div style={{ display: "grid", gap: 4 }}>
-          <div style={{ fontWeight: 600, fontSize: 15 }}>
-            Chuyển xử lý &amp; Hàng đợi phản hồi
+        <div
+          style={{
+            display: "flex",
+            justifyContent: "space-between",
+            alignItems: "flex-start",
+            flexWrap: "wrap",
+            gap: 12,
+          }}
+        >
+          <div style={{ display: "grid", gap: 4 }}>
+            <h1
+              style={{
+                margin: 0,
+                fontSize: 20,
+                fontWeight: 700,
+                color: "var(--brand-primary)",
+                letterSpacing: "-0.015em",
+                lineHeight: 1.3,
+              }}
+            >
+              Chuyển xử lý &amp; Phản hồi
+            </h1>
+            <p style={{ margin: 0, fontSize: 13, color: "var(--text-muted)" }}>
+              Ưu tiên phiếu cần xử lý trước (Chờ xử lý → Chủ chính sách đã phản hồi → Đã đóng) và
+              tiếp nhận góp ý cải thiện tài liệu nội bộ.
+            </p>
           </div>
-          <div style={{ fontSize: 12.5, color: "var(--text-muted)" }}>
-            Theo dõi vòng đời phiếu chuyển xử lý (Đã chuyển → Đã phản hồi → Đã đóng) và tiếp nhận
-            phản hồi cải thiện tài liệu.
-          </div>
-        </div>
 
-        <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
-          <div className="ckpa-tabs" role="tablist" aria-label="Danh mục chuyển xử lý và phản hồi">
+          <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
             <button
               type="button"
-              role="tab"
-              aria-selected={activeTab === "referrals"}
-              className={`ckpa-tab${activeTab === "referrals" ? " is-active" : ""}`}
-              onClick={() => setActiveTab("referrals")}
+              onClick={handleToggleCreateForm}
+              aria-expanded={isFormExpanded}
+              aria-controls="create-referral-form"
+              className={`ckpa-btn ${isFormExpanded ? "ckpa-btn-secondary" : "ckpa-btn-primary"}`}
             >
-              Phiếu chuyển xử lý
+              {isFormExpanded ? "Đóng biểu mẫu" : "Tạo phiếu mới"}
             </button>
             <button
               type="button"
+              onClick={() => void loadTab(activeTab)}
+              disabled={loading}
+              className="ckpa-btn ckpa-btn-secondary"
+            >
+              {loading ? "Đang tải..." : "Tải lại"}
+            </button>
+          </div>
+        </div>
+
+        <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: 10 }}>
+          <div
+            className="ckpa-tabs"
+            role="tablist"
+            aria-label="Danh mục chuyển xử lý và phản hồi"
+          >
+            <button
+              ref={(el) => {
+                tabRefs.current.referrals = el;
+              }}
+              id="tab-referrals"
+              type="button"
+              role="tab"
+              aria-selected={activeTab === "referrals"}
+              aria-controls="panel-referrals"
+              tabIndex={activeTab === "referrals" ? 0 : -1}
+              className={`ckpa-tab${activeTab === "referrals" ? " is-active" : ""}`}
+              onClick={() => setActiveTab("referrals")}
+              onKeyDown={(event) => handleTabKeyDown(event, "referrals")}
+            >
+              Phiếu chuyển xử lý ({referrals.length})
+            </button>
+            <button
+              ref={(el) => {
+                tabRefs.current.feedback = el;
+              }}
+              id="tab-feedback"
+              type="button"
               role="tab"
               aria-selected={activeTab === "feedback"}
+              aria-controls="panel-feedback"
+              tabIndex={activeTab === "feedback" ? 0 : -1}
               className={`ckpa-tab${activeTab === "feedback" ? " is-active" : ""}`}
               onClick={() => setActiveTab("feedback")}
+              onKeyDown={(event) => handleTabKeyDown(event, "feedback")}
             >
               Hàng đợi phản hồi &amp; Chủ đề chưa trả lời
             </button>
           </div>
-
-          <button
-            type="button"
-            onClick={() => void loadTab(activeTab)}
-            disabled={loading}
-            className="ckpa-btn ckpa-btn-primary"
-          >
-            {loading ? "Đang tải..." : "Tải lại"}
-          </button>
         </div>
-      </div>
+      </header>
 
       {error && (
         <div
           role="alert"
           className="ckpa-card"
           style={{
-            backgroundColor: "var(--danger-bg)",
-            borderColor: "var(--danger-border)",
-            color: "var(--danger-fg)",
+            backgroundColor: "var(--err-bg)",
+            borderColor: "var(--err-border)",
+            color: "var(--err-fg)",
             padding: "10px 14px",
             fontSize: 13,
           }}
@@ -387,140 +562,208 @@ export default function ReferralsTrackerPage() {
       )}
 
       {activeTab === "referrals" ? (
-        <div style={{ display: "grid", gap: 12 }}>
-          <form
-            onSubmit={handleCreateReferral}
-            className="ckpa-card"
-            style={{ display: "grid", gap: 12 }}
-          >
-            <div style={{ fontWeight: 600, fontSize: 14 }}>Tạo phiếu chuyển xử lý</div>
-            <div
+        <div
+          id="panel-referrals"
+          role="tabpanel"
+          aria-labelledby="tab-referrals"
+          style={{ display: "grid", gap: 12 }}
+        >
+          {showCreateForm && (
+            <form
+              id="create-referral-form"
+              onSubmit={handleCreateReferral}
+              className="ckpa-card"
               style={{
                 display: "grid",
-                gridTemplateColumns: "repeat(auto-fit, minmax(190px, 1fr))",
-                gap: 10,
+                gap: 12,
+                borderColor: "var(--brand-accent)",
               }}
             >
-              <label style={{ display: "grid", gap: 4, fontSize: 12.5 }}>
-                <span style={{ color: "var(--text-secondary)", fontWeight: 500 }}>Mã yêu cầu</span>
-                <input
-                  className="ckpa-input"
-                  placeholder="Ví dụ: TASK-2026-001"
-                  required
-                  maxLength={64}
-                  value={referralForm.task_id}
-                  onChange={(event) =>
-                    setReferralForm((current) => ({ ...current, task_id: event.target.value }))
-                  }
-                />
-              </label>
-              <label style={{ display: "grid", gap: 4, fontSize: 12.5 }}>
-                <span style={{ color: "var(--text-secondary)", fontWeight: 500 }}>Người xử lý</span>
-                <input
-                  className="ckpa-input"
-                  placeholder="Ví dụ: Chủ sở hữu chính sách hoặc email phụ trách"
-                  required
-                  maxLength={128}
-                  value={referralForm.target_owner}
-                  onChange={(event) =>
-                    setReferralForm((current) => ({ ...current, target_owner: event.target.value }))
-                  }
-                />
-              </label>
+              <div
+                style={{
+                  display: "flex",
+                  justifyContent: "space-between",
+                  alignItems: "center",
+                  gap: 8,
+                }}
+              >
+                <h2 style={{ margin: 0, fontWeight: 600, fontSize: 15, color: "var(--brand-primary)" }}>
+                  Tạo phiếu chuyển xử lý
+                </h2>
+                <button
+                  type="button"
+                  onClick={() => setShowCreateForm(false)}
+                  className="ckpa-btn ckpa-btn-ghost ckpa-btn-sm"
+                >
+                  Hủy
+                </button>
+              </div>
+              <div
+                style={{
+                  display: "grid",
+                  gridTemplateColumns: "repeat(auto-fit, minmax(190px, 1fr))",
+                  gap: 10,
+                }}
+              >
+                <label style={{ display: "grid", gap: 4, fontSize: 12.5 }}>
+                  <span style={{ color: "var(--text-secondary)", fontWeight: 500 }}>
+                    Mã yêu cầu
+                  </span>
+                  <input
+                    className="ckpa-input"
+                    placeholder="Ví dụ: TASK-2026-001"
+                    required
+                    maxLength={64}
+                    value={referralForm.task_id}
+                    onChange={(event) =>
+                      setReferralForm((current) => ({ ...current, task_id: event.target.value }))
+                    }
+                  />
+                </label>
+                <label style={{ display: "grid", gap: 4, fontSize: 12.5 }}>
+                  <span style={{ color: "var(--text-secondary)", fontWeight: 500 }}>
+                    Người xử lý
+                  </span>
+                  <input
+                    className="ckpa-input"
+                    placeholder="Ví dụ: Chủ sở hữu chính sách hoặc email phụ trách"
+                    required
+                    maxLength={128}
+                    value={referralForm.target_owner}
+                    onChange={(event) =>
+                      setReferralForm((current) => ({
+                        ...current,
+                        target_owner: event.target.value,
+                      }))
+                    }
+                  />
+                </label>
+                <label style={{ display: "grid", gap: 4, fontSize: 12.5 }}>
+                  <span style={{ color: "var(--text-secondary)", fontWeight: 500 }}>
+                    Nhóm chính sách
+                  </span>
+                  <select
+                    className="ckpa-input"
+                    value={referralForm.policy_family}
+                    onChange={(event) =>
+                      setReferralForm((current) => ({
+                        ...current,
+                        policy_family: event.target.value as PolicyFamily,
+                      }))
+                    }
+                  >
+                    {POLICY_FAMILIES.map((family) => (
+                      <option key={family} value={family}>
+                        {POLICY_FAMILY_LABEL[family]}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+              </div>
               <label style={{ display: "grid", gap: 4, fontSize: 12.5 }}>
                 <span style={{ color: "var(--text-secondary)", fontWeight: 500 }}>
-                  Nhóm chính sách
+                  Tóm tắt câu hỏi
                 </span>
-                <select
+                <textarea
                   className="ckpa-input"
-                  value={referralForm.policy_family}
+                  placeholder="Mô tả ngắn gọn tình huống cần hỗ trợ (không nhập thông tin cá nhân khách hàng)"
+                  required
+                  minLength={5}
+                  maxLength={2000}
+                  rows={3}
+                  value={referralForm.question_summary}
                   onChange={(event) =>
                     setReferralForm((current) => ({
                       ...current,
-                      policy_family: event.target.value as PolicyFamily,
+                      question_summary: event.target.value,
                     }))
                   }
-                >
-                  {POLICY_FAMILIES.map((family) => (
-                    <option key={family} value={family}>
-                      {POLICY_FAMILY_LABEL[family]}
-                    </option>
-                  ))}
-                </select>
+                />
               </label>
-            </div>
-            <label style={{ display: "grid", gap: 4, fontSize: 12.5 }}>
-              <span style={{ color: "var(--text-secondary)", fontWeight: 500 }}>
-                Tóm tắt câu hỏi
-              </span>
-              <textarea
-                className="ckpa-input"
-                placeholder="Mô tả ngắn gọn tình huống cần hỗ trợ (không nhập thông tin cá nhân khách hàng)"
-                required
-                minLength={5}
-                maxLength={2000}
-                rows={3}
-                value={referralForm.question_summary}
-                onChange={(event) =>
-                  setReferralForm((current) => ({
-                    ...current,
-                    question_summary: event.target.value,
-                  }))
-                }
-              />
-            </label>
-            <div>
-              <button
-                type="submit"
-                disabled={creatingReferral}
-                className="ckpa-btn ckpa-btn-primary"
-              >
-                {creatingReferral ? "Đang gửi..." : "Tạo phiếu"}
-              </button>
-            </div>
-          </form>
+              <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
+                <button
+                  type="submit"
+                  disabled={creatingReferral}
+                  className="ckpa-btn ckpa-btn-primary"
+                >
+                  {creatingReferral ? "Đang gửi..." : "Tạo phiếu"}
+                </button>
+              </div>
+            </form>
+          )}
 
-          <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
-            {(["all", "referred", "owner_responded", "closed"] as const).map((status) => (
-              <button
-                key={status}
-                type="button"
-                onClick={() => setStatusFilter(status)}
-                className="ckpa-chip"
-                style={{
-                  cursor: "pointer",
-                  backgroundColor:
-                    statusFilter === status ? "var(--accent-soft)" : "var(--bg-muted)",
-                  color:
-                    statusFilter === status ? "var(--accent-primary)" : "var(--text-secondary)",
-                  borderColor:
-                    statusFilter === status ? "var(--accent-primary)" : "transparent",
-                }}
-              >
-                {status === "all" ? `Tất cả (${referrals.length})` : STATUS_LABEL[status]}
-              </button>
-            ))}
+          <div
+            role="group"
+            aria-label="Lọc phiếu theo trạng thái"
+            style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}
+          >
+            {STATUS_FILTERS.map((status) => {
+              const active = statusFilter === status;
+              return (
+                <button
+                  key={status}
+                  type="button"
+                  aria-pressed={active}
+                  onClick={() => setStatusFilter(status)}
+                  className="ckpa-chip"
+                  style={{
+                    cursor: "pointer",
+                    backgroundColor: active ? "var(--brand-accent-soft)" : "var(--bg-subtle)",
+                    color: active ? "var(--brand-accent)" : "var(--text-secondary)",
+                    borderColor: active ? "var(--brand-accent)" : "var(--border-subtle)",
+                    fontWeight: active ? 600 : 500,
+                  }}
+                >
+                  <span>{STATUS_FILTER_LABEL[status]}</span>
+                  <span className="mono">({statusCounts[status]})</span>
+                </button>
+              );
+            })}
           </div>
 
-          {filteredReferrals.length === 0 ? (
-            <div
-              className="ckpa-card"
-              style={{ color: "var(--text-muted)", textAlign: "center", padding: 28 }}
-            >
-              Không có phiếu chuyển xử lý phù hợp.
+          {loading && referrals.length === 0 ? (
+            <div style={{ display: "grid", gap: 10 }}>
+              <SkeletonCard lines={3} label="Đang tải danh sách phiếu chuyển xử lý" />
+              <SkeletonCard lines={3} label="Đang tải danh sách phiếu chuyển xử lý" />
+              <SkeletonCard lines={2} label="Đang tải danh sách phiếu chuyển xử lý" />
             </div>
+          ) : filteredReferrals.length === 0 ? (
+            statusFilter !== "all" && referrals.length > 0 ? (
+              <EmptyState
+                icon="search"
+                title={`Không có phiếu ở trạng thái "${STATUS_FILTER_LABEL[statusFilter]}"`}
+                description="Chọn lại bộ lọc Tất cả để xem toàn bộ danh sách phiếu chuyển xử lý hiện có."
+                actionLabel="Xem tất cả phiếu"
+                onAction={() => setStatusFilter("all")}
+              />
+            ) : (
+              <EmptyState
+                icon="inbox"
+                title="Chưa có phiếu chuyển xử lý nào"
+                description="Khi gặp tình huống ngoài phạm vi tài liệu hoặc cần duyệt ngoại lệ, hãy tạo phiếu để chuyển trực tiếp tới chủ sở hữu chính sách."
+                actionLabel="Tạo phiếu mới"
+                onAction={() => setShowCreateForm(true)}
+              />
+            )
           ) : (
             <div style={{ display: "grid", gap: 10 }}>
               {filteredReferrals.map((ref) => {
-                const st = STATUS_STYLE[ref.status] ?? {
-                  bg: "var(--bg-muted)",
-                  fg: "var(--text-secondary)",
+                const statusMeta = REFERRAL_STATUS_META[ref.status] ?? {
+                  label: ref.status,
+                  tone: "neutral" as StatusTone,
                 };
+                const isUpdating = updatingReferralId === ref.id;
                 return (
-                  <div
+                  <article
                     key={ref.id}
                     className="ckpa-card"
-                    style={{ display: "grid", gap: 6, padding: "12px 16px" }}
+                    aria-busy={isUpdating || undefined}
+                    style={{
+                      display: "grid",
+                      gap: 8,
+                      padding: "14px 16px",
+                      borderLeft: statusMeta.accentBorder,
+                    }}
                   >
                     <div
                       style={{
@@ -531,126 +774,170 @@ export default function ReferralsTrackerPage() {
                         flexWrap: "wrap",
                       }}
                     >
-                      <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                      <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
                         <code className="mono" style={{ fontWeight: 600 }}>
                           {ref.id}
                         </code>
                         <span className="ckpa-chip">
                           {POLICY_FAMILY_LABEL[ref.policy_family] ?? ref.policy_family}
                         </span>
+                        {statusMeta.priorityCue && statusMeta.cueStyle && (
+                          <span
+                            className="ckpa-pill"
+                            style={{
+                              backgroundColor: statusMeta.cueStyle.bg,
+                              color: statusMeta.cueStyle.fg,
+                              border: `1px solid ${statusMeta.cueStyle.border}`,
+                              fontSize: 11.5,
+                            }}
+                          >
+                            {statusMeta.priorityCue}
+                          </span>
+                        )}
                       </div>
-                      <span className="ckpa-pill" style={{ backgroundColor: st.bg, color: st.fg }}>
-                        {STATUS_LABEL[ref.status] ?? ref.status}
+                      <StatusBadge tone={statusMeta.tone} label={statusMeta.label} />
+                    </div>
+
+                    <div style={{ fontSize: 13.5, color: "var(--text-primary)", lineHeight: 1.5 }}>
+                      {normalizeVi(ref.question_summary)}
+                    </div>
+
+                    <div
+                      style={{
+                        display: "flex",
+                        alignItems: "center",
+                        flexWrap: "wrap",
+                        gap: "4px 12px",
+                        fontSize: 12,
+                        color: "var(--text-muted)",
+                      }}
+                    >
+                      <span>
+                        Người xử lý: <strong>{formatOwnerLabel(ref.target_owner)}</strong>
                       </span>
+                      <span>
+                        Mã yêu cầu: <code className="mono">{ref.task_id}</code>
+                      </span>
+                      <span>Tạo lúc: {formatVnDateTime(ref.created_at)}</span>
                     </div>
-                    <div style={{ fontSize: 13.5, color: "var(--text-primary)" }}>
-                      {ref.question_summary}
-                    </div>
-                    <div style={{ fontSize: 12, color: "var(--text-muted)" }}>
-                      Người xử lý: <strong>{formatOwnerLabel(ref.target_owner)}</strong>
-                    </div>
+
                     {ref.owner_response && (
-                      <div style={{ fontSize: 12.5, color: "var(--text-secondary)" }}>
-                        Phản hồi xử lý: {ref.owner_response}
+                      <div
+                        style={{
+                          fontSize: 12.5,
+                          color: "var(--text-secondary)",
+                          backgroundColor: "var(--bg-subtle)",
+                          borderRadius: "var(--radius-sm)",
+                          padding: "8px 10px",
+                        }}
+                      >
+                        Phản hồi xử lý: {normalizeVi(ref.owner_response)}
                       </div>
                     )}
                     {ref.resolution_note && (
                       <div style={{ fontSize: 12.5, color: "var(--text-secondary)" }}>
-                        Ghi chú đóng phiếu: {ref.resolution_note}
+                        Ghi chú đóng phiếu: {normalizeVi(ref.resolution_note)}
                       </div>
                     )}
+
                     {ref.status !== "closed" &&
                       isReferralHandler &&
                       profile &&
                       ref.requester_id !== profile.user_id &&
                       (() => {
-                      const draft = getReferralDraft(ref);
-                      const isUpdating = updatingReferralId === ref.id;
-                      return (
-                        <div
-                          style={{
-                            display: "flex",
-                            gap: 8,
-                            flexWrap: "wrap",
-                            alignItems: "center",
-                            marginTop: 6,
-                            paddingTop: 8,
-                            borderTop: "1px solid var(--border-subtle)",
-                          }}
-                        >
-                          <select
-                            className="ckpa-input"
-                            aria-label={`Trạng thái mới cho ${ref.id}`}
-                            value={draft.status}
-                            disabled={isUpdating}
-                            onChange={(event) =>
-                              setReferralDraft(ref, {
-                                status: event.target.value as "owner_responded" | "closed",
-                              })
-                            }
-                            style={{ width: "auto", minWidth: 140 }}
+                        const draft = getReferralDraft(ref);
+                        return (
+                          <div
+                            style={{
+                              display: "flex",
+                              gap: 8,
+                              flexWrap: "wrap",
+                              alignItems: "center",
+                              marginTop: 4,
+                              paddingTop: 10,
+                              borderTop: "1px solid var(--border-subtle)",
+                            }}
                           >
-                            {ref.status === "referred" && (
-                              <option value="owner_responded">Đã phản hồi</option>
-                            )}
-                            {ref.status === "owner_responded" && (
-                              <option value="closed">Đã đóng</option>
-                            )}
-                          </select>
-
-                          {draft.status === "owner_responded" ? (
-                            <input
-                              type="text"
+                            <select
                               className="ckpa-input"
-                              aria-label={`Phản hồi xử lý cho ${ref.id}`}
-                              placeholder="Phản hồi của người xử lý (tối thiểu 3 ký tự)..."
-                              value={draft.owner_response}
+                              aria-label={`Trạng thái mới cho ${ref.id}`}
+                              value={draft.status}
                               disabled={isUpdating}
                               onChange={(event) =>
-                                setReferralDraft(ref, { owner_response: event.target.value })
+                                setReferralDraft(ref, {
+                                  status: event.target.value as "owner_responded" | "closed",
+                                })
                               }
-                              style={{ flex: "1 1 220px" }}
-                            />
-                          ) : (
-                            <input
-                              type="text"
-                              className="ckpa-input"
-                              aria-label={`Ghi chú đóng phiếu cho ${ref.id}`}
-                              placeholder="Ghi chú đóng phiếu (tùy chọn)..."
-                              value={draft.resolution_note}
-                              disabled={isUpdating}
-                              onChange={(event) =>
-                                setReferralDraft(ref, { resolution_note: event.target.value })
-                              }
-                              style={{ flex: "1 1 220px" }}
-                            />
-                          )}
+                              style={{ width: "auto", minWidth: 160 }}
+                            >
+                              {ref.status === "referred" && (
+                                <option value="owner_responded">Chủ chính sách đã phản hồi</option>
+                              )}
+                              {ref.status === "owner_responded" && (
+                                <option value="closed">Đã đóng</option>
+                              )}
+                            </select>
 
-                          <button
-                            type="button"
-                            disabled={isUpdating}
-                            onClick={() => void handleUpdateReferral(ref)}
-                            className="ckpa-btn ckpa-btn-secondary"
-                          >
-                            {isUpdating ? "Đang lưu..." : "Cập nhật"}
-                          </button>
-                        </div>
-                      );
-                    })()}
-                  </div>
+                            {draft.status === "owner_responded" ? (
+                              <input
+                                type="text"
+                                className="ckpa-input"
+                                aria-label={`Phản hồi xử lý cho ${ref.id}`}
+                                placeholder="Phản hồi của người xử lý (tối thiểu 3 ký tự)..."
+                                value={draft.owner_response}
+                                disabled={isUpdating}
+                                onChange={(event) =>
+                                  setReferralDraft(ref, { owner_response: event.target.value })
+                                }
+                                style={{ flex: "1 1 220px" }}
+                              />
+                            ) : (
+                              <input
+                                type="text"
+                                className="ckpa-input"
+                                aria-label={`Ghi chú đóng phiếu cho ${ref.id}`}
+                                placeholder="Ghi chú đóng phiếu (tùy chọn)..."
+                                value={draft.resolution_note}
+                                disabled={isUpdating}
+                                onChange={(event) =>
+                                  setReferralDraft(ref, { resolution_note: event.target.value })
+                                }
+                                style={{ flex: "1 1 220px" }}
+                              />
+                            )}
+
+                            <button
+                              type="button"
+                              disabled={isUpdating}
+                              onClick={() => void handleUpdateReferral(ref)}
+                              className="ckpa-btn ckpa-btn-secondary"
+                            >
+                              {isUpdating ? "Đang lưu..." : "Cập nhật"}
+                            </button>
+                          </div>
+                        );
+                      })()}
+                  </article>
                 );
               })}
             </div>
           )}
         </div>
       ) : (
-        <div style={{ display: "grid", gap: 16 }}>
+        <div
+          id="panel-feedback"
+          role="tabpanel"
+          aria-labelledby="tab-feedback"
+          style={{ display: "grid", gap: 16 }}
+        >
           <form
             onSubmit={handleSubmitFeedback}
             className="ckpa-card"
             style={{ display: "grid", gap: 12 }}
           >
-            <div style={{ fontWeight: 600, fontSize: 14 }}>Gửi phản hồi mới</div>
+            <h2 style={{ margin: 0, fontWeight: 600, fontSize: 15, color: "var(--brand-primary)" }}>
+              Gửi phản hồi mới
+            </h2>
             <div
               style={{
                 display: "grid",
@@ -685,9 +972,9 @@ export default function ReferralsTrackerPage() {
                     }))
                   }
                 >
-                  {Object.entries(FEEDBACK_REASON_LABEL).map(([reason, label]) => (
+                  {Object.entries(FEEDBACK_REASON_META).map(([reason, meta]) => (
                     <option key={reason} value={reason}>
-                      {label}
+                      {meta.label}
                     </option>
                   ))}
                 </select>
@@ -741,24 +1028,28 @@ export default function ReferralsTrackerPage() {
           {!feedbackAccessDenied && (
             <>
               <section style={{ display: "grid", gap: 10 }}>
-                <div style={{ fontWeight: 600, fontSize: 14 }}>
+                <h2 style={{ margin: 0, fontWeight: 600, fontSize: 15, color: "var(--brand-primary)" }}>
                   Hàng đợi phản hồi chờ rà soát ({candidates.length})
-                </div>
-                {candidates.length === 0 ? (
-                  <div
-                    className="ckpa-card"
-                    style={{ color: "var(--text-muted)", textAlign: "center", padding: 24 }}
-                  >
-                    Chưa có phản hồi gắn cờ nào.
+                </h2>
+                {loading && candidates.length === 0 ? (
+                  <div style={{ display: "grid", gap: 10 }}>
+                    <SkeletonCard lines={3} label="Đang tải hàng đợi phản hồi" />
+                    <SkeletonCard lines={2} label="Đang tải hàng đợi phản hồi" />
                   </div>
+                ) : candidates.length === 0 ? (
+                  <EmptyState
+                    icon="document"
+                    title="Chưa có phản hồi chờ rà soát"
+                    description="Các góp ý về thiếu nguồn căn cứ, quy định đã cũ hoặc trường hợp ngoại lệ sẽ hiển thị tại đây để bộ phận quản trị tri thức kiểm tra."
+                  />
                 ) : (
                   candidates.map((item) => {
-                    const rs = REASON_STYLE[item.reason] ?? {
-                      bg: "var(--bg-muted)",
-                      fg: "var(--text-secondary)",
+                    const reasonMeta = FEEDBACK_REASON_META[item.reason] ?? {
+                      label: item.reason,
+                      tone: "neutral" as StatusTone,
                     };
                     return (
-                      <div
+                      <article
                         key={item.id}
                         className="ckpa-card"
                         style={{ display: "grid", gap: 6, padding: "12px 16px" }}
@@ -772,7 +1063,7 @@ export default function ReferralsTrackerPage() {
                             flexWrap: "wrap",
                           }}
                         >
-                          <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                          <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
                             <code className="mono" style={{ fontWeight: 600 }}>
                               {item.id}
                             </code>
@@ -781,44 +1072,43 @@ export default function ReferralsTrackerPage() {
                                 item.candidate_status}
                             </span>
                           </div>
-                          <span
-                            className="ckpa-pill"
-                            style={{ backgroundColor: rs.bg, color: rs.fg }}
-                          >
-                            {FEEDBACK_REASON_LABEL[item.reason] ?? item.reason}
-                          </span>
+                          <StatusBadge tone={reasonMeta.tone} label={reasonMeta.label} />
                         </div>
                         <div style={{ fontSize: 13.5, color: "var(--text-primary)" }}>
-                          {item.comment}
+                          {normalizeVi(item.comment)}
                         </div>
                         <div style={{ fontSize: 12, color: "var(--text-muted)" }}>
                           Mã yêu cầu: <code className="mono">{item.task_id}</code> · Người báo:{" "}
-                          <strong>{item.reporter_id}</strong>
-                          {item.unanswered_topic ? ` · Chủ đề: ${item.unanswered_topic}` : ""}
+                          <strong>{item.reporter_id}</strong> · Gửi lúc:{" "}
+                          {formatVnDateTime(item.created_at)}
+                          {item.unanswered_topic
+                            ? ` · Chủ đề: ${normalizeVi(item.unanswered_topic)}`
+                            : ""}
                         </div>
-                      </div>
+                      </article>
                     );
                   })
                 )}
               </section>
 
               <section style={{ display: "grid", gap: 10 }}>
-                <div style={{ fontWeight: 600, fontSize: 14 }}>
+                <h2 style={{ margin: 0, fontWeight: 600, fontSize: 15, color: "var(--brand-primary)" }}>
                   Chủ đề chưa trả lời (từ 5 lượt trở lên)
-                </div>
-                {unansweredTopics.length === 0 ? (
-                  <div
-                    className="ckpa-card"
-                    style={{ color: "var(--text-muted)", textAlign: "center", padding: 24 }}
-                  >
-                    Chưa có chủ đề nào đạt ngưỡng hiển thị ẩn danh (từ 5 lượt trở lên).
-                  </div>
+                </h2>
+                {loading && unansweredTopics.length === 0 ? (
+                  <SkeletonCard lines={2} label="Đang tải chủ đề chưa trả lời" />
+                ) : unansweredTopics.length === 0 ? (
+                  <EmptyState
+                    icon="clock"
+                    title="Chưa có chủ đề đạt ngưỡng hiển thị ẩn danh"
+                    description="Hệ thống chỉ tổng hợp và hiển thị các chủ đề chưa có hướng dẫn khi ghi nhận từ 5 lượt phản hồi trở lên."
+                  />
                 ) : (
                   <div
                     className="ckpa-card"
                     style={{ display: "grid", gap: 8, padding: "12px 16px" }}
                   >
-                    {unansweredTopics.map((topic) => (
+                    {unansweredTopics.map((topic, index) => (
                       <div
                         key={topic.topic}
                         style={{
@@ -827,16 +1117,14 @@ export default function ReferralsTrackerPage() {
                           alignItems: "center",
                           gap: 12,
                           padding: "6px 0",
-                          borderBottom: "1px solid var(--border-subtle)",
+                          borderBottom:
+                            index < unansweredTopics.length - 1
+                              ? "1px solid var(--border-subtle)"
+                              : "none",
                         }}
                       >
-                        <span style={{ fontSize: 13.5 }}>{topic.topic}</span>
-                        <span
-                          className="ckpa-pill mono"
-                          style={{ backgroundColor: "var(--warn-bg)", color: "var(--warn-fg)" }}
-                        >
-                          {topic.count} lượt
-                        </span>
+                        <span style={{ fontSize: 13.5 }}>{normalizeVi(topic.topic)}</span>
+                        <StatusBadge tone="warn" dot={false} label={`${topic.count} lượt`} />
                       </div>
                     ))}
                   </div>

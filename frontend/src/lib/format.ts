@@ -1,0 +1,208 @@
+/**
+ * Shared Vietnamese formatting, lifecycle metadata, scope labels, PII guard, and internal summary builder.
+ */
+import type { StatusTone } from "../components/ui/StatusBadge";
+import type { AnswerPackage, PolicyLifecycleStatus } from "../types/answer";
+
+const VN_TIMEZONE = "Asia/Ho_Chi_Minh";
+
+const VN_DATE_FORMATTER = new Intl.DateTimeFormat("vi-VN", {
+  timeZone: VN_TIMEZONE,
+  day: "2-digit",
+  month: "2-digit",
+  year: "numeric",
+});
+
+const VN_DATETIME_FORMATTER = new Intl.DateTimeFormat("vi-VN", {
+  timeZone: VN_TIMEZONE,
+  day: "2-digit",
+  month: "2-digit",
+  year: "numeric",
+  hour: "2-digit",
+  minute: "2-digit",
+  hour12: false,
+});
+
+/** Normalize Vietnamese Unicode text to canonical NFC form. */
+export function normalizeVi(text: string): string {
+  return (text ?? "").normalize("NFC");
+}
+
+function parseIsoDateSafe(iso?: string | null): Date | null {
+  if (!iso) return null;
+  const trimmed = iso.trim();
+  if (!trimmed) return null;
+  // Date-only YYYY-MM-DD: anchor to midday VN time so timezone offset never shifts the calendar day.
+  if (/^\d{4}-\d{2}-\d{2}$/.test(trimmed)) {
+    const parsed = new Date(`${trimmed}T12:00:00+07:00`);
+    return Number.isNaN(parsed.getTime()) ? null : parsed;
+  }
+  const parsed = new Date(trimmed);
+  return Number.isNaN(parsed.getTime()) ? null : parsed;
+}
+
+/** Format an ISO date or timestamp into dd/MM/yyyy in Asia/Ho_Chi_Minh. */
+export function formatVnDate(iso?: string | null): string {
+  const date = parseIsoDateSafe(iso);
+  if (!date) return "-";
+  const parts = VN_DATE_FORMATTER.formatToParts(date);
+  const day = parts.find((p) => p.type === "day")?.value ?? "";
+  const month = parts.find((p) => p.type === "month")?.value ?? "";
+  const year = parts.find((p) => p.type === "year")?.value ?? "";
+  return day && month && year ? `${day}/${month}/${year}` : "-";
+}
+
+/** Format an ISO timestamp into dd/MM/yyyy HH:mm (VN) in Asia/Ho_Chi_Minh. */
+export function formatVnDateTime(iso?: string | null): string {
+  const date = parseIsoDateSafe(iso);
+  if (!date) return "-";
+  const parts = VN_DATETIME_FORMATTER.formatToParts(date);
+  const day = parts.find((p) => p.type === "day")?.value ?? "";
+  const month = parts.find((p) => p.type === "month")?.value ?? "";
+  const year = parts.find((p) => p.type === "year")?.value ?? "";
+  const hour = parts.find((p) => p.type === "hour")?.value ?? "00";
+  const minute = parts.find((p) => p.type === "minute")?.value ?? "00";
+  return day && month && year ? `${day}/${month}/${year} ${hour}:${minute} (VN)` : "-";
+}
+
+/** Format elapsed seconds into MM:SS (e.g., 84 -> "01:24"). */
+export function formatDurationMmSs(seconds: number): string {
+  const safe = Number.isFinite(seconds) ? Math.max(0, Math.floor(seconds)) : 0;
+  const mins = Math.floor(safe / 60);
+  const secs = safe % 60;
+  return `${String(mins).padStart(2, "0")}:${String(secs).padStart(2, "0")}`;
+}
+
+export interface LifecycleStatusMeta {
+  label: string;
+  shortLabel: string;
+  tone: StatusTone;
+}
+
+/** Semantic labels and tones for all 9 PolicyLifecycleStatus values (KNW 03, KNW 06, DAT 08). */
+export const LIFECYCLE_STATUS_META: Record<PolicyLifecycleStatus, LifecycleStatusMeta> = {
+  effective: { label: "Đang hiệu lực", shortLabel: "Hiệu lực", tone: "ok" },
+  scheduled: { label: "Đã lên lịch", shortLabel: "Hẹn hiệu lực", tone: "crit" },
+  superseded: { label: "Đã thay thế", shortLabel: "Thay thế", tone: "warn" },
+  withdrawn: { label: "Đã thu hồi", shortLabel: "Thu hồi", tone: "err" },
+  draft: { label: "Bản nháp", shortLabel: "Nháp", tone: "neutral" },
+  owner_reviewed: { label: "Chủ sở hữu đã rà soát", shortLabel: "Đã rà soát", tone: "crit" },
+  approved: { label: "Đã phê duyệt", shortLabel: "Phê duyệt", tone: "crit" },
+  quarantined: { label: "Đang cách ly", shortLabel: "Cách ly", tone: "err" },
+  feedback_candidate: { label: "Chờ rà soát phản hồi", shortLabel: "Chờ rà soát", tone: "warn" },
+};
+
+/** Vietnamese labels for the 6 policy scope dimensions. */
+export const SCOPE_DIMENSION_LABELS_VI: Record<string, string> = {
+  company: "Công ty",
+  branch: "Chi nhánh",
+  role: "Vai trò",
+  customer_category: "Nhóm KH",
+  product: "Sản phẩm",
+  transaction_scope: "Phạm vi GD",
+};
+
+/** Vietnamese labels for standard scope option values. */
+export const SCOPE_VALUE_LABELS_VI: Record<string, string> = {
+  all: "Tất cả",
+  unspecified: "Chưa chỉ định",
+  SN: "SongNhat",
+  HCM: "TP. HCM",
+  HN: "Hà Nội",
+  DN: "Đà Nẵng",
+  sales: "Kinh doanh",
+  crm: "Quản trị CRM",
+  cskh: "Chăm sóc KH / Bảo hành",
+  cs: "Chăm sóc KH",
+  warranty: "Bảo hành",
+  manager: "Quản lý",
+  B2B: "B2B",
+  B2C: "B2C",
+  VIP: "VIP",
+  industrial: "Thiết bị công nghiệp",
+  software: "Phần mềm",
+  hardware: "Phần cứng",
+  service: "Dịch vụ",
+  all_commercial: "Thương mại chung",
+  standard_quotation: "Báo giá tiêu chuẩn",
+  standard_discount: "Chiết khấu tiêu chuẩn",
+  quote: "Báo giá",
+  discount: "Chiết khấu",
+  data_export: "Xuất dữ liệu",
+};
+
+/** Combined lookup map for both 6-dimension scope keys and common option values. */
+export const SCOPE_LABELS_VI: Record<string, string> = {
+  ...SCOPE_DIMENSION_LABELS_VI,
+  ...SCOPE_VALUE_LABELS_VI,
+};
+
+/** Resolve a human-readable Vietnamese label for a scope key or value. */
+export function formatScopeValueVi(value: string): string {
+  const trimmed = value.trim();
+  return SCOPE_LABELS_VI[trimmed] ?? trimmed;
+}
+
+const VN_PHONE_REGEX = /(?:\+84|0)(?:3|5|7|8|9)(?:[\s.-]?\d){8}\b/;
+const EMAIL_REGEX = /\b[\w.+-]+@[\w-]+\.[\w.-]+\b/;
+const VN_ID_REGEX = /\b\d{9,12}\b/;
+
+/** Detect client-side Vietnamese phone, email, or 9-12 digit CCCD/CMND/MST strings (SEC 02). */
+export function detectSuspectedPii(text: string): string[] {
+  const normalized = normalizeVi(text);
+  const hits: string[] = [];
+  if (VN_PHONE_REGEX.test(normalized)) hits.push("SĐT");
+  if (EMAIL_REGEX.test(normalized)) hits.push("Email");
+  if (VN_ID_REGEX.test(normalized)) hits.push("CCCD/MST");
+  return hits;
+}
+
+/** Build a concise plain-text internal summary from a verified AnswerPackage (no customer export). */
+export function buildInternalCopyText(pkg: AnswerPackage): string {
+  if (pkg.status === "stale") return "";
+  const lines: string[] = [
+    "[TÓM TẮT NỘI BỘ CKPA]",
+    `Mã ca: ${pkg.task_id}`,
+    `Ngày hiệu lực áp dụng: ${formatVnDate(pkg.governing_date)} (VN)`,
+    `Câu hỏi: ${normalizeVi(pkg.original_question)}`,
+    "",
+    "Hướng dẫn:",
+    normalizeVi(pkg.guidance_text),
+  ];
+
+  if (pkg.critical_fields.length > 0) {
+    lines.push("", "Thông số trọng yếu:");
+    for (const cf of pkg.critical_fields) {
+      const valueText = [cf.operator, cf.value, cf.unit ?? cf.currency ?? ""]
+        .filter(Boolean)
+        .join(" ");
+      const parts = [
+        `${normalizeVi(cf.field_name)}: ${normalizeVi(valueText)}`,
+        `Duyệt: ${normalizeVi(cf.approval_role)}`,
+      ];
+      if (cf.time_limit) {
+        parts.push(`Thời hạn: ${normalizeVi(cf.time_limit)}`);
+      }
+      if (cf.source_clause) {
+        parts.push(`Điều khoản: ${normalizeVi(cf.source_clause)}`);
+      }
+      lines.push(`- ${parts.join(" | ")}`);
+    }
+  }
+
+  if (pkg.citations.length > 0) {
+    lines.push("", "Nguồn trích dẫn:");
+    pkg.citations.forEach((cit, idx) => {
+      lines.push(
+        `[${idx + 1}] ${normalizeVi(cit.title)} (${normalizeVi(cit.clause_ref)}, trang ${cit.page_number})`
+      );
+    });
+  }
+
+  const warning =
+    normalizeVi(pkg.internal_use_warning).trim() ||
+    "Tài liệu nội bộ SongNhat. Không gửi trực tiếp cho khách hàng; kiểm tra nguồn hiệu lực và thẩm quyền trước khi thực thi.";
+  lines.push("", `Lưu ý nội bộ: ${warning}`);
+
+  return lines.join("\n");
+}

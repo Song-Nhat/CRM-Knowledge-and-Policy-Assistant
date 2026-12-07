@@ -34,9 +34,10 @@ async def issue_token(
 @router.post("/logout")
 async def logout_session(
     current_user: AuthenticatedUser = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
 ) -> dict[str, object]:
     """Release the authenticated user's active session slot and record SEC 08 audit."""
-    return await asyncio.to_thread(service.logout, current_user)
+    return await service.logout_async(current_user, db=db)
 
 
 @router.get("/me", response_model=UserProfileResponse)
@@ -63,4 +64,4 @@ async def get_iam_and_environment_isolation_status(
     ),
 ) -> IamEnvironmentStatusResponse:
     """Inspect SEC 06 Test/Prod isolation, SEC 04 training lock, and 4-role IAM telemetry."""
-    return service.get_iam_environment_status(current_user)
+    return await asyncio.to_thread(service.get_iam_environment_status, current_user)

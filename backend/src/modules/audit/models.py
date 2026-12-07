@@ -37,3 +37,22 @@ class UsageCostMeter(TimestampMixin, Base):
     is_hold: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     is_error: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     estimated_cost_vnd: Mapped[float] = mapped_column(Numeric(14, 2), default=0.0, nullable=False)
+
+
+class PilotEffortLog(TimestampMixin, Base):
+    """Per-task Gate G3 pilot staff effort and lost-effort log (Arm A manual vs Arm B CKPA)."""
+
+    __tablename__ = "pilot_effort_logs"
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    task_id: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
+    answer_package_id: Mapped[str | None] = mapped_column(String(64), nullable=True, index=True)
+    actor_id: Mapped[str] = mapped_column(String(128), nullable=False, index=True)
+    pilot_arm: Mapped[str] = mapped_column(String(32), nullable=False, default="arm_b_ckpa")
+    outcome: Mapped[str] = mapped_column(String(32), nullable=False, index=True)
+    lookup_seconds: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    verify_seconds: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    manual_rework_seconds: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    total_seconds: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    is_lost_effort: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, index=True)
+    note: Mapped[str | None] = mapped_column(Text, nullable=True)

@@ -31,6 +31,25 @@ POLICY_CACHE_INDEX_PREFIX = "policy_cache_keys:"
 DOC_CACHE_INDEX_PREFIX = "doc_cache_keys:"
 SEARCH_INDEX_CACHE_PREFIX = "search_index_keys:"
 WITHDRAWN_TOMBSTONE_PREFIX = "ckpa:withdrawn:"
+RETRIEVAL_CACHE_EPOCH_KEY = "ckpa:retrieval_cache:epoch"
+
+
+def _bump_retrieval_cache_epoch() -> int | None:
+    """Increment shared Redis retrieval cache epoch after lifecycle changes (OPS 05)."""
+    redis_url = os.getenv("REDIS_URL", "redis://localhost:6379/0")
+    try:
+        client = redis.from_url(redis_url, socket_connect_timeout=2, socket_timeout=2)
+        try:
+            return int(client.incr(RETRIEVAL_CACHE_EPOCH_KEY))
+        finally:
+            client.close()
+    except (redis.RedisError, OSError) as exc:
+        logger.warning(
+            "retrieval_cache_epoch_bump_failed",
+            key=RETRIEVAL_CACHE_EPOCH_KEY,
+            error=str(exc),
+        )
+        return None
 
 
 def register_policy_cache_key(
@@ -618,6 +637,9 @@ async def _activate_scheduled_policies(database_url: str) -> dict[str, object]:
     finally:
         await engine.dispose()
 
+    if activated_count > 0:
+        _bump_retrieval_cache_epoch()
+
     return {
         "checked_at_vn": now_vn.isoformat(),
         "activated_count": activated_count,
@@ -661,6 +683,11 @@ def withdraw_and_purge_cache(
     try:
         client = redis.from_url(redis_url, socket_connect_timeout=2, socket_timeout=2)
         try:
+            now_vn_iso = datetime.now(VN_TZ).isoformat()
+            client.set(f"{WITHDRAWN_TOMBSTONE_PREFIX}pv:{policy_version_id}", now_vn_iso)
+            if document_version_id:
+                client.set(f"{WITHDRAWN_TOMBSTONE_PREFIX}dv:{document_version_id}", now_vn_iso)
+
             keys_to_delete: set[str | bytes] = set()
             for set_key in dict.fromkeys(index_sets):
                 members = client.smembers(set_key)
@@ -669,11 +696,6 @@ def withdraw_and_purge_cache(
             if keys_to_delete:
                 purged_keys = int(client.delete(*keys_to_delete))
             cleared_sets = int(client.delete(*dict.fromkeys(index_sets)))
-
-            now_vn_iso = datetime.now(VN_TZ).isoformat()
-            client.set(f"{WITHDRAWN_TOMBSTONE_PREFIX}pv:{policy_version_id}", now_vn_iso)
-            if document_version_id:
-                client.set(f"{WITHDRAWN_TOMBSTONE_PREFIX}dv:{document_version_id}", now_vn_iso)
         finally:
             client.close()
 

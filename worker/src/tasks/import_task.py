@@ -9,6 +9,7 @@ from sqlalchemy import text
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from src.celery_app import app
+from src.tasks.index_task import _bump_retrieval_cache_epoch
 
 VN_TZ = ZoneInfo("Asia/Ho_Chi_Minh")
 DEFAULT_DATABASE_URL = "postgresql+asyncpg://ckpa:ckpa_pass@localhost:5432/ckpa_db"
@@ -57,6 +58,7 @@ async def _run_batch_import_async(
                 expected_source_type=source_type,
                 expected_batch_type=batch_type,
             )
+        _bump_retrieval_cache_epoch()
         result["executed_at"] = executed_at
         return result
     finally:

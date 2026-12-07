@@ -46,7 +46,10 @@ async def search_curated_knowledge(
         allow_future_preview=payload.allow_future_preview,
         top_k=payload.top_k,
     )
-    passages = await service.search_hybrid(current_user, spec, db=db)
+    status_filter = set(payload.statuses) if payload.statuses else None
+    passages = await service.search_hybrid(
+        current_user, spec, db=db, status_filter=status_filter
+    )
     normalized, expanded = service.normalize_query_vi(payload.query)
     negations = service.detect_preserved_negations(payload.query)
     return RetrievalSearchResponse(

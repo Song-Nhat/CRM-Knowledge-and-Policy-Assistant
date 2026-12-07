@@ -343,3 +343,73 @@ export interface ChangeImpactReportItem {
   active_view_refresh_interval_seconds: number;
   created_at: string;
 }
+
+// ---------------------------------------------------------------------------
+// Retrieval Search Request (7-state filter support)
+// ---------------------------------------------------------------------------
+
+export interface RetrievalSearchRequest {
+  query: string;
+  governing_date?: string | null;
+  scope_filter?: string | null;
+  allow_historical?: boolean;
+  allow_future_preview?: boolean;
+  statuses?: PolicyLifecycleStatus[];
+  top_k?: number;
+}
+
+// ---------------------------------------------------------------------------
+// Pilot Effort Log (synced 1:1 with backend/src/modules/audit/schemas.py)
+// ---------------------------------------------------------------------------
+
+export type PilotEffortOutcome =
+  | "resolved"
+  | "needs_referral"
+  | "manual_lookup_needed"
+  | "unused_or_abandoned";
+
+export type PilotArm = "arm_b_ckpa" | "arm_a_manual";
+
+export interface PilotEffortCreateRequest {
+  task_id: string;
+  answer_package_id?: string | null;
+  pilot_arm?: PilotArm;
+  outcome: PilotEffortOutcome;
+  lookup_seconds: number;
+  verify_seconds?: number;
+  manual_rework_seconds?: number;
+  note?: string | null;
+}
+
+export interface PilotEffortLogItem {
+  id: string;
+  task_id: string;
+  answer_package_id: string | null;
+  actor_id: string;
+  pilot_arm: PilotArm;
+  outcome: PilotEffortOutcome;
+  lookup_seconds: number;
+  verify_seconds: number;
+  manual_rework_seconds: number;
+  total_seconds: number;
+  is_lost_effort: boolean;
+  note: string | null;
+  created_at: string;
+}
+
+export interface PilotEffortSummary {
+  distinct_tasks: number;
+  total_logs: number;
+  avg_total_seconds: number;
+  resolved_count: number;
+  resolved_rate: number;
+  lost_effort_count: number;
+  total_lost_seconds: number;
+  by_outcome: Record<PilotEffortOutcome, number>;
+}
+
+export interface PilotEffortListResponse {
+  timezone: string;
+  summary: PilotEffortSummary;
+  items: PilotEffortLogItem[];
+}

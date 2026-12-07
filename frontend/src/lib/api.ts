@@ -16,10 +16,16 @@ import type {
   LifecycleTransitionResponse,
   OpenExportBundle,
   PassageSummary,
+  PilotArm,
+  PilotEffortCreateRequest,
+  PilotEffortListResponse,
+  PilotEffortLogItem,
+  PilotEffortOutcome,
   PolicyFamily,
   PolicyLifecycleStatus,
   QuarantineItem,
   ReferralItem,
+  RetrievalSearchRequest,
   SnapshotAgeResponse,
   UnansweredTopicCount,
 } from "../types/answer";
@@ -112,28 +118,61 @@ export function formatApiError(
       return "Hệ thống đang đạt giới hạn phiên đồng thời. Vui lòng thử lại sau.";
     }
     const rawBody = err.message.replace(/^API \d+:\s*/, "").trim();
+    let parsedDetail: string | null = null;
     if (rawBody) {
       try {
-        const parsed = JSON.parse(rawBody) as { detail?: unknown };
-        if (typeof parsed.detail === "string" && parsed.detail.trim()) {
-          return parsed.detail.trim();
-        }
-        if (Array.isArray(parsed.detail)) {
-          const messages = parsed.detail
-            .map((item) =>
-              item && typeof item === "object" && "msg" in item && typeof item.msg === "string"
-                ? item.msg
-                : null
-            )
+        const parsed = JSON.parse(rawBody) as {
+          detail?: unknown;
+          message?: unknown;
+          reason?: unknown;
+          error?: unknown;
+        };
+        const detail = parsed.detail !== undefined ? parsed.detail : parsed;
+        if (typeof detail === "string" && detail.trim()) {
+          parsedDetail = detail.trim();
+        } else if (Array.isArray(detail)) {
+          const messages = detail
+            .map((item) => {
+              if (typeof item === "string" && item.trim()) return item.trim();
+              if (item && typeof item === "object") {
+                const obj = item as Record<string, unknown>;
+                for (const key of ["msg", "message", "reason", "error"] as const) {
+                  if (typeof obj[key] === "string" && obj[key].trim()) {
+                    return obj[key].trim();
+                  }
+                }
+              }
+              return null;
+            })
             .filter((msg): msg is string => Boolean(msg));
           if (messages.length > 0) {
-            return messages.join("; ");
+            parsedDetail = messages.join("; ");
+          }
+        } else if (detail && typeof detail === "object") {
+          const obj = detail as Record<string, unknown>;
+          for (const key of ["message", "reason", "error"] as const) {
+            if (typeof obj[key] === "string" && obj[key].trim()) {
+              parsedDetail = obj[key].trim();
+              break;
+            }
           }
         }
       } catch {
-        // Non-JSON error body
+        // Non-JSON error body: do not expose raw payloads
       }
-      return rawBody;
+    }
+    if (err.status === 409) {
+      return parsedDetail
+        ? `Tài liệu đã bị thu hồi hoặc xảy ra xung đột dữ liệu: ${parsedDetail}`
+        : "Tài liệu đã bị thu hồi hoặc xảy ra xung đột dữ liệu. Vui lòng kiểm tra lại nguồn hiện hành.";
+    }
+    if (err.status === 503) {
+      return parsedDetail
+        ? `Dịch vụ tạm thời gián đoạn: ${parsedDetail}`
+        : "Hệ thống đang tạm ngưng hoặc quá tải. Vui lòng thử lại sau.";
+    }
+    if (parsedDetail) {
+      return parsedDetail;
     }
     return fallback;
   }
@@ -155,7 +194,9 @@ async function requestJson<T>(path: string, init?: RequestInit): Promise<T> {
   });
 
   if (response.status === 401 && path !== "/identity/token") {
-    clearStoredAuth();
+    if (!token || token === getStoredAccessToken()) {
+      clearStoredAuth();
+    }
   }
   if (!response.ok) {
     const text = await response.text();
@@ -164,17 +205,55 @@ async function requestJson<T>(path: string, init?: RequestInit): Promise<T> {
   return (await response.json()) as T;
 }
 
+/** Best-effort backend revocation without mutating local storage (avoids clearing a newer token on 401). */
+async function revokeTokenBestEffort(token: string): Promise<void> {
+  try {
+    await fetch(`${API_BASE}/api/v1/identity/logout`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${token}`,
+      },
+    });
+  } catch {
+    // Ignore network/expiry errors on best-effort revocation
+  }
+}
+
 /** Exchange an OIDC/SSO assertion for an env-bound JWT and load user profile (SEC 01). */
 export async function exchangeToken(idToken: string): Promise<UserProfile> {
-  if (getStoredAccessToken()) {
-    await logoutSession();
+  const previousToken = getStoredAccessToken();
+  const payload = JSON.stringify({ id_token: idToken.trim() });
+  const postToken = () =>
+    requestJson<AuthTokenResponse>("/identity/token", {
+      method: "POST",
+      body: payload,
+    });
+
+  let tokenRes: AuthTokenResponse;
+  let previousRevoked = false;
+  try {
+    tokenRes = await postToken();
+  } catch (err) {
+    if (err instanceof ApiError && err.status === 429 && previousToken) {
+      await revokeTokenBestEffort(previousToken);
+      previousRevoked = true;
+      try {
+        tokenRes = await postToken();
+      } catch (retryErr) {
+        clearStoredAuth();
+        throw retryErr;
+      }
+    } else {
+      throw err;
+    }
   }
-  const tokenRes = await requestJson<AuthTokenResponse>("/identity/token", {
-    method: "POST",
-    body: JSON.stringify({ id_token: idToken.trim() }),
-  });
+
   if (typeof window !== "undefined") {
     window.sessionStorage.setItem(AUTH_TOKEN_KEY, tokenRes.access_token);
+  }
+  if (previousToken && !previousRevoked && previousToken !== tokenRes.access_token) {
+    await revokeTokenBestEffort(previousToken);
   }
   try {
     const profile = await requestJson<UserProfile>("/identity/me");
@@ -217,26 +296,38 @@ export interface AnswerQueryPayload {
 }
 
 /** Synchronous verified Q&A endpoint; never streams unverified LLM tokens. */
-export async function askPolicyQuestion(payload: AnswerQueryPayload): Promise<AnswerPackage> {
+export async function askPolicyQuestion(
+  payload: AnswerQueryPayload,
+  signal?: AbortSignal
+): Promise<AnswerPackage> {
   return requestJson<AnswerPackage>("/answer", {
     method: "POST",
     body: JSON.stringify(payload),
+    signal,
   });
 }
 
 /** Clarified follow-up preserving original task_id. */
-export async function askFollowUpQuestion(payload: AnswerQueryPayload): Promise<AnswerPackage> {
+export async function askFollowUpQuestion(
+  payload: AnswerQueryPayload,
+  signal?: AbortSignal
+): Promise<AnswerPackage> {
   return requestJson<AnswerPackage>("/answer/follow-up", {
     method: "POST",
     body: JSON.stringify(payload),
+    signal,
   });
 }
 
 /** Regenerate AnswerPackage preserving task_id after source updates/clarification. */
-export async function regenerateAnswerPackage(payload: AnswerQueryPayload): Promise<AnswerPackage> {
+export async function regenerateAnswerPackage(
+  payload: AnswerQueryPayload,
+  signal?: AbortSignal
+): Promise<AnswerPackage> {
   return requestJson<AnswerPackage>("/answer/regenerate", {
     method: "POST",
     body: JSON.stringify(payload),
+    signal,
   });
 }
 
@@ -353,16 +444,43 @@ export async function getPassageById(
   return requestJson<PassageSummary>(`/knowledge/passages/${encodeURIComponent(passageId)}${qs}`);
 }
 
-/** Search curated knowledge passages for direct lookup in the Evidence Viewer. */
+export interface SearchPassagesOptions {
+  topK?: number;
+  statuses?: PolicyLifecycleStatus[];
+  governingDate?: string;
+  scopeFilter?: string;
+  allowHistorical?: boolean;
+  allowFuturePreview?: boolean;
+}
+
+/** Search curated knowledge passages for direct lookup in the Evidence Viewer (supports 7-state filtering). */
 export async function searchPassages(
   query: string,
-  topK = 8
+  topKOrOptions: number | SearchPassagesOptions = 8,
+  statuses?: PolicyLifecycleStatus[]
 ): Promise<{ passages: PassageSummary[]; total_candidates_filtered: number }> {
+  const opts: SearchPassagesOptions =
+    typeof topKOrOptions === "number"
+      ? { topK: topKOrOptions, statuses }
+      : { ...topKOrOptions, statuses: topKOrOptions.statuses ?? statuses };
+
+  const body: RetrievalSearchRequest = {
+    query,
+    top_k: opts.topK ?? 8,
+    ...(opts.statuses && opts.statuses.length > 0 ? { statuses: opts.statuses } : {}),
+    ...(opts.governingDate ? { governing_date: opts.governingDate } : {}),
+    ...(opts.scopeFilter ? { scope_filter: opts.scopeFilter } : {}),
+    ...(opts.allowHistorical !== undefined ? { allow_historical: opts.allowHistorical } : {}),
+    ...(opts.allowFuturePreview !== undefined
+      ? { allow_future_preview: opts.allowFuturePreview }
+      : {}),
+  };
+
   return requestJson<{ passages: PassageSummary[]; total_candidates_filtered: number }>(
     "/retrieval/search",
     {
       method: "POST",
-      body: JSON.stringify({ query, top_k: topK }),
+      body: JSON.stringify(body),
     }
   );
 }
@@ -458,7 +576,7 @@ export async function importCsvBatch(params: {
     headers: token ? { Authorization: `Bearer ${token}` } : undefined,
     body: form,
   });
-  if (response.status === 401) {
+  if (response.status === 401 && (!token || token === getStoredAccessToken())) {
     clearStoredAuth();
   }
   if (!response.ok) {
@@ -466,4 +584,62 @@ export async function importCsvBatch(params: {
     throw new ApiError(response.status, `API ${response.status}: ${text}`);
   }
   return (await response.json()) as CsvValidationReport;
+}
+
+export interface PilotEffortFilterParams {
+  date_from?: string;
+  date_to?: string;
+  outcome?: PilotEffortOutcome;
+  pilot_arm?: PilotArm;
+  limit?: number;
+}
+
+function buildEffortQueryString(params?: PilotEffortFilterParams): string {
+  if (!params) return "";
+  const qs = new URLSearchParams();
+  if (params.date_from?.trim()) qs.set("date_from", params.date_from.trim());
+  if (params.date_to?.trim()) qs.set("date_to", params.date_to.trim());
+  if (params.outcome) qs.set("outcome", params.outcome);
+  if (params.pilot_arm) qs.set("pilot_arm", params.pilot_arm);
+  if (typeof params.limit === "number") qs.set("limit", String(params.limit));
+  const serialized = qs.toString();
+  return serialized ? `?${serialized}` : "";
+}
+
+/** Log pilot lookup/verify/rework effort for a single policy lookup case. */
+export async function createPilotEffortLog(
+  payload: PilotEffortCreateRequest
+): Promise<PilotEffortLogItem> {
+  return requestJson<PilotEffortLogItem>("/audit/effort-logs", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+/** List pilot effort logs and aggregated KPI summary. */
+export async function listPilotEffortLogs(
+  params?: PilotEffortFilterParams
+): Promise<PilotEffortListResponse> {
+  const qs = buildEffortQueryString(params);
+  return requestJson<PilotEffortListResponse>(`/audit/effort-logs${qs}`);
+}
+
+/** Download pilot effort logs as UTF-8 CSV using the active Bearer token. */
+export async function downloadPilotEffortCsv(
+  params?: Omit<PilotEffortFilterParams, "limit">
+): Promise<Blob> {
+  const qs = buildEffortQueryString(params);
+  const token = getStoredAccessToken();
+  const response = await fetch(`${API_BASE}/api/v1/audit/effort-logs/export.csv${qs}`, {
+    method: "GET",
+    headers: token ? { Authorization: `Bearer ${token}` } : undefined,
+  });
+  if (response.status === 401 && (!token || token === getStoredAccessToken())) {
+    clearStoredAuth();
+  }
+  if (!response.ok) {
+    const text = await response.text();
+    throw new ApiError(response.status, `API ${response.status}: ${text}`);
+  }
+  return await response.blob();
 }

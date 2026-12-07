@@ -451,13 +451,74 @@ def test_shared_6dim_scope_parity_between_retrieval_and_policy_services() -> Non
         )
 
 
-# 10. Multi-worker staging/prod bypasses process-local shared retrieval cache
+# 10. Multi-worker staging/prod uses Redis-only shared cache (never process-local RAM)
 
 
 @pytest.mark.asyncio
 async def test_retrieval_skips_process_local_shared_cache_in_staging_and_production(
     monkeypatch,
 ) -> None:
+    import redis
+
+    class _FakeRedis:
+        def __init__(self, *, fail: bool = False) -> None:
+            self.fail = fail
+            self.kv: dict[str, str] = {}
+            self.sets: dict[str, set[str]] = {}
+
+        def _guard(self) -> None:
+            if self.fail:
+                raise redis.ConnectionError("Simulated Redis outage")
+
+        def get(self, key: str) -> str | None:
+            self._guard()
+            return self.kv.get(key)
+
+        def mget(self, keys: list[str]) -> list[str | None]:
+            self._guard()
+            return [self.kv.get(k) for k in keys]
+
+        def set(self, key: str, value: str) -> bool:
+            self._guard()
+            self.kv[key] = value
+            return True
+
+        def setex(self, key: str, _ttl: int, value: str) -> bool:
+            self._guard()
+            self.kv[key] = value
+            return True
+
+        def sadd(self, key: str, *values: str) -> int:
+            self._guard()
+            self.sets.setdefault(key, set()).update(values)
+            return len(values)
+
+        def expire(self, _key: str, _ttl: int) -> bool:
+            self._guard()
+            return True
+
+        def pipeline(self, *, transaction: bool = False) -> _FakeRedis:
+            _ = transaction
+            return self
+
+        def execute(self) -> list[object]:
+            self._guard()
+            return []
+
+        def incr(self, key: str) -> int:
+            self._guard()
+            val = int(self.kv.get(key, "0")) + 1
+            self.kv[key] = str(val)
+            return val
+
+        def delete(self, *keys: str) -> int:
+            self._guard()
+            removed = 0
+            for key in keys:
+                removed += int(self.kv.pop(key, None) is not None)
+                removed += int(self.sets.pop(key, None) is not None)
+            return removed
+
     shared_cache = get_shared_retrieval_cache()
     shared_cache.invalidate_all()
 
@@ -503,10 +564,30 @@ async def test_retrieval_skips_process_local_shared_cache_in_staging_and_product
     user = _make_user("u-prod-1")
     spec = HybridQuerySpec(query="chiết khấu", governing_date=date(2026, 6, 1), top_k=2)
 
+    # 1) When Redis is unavailable in production: fail-closed to DB on every call, no local RAM
+    monkeypatch.setattr(shared_cache, "_redis_client", _FakeRedis(fail=True))
+    monkeypatch.setattr(shared_cache, "_explicit_redis_client", True)
     await svc.search_hybrid(user, spec, db=_FakeDB())
     await svc.search_hybrid(user, spec, db=_FakeDB())
     assert db_calls == 2
+    assert len(shared_cache._entries) == 0
     assert shared_cache.get(user, spec) is None
+
+    # 2) When Redis is available in production/staging: call 2 hits Redis, local RAM stays empty
+    db_calls = 0
+    healthy_redis = _FakeRedis(fail=False)
+    monkeypatch.setattr(shared_cache, "_redis_client", healthy_redis)
+    monkeypatch.setattr(shared_cache, "_explicit_redis_client", True)
+    monkeypatch.setattr(shared_cache, "_redis_backoff_until", 0.0)
+    await svc.search_hybrid(user, spec, db=_FakeDB())
+    await svc.search_hybrid(user, spec, db=_FakeDB())
+    assert db_calls == 1
+    assert len(shared_cache._entries) == 0
+    assert shared_cache.get(user, spec) is not None
+
+    monkeypatch.setattr("src.modules.knowledge.retrieval.service.settings.APP_ENV", "staging")
+    assert shared_cache.get(user, spec) is not None
+    assert len(shared_cache._entries) == 0
 
 
 # 11. SCHEDULED lifecycle transition invalidates shared retrieval cache

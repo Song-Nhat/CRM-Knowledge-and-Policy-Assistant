@@ -5,6 +5,7 @@ from datetime import date
 from pydantic import BaseModel, Field
 
 from src.modules.knowledge.schemas import PassageSummary
+from src.shared.enums import PolicyLifecycleStatus
 
 
 class RetrievalSearchRequest(BaseModel):
@@ -15,6 +16,7 @@ class RetrievalSearchRequest(BaseModel):
     scope_filter: str | None = None
     allow_historical: bool = False
     allow_future_preview: bool = False
+    statuses: list[PolicyLifecycleStatus] | None = None
     top_k: int = Field(default=8, ge=1, le=8)
 
 

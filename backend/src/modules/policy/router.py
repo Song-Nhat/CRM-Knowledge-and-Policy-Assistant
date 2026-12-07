@@ -1,6 +1,8 @@
 """Policy authority, critical fields, and applicability router (/api/v1/policy/*)."""
 
-from fastapi import APIRouter, Depends, Query
+from decimal import InvalidOperation
+
+from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.db import get_db
@@ -47,9 +49,15 @@ async def check_threshold(
 ) -> ThresholdCheckResponse:
     """Compute a deterministic threshold comparison outside the LLM."""
     _ = current_user
-    satisfied = service.evaluate_numeric_threshold(
-        payload.operator, payload.actual_value, payload.threshold_value
-    )
+    try:
+        satisfied = service.evaluate_numeric_threshold(
+            payload.operator, payload.actual_value, payload.threshold_value
+        )
+    except (ValueError, InvalidOperation) as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail=f"Malformed threshold_value for operator {payload.operator.value}: {exc}",
+        ) from exc
     return ThresholdCheckResponse(
         satisfied=satisfied,
         operator=payload.operator,

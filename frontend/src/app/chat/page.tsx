@@ -1,31 +1,53 @@
 "use client";
 
 /**
- * CKPA-91 · G2-AC01 · feat/CKPA-91-answer-pkg-o1-flag-fields
- * Chat (Workspace Nhân viên) — AnswerPackageRenderer + Non-streaming + STALE check
+ * Chat Workspace (/chat) — Synchronous Policy Lookup, 3-Step Verification Progress,
+ * 3-Layer Answer Package, Pilot Effort Bar, and Verbatim Evidence Drawer.
+ * Invariants: non-streaming (INV-03), no client persistence (INV-06), 60s STALE verification.
  */
 
-import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
+import {
+  useCallback,
+  useEffect,
+  useRef,
+  useState,
+  type CSSProperties,
+  type FormEvent,
+  type KeyboardEvent,
+} from "react";
 
 import AnswerPackageRenderer from "../../components/AnswerPackageRenderer";
+import EffortBar from "../../components/EffortBar";
 import EvidenceDrawer from "../../components/EvidenceDrawer";
+import { EmptyState } from "../../components/ui/EmptyState";
+import { SkeletonCard } from "../../components/ui/Skeleton";
+import { useToast } from "../../components/ui/ToastProvider";
+import { useEffortTimer } from "../../hooks/useEffortTimer";
 import {
   ApiError,
   askFollowUpQuestion,
   askPolicyQuestion,
   createLocalReferral,
   formatApiError,
+  getStoredUserProfile,
   regenerateAnswerPackage,
   submitKNW01Flag,
+  subscribeAuthChange,
   verifyAnswerCurrentState,
+  type UserProfile,
 } from "../../lib/api";
+import { detectSuspectedPii, formatScopeValueVi } from "../../lib/format";
+import styles from "../../styles/Workspace.module.css";
 import type { AnswerPackage, FeedbackReason, PolicyFamily } from "../../types/answer";
 
 /** Lightweight authoritative status check (0 LLM tokens / 0 AnswerPackage quota). */
 const STALE_POLL_INTERVAL_MS = 60_000;
 
+const STALE_GUIDANCE_MESSAGE =
+  "Nội dung hướng dẫn trước đó đã bị vô hiệu hóa vì nguồn chính sách vừa thay đổi hoặc bị thu hồi. Vui lòng tạo lại câu trả lời để kiểm tra nguồn hiệu lực hiện tại.";
+
 const DEFAULT_SCOPE =
-  "company:SN;branch:all;role:sales;customer_category:all;product:all;transaction_scope:all";
+  "company:SN;branch:all;role:all;customer_category:all;product:all;transaction_scope:all";
 
 type ScopeDimKey =
   | "company"
@@ -46,8 +68,8 @@ const SCOPE_DIMENSIONS: {
   {
     key: "role",
     label: "Vai trò",
-    options: ["sales", "cs", "warranty", "manager", "all"],
-    defaultValue: "sales",
+    options: ["all", "sales", "crm", "cskh", "cs", "warranty", "manager"],
+    defaultValue: "all",
   },
   {
     key: "customer_category",
@@ -58,30 +80,50 @@ const SCOPE_DIMENSIONS: {
   {
     key: "product",
     label: "Sản phẩm",
-    options: ["all", "software", "hardware", "service"],
+    options: ["all", "industrial", "software", "hardware", "service"],
     defaultValue: "all",
   },
   {
     key: "transaction_scope",
     label: "Phạm vi GD",
-    options: ["all", "quote", "discount", "warranty", "data_export"],
+    options: [
+      "all",
+      "all_commercial",
+      "standard_quotation",
+      "standard_discount",
+      "warranty",
+      "data_export",
+      "quote",
+      "discount",
+    ],
     defaultValue: "all",
   },
 ];
 
-const SCOPE_OPTION_LABELS: Record<string, string> = {
-  all: "Tất cả",
-  sales: "Kinh doanh",
-  cs: "Chăm sóc KH",
-  warranty: "Bảo hành",
-  manager: "Quản lý",
-  software: "Phần mềm",
-  hardware: "Phần cứng",
-  service: "Dịch vụ",
-  quote: "Báo giá",
-  discount: "Chiết khấu",
-  data_export: "Xuất dữ liệu",
-};
+const SAMPLE_QUESTIONS: { label: string; query: string }[] = [
+  {
+    label: "Chiết khấu 12% B2B",
+    query: "Báo giá chiết khấu 12% cho khách B2B cần ai duyệt?",
+  },
+  {
+    label: "Đổi mới lỗi 7 ngày",
+    query: "Quy trình bảo hành đổi trả sản phẩm lỗi trong 7 ngày đầu cần chứng từ và thẩm quyền nào?",
+  },
+  {
+    label: "Xuất dữ liệu KH",
+    query: "Nhân viên kinh doanh cần điều kiện và phê duyệt gì khi xuất dữ liệu khách hàng từ CRM?",
+  },
+  {
+    label: "Ngoại lệ báo giá VIP",
+    query: "Trường hợp xin ngoại lệ thời hạn thanh toán cho khách hàng VIP cần chuyển đầu mối nào xử lý?",
+  },
+];
+
+const VERIFICATION_STEPS = [
+  "1. Kiểm tra quyền & phạm vi",
+  "2. Tra cứu văn bản hiệu lực & thông số trọng yếu",
+  "3. Kiểm định trích dẫn & trạng thái thu hồi",
+] as const;
 
 function parseScope(scopeStr: string): Record<ScopeDimKey, string> {
   const result = Object.fromEntries(
@@ -106,54 +148,75 @@ function buildScope(dims: Record<ScopeDimKey, string>): string {
   return SCOPE_DIMENSIONS.map((d) => `${d.key}:${dims[d.key]}`).join(";");
 }
 
-function detectClientPii(text: string): string[] {
-  const hits: string[] = [];
-  if (/(?:\+84|0)(?:3|5|7|8|9)\d{8}\b/.test(text)) hits.push("SĐT");
-  if (/\b[\w.+-]+@[\w-]+\.[\w.-]+\b/.test(text)) hits.push("Email");
-  if (/\b\d{9}(?:\d{3})?\b/.test(text)) hits.push("CCCD/CMND");
-  return hits;
+function detectPolicyFamily(pkg: AnswerPackage): PolicyFamily {
+  const q = pkg.original_question.toLowerCase();
+  if (q.includes("báo giá") || q.includes("chiết khấu") || q.includes("duyệt")) {
+    return "commercial_quoting_approval";
+  }
+  if (q.includes("bảo hành") || q.includes("sửa chữa") || q.includes("warranty")) {
+    return "service_warranty_routing";
+  }
+  return "customer_info_handling";
 }
 
-const SAMPLE_QUESTIONS: { label: string; query: string }[] = [
-  {
-    label: "Chiết khấu 12% B2B",
-    query: "Báo giá chiết khấu 12% cho khách B2B cần ai duyệt?",
-  },
-  {
-    label: "Bảo hành 7 ngày",
-    query: "Quy trình bảo hành đổi trả sản phẩm lỗi trong 7 ngày như thế nào?",
-  },
-  {
-    label: "Bảo mật TTKH",
-    query: "Nhân viên bán hàng cần lưu ý gì khi xử lý thông tin cá nhân khách hàng?",
-  },
-];
-
-const LOADING_STEPS = [
-  "1. Kiểm tra quyền & phạm vi",
-  "2. Truy xuất nguồn hiệu lực",
-  "3. Trích xuất thông tin trọng yếu",
-  "4. Kiểm chứng câu trả lời",
-];
-
 export default function ChatWorkspacePage() {
+  const { showToast } = useToast();
+  const effortTimer = useEffortTimer();
+
   const [question, setQuestion] = useState("");
   const [taskId, setTaskId] = useState<string | undefined>(undefined);
   const [governingDate, setGoverningDate] = useState("");
   const [scope, setScope] = useState(DEFAULT_SCOPE);
   const [showRawScope, setShowRawScope] = useState(false);
   const [allowFuture, setAllowFuture] = useState(false);
+
   const [drawerPassageId, setDrawerPassageId] = useState<string | null>(null);
+  const [drawerHighlightText, setDrawerHighlightText] = useState<string | null>(null);
 
   const [answer, setAnswer] = useState<AnswerPackage | null>(null);
   const [loading, setLoading] = useState(false);
-  const [statusNote, setStatusNote] = useState<string | null>(null);
+  const [loadingStep, setLoadingStep] = useState(0);
+  const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [lastLatencyMs, setLastLatencyMs] = useState<number | null>(null);
+  const [referralSubmitting, setReferralSubmitting] = useState(false);
+  const [profile, setProfile] = useState<UserProfile | null>(null);
 
+  const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const pollRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const answerRef = useRef<AnswerPackage | null>(null);
   const reqSeqRef = useRef(0);
+  const queryBusyRef = useRef(false);
+  const referralBusyRef = useRef(false);
+  const activeAbortRef = useRef<AbortController | null>(null);
   answerRef.current = answer;
+
+  useEffect(() => {
+    const syncAuth = () => setProfile(getStoredUserProfile());
+    syncAuth();
+    return subscribeAuthChange(syncAuth);
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      activeAbortRef.current?.abort();
+      activeAbortRef.current = null;
+    };
+  }, []);
+
+  // Advance 3-step synchronous verification progress indicator smoothly over elapsed time.
+  useEffect(() => {
+    if (!loading) {
+      setLoadingStep(0);
+      return;
+    }
+    setLoadingStep(0);
+    const stepTwoTimer = setTimeout(() => setLoadingStep(1), 850);
+    const stepThreeTimer = setTimeout(() => setLoadingStep(2), 2300);
+    return () => {
+      clearTimeout(stepTwoTimer);
+      clearTimeout(stepThreeTimer);
+    };
+  }, [loading]);
 
   const checkCitedPassagesStillValid = useCallback(async () => {
     const current = answerRef.current;
@@ -162,45 +225,54 @@ export default function ChatWorkspacePage() {
     }
     try {
       const verification = await verifyAnswerCurrentState(current);
+      if (answerRef.current?.answer_id !== current.answer_id) return;
       if (!verification.is_valid || verification.stale) {
+        const reason =
+          verification.errors.join(" ") ||
+          "Nguồn chính sách đã thay đổi trong lúc trang đang mở.";
         setAnswer((prev) =>
-          prev
+          prev && prev.answer_id === current.answer_id
             ? {
                 ...prev,
                 status: "stale",
+                guidance_text: STALE_GUIDANCE_MESSAGE,
                 citations: [],
                 verbatim_quotes: [],
                 critical_fields: [],
-                hold_reason:
-                  verification.errors.join(" ") ||
-                  "Nguồn chính sách đã thay đổi trong lúc trang đang mở.",
+                hold_reason: reason,
               }
-            : null
+            : prev
         );
-        setStatusNote(
-          "Cảnh báo: Nguồn chính sách hoặc quyền truy cập đã thay đổi. Không sử dụng hướng dẫn cũ."
+        setErrorMessage(
+          "Nguồn chính sách hoặc quyền truy cập vừa thay đổi. Không sử dụng hướng dẫn cũ; vui lòng tra cứu lại."
         );
+        showToast({
+          tone: "warning",
+          message: "Nguồn chính sách liên quan đã thay đổi — kết quả được đánh dấu hết hiệu lực.",
+        });
       }
     } catch (err) {
+      if (answerRef.current?.answer_id !== current.answer_id) return;
       const message =
         err instanceof ApiError && err.status === 409
           ? "Nguồn chính sách vừa bị thu hồi (HTTP 409)."
           : "Không thể xác minh trạng thái nguồn hiện tại.";
       setAnswer((prev) =>
-        prev
+        prev && prev.answer_id === current.answer_id
           ? {
               ...prev,
               status: "stale",
+              guidance_text: STALE_GUIDANCE_MESSAGE,
               citations: [],
               verbatim_quotes: [],
               critical_fields: [],
               hold_reason: message,
             }
-          : null
+          : prev
       );
-      setStatusNote(`Cảnh báo: ${message} Tạm ngưng sử dụng hướng dẫn cũ.`);
+      setErrorMessage(`${message} Tạm ngưng sử dụng hướng dẫn cũ và tra cứu lại.`);
     }
-  }, []);
+  }, [showToast]);
 
   useEffect(() => {
     if (pollRef.current) clearInterval(pollRef.current);
@@ -219,413 +291,563 @@ export default function ChatWorkspacePage() {
     };
   }, [answer, checkCitedPassagesStillValid]);
 
-  async function runQuery(mode: "ask" | "follow_up" | "regenerate") {
-    if (!question.trim()) return;
-    const reqId = ++reqSeqRef.current;
-    setLoading(true);
-    setStatusNote(null);
-    const startedAt = performance.now();
-    const payload = {
-      question,
-      task_id: mode === "ask" ? undefined : taskId,
-      governing_date: governingDate || undefined,
-      scope,
-      allow_future_preview: allowFuture,
-    };
-    try {
-      const pkg =
-        mode === "follow_up"
-          ? await askFollowUpQuestion(payload)
-          : mode === "regenerate"
-          ? await regenerateAnswerPackage(payload)
-          : await askPolicyQuestion(payload);
-      if (reqId !== reqSeqRef.current) return;
-      setLastLatencyMs(Math.round(performance.now() - startedAt));
-      setAnswer(pkg);
-      setTaskId(pkg.task_id);
-    } catch (err) {
-      if (reqId !== reqSeqRef.current) return;
-      setLastLatencyMs(Math.round(performance.now() - startedAt));
-      setStatusNote(formatApiError(err, "Không thể kết nối máy chủ kiểm chứng."));
-    } finally {
-      if (reqId === reqSeqRef.current) {
-        setLoading(false);
+  const runQuery = useCallback(
+    async (mode: "ask" | "follow_up" | "regenerate") => {
+      const trimmedQuestion = question.trim();
+      if (!trimmedQuestion || queryBusyRef.current) return;
+      queryBusyRef.current = true;
+
+      const reqId = ++reqSeqRef.current;
+      const continuingTaskId =
+        mode === "ask" ? undefined : taskId ?? answerRef.current?.task_id ?? effortTimer.taskId ?? undefined;
+
+      if (mode === "ask" && effortTimer.phase === "verify") {
+        effortTimer.resetCase();
       }
-    }
-  }
+      effortTimer.startLookup(continuingTaskId);
+
+      setLoading(true);
+      setErrorMessage(null);
+      const startedAt = performance.now();
+
+      const payload = {
+        question: trimmedQuestion,
+        task_id: continuingTaskId,
+        governing_date: governingDate || undefined,
+        scope,
+        allow_future_preview: allowFuture,
+      };
+
+      activeAbortRef.current?.abort();
+      const controller = new AbortController();
+      activeAbortRef.current = controller;
+
+      try {
+        const pkg =
+          mode === "follow_up"
+            ? await askFollowUpQuestion(payload, controller.signal)
+            : mode === "regenerate"
+              ? await regenerateAnswerPackage(payload, controller.signal)
+              : await askPolicyQuestion(payload, controller.signal);
+
+        if (reqId !== reqSeqRef.current) return;
+        setLastLatencyMs(Math.round(performance.now() - startedAt));
+        setAnswer(pkg);
+        setTaskId(pkg.task_id);
+        effortTimer.markAnswerArrived(pkg.task_id);
+      } catch (err) {
+        if ((err instanceof Error && err.name === "AbortError") || controller.signal.aborted) {
+          return;
+        }
+        if (reqId !== reqSeqRef.current) return;
+        setLastLatencyMs(Math.round(performance.now() - startedAt));
+        const friendlyError = formatApiError(
+          err,
+          "Không thể kết nối máy chủ kiểm định chính sách. Vui lòng thử lại."
+        );
+        setErrorMessage(friendlyError);
+        if (answerRef.current) {
+          effortTimer.markAnswerArrived(answerRef.current.task_id);
+        } else {
+          effortTimer.resetCase();
+        }
+      } finally {
+        if (activeAbortRef.current === controller) {
+          activeAbortRef.current = null;
+        }
+        if (reqId === reqSeqRef.current) {
+          queryBusyRef.current = false;
+          setLoading(false);
+        }
+      }
+    },
+    [allowFuture, effortTimer, governingDate, question, scope, taskId]
+  );
 
   function handleAsk(event: FormEvent) {
     event.preventDefault();
     void runQuery("ask");
   }
 
+  function handleTextareaKeyDown(event: KeyboardEvent<HTMLTextAreaElement>) {
+    if ((event.ctrlKey || event.metaKey) && event.key === "Enter") {
+      event.preventDefault();
+      if (!loading && question.trim().length > 0) {
+        void runQuery("ask");
+      }
+    }
+  }
+
+  function handleSelectSample(query: string) {
+    setQuestion(query);
+    setErrorMessage(null);
+    textareaRef.current?.focus();
+  }
+
+  const handleOpenEvidence = useCallback((passageId: string, quotedText?: string) => {
+    setDrawerPassageId(passageId);
+    setDrawerHighlightText(quotedText ?? null);
+  }, []);
+
+  const handleCloseEvidence = useCallback(() => {
+    setDrawerPassageId(null);
+    setDrawerHighlightText(null);
+  }, []);
+
   const handleReferral = useCallback(async () => {
     const current = answerRef.current;
-    if (!current) return;
-    const policyFamily = detectPolicyFamily(current);
+    if (!current || referralBusyRef.current) return;
+
+    referralBusyRef.current = true;
+    setReferralSubmitting(true);
+    setErrorMessage(null);
+
     try {
       const ticket = await createLocalReferral({
         task_id: current.task_id,
         answer_package_id: current.answer_id,
         target_owner: current.referral_target ?? "policy_owner",
-        policy_family: policyFamily,
+        policy_family: detectPolicyFamily(current),
         question_summary: current.original_question.slice(0, 200),
       });
-      setStatusNote(`Đã tạo phiếu chuyển xử lý nội bộ: ${ticket.id}`);
+      showToast({
+        tone: "success",
+        message: `Đã tạo phiếu chuyển xử lý nội bộ (${ticket.id}).`,
+      });
     } catch (err) {
-      setStatusNote(formatApiError(err, "Lỗi tạo phiếu chuyển xử lý."));
+      const msg = formatApiError(err, "Không thể tạo phiếu chuyển xử lý. Vui lòng thử lại.");
+      setErrorMessage(msg);
+      showToast({ tone: "error", message: msg });
+    } finally {
+      referralBusyRef.current = false;
+      setReferralSubmitting(false);
     }
-  }, []);
+  }, [showToast]);
 
-  const handleKNW01Flag = useCallback(async (reason: FeedbackReason, comment: string) => {
-    const current = answerRef.current;
-    if (!current) return;
-    await submitKNW01Flag({
-      task_id: current.task_id,
-      answer_package_id: current.answer_id,
-      reason,
-      comment,
-    });
-    setStatusNote("Đã gửi phản hồi tới quản lý tri thức.");
-  }, []);
+  const handleKNW01Flag = useCallback(
+    async (reason: FeedbackReason, comment: string) => {
+      const current = answerRef.current;
+      if (!current) return;
+      await submitKNW01Flag({
+        task_id: current.task_id,
+        answer_package_id: current.answer_id,
+        reason,
+        comment,
+      });
+      showToast({
+        tone: "success",
+        message: "Đã ghi nhận phản hồi và chuyển tới Quản lý tri thức.",
+      });
+    },
+    [showToast]
+  );
 
-  function handleNewQuestion() {
+  const handleNewCase = useCallback(() => {
+    activeAbortRef.current?.abort();
+    activeAbortRef.current = null;
     reqSeqRef.current += 1;
+    queryBusyRef.current = false;
     if (pollRef.current) clearInterval(pollRef.current);
     setLoading(false);
     setAnswer(null);
     setTaskId(undefined);
     setQuestion("");
-    setStatusNote(null);
+    setErrorMessage(null);
     setLastLatencyMs(null);
-  }
+    setDrawerPassageId(null);
+    setDrawerHighlightText(null);
+    effortTimer.resetCase();
+    textareaRef.current?.focus();
+  }, [effortTimer]);
 
-  const isStatusError =
-    statusNote != null &&
-    (statusNote.includes("Cảnh báo") ||
-      statusNote.includes("STALE") ||
-      statusNote.includes("Lỗi") ||
-      statusNote.startsWith("API ") ||
-      statusNote.includes("Không thể") ||
-      statusNote.includes("Bạn không có quyền") ||
-      statusNote.includes("Phiên đăng nhập") ||
-      statusNote.includes("Hệ thống đang đạt giới hạn"));
-  const piiMatches = detectClientPii(question);
+  const piiMatches = detectSuspectedPii(question);
   const scopeDims = parseScope(scope);
+  const activeTaskId = answer?.task_id ?? taskId ?? effortTimer.taskId ?? undefined;
+  const hasActiveCase = Boolean(answer || activeTaskId);
+  const isIndependentEvaluator = Boolean(profile?.roles.includes("independent_evaluator"));
 
   return (
-    <div className="ckpa-split">
-      {/* Left: Query Composer */}
-      <aside className="ckpa-card" style={{ display: "grid", gap: 12 }}>
-        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-          <h1 style={{ fontSize: 15, fontWeight: 700, margin: 0 }}>Tra cứu chính sách</h1>
-          {taskId && (
-            <span className="ckpa-chip mono" style={{ fontSize: 11 }}>
-              {taskId}
-            </span>
-          )}
-        </div>
-
-        {/* PII Notice */}
-        <div
-          role="note"
-          style={{
-            fontSize: 12,
-            color: "var(--warn-fg)",
-            background: "var(--warn-bg)",
-            border: "1px solid var(--warn-border)",
-            borderRadius: "var(--radius-sm)",
-            padding: "6px 10px",
-          }}
-        >
-          <strong>Bảo mật thông tin:</strong> Không nhập SĐT, email, CCCD/MST, STK ngân hàng vào câu
-          hỏi.
-        </div>
-
-        {/* 3 Sample Question Chips */}
-        <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
-          {SAMPLE_QUESTIONS.map((sample) => (
-            <button
-              key={sample.label}
-              type="button"
-              className="ckpa-chip"
-              onClick={() => setQuestion(sample.query)}
-              style={{ borderColor: "var(--border-subtle)" }}
-            >
-              {sample.label}
-            </button>
-          ))}
-        </div>
-
-        <form onSubmit={handleAsk} style={{ display: "grid", gap: 10 }}>
-          <label style={LABEL_STYLE}>
-            <span style={{ display: "flex", justifyContent: "space-between" }}>
-              <span>Câu hỏi</span>
-              <span className="mono" style={{ color: "var(--text-muted)", fontWeight: 500 }}>
-                {question.length}/2000
-              </span>
-            </span>
-            <textarea
-              className="ckpa-input"
-              rows={4}
-              placeholder="Ví dụ: Báo giá chiết khấu 12% cho khách B2B cần ai duyệt?"
-              value={question}
-              onChange={(e) => setQuestion(e.target.value)}
-              style={{ resize: "vertical" }}
-              required
-              maxLength={2000}
-            />
-          </label>
-
-          {piiMatches.length > 0 && (
-            <div
-              role="alert"
-              data-testid="client-pii-warning"
-              style={{
-                fontSize: 12,
-                color: "var(--danger-fg)",
-                background: "var(--danger-bg)",
-                border: "1px solid var(--danger-border)",
-                borderRadius: "var(--radius-sm)",
-                padding: "6px 10px",
-              }}
-            >
-              Phát hiện dữ liệu nhạy cảm ({piiMatches.join(", ")}). Vui lòng ẩn danh trước khi gửi.
-            </div>
-          )}
-
-          <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8 }}>
-            <label style={LABEL_STYLE}>
-              <span>Ngày chi phối</span>
-              <input
-                className="ckpa-input"
-                type="date"
-                value={governingDate}
-                onChange={(e) => setGoverningDate(e.target.value)}
-              />
-            </label>
-
-            <label
-              style={{
-                ...LABEL_STYLE,
-                display: "flex",
-                flexDirection: "row",
-                alignItems: "center",
-                gap: 6,
-                alignSelf: "end",
-                paddingBottom: 8,
-                fontWeight: 500,
-              }}
-            >
-              <input
-                type="checkbox"
-                checked={allowFuture}
-                onChange={(e) => setAllowFuture(e.target.checked)}
-              />
-              <span>Xem trước tương lai</span>
-            </label>
-          </div>
-
-          <div style={{ display: "grid", gap: 6 }}>
-            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-              <span style={{ fontSize: 12.5, fontWeight: 600, color: "var(--text-secondary)" }}>
-                Phạm vi tra cứu (6 tiêu chí)
-              </span>
-              <button
-                type="button"
-                className="ckpa-chip"
-                onClick={() => setShowRawScope((prev) => !prev)}
-                style={{ cursor: "pointer", fontSize: 11 }}
-              >
-                {showRawScope ? "Bộ chọn" : "Nhập mã"}
-              </button>
-            </div>
-
-            {showRawScope ? (
-              <input
-                className="ckpa-input mono"
-                type="text"
-                value={scope}
-                onChange={(e) => setScope(e.target.value)}
-                placeholder={DEFAULT_SCOPE}
-                aria-label="Phạm vi tra cứu (6 tiêu chí)"
-                style={{ fontSize: 11.5 }}
-              />
-            ) : (
-              <div className="ckpa-scope-grid">
-                {SCOPE_DIMENSIONS.map((dim) => (
-                  <label key={dim.key} style={LABEL_STYLE}>
-                    <span style={{ fontSize: 11 }}>{dim.label}</span>
-                    <select
-                      className="ckpa-input"
-                      value={scopeDims[dim.key]}
-                      onChange={(e) =>
-                        setScope(buildScope({ ...scopeDims, [dim.key]: e.target.value }))
-                      }
-                      style={{ fontSize: 12, padding: "5px 8px" }}
-                    >
-                      {dim.options.map((opt) => (
-                        <option key={opt} value={opt}>
-                          {SCOPE_OPTION_LABELS[opt] ?? opt}
-                        </option>
-                      ))}
-                    </select>
-                  </label>
-                ))}
-              </div>
-            )}
-          </div>
-
-          <div style={{ display: "grid", gap: 6, marginTop: 2 }}>
-            <button type="submit" disabled={loading} className="ckpa-btn ckpa-btn-primary">
-              {loading ? "Đang kiểm chứng..." : "Tra cứu chính sách"}
-            </button>
-
-            {answer && taskId && (
-              <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 6 }}>
-                <button
-                  type="button"
-                  onClick={() => void runQuery("follow_up")}
-                  disabled={loading}
-                  className="ckpa-btn ckpa-btn-secondary"
-                >
-                  Hỏi tiếp
-                </button>
-                <button
-                  type="button"
-                  onClick={() => void runQuery("regenerate")}
-                  disabled={loading}
-                  className="ckpa-btn ckpa-btn-secondary"
-                >
-                  Tạo lại
-                </button>
-              </div>
-            )}
-
-            {answer && (
-              <button
-                type="button"
-                onClick={handleNewQuestion}
-                className="ckpa-btn ckpa-btn-secondary"
-              >
-                Câu hỏi mới
-              </button>
-            )}
-          </div>
-        </form>
-
-        {loading && (
-          <div
-            role="status"
-            style={{
-              padding: "8px 10px",
-              borderRadius: "var(--radius-sm)",
-              background: "var(--info-bg)",
-              border: "1px solid var(--info-border)",
-              color: "var(--info-fg)",
-              fontSize: 12,
-              display: "grid",
-              gap: 2,
-            }}
-          >
-            {LOADING_STEPS.map((step) => (
-              <div key={step}>{step}</div>
-            ))}
-          </div>
-        )}
-
-        {statusNote && (
-          <p
-            role="status"
+    <div className={styles.workspace}>
+      {/* Compact Workspace Header */}
+      <header className={styles.panelHeader}>
+        <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
+          <h1
             style={{
               margin: 0,
-              padding: "8px 10px",
-              background: isStatusError ? "var(--danger-bg)" : "var(--ok-bg)",
-              border: `1px solid ${isStatusError ? "var(--danger-border)" : "var(--ok-border)"}`,
-              color: isStatusError ? "var(--danger-fg)" : "var(--ok-fg)",
-              borderRadius: "var(--radius-sm)",
-              fontSize: 12.5,
+              fontSize: 18,
+              fontWeight: 700,
+              color: "var(--brand-primary)",
+              letterSpacing: "-0.01em",
             }}
           >
-            {statusNote}
-          </p>
-        )}
+            Tra cứu chính sách
+          </h1>
+          {activeTaskId && (
+            <span className="ckpa-chip mono" style={{ fontSize: 11.5 }}>
+              Mã ca: {activeTaskId}
+            </span>
+          )}
+        </div>
 
-        <p
-          style={{
-            margin: 0,
-            paddingTop: 10,
-            borderTop: "1px solid var(--border-subtle)",
-            fontSize: 11.5,
-            color: "var(--text-muted)",
-          }}
-        >
-          <strong>Lưu ý:</strong> Hướng dẫn nội bộ — kiểm tra nguồn hiện hành và thẩm quyền trước
-          khi thực thi.
-        </p>
-      </aside>
-
-      {/* Right: Answer Package */}
-      <section style={{ minWidth: 0, display: "grid", gap: 10 }}>
-        {lastLatencyMs !== null && (
-          <div style={{ display: "flex", justifyContent: "flex-end" }}>
+        <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+          {lastLatencyMs !== null && (
             <span
               data-testid="workspace-latency-badge"
               className="ckpa-pill mono"
               style={{
-                background: lastLatencyMs <= 25_000 ? "var(--ok-bg)" : "var(--danger-bg)",
-                color: lastLatencyMs <= 25_000 ? "var(--ok-fg)" : "var(--danger-fg)",
+                background: lastLatencyMs <= 25_000 ? "var(--ok-bg)" : "var(--err-bg)",
+                color: lastLatencyMs <= 25_000 ? "var(--ok-fg)" : "var(--err-fg)",
+                border: `1px solid ${lastLatencyMs <= 25_000 ? "var(--ok-border)" : "var(--err-border)"}`,
               }}
             >
               Thời gian xử lý: {(lastLatencyMs / 1000).toFixed(2)}s (mục tiêu ≤ 25s)
             </span>
-          </div>
-        )}
-        {!answer ? (
+          )}
+          {hasActiveCase && (
+            <button
+              type="button"
+              onClick={handleNewCase}
+              className="ckpa-btn ckpa-btn-secondary ckpa-btn-sm"
+            >
+              Ca mới
+            </button>
+          )}
+        </div>
+      </header>
+
+      <div className={styles.splitGrid}>
+        {/* Left Pane: Query Composer */}
+        <aside className={`ckpa-card ${styles.leftPane}`}>
+          {/* PII Reminder */}
           <div
-            className="ckpa-card"
+            role="note"
             style={{
-              borderStyle: "dashed",
-              borderColor: "var(--border-strong)",
-              background: "var(--bg-surface)",
-              padding: "40px 24px",
-              textAlign: "center",
-              color: "var(--text-muted)",
+              fontSize: 12,
+              color: "var(--warn-fg)",
+              background: "var(--warn-bg)",
+              border: "1px solid var(--warn-border)",
+              borderRadius: "var(--radius-sm)",
+              padding: "8px 10px",
+              lineHeight: 1.45,
             }}
           >
-            Nhập câu hỏi hoặc chọn mẫu bên trái để xem câu trả lời kèm trích dẫn nguồn.
+            <strong>Bảo mật thông tin khách hàng:</strong> Không nhập SĐT, email, CCCD/MST hoặc
+            số tài khoản ngân hàng vào câu hỏi.
           </div>
-        ) : (
-          <AnswerPackageRenderer
-            pkg={answer}
-            onKNW01Flag={handleKNW01Flag}
-            onReferral={handleReferral}
-            onOpenEvidence={setDrawerPassageId}
-          />
-        )}
-      </section>
+
+          {/* Quick Prompt Chips */}
+          <div style={{ display: "grid", gap: 6 }}>
+            <span style={{ fontSize: 12, fontWeight: 600, color: "var(--text-muted)" }}>
+              Tình huống mẫu thường gặp
+            </span>
+            <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
+              {SAMPLE_QUESTIONS.map((sample) => (
+                <button
+                  key={sample.label}
+                  type="button"
+                  className="ckpa-chip"
+                  disabled={loading}
+                  onClick={() => handleSelectSample(sample.query)}
+                  style={{ borderColor: "var(--border-subtle)" }}
+                >
+                  {sample.label}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          <form onSubmit={handleAsk} style={{ display: "grid", gap: 12 }}>
+            <label style={LABEL_STYLE}>
+              <span style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+                <span>Câu hỏi nghiệp vụ</span>
+                <span className="mono" style={{ color: "var(--text-muted)", fontWeight: 500, fontSize: 11.5 }}>
+                  {question.length}/2000
+                </span>
+              </span>
+              <textarea
+                ref={textareaRef}
+                className="ckpa-textarea"
+                rows={4}
+                placeholder="Ví dụ: Báo giá chiết khấu 12% cho khách B2B cần ai duyệt?"
+                value={question}
+                onChange={(e) => setQuestion(e.target.value)}
+                onKeyDown={handleTextareaKeyDown}
+                style={{ resize: "vertical" }}
+                required
+                maxLength={2000}
+              />
+              <span style={{ fontSize: 11.5, color: "var(--text-muted)", fontWeight: 400 }}>
+                Nhấn <kbd className="mono">Ctrl+Enter</kbd> (hoặc <kbd className="mono">⌘+Enter</kbd>) để tra cứu nhanh.
+              </span>
+            </label>
+
+            {piiMatches.length > 0 && (
+              <div
+                role="alert"
+                data-testid="client-pii-warning"
+                style={{
+                  fontSize: 12,
+                  color: "var(--err-fg)",
+                  background: "var(--err-bg)",
+                  border: "1px solid var(--err-border)",
+                  borderRadius: "var(--radius-sm)",
+                  padding: "8px 10px",
+                  lineHeight: 1.45,
+                }}
+              >
+                Phát hiện dữ liệu nhạy cảm ({piiMatches.join(", ")}). Vui lòng ẩn danh trước khi gửi
+                câu hỏi.
+              </div>
+            )}
+
+            <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8 }}>
+              <label style={LABEL_STYLE}>
+                <span>Ngày hiệu lực</span>
+                <input
+                  className="ckpa-input"
+                  type="date"
+                  value={governingDate}
+                  onChange={(e) => setGoverningDate(e.target.value)}
+                />
+              </label>
+
+              <label
+                style={{
+                  ...LABEL_STYLE,
+                  display: "flex",
+                  flexDirection: "row",
+                  alignItems: "center",
+                  gap: 6,
+                  alignSelf: "end",
+                  paddingBottom: 9,
+                  fontWeight: 500,
+                }}
+              >
+                <input
+                  type="checkbox"
+                  checked={allowFuture}
+                  onChange={(e) => setAllowFuture(e.target.checked)}
+                />
+                <span>Xem trước sắp hiệu lực</span>
+              </label>
+            </div>
+
+            {/* 6-Dimension Scope Grid (exact 6 native <select> elements) */}
+            <div style={{ display: "grid", gap: 6 }}>
+              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+                <span style={{ fontSize: 12.5, fontWeight: 600, color: "var(--text-secondary)" }}>
+                  Phạm vi tra cứu (6 chiều)
+                </span>
+                <button
+                  type="button"
+                  className="ckpa-chip"
+                  onClick={() => setShowRawScope((prev) => !prev)}
+                  style={{ fontSize: 11 }}
+                >
+                  {showRawScope ? "Bộ chọn" : "Nhập mã"}
+                </button>
+              </div>
+
+              {showRawScope ? (
+                <input
+                  className="ckpa-input mono"
+                  type="text"
+                  value={scope}
+                  onChange={(e) => setScope(e.target.value)}
+                  placeholder={DEFAULT_SCOPE}
+                  aria-label="Phạm vi tra cứu (6 chiều)"
+                  style={{ fontSize: 11.5 }}
+                />
+              ) : (
+                <div className="ckpa-scope-grid">
+                  {SCOPE_DIMENSIONS.map((dim) => (
+                    <label key={dim.key} style={LABEL_STYLE}>
+                      <span style={{ fontSize: 11.5 }}>{dim.label}</span>
+                      <select
+                        className="ckpa-select"
+                        value={scopeDims[dim.key]}
+                        onChange={(e) =>
+                          setScope(buildScope({ ...scopeDims, [dim.key]: e.target.value }))
+                        }
+                        style={{ fontSize: 12.5, padding: "6px 8px" }}
+                      >
+                        {dim.options.map((opt) => (
+                          <option key={opt} value={opt}>
+                            {formatScopeValueVi(opt)}
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+                  ))}
+                </div>
+              )}
+            </div>
+
+            <div style={{ display: "grid", gap: 8, marginTop: 2 }}>
+              <button
+                type="submit"
+                disabled={loading || !question.trim()}
+                className="ckpa-btn ckpa-btn-primary"
+              >
+                {loading ? "Đang kiểm định..." : "Tra cứu chính sách"}
+              </button>
+
+              {answer && activeTaskId && (
+                <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8 }}>
+                  <button
+                    type="button"
+                    onClick={() => void runQuery("follow_up")}
+                    disabled={loading || !question.trim()}
+                    className="ckpa-btn ckpa-btn-secondary"
+                  >
+                    Hỏi tiếp
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void runQuery("regenerate")}
+                    disabled={loading || !question.trim()}
+                    className="ckpa-btn ckpa-btn-secondary"
+                  >
+                    Tạo lại
+                  </button>
+                </div>
+              )}
+            </div>
+          </form>
+
+          {errorMessage && (
+            <div
+              role="alert"
+              style={{
+                padding: "9px 11px",
+                background: "var(--err-bg)",
+                border: "1px solid var(--err-border)",
+                color: "var(--err-fg)",
+                borderRadius: "var(--radius-sm)",
+                fontSize: 12.5,
+                lineHeight: 1.45,
+              }}
+            >
+              {errorMessage}
+            </div>
+          )}
+
+          <p
+            style={{
+              margin: 0,
+              paddingTop: 10,
+              borderTop: "1px solid var(--border-subtle)",
+              fontSize: 11.5,
+              color: "var(--text-muted)",
+              lineHeight: 1.5,
+            }}
+          >
+            <strong>Lưu ý nội bộ:</strong> Kết quả chỉ hiển thị sau khi hoàn tất đối soát nguồn hiệu
+            lực (không phát trực tiếp từng chữ). Kiểm tra thẩm quyền trước khi thực thi.
+          </p>
+        </aside>
+
+        {/* Right Pane: Loading Stepper + Skeleton, EmptyState, or 3-Layer Answer + EffortBar */}
+        <section className={styles.rightPane} aria-label="Kết quả tra cứu chính sách">
+          {loading ? (
+            <>
+              <div
+                className={styles.stepper}
+                aria-live="polite"
+                aria-label="Tiến trình kiểm định đồng bộ"
+                data-testid="verification-stepper"
+              >
+                <div className={styles.panelHeader}>
+                  <span style={{ fontSize: 13, fontWeight: 700, color: "var(--brand-primary)" }}>
+                    Đang kiểm định câu trả lời từ kho chính sách hiệu lực...
+                  </span>
+                  <span className="ckpa-chip mono" style={{ fontSize: 11.5 }}>
+                    Bước {loadingStep + 1}/{VERIFICATION_STEPS.length}
+                  </span>
+                </div>
+                <ol className={styles.stepperList}>
+                  {VERIFICATION_STEPS.map((label, idx) => {
+                    const isDone = idx < loadingStep;
+                    const isActive = idx === loadingStep;
+                    const itemClass = [
+                      styles.stepItem,
+                      isDone ? styles.stepDone : "",
+                      isActive ? styles.stepActive : "",
+                    ]
+                      .filter(Boolean)
+                      .join(" ");
+                    return (
+                      <li
+                        key={label}
+                        className={itemClass}
+                        aria-current={isActive ? "step" : undefined}
+                      >
+                        <span className={styles.stepDot} aria-hidden="true" />
+                        <span>{label}</span>
+                      </li>
+                    );
+                  })}
+                </ol>
+              </div>
+              <SkeletonCard lines={4} label="Đang tải tóm tắt hướng dẫn" />
+              <SkeletonCard lines={3} label="Đang tải thông số trọng yếu và trích dẫn" />
+            </>
+          ) : !answer ? (
+            <EmptyState
+              icon="search"
+              title="Sẵn sàng tra cứu chính sách nội bộ"
+              description="Nhập câu hỏi nghiệp vụ ở khung bên trái hoặc chọn một tình huống mẫu để nhận hướng dẫn kèm thông số chuẩn hóa và trích dẫn nguyên văn."
+              actionLabel="Nhập câu hỏi ngay"
+              onAction={() => textareaRef.current?.focus()}
+            />
+          ) : (
+            <>
+              <AnswerPackageRenderer
+                pkg={answer}
+                onKNW01Flag={handleKNW01Flag}
+                onReferral={handleReferral}
+                referralSubmitting={referralSubmitting}
+                onOpenEvidence={handleOpenEvidence}
+              />
+
+              {isIndependentEvaluator ? (
+                <section
+                  className={styles.effortSaved}
+                  aria-label="Phân tách nhiệm vụ đánh giá độc lập"
+                  data-testid="effort-bar-sod-notice"
+                >
+                  <span style={{ fontSize: 12.5, color: "var(--text-secondary)" }}>
+                    Tài khoản Đánh giá độc lập (SoD): chỉ xem kết quả tra cứu, không ghi nhận nhật ký nỗ lực ca.
+                  </span>
+                </section>
+              ) : (
+                <EffortBar
+                  taskId={answer.task_id || effortTimer.taskId || ""}
+                  answerPackageId={answer.answer_id}
+                  lookupSeconds={effortTimer.lookupSeconds}
+                  verifySeconds={effortTimer.verifySeconds}
+                  logged={effortTimer.phase === "logged"}
+                  onBeforeSubmit={effortTimer.flushAndReadSeconds}
+                  onLogged={() => effortTimer.markLogged()}
+                  onResetCase={handleNewCase}
+                />
+              )}
+            </>
+          )}
+        </section>
+      </div>
 
       <EvidenceDrawer
         passageId={drawerPassageId}
+        highlightText={drawerHighlightText}
         allowHistorical={answer?.is_historical}
-        onClose={() => setDrawerPassageId(null)}
+        onClose={handleCloseEvidence}
       />
     </div>
   );
 }
 
-function detectPolicyFamily(pkg: AnswerPackage): PolicyFamily {
-  const q = pkg.original_question.toLowerCase();
-  if (q.includes("báo giá") || q.includes("chiết khấu") || q.includes("duyệt")) {
-    return "commercial_quoting_approval";
-  }
-  if (q.includes("bảo hành") || q.includes("sửa chữa") || q.includes("warranty")) {
-    return "service_warranty_routing";
-  }
-  return "customer_info_handling";
-}
-
-const LABEL_STYLE: React.CSSProperties = {
+const LABEL_STYLE: CSSProperties = {
   display: "grid",
   gap: 4,
   fontSize: 12.5,

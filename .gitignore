@@ -32,6 +32,9 @@ data/import/
 *.sqlite3
 *.db-journal
 secrets/
+infra/nginx/certs/
+*.pem
+*.key
 
 # Docker
 *.override.yml

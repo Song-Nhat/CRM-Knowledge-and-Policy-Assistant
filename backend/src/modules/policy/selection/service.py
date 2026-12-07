@@ -52,6 +52,7 @@ from src.shared.enums import (
     CriticalFieldType,
     PolicyLifecycleStatus,
 )
+from src.shared.scope import normalize_scope_value
 
 # ---------------------------------------------------------------------------
 # Internal helpers
@@ -115,7 +116,9 @@ def _get_synonym_family(value: str) -> set[str]:
     return syns
 
 
-def _single_dim_matches(request_val: str | None, policy_val: str) -> bool:
+def _single_dim_matches(
+    request_val: str | None, policy_val: str, *, dim_key: str = ""
+) -> bool:
     """Match a single policy dimension value against the requested value."""
     norm_policy = _normalize_dim_token(policy_val)
     if norm_policy in _WILDCARD_VALUES:
@@ -125,30 +128,40 @@ def _single_dim_matches(request_val: str | None, policy_val: str) -> bool:
     norm_request = _normalize_dim_token(request_val)
     if norm_policy == norm_request:
         return True
+    if dim_key and norm_policy is not None and norm_request is not None:
+        if normalize_scope_value(dim_key, norm_policy) == normalize_scope_value(
+            dim_key, norm_request
+        ):
+            return True
 
     policy_syns = _get_synonym_family(policy_val)
     request_syns = _get_synonym_family(request_val)
+    if dim_key:
+        policy_syns = policy_syns | {normalize_scope_value(dim_key, s) for s in policy_syns}
+        request_syns = request_syns | {normalize_scope_value(dim_key, s) for s in request_syns}
     return bool(policy_syns & request_syns)
 
 
-def _dim_matches(request_val: str | None, policy_val: str | None) -> bool:
+def _dim_matches(
+    request_val: str | None, policy_val: str | None, *, dim_key: str = ""
+) -> bool:
     """Return True when the policy dimension is compatible with the requested value.
 
     Rules (DAT 04 / VN 01 / SUB08):
     1. If the policy dimension is a wildcard → always matches.
     2. If the request did not specify the dimension (None) → always matches.
-    3. Comma-separated multi-values (e.g. ``HN,DN,HCM``) match if any item matches.
-    4. Exact match after VN 01 unaccent normalization.
+    3. Multi-values separated by ``,``, ``/``, or ``|`` match if any item matches.
+    4. Exact match after VN 01 unaccent normalization and canonical scope aliases.
     5. Match via approved SUB08 Vietnamese CRM synonym or technical terms glossary.
     """
     if policy_val is None:
         return True
-    if "," in policy_val:
-        items = [item.strip() for item in policy_val.split(",") if item.strip()]
+    if "," in policy_val or "/" in policy_val or "|" in policy_val:
+        items = [item.strip() for item in re.split(r"[,/|]", policy_val) if item.strip()]
         if not items:
             return False
-        return any(_single_dim_matches(request_val, item) for item in items)
-    return _single_dim_matches(request_val, policy_val)
+        return any(_single_dim_matches(request_val, item, dim_key=dim_key) for item in items)
+    return _single_dim_matches(request_val, policy_val, dim_key=dim_key)
 
 
 # ---------------------------------------------------------------------------
@@ -264,7 +277,7 @@ class SelectionService:
         for dim_key in _DIMENSION_KEYS:
             policy_dim_val = scope_map.get(dim_key)
             request_dim_val = dim_values.get(dim_key)
-            if not _dim_matches(request_dim_val, policy_dim_val):
+            if not _dim_matches(request_dim_val, policy_dim_val, dim_key=dim_key):
                 unmatched.append(dim_key)
 
         return ScopeMatchResult(
