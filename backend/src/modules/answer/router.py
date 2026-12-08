@@ -49,6 +49,11 @@ def _set_telemetry_headers(response: Response, timings: PipelineStageTimings) ->
     response.headers["X-CKPA-Output-Tokens"] = str(timings.output_tokens)
     response.headers["X-CKPA-Stage-Timings-Ms"] = json.dumps(timings.as_dict())
     response.headers["X-CKPA-Silent-Truncation"] = "false"
+    response.headers["X-CKPA-Prompt-Version"] = timings.prompt_version
+    response.headers["X-CKPA-Dropped-Passages"] = ",".join(timings.dropped_passage_ids)
+    response.headers["X-CKPA-Guidance-Length-Status"] = timings.guidance_length_status or "na"
+    response.headers["X-CKPA-Repair-Attempted"] = "true" if timings.repair_attempted else "false"
+    response.headers["X-CKPA-Estimated-Cost-Vnd"] = f"{timings.estimated_cost_vnd:.2f}"
 
 
 @router.post("", response_model=AnswerPackage)
@@ -67,6 +72,7 @@ async def ask_policy_question(
         payload,
         db=db,
         is_regenerate=False,
+        is_follow_up=False,
         emergency_disabled=emergency_disabled,
         emergency_disable_checker=admin_service.is_emergency_disabled,
         snapshot_age_hours=snapshot_age_hours,
@@ -92,6 +98,7 @@ async def ask_follow_up_question(
         payload,
         db=db,
         is_regenerate=False,
+        is_follow_up=True,
         emergency_disabled=emergency_disabled,
         emergency_disable_checker=admin_service.is_emergency_disabled,
         snapshot_age_hours=snapshot_age_hours,
