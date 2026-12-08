@@ -1,0 +1,18 @@
+$kind: http-request
+name: POST O1 Context Import (Blocked 403)
+method: POST
+url: '{{base_url}}/api/v1/ingestion/o1/context/import'
+order: 2000
+auth:
+  type: bearer
+  credentials:
+    - key: token
+      value: '{{steward_token}}'
+scripts:
+  - type: afterResponse
+    language: text/javascript
+    code: |-
+      pm.test('Option O1 fails closed with 403 in Base Scope', () => {
+        pm.response.to.have.status(403);
+        pm.expect(pm.response.text()).to.include('O1_OPTION_DISABLED_IN_BASE_SCOPE');
+      });

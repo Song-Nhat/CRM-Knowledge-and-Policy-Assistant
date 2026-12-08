@@ -1,0 +1,50 @@
+$kind: http-request
+name: POST Answer Ask
+method: POST
+url: '{{base_url}}/api/v1/answer'
+order: 1000
+auth:
+  type: bearer
+  credentials:
+    - key: token
+      value: '{{reader_token}}'
+headers:
+  - key: Content-Type
+    value: application/json
+body:
+  type: json
+  content: |-
+    {
+      "question": "Báo giá chuẩn có hiệu lực tối đa bao nhiêu ngày làm việc?"
+    }
+scripts:
+  - type: afterResponse
+    language: text/javascript
+    code: |-
+      pm.test('Answer Ask returns 200', () => pm.response.to.have.status(200));
+      const body = pm.response.json();
+      pm.test('Frozen 7-part AnswerPackage contract holds', () => {
+        pm.expect(body.answer_id).to.be.a('string').and.not.be.empty;
+        pm.expect(body.task_id).to.be.a('string').and.not.be.empty;
+        pm.expect(body.timezone).to.eql('Asia/Ho_Chi_Minh');
+        pm.expect(body.o1_enabled).to.eql(false);
+        pm.expect(body.llm_calls_used).to.be.at.most(2);
+        pm.expect(body.internal_use_warning).to.be.a('string').and.not.be.empty;
+        pm.expect(body.citations).to.be.an('array');
+        pm.expect(body.citations.length).to.be.at.most(8);
+        pm.expect(body.hold_reason || '').to.not.include('OPS_08_TOKEN_BUDGET_EXCEEDED');
+      });
+      pm.test('Grounded answer completes without duplicate critical-field overflow', () => {
+        pm.expect(['answered', 'answered_with_conditions']).to.include(body.status);
+        pm.expect(body.llm_calls_used).to.be.within(1, 2);
+        pm.expect(body.citations.length).to.be.above(0);
+      });
+      pm.test('Additive X-CKPA telemetry headers present', () => {
+        pm.expect(pm.response.headers.get('X-CKPA-Silent-Truncation')).to.eql('false');
+        pm.expect(pm.response.headers.has('X-CKPA-Stage-Timings-Ms')).to.eql(true);
+        pm.expect(pm.response.headers.has('X-CKPA-Prompt-Version')).to.eql(true);
+        pm.expect(pm.response.headers.has('X-CKPA-Repair-Attempted')).to.eql(true);
+        pm.expect(pm.response.headers.has('X-CKPA-Estimated-Cost-Vnd')).to.eql(true);
+      });
+      pm.environment.set('last_task_id', body.task_id);
+      pm.environment.set('last_answer_id', body.answer_id);

@@ -1,0 +1,24 @@
+$kind: http-request
+name: GET Admin Uptime Probe
+method: GET
+url: '{{base_url}}/api/v1/admin/uptime-probe?record_sample=false'
+order: 11000
+queryParams:
+  - key: record_sample
+    value: 'false'
+auth:
+  type: bearer
+  credentials:
+    - key: token
+      value: '{{admin_token}}'
+scripts:
+  - type: afterResponse
+    language: text/javascript
+    code: |-
+      pm.test('OPS 06 uptime probe returns 200', () => {
+        pm.response.to.have.status(200);
+        const body = pm.response.json();
+        pm.expect(body.timezone).to.eql('Asia/Ho_Chi_Minh');
+        pm.expect(body.target_sla_percent).to.eql(99.5);
+        pm.expect(body).to.have.property('components');
+      });
