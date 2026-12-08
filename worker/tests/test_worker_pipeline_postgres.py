@@ -253,7 +253,8 @@ async def test_worker_indexes_96_vectors_and_removes_embeddings_for_withdrawn_so
             await session.commit()
 
         second = await index_task._index_passages_async(version_id, database_url)
-        assert second["indexed_count"] == 95
+        assert second["indexed_count"] == 0
+        assert second["skipped_unchanged_count"] == 95
         assert second["deleted_count"] == 1
 
         async with session_factory() as session:

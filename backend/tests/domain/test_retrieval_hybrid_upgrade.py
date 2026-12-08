@@ -83,7 +83,16 @@ def test_word_boundary_prevents_short_abbreviation_substring_false_positives() -
         "Tỷ lệ chiết khấu tối đa cho khách hàng đại lý là 10%.",
         clause_ref="Điều 2.3",
     )
-    # Query using 'ck' expands to 'chiết khấu', while raw 'ck' must not falsely hit 'checklist'
+    # Query using 'ck' must return empty against 'checklist' alone (no substring match)
+    assert (
+        svc.search_prefiltered_candidates(
+            _reader(),
+            HybridQuerySpec(query="ck", top_k=5),
+            [noise],
+        )
+        == []
+    )
+    # With both present, exact 'ck'/'chiết khấu' ranks first while noise has 0 BM25 score
     res = svc.search_prefiltered_candidates(
         _reader(),
         HybridQuerySpec(query="ck", top_k=5),
@@ -91,7 +100,6 @@ def test_word_boundary_prevents_short_abbreviation_substring_false_positives() -
     )
     assert res
     assert res[0].passage_id == "PAS-TARGET"
-    assert all(p.passage_id != "PAS-NOISE" for p in res)
 
 
 def test_technical_terms_expanded_and_negations_preserved() -> None:

@@ -190,7 +190,12 @@ class OpenAICompatibleGateway:
         )
         return updated_envelope, dropped_id
 
-    def _build_payload(
+    def _build_payload(self, request: LLMGenerationRequest) -> tuple[dict[str, Any], float]:
+        """Build a strictly bounded OpenAI-compatible payload (2-tuple backward compat)."""
+        payload, effective_timeout, _, _ = self._build_payload_with_budget(request)
+        return payload, effective_timeout
+
+    def _build_payload_with_budget(
         self, request: LLMGenerationRequest
     ) -> tuple[dict[str, Any], float, tuple[str, ...], int]:
         """Build a strictly bounded, non-streaming OpenAI-compatible chat payload (OPS 08)."""
@@ -526,7 +531,9 @@ class OpenAICompatibleGateway:
             )
 
         try:
-            payload, timeout_seconds, dropped_ids, est_tokens = self._build_payload(request)
+            payload, timeout_seconds, dropped_ids, est_tokens = self._build_payload_with_budget(
+                request
+            )
         except _TokenBudgetExceededError:
             return LLMGenerationResult(
                 guidance_text="",

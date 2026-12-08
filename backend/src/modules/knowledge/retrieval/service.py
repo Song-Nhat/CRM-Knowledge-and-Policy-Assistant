@@ -584,7 +584,6 @@ class RetrievalService:
             vector_ranks=vector_ranks,
             trgm_ranks_override=pg_trgm_ranks or None,
             top_k=spec.top_k,
-            drop_zero_signal=(status_filter is None and bool(query_terms)),
         )
         if cache is not None:
             await asyncio.to_thread(cache.put, user, spec, result)
@@ -613,7 +612,9 @@ class RetrievalService:
         unaccent_query_weights: dict[str, float] = {}
         for tok, weight in query_term_weights.items():
             folded = _strip_vietnamese_diacritics(tok)
-            if folded:
+            if folded and folded == tok:
+                # Apply accent-folded matching only for unaccented query tokens so
+                # distinct accented syllables (e.g. "nhập khẩu" vs "chiết khấu") never collide.
                 unaccent_query_weights[folded] = max(
                     unaccent_query_weights.get(folded, 0.0), weight
                 )
@@ -628,7 +629,11 @@ class RetrievalService:
                 phrases.append(clean_p)
         unique_phrases = list(dict.fromkeys(phrases))
         unaccent_phrases = list(
-            dict.fromkeys(_strip_vietnamese_diacritics(p) for p in unique_phrases)
+            dict.fromkeys(
+                _strip_vietnamese_diacritics(p)
+                for p in unique_phrases
+                if _strip_vietnamese_diacritics(p) == p
+            )
         )
 
         doc_weighted_tf: dict[str, dict[str, float]] = {}
@@ -837,19 +842,8 @@ class RetrievalService:
         vector_ranks: dict[str, int],
         trgm_ranks_override: dict[str, int] | None = None,
         top_k: int | None = None,
-        drop_zero_signal: bool = False,
     ) -> list[PassageSummary]:
-        pool = (
-            [
-                p
-                for p in prefiltered
-                if bm25_scores.get(p.passage_id, 0.0) > 0.0
-                or p.passage_id in vector_ranks
-                or trgm_scores.get(p.passage_id, 0.0) >= 0.25
-            ]
-            if drop_zero_signal
-            else list(prefiltered)
-        )
+        pool = list(prefiltered)
         if not pool:
             return []
 
@@ -935,7 +929,6 @@ class RetrievalService:
             trgm_scores=trgm_scores,
             vector_ranks={},
             top_k=spec.top_k,
-            drop_zero_signal=bool(query_terms),
         )
 
         if self._cache is not None:
