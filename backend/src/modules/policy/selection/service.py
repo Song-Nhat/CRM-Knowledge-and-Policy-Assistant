@@ -334,14 +334,17 @@ class SelectionService:
         """
         cap = settings.CORPUS_MAX_CRITICAL_FIELDS  # ≤ 50
         results: list[CriticalFieldLookupResult] = []
+        seen_field_ids: set[str] = set()
 
-        for version_id in request.version_ids:
+        for version_id in dict.fromkeys(request.version_ids):
             matching: list[CriticalFieldItem] = []
             for cf in all_critical_fields:
                 if (
                     cf.policy_version_id != version_id
                     and cf.document_version_id != version_id
                 ):
+                    continue
+                if cf.field_id in seen_field_ids:
                     continue
                 # Exclude non-queryable lifecycle states (DAT 08)
                 if cf.status in {
@@ -353,6 +356,7 @@ class SelectionService:
                     PolicyLifecycleStatus.FEEDBACK_CANDIDATE,
                 }:
                     continue
+                seen_field_ids.add(cf.field_id)
                 matching.append(cf)
                 if len(matching) >= cap:
                     break

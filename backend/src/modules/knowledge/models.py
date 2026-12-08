@@ -90,6 +90,7 @@ class PassageEmbedding(TimestampMixin, Base):
         String(64), ForeignKey("passages.id", ondelete="CASCADE"), primary_key=True
     )
     embedding_model: Mapped[str] = mapped_column(String(128), nullable=False)
+    content_sha256: Mapped[str | None] = mapped_column(String(64), nullable=True, index=True)
     embedding: Mapped[list[float]] = mapped_column(Vector(settings.EMBEDDING_DIM), nullable=False)
 
 

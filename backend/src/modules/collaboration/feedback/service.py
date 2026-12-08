@@ -3,12 +3,16 @@
 import re
 import uuid
 from collections import Counter
+from datetime import datetime
+from zoneinfo import ZoneInfo
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from src.config import settings
 from src.modules.collaboration.feedback.models import FeedbackCandidate
 from src.modules.collaboration.feedback.schemas import (
+    CurationExportResponse,
     FeedbackCandidateResponse,
     FeedbackCreateRequest,
     UnansweredTopicCount,
@@ -92,6 +96,37 @@ class FeedbackService:
             for topic, count in sorted(counts.items(), key=lambda item: (-item[1], item[0]))
             if count >= _ANONYMOUS_TOPIC_MIN_COUNT
         ]
+
+    async def build_curation_export(
+        self,
+        db: AsyncSession,
+        reason_filter: FeedbackReason | None = None,
+    ) -> CurationExportResponse:
+        """Build a PII-redacted manual Steward curation export (KNW 06: auto_applied=False)."""
+        candidates = await self.list_candidates(db, reason_filter=reason_filter)
+        sanitized_candidates = [
+            item.model_copy(
+                update={
+                    "unanswered_topic": (
+                        scan_query_for_pii(item.unanswered_topic).redacted_preview
+                        if item.unanswered_topic is not None
+                        else None
+                    ),
+                    "comment": scan_query_for_pii(item.comment).redacted_preview,
+                    "auto_applied": False,
+                }
+            )
+            for item in candidates
+        ]
+        topics = await self.unanswered_topic_counts(db)
+        return CurationExportResponse(
+            exported_at_vn=datetime.now(ZoneInfo(settings.APP_TIMEZONE)),
+            auto_applied=False,
+            total_candidates=len(sanitized_candidates),
+            k_anonymity_threshold=_ANONYMOUS_TOPIC_MIN_COUNT,
+            candidates=sanitized_candidates,
+            unanswered_topics=topics,
+        )
 
     def _to_schema(self, row: FeedbackCandidate) -> FeedbackCandidateResponse:
         return FeedbackCandidateResponse(

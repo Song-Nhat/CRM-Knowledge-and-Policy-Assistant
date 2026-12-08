@@ -1,0 +1,15 @@
+$kind: http-request
+name: POST Logout Admin
+method: POST
+url: '{{base_url}}/api/v1/identity/logout'
+order: 13000
+auth:
+  type: bearer
+  credentials:
+    - key: token
+      value: '{{admin_token}}'
+scripts:
+  - type: afterResponse
+    language: text/javascript
+    code: |-
+      pm.test('Admin session logged out (200)', () => pm.response.to.have.status(200));

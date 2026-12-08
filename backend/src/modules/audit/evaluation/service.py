@@ -1,12 +1,15 @@
 """Evaluation service enforcing Section 8 thresholds & Chinese Wall partition isolation."""
 
 import uuid
+from collections.abc import Sequence
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from src.modules.audit.evaluation.models import EvaluationRun
+from src.modules.audit.evaluation.models import EvaluationCaseResult, EvaluationRun
 from src.modules.audit.evaluation.schemas import (
+    EvaluationCaseOutcome,
+    EvaluationCaseResultResponse,
     EvaluationRunCreateRequest,
     EvaluationRunResponse,
 )
@@ -44,14 +47,17 @@ class EvaluationService:
         db: AsyncSession,
         user: AuthenticatedUser,
         payload: EvaluationRunCreateRequest,
+        *,
+        cases: Sequence[EvaluationCaseOutcome] = (),
     ) -> EvaluationRunResponse:
-        """Persist an evaluation run after verifying Chinese Wall access on sealed_100."""
+        """Persist an evaluation run and optional per-case diagnostics under Chinese Wall."""
         ensure_partition_access(user, payload.partition)
         failures = self.check_section8_thresholds(payload)
         passed = len(failures) == 0
 
+        run_id = f"EVAL-{uuid.uuid4().hex[:10].upper()}"
         run = EvaluationRun(
-            id=f"EVAL-{uuid.uuid4().hex[:10].upper()}",
+            id=run_id,
             release_gate=payload.release_gate.value,
             partition=payload.partition.value,
             evaluator_id=user.user_id,
@@ -67,6 +73,22 @@ class EvaluationService:
             notes=payload.notes,
         )
         db.add(run)
+        if cases:
+            db.add_all(
+                [
+                    EvaluationCaseResult(
+                        run_id=run_id,
+                        case_id=case.case_id[:64],
+                        partition=payload.partition.value,
+                        category=case.category[:64],
+                        is_answerable=case.is_answerable,
+                        passed=case.passed,
+                        critical_error=case.critical_error,
+                        detail=case.detail,
+                    )
+                    for case in cases
+                ]
+            )
         await db.commit()
         await db.refresh(run)
         return EvaluationRunResponse(
@@ -84,6 +106,16 @@ class EvaluationService:
             passed_thresholds=run.passed_thresholds,
             failed_criteria=failures,
         )
+
+    async def record_run_with_cases(
+        self,
+        db: AsyncSession,
+        user: AuthenticatedUser,
+        payload: EvaluationRunCreateRequest,
+        cases: Sequence[EvaluationCaseOutcome],
+    ) -> EvaluationRunResponse:
+        """Explicit entry point to persist both aggregate EvaluationRun and case rows."""
+        return await self.record_run(db, user, payload, cases=cases)
 
     async def list_runs(
         self,
@@ -117,4 +149,40 @@ class EvaluationService:
                 failed_criteria=[],
             )
             for r in rows
+        ]
+
+    async def list_run_cases(
+        self,
+        db: AsyncSession,
+        user: AuthenticatedUser,
+        run_id: str,
+    ) -> list[EvaluationCaseResultResponse]:
+        """List per-case outcomes for a run after verifying Chinese Wall partition access."""
+        run = (
+            await db.execute(select(EvaluationRun).where(EvaluationRun.id == run_id))
+        ).scalar_one_or_none()
+        if run is None:
+            return []
+        partition = EvalPartition(run.partition)
+        ensure_partition_access(user, partition)
+        rows = (
+            await db.execute(
+                select(EvaluationCaseResult)
+                .where(EvaluationCaseResult.run_id == run_id)
+                .order_by(EvaluationCaseResult.id.asc())
+            )
+        ).scalars().all()
+        return [
+            EvaluationCaseResultResponse(
+                id=row.id,
+                run_id=row.run_id,
+                case_id=row.case_id,
+                partition=EvalPartition(row.partition),
+                category=row.category,
+                is_answerable=row.is_answerable,
+                passed=row.passed,
+                critical_error=row.critical_error,
+                detail=row.detail,
+            )
+            for row in rows
         ]

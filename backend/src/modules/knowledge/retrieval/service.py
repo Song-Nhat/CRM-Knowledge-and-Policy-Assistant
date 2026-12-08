@@ -5,12 +5,13 @@ import logging
 import math
 import re
 import unicodedata
+from collections import Counter
 from collections.abc import Sequence
 from datetime import date, datetime
 from functools import lru_cache
 from zoneinfo import ZoneInfo
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 
 from src.config import settings
 from src.modules.knowledge.models import DocumentVersion, Passage, PassageEmbedding
@@ -26,6 +27,7 @@ from src.shared.scope import scope_matches_filter
 from src.shared.vn_glossary import (
     VIETNAMESE_CRM_SYNONYMS,
     VIETNAMESE_NEGATIONS,
+    VIETNAMESE_TECHNICAL_TERMS,
     VIETNAMESE_UNACCENT_MAPPINGS,
 )
 
@@ -74,6 +76,125 @@ _PATTERN_PRESERVED_NEG = re.compile(
     rf"(?<!\w)({'|'.join(re.escape(k) for k in _SORTED_PRESERVED_NEG)})(?!\w)",
     re.IGNORECASE,
 )
+
+_SORTED_TECH_TERMS = sorted(VIETNAMESE_TECHNICAL_TERMS.keys(), key=len, reverse=True)
+_PATTERN_TECH_TERMS = re.compile(
+    rf"(?<!\w)({'|'.join(re.escape(k) for k in _SORTED_TECH_TERMS)})(?!\w)",
+    re.IGNORECASE,
+)
+
+_WORD_TOKEN_RE = re.compile(r"[^\W_]+", re.UNICODE)
+_VN_STOPWORDS: frozenset[str] = frozenset(
+    {
+        "là",
+        "của",
+        "và",
+        "các",
+        "những",
+        "cho",
+        "với",
+        "trong",
+        "khi",
+        "thì",
+        "được",
+        "có",
+        "tại",
+        "nào",
+        "như",
+        "thế",
+        "sao",
+        "về",
+        "từ",
+        "đến",
+        "một",
+        "này",
+        "đó",
+        "để",
+        "hay",
+        "hoặc",
+        "bao",
+        "nhiêu",
+        "mấy",
+        "cần",
+        "phải",
+        "trên",
+        "theo",
+        "gì",
+        "ra",
+        "la",
+        "cua",
+        "va",
+        "cac",
+        "nhung",
+        "voi",
+        "thi",
+        "duoc",
+        "co",
+        "tai",
+        "nao",
+        "nhu",
+        "the",
+        "ve",
+        "tu",
+        "den",
+        "mot",
+        "nay",
+        "do",
+        "de",
+        "hoac",
+        "nhieu",
+        "may",
+        "can",
+        "phai",
+        "tren",
+        "gi",
+    }
+)
+
+
+def _strip_vietnamese_diacritics(text: str) -> str:
+    """Fold Vietnamese text to ASCII-safe lowercase while mapping đ/Đ -> d."""
+    if not text:
+        return ""
+    replaced = unicodedata.normalize("NFC", text).replace("đ", "d").replace("Đ", "D")
+    decomposed = unicodedata.normalize("NFD", replaced)
+    stripped = "".join(ch for ch in decomposed if unicodedata.category(ch) != "Mn")
+    return unicodedata.normalize("NFC", stripped).lower()
+
+
+def _tokenize_words(text: str, *, drop_stopwords: bool = False) -> list[str]:
+    """Extract Unicode word-boundary tokens (never matching substrings inside other words)."""
+    tokens = [
+        tok
+        for tok in _WORD_TOKEN_RE.findall(unicodedata.normalize("NFC", text).lower())
+        if len(tok) >= 2 or tok.isdigit()
+    ]
+    if not drop_stopwords:
+        return tokens
+    filtered = [tok for tok in tokens if tok not in _VN_STOPWORDS]
+    return filtered or tokens
+
+
+def _char_trigrams(text: str) -> set[str]:
+    compact = re.sub(r"\s+", " ", text.strip())
+    if len(compact) < 3:
+        return {compact} if compact else set()
+    return {compact[i : i + 3] for i in range(len(compact) - 2)}
+
+
+def _is_postgresql_session(db: object | None) -> bool:
+    if db is None:
+        return False
+    bind = getattr(db, "bind", None)
+    if bind is None:
+        get_bind = getattr(db, "get_bind", None)
+        if callable(get_bind):
+            try:
+                bind = get_bind()
+            except Exception:
+                bind = None
+    dialect = getattr(bind, "dialect", None)
+    return getattr(dialect, "name", None) == "postgresql"
 
 
 @lru_cache(maxsize=4)
@@ -158,12 +279,16 @@ class RetrievalService:
             normalized,
         )
 
-        # Step 2: Tokenize and expand approved CRM abbreviations (42 entries in glossary)
-        tokens = re.findall(r"[\w]+", normalized)
+        # Step 2: Tokenize and expand approved CRM abbreviations & bilingual technical terms
+        tokens = _tokenize_words(normalized)
         expanded: list[str] = []
         for token in tokens:
             if token in VIETNAMESE_CRM_SYNONYMS:
                 expanded.extend(VIETNAMESE_CRM_SYNONYMS[token])
+        for match in _PATTERN_TECH_TERMS.finditer(normalized):
+            mapped = VIETNAMESE_TECHNICAL_TERMS.get(match.group(0).lower())
+            if mapped:
+                expanded.append(mapped)
 
         # Step 3: Explicit preservation guarantee - negations are preserved and never stripped
         return normalized, list(dict.fromkeys(expanded))
@@ -432,95 +557,310 @@ class RetrievalService:
         if not prefiltered:
             return []
 
-        query_terms = {
-            tok for tok in re.findall(r"[\w]+", normalized) if len(tok) >= 2
-        } | {
-            tok
-            for term in expanded
-            for tok in re.findall(r"[\w]+", term.lower())
-            if len(tok) >= 2
-        }
-
-        def _trigrams(text: str) -> set[str]:
-            compact = re.sub(r"\s+", " ", text.strip())
-            if len(compact) < 3:
-                return {compact} if compact else set()
-            return {compact[i : i + 3] for i in range(len(compact) - 2)}
-
-        query_trigrams = _trigrams(normalized)
-
-        lexical_scores: dict[str, int] = {}
-        trgm_scores: dict[str, float] = {}
-        for p in prefiltered:
-            haystack = unicodedata.normalize(
-                "NFC", f"{p.title} {p.content} {p.clause_ref}"
-            ).lower()
-            lexical_scores[p.passage_id] = sum(1 for t in query_terms if t in haystack)
-            if query_trigrams:
-                haystack_trigrams = _trigrams(haystack)
-                union_len = len(query_trigrams | haystack_trigrams)
-                trgm_scores[p.passage_id] = (
-                    len(query_trigrams & haystack_trigrams) / union_len if union_len else 0.0
-                )
-            else:
-                trgm_scores[p.passage_id] = 0.0
-
-        fts_ordered = sorted(
-            (p.passage_id for p in prefiltered if lexical_scores[p.passage_id] > 0),
-            key=lambda pid: (-lexical_scores[pid], pid),
+        bm25_scores, trgm_scores, query_terms = self._compute_bm25_and_header_trgm(
+            normalized_query=normalized,
+            expanded_terms=expanded,
+            prefiltered=prefiltered,
         )
-        fts_ranks = {pid: rank for rank, pid in enumerate(fts_ordered, start=1)}
-
-        trgm_ordered = sorted(
-            (p.passage_id for p in prefiltered if trgm_scores[p.passage_id] > 0.0),
-            key=lambda pid: (-trgm_scores[pid], pid),
+        vector_ranks = (
+            await self._compute_vector_ranks(db, prefiltered, query_embedding)
+            if query_embedding is not None
+            else {}
         )
-        trgm_ranks = {pid: rank for rank, pid in enumerate(trgm_ordered, start=1)}
-
-        vector_ranks: dict[str, int] = {}
-        if query_embedding is not None:
-            q_vec = [float(x) for x in query_embedding]
-            q_norm = math.sqrt(sum(v * v for v in q_vec))
-            if q_vec and q_norm > 0.0:
-                try:
-                    emb_stmt = select(
-                        PassageEmbedding.passage_id, PassageEmbedding.embedding
-                    ).where(
-                        PassageEmbedding.passage_id.in_([p.passage_id for p in prefiltered])
-                    )
-                    if hasattr(db, "begin_nested"):
-                        async with db.begin_nested():  # type: ignore[attr-defined]
-                            emb_rows = (await db.execute(emb_stmt)).all()  # type: ignore[attr-defined]
-                    else:
-                        emb_rows = (await db.execute(emb_stmt)).all()  # type: ignore[attr-defined]
-                    vec_scores: list[tuple[float, str]] = []
-                    q_dim = len(q_vec)
-                    for pid, raw_vec in emb_rows:
-                        if raw_vec is None:
-                            continue
-                        vec = [float(x) for x in raw_vec]
-                        if len(vec) != q_dim:
-                            continue
-                        norm = math.sqrt(sum(v * v for v in vec))
-                        if norm <= 0.0:
-                            continue
-                        sim = sum(a * b for a, b in zip(vec, q_vec, strict=True)) / (norm * q_norm)
-                        if sim > 0.0:
-                            vec_scores.append((sim, str(pid)))
-                    vec_scores.sort(key=lambda item: (-item[0], item[1]))
-                    vector_ranks = {
-                        pid: rank for rank, (_, pid) in enumerate(vec_scores, start=1)
-                    }
-                except Exception:
-                    vector_ranks = {}
+        pg_trgm_ranks = await self._compute_pg_trgm_ranks(db, prefiltered, normalized)
 
         if (
             status_filter is None
             and query_terms
-            and all(score == 0 for score in lexical_scores.values())
+            and all(score <= 0.0 for score in bm25_scores.values())
             and not vector_ranks
         ):
             return []
+
+        result = self._fuse_and_sort_ranked(
+            prefiltered=prefiltered,
+            bm25_scores=bm25_scores,
+            trgm_scores=trgm_scores,
+            vector_ranks=vector_ranks,
+            trgm_ranks_override=pg_trgm_ranks or None,
+            top_k=spec.top_k,
+        )
+        if cache is not None:
+            await asyncio.to_thread(cache.put, user, spec, result)
+        return result
+
+    def _compute_bm25_and_header_trgm(
+        self,
+        *,
+        normalized_query: str,
+        expanded_terms: Sequence[str],
+        prefiltered: Sequence[PassageSummary],
+    ) -> tuple[dict[str, float], dict[str, float], set[str]]:
+        """Score prefiltered passages with word-boundary field-weighted BM25 + clause/title trgm."""
+        base_tokens = _tokenize_words(normalized_query, drop_stopwords=True)
+        expanded_tokens = [
+            tok
+            for phrase in expanded_terms
+            for tok in _tokenize_words(phrase, drop_stopwords=True)
+        ]
+        query_term_weights: dict[str, float] = {}
+        for tok in base_tokens:
+            query_term_weights[tok] = max(query_term_weights.get(tok, 0.0), 1.0)
+        for tok in expanded_tokens:
+            query_term_weights[tok] = max(query_term_weights.get(tok, 0.0), 0.55)
+
+        unaccent_query_weights: dict[str, float] = {}
+        for tok, weight in query_term_weights.items():
+            folded = _strip_vietnamese_diacritics(tok)
+            if folded and folded == tok:
+                # Apply accent-folded matching only for unaccented query tokens so
+                # distinct accented syllables (e.g. "nhập khẩu" vs "chiết khấu") never collide.
+                unaccent_query_weights[folded] = max(
+                    unaccent_query_weights.get(folded, 0.0), weight
+                )
+
+        phrases: list[str] = []
+        if len(base_tokens) >= 2:
+            for i in range(len(base_tokens) - 1):
+                phrases.append(f"{base_tokens[i]} {base_tokens[i + 1]}")
+        for phrase in expanded_terms:
+            clean_p = unicodedata.normalize("NFC", phrase).strip().lower()
+            if " " in clean_p:
+                phrases.append(clean_p)
+        unique_phrases = list(dict.fromkeys(phrases))
+        unaccent_phrases = list(
+            dict.fromkeys(
+                _strip_vietnamese_diacritics(p)
+                for p in unique_phrases
+                if _strip_vietnamese_diacritics(p) == p
+            )
+        )
+
+        doc_weighted_tf: dict[str, dict[str, float]] = {}
+        doc_unaccent_tf: dict[str, dict[str, float]] = {}
+        doc_lengths: dict[str, float] = {}
+        df_exact: Counter[str] = Counter()
+        df_unaccent: Counter[str] = Counter()
+        doc_haystacks: dict[str, tuple[str, str]] = {}
+
+        for p in prefiltered:
+            clause_toks = _tokenize_words(p.clause_ref)
+            title_toks = _tokenize_words(p.title)
+            body_toks = _tokenize_words(p.content)
+
+            exact_tf: dict[str, float] = {}
+            unaccent_tf: dict[str, float] = {}
+            for field_toks, field_w in (
+                (clause_toks, 3.0),
+                (title_toks, 2.5),
+                (body_toks, 1.0),
+            ):
+                for tok in field_toks:
+                    exact_tf[tok] = exact_tf.get(tok, 0.0) + field_w
+                    folded = _strip_vietnamese_diacritics(tok)
+                    if folded:
+                        unaccent_tf[folded] = unaccent_tf.get(folded, 0.0) + field_w
+
+            doc_weighted_tf[p.passage_id] = exact_tf
+            doc_unaccent_tf[p.passage_id] = unaccent_tf
+            doc_lengths[p.passage_id] = max(
+                1.0, float(len(clause_toks) + len(title_toks) + len(body_toks))
+            )
+            for tok in exact_tf:
+                df_exact[tok] += 1
+            for tok in unaccent_tf:
+                df_unaccent[tok] += 1
+
+            combined_exact = unicodedata.normalize(
+                "NFC", f"{p.clause_ref} {p.title} {p.content}"
+            ).lower()
+            doc_haystacks[p.passage_id] = (
+                combined_exact,
+                _strip_vietnamese_diacritics(combined_exact),
+            )
+
+        n_docs = max(1, len(prefiltered))
+        avg_dl = sum(doc_lengths.values()) / n_docs
+        k1 = 1.5
+        b = 0.75
+
+        bm25_scores: dict[str, float] = {}
+        trgm_scores: dict[str, float] = {}
+        query_folded = _strip_vietnamese_diacritics(normalized_query)
+        query_trigrams = _char_trigrams(query_folded)
+
+        for p in prefiltered:
+            pid = p.passage_id
+            dl = doc_lengths[pid]
+            norm_denom = k1 * (1.0 - b + b * (dl / avg_dl))
+            exact_tf = doc_weighted_tf[pid]
+            unaccent_tf = doc_unaccent_tf[pid]
+
+            exact_score = 0.0
+            for term, q_w in query_term_weights.items():
+                tf = exact_tf.get(term, 0.0)
+                if tf <= 0.0:
+                    continue
+                df = df_exact.get(term, 0)
+                idf = math.log(1.0 + (n_docs - df + 0.5) / (df + 0.5))
+                exact_score += q_w * idf * ((tf * (k1 + 1.0)) / (tf + norm_denom))
+
+            unaccent_score = 0.0
+            for term, q_w in unaccent_query_weights.items():
+                tf = unaccent_tf.get(term, 0.0)
+                if tf <= 0.0:
+                    continue
+                df = df_unaccent.get(term, 0)
+                idf = math.log(1.0 + (n_docs - df + 0.5) / (df + 0.5))
+                unaccent_score += q_w * idf * ((tf * (k1 + 1.0)) / (tf + norm_denom))
+
+            hay_exact, hay_folded = doc_haystacks[pid]
+            phrase_hits_exact = sum(1 for ph in unique_phrases if ph in hay_exact)
+            phrase_hits_folded = sum(1 for ph in unaccent_phrases if ph in hay_folded)
+            phrase_boost = (phrase_hits_exact * 0.45) + (phrase_hits_folded * 0.25)
+
+            bm25_scores[pid] = exact_score + (0.65 * unaccent_score) + phrase_boost
+
+            header_folded = _strip_vietnamese_diacritics(
+                f"{p.clause_ref} {p.title} {p.content[:320]}"
+            )
+            header_trigrams = _char_trigrams(header_folded)
+            if query_trigrams and header_trigrams:
+                overlap_count = len(query_trigrams & header_trigrams)
+                denom = min(len(query_trigrams), len(header_trigrams))
+                union_len = len(query_trigrams | header_trigrams)
+                trgm_scores[pid] = (
+                    0.65 * (overlap_count / denom) + 0.35 * (overlap_count / union_len)
+                )
+            else:
+                trgm_scores[pid] = 0.0
+
+        return bm25_scores, trgm_scores, set(query_term_weights.keys())
+
+    async def _compute_vector_ranks(
+        self,
+        db: object,
+        prefiltered: Sequence[PassageSummary],
+        query_embedding: Sequence[float],
+    ) -> dict[str, int]:
+        """Compute semantic vector ranks via pgvector cosine distance (PG) or Python fallback."""
+        q_vec = [float(x) for x in query_embedding]
+        q_norm = math.sqrt(sum(v * v for v in q_vec))
+        if not q_vec or q_norm <= 0.0:
+            return {}
+
+        prefiltered_ids = [p.passage_id for p in prefiltered]
+
+        if _is_postgresql_session(db):
+            try:
+                dist_expr = PassageEmbedding.embedding.cosine_distance(q_vec)
+                pg_stmt = (
+                    select(PassageEmbedding.passage_id, dist_expr.label("dist"))
+                    .where(PassageEmbedding.passage_id.in_(prefiltered_ids))
+                    .order_by(dist_expr.asc(), PassageEmbedding.passage_id.asc())
+                )
+                if hasattr(db, "begin_nested"):
+                    async with db.begin_nested():  # type: ignore[attr-defined]
+                        pg_rows = (await db.execute(pg_stmt)).all()  # type: ignore[attr-defined]
+                else:
+                    pg_rows = (await db.execute(pg_stmt)).all()  # type: ignore[attr-defined]
+                return {
+                    str(pid): rank
+                    for rank, (pid, dist) in enumerate(pg_rows, start=1)
+                    if dist is not None and (1.0 - float(dist)) > 0.0
+                }
+            except Exception:
+                pass
+
+        try:
+            emb_stmt = select(
+                PassageEmbedding.passage_id, PassageEmbedding.embedding
+            ).where(PassageEmbedding.passage_id.in_(prefiltered_ids))
+            if hasattr(db, "begin_nested"):
+                async with db.begin_nested():  # type: ignore[attr-defined]
+                    emb_rows = (await db.execute(emb_stmt)).all()  # type: ignore[attr-defined]
+            else:
+                emb_rows = (await db.execute(emb_stmt)).all()  # type: ignore[attr-defined]
+            vec_scores: list[tuple[float, str]] = []
+            q_dim = len(q_vec)
+            for pid, raw_vec in emb_rows:
+                if raw_vec is None:
+                    continue
+                vec = [float(x) for x in raw_vec]
+                if len(vec) != q_dim:
+                    continue
+                norm = math.sqrt(sum(v * v for v in vec))
+                if norm <= 0.0:
+                    continue
+                sim = sum(a * b for a, b in zip(vec, q_vec, strict=True)) / (norm * q_norm)
+                if sim > 0.0:
+                    vec_scores.append((sim, str(pid)))
+            vec_scores.sort(key=lambda item: (-item[0], item[1]))
+            return {pid: rank for rank, (_, pid) in enumerate(vec_scores, start=1)}
+        except Exception:
+            return {}
+
+    async def _compute_pg_trgm_ranks(
+        self,
+        db: object,
+        prefiltered: Sequence[PassageSummary],
+        normalized_query: str,
+    ) -> dict[str, int]:
+        """Use PostgreSQL pg_trgm word_similarity on title/clause_ref when running on PG."""
+        if not _is_postgresql_session(db) or not normalized_query.strip():
+            return {}
+        try:
+            prefiltered_ids = [p.passage_id for p in prefiltered]
+            sim_expr = func.greatest(
+                func.word_similarity(normalized_query, Passage.title),
+                func.word_similarity(normalized_query, Passage.clause_ref),
+            )
+            stmt = (
+                select(Passage.id, sim_expr.label("sim"))
+                .where(Passage.id.in_(prefiltered_ids))
+                .order_by(sim_expr.desc(), Passage.id.asc())
+            )
+            if hasattr(db, "begin_nested"):
+                async with db.begin_nested():  # type: ignore[attr-defined]
+                    rows = (await db.execute(stmt)).all()  # type: ignore[attr-defined]
+            else:
+                rows = (await db.execute(stmt)).all()  # type: ignore[attr-defined]
+            return {
+                str(pid): rank
+                for rank, (pid, sim) in enumerate(rows, start=1)
+                if sim is not None and float(sim) > 0.0
+            }
+        except Exception:
+            return {}
+
+    def _fuse_and_sort_ranked(
+        self,
+        *,
+        prefiltered: Sequence[PassageSummary],
+        bm25_scores: dict[str, float],
+        trgm_scores: dict[str, float],
+        vector_ranks: dict[str, int],
+        trgm_ranks_override: dict[str, int] | None = None,
+        top_k: int | None = None,
+    ) -> list[PassageSummary]:
+        pool = list(prefiltered)
+        if not pool:
+            return []
+
+        fts_ordered = sorted(
+            (p.passage_id for p in pool if bm25_scores.get(p.passage_id, 0.0) > 0.0),
+            key=lambda pid: (-bm25_scores[pid], pid),
+        )
+        fts_ranks = {pid: rank for rank, pid in enumerate(fts_ordered, start=1)}
+
+        if trgm_ranks_override:
+            trgm_ranks = trgm_ranks_override
+        else:
+            trgm_ordered = sorted(
+                (p.passage_id for p in pool if trgm_scores.get(p.passage_id, 0.0) > 0.0),
+                key=lambda pid: (-trgm_scores[pid], pid),
+            )
+            trgm_ranks = {pid: rank for rank, pid in enumerate(trgm_ordered, start=1)}
 
         rrf_scores = {
             p.passage_id: self.compute_rrf_score(
@@ -529,17 +869,19 @@ class RetrievalService:
                 trgm_ranks.get(p.passage_id),
                 k=60,
             )
-            for p in prefiltered
+            for p in pool
         }
         ranked = sorted(
-            prefiltered,
-            key=lambda p: (-rrf_scores[p.passage_id], -lexical_scores[p.passage_id], p.passage_id),
+            pool,
+            key=lambda p: (
+                -rrf_scores[p.passage_id],
+                -bm25_scores.get(p.passage_id, 0.0),
+                -trgm_scores.get(p.passage_id, 0.0),
+                p.passage_id,
+            ),
         )
-        limit = min(spec.top_k or settings.ANSWER_MAX_PASSAGES, settings.ANSWER_MAX_PASSAGES)
-        result = ranked[:limit]
-        if cache is not None:
-            await asyncio.to_thread(cache.put, user, spec, result)
-        return result
+        limit = min(top_k or settings.ANSWER_MAX_PASSAGES, settings.ANSWER_MAX_PASSAGES)
+        return ranked[:limit]
 
     def search_prefiltered_candidates(
         self,
@@ -547,7 +889,7 @@ class RetrievalService:
         spec: HybridQuerySpec,
         candidates: list[PassageSummary],
     ) -> list[PassageSummary]:
-        """Pre-filter, rank deterministically via RRF, and optionally cache per-user hits."""
+        """Pre-filter, rank deterministically via word-boundary BM25 + header trgm RRF."""
         if self._cache is not None:
             cached = self._cache.get(user, spec)
             if cached is not None:
@@ -573,21 +915,21 @@ class RetrievalService:
         if not eligible:
             return []
 
-        query_terms = set(re.findall(r"[\w]+", normalized)) | {
-            t for term in expanded for t in re.findall(r"[\w]+", term.lower())
-        }
-        scored: list[tuple[float, PassageSummary]] = []
-        for idx, passage in enumerate(eligible, start=1):
-            haystack = unicodedata.normalize("NFC", f"{passage.title} {passage.content}").lower()
-            overlap = sum(1 for tok in query_terms if tok in haystack)
-            fts_rank = 1 if overlap > 0 else len(eligible)
-            # Combine lexical signal with stable order via deterministic RRF
-            rrf = self.compute_rrf_score(idx, fts_rank, None, k=60) + (overlap * 0.001)
-            scored.append((rrf, passage))
+        bm25_scores, trgm_scores, query_terms = self._compute_bm25_and_header_trgm(
+            normalized_query=normalized,
+            expanded_terms=expanded,
+            prefiltered=eligible,
+        )
+        if query_terms and all(score <= 0.0 for score in bm25_scores.values()):
+            return []
 
-        scored.sort(key=lambda item: item[0], reverse=True)
-        limit = min(spec.top_k or settings.ANSWER_MAX_PASSAGES, settings.ANSWER_MAX_PASSAGES)
-        ranked = [p for _, p in scored[:limit]]
+        ranked = self._fuse_and_sort_ranked(
+            prefiltered=eligible,
+            bm25_scores=bm25_scores,
+            trgm_scores=trgm_scores,
+            vector_ranks={},
+            top_k=spec.top_k,
+        )
 
         if self._cache is not None:
             self._cache.put(user, spec, ranked)

@@ -2,18 +2,31 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import math
 import os
 
 import httpx
 
+from src.ai_gateway.resilience import CircuitBreaker, is_transient_http_error
 from src.config import settings
 
 logger = logging.getLogger(__name__)
 
 DEFAULT_EMBEDDING_BASE_URL = "https://api.openai.com/v1"
 MAX_EMBEDDING_TIMEOUT_SECONDS = 10.0
+
+_EMBEDDING_CIRCUIT_BREAKER = CircuitBreaker(
+    failure_threshold=settings.LLM_CIRCUIT_BREAKER_FAILURE_THRESHOLD,
+    recovery_seconds=settings.LLM_CIRCUIT_BREAKER_RECOVERY_SECONDS,
+    name="embedding_gateway",
+)
+
+
+def get_embedding_circuit_breaker() -> CircuitBreaker:
+    """Expose the shared runtime embedding circuit breaker for observability and tests."""
+    return _EMBEDDING_CIRCUIT_BREAKER
 
 
 def _resolve_embedding_api_key() -> str:
@@ -58,11 +71,13 @@ async def embed_query_safe(
     query: str,
     *,
     client: httpx.AsyncClient | None = None,
+    circuit_breaker: CircuitBreaker | None = None,
+    max_attempts: int = 1,
 ) -> list[float] | None:
     """Generate a bounded-timeout query embedding, silently degrading to None on any failure.
 
-    Guarantees 0ms network overhead when ``EMBEDDING_RUNTIME_ENABLED`` is False or no API key
-    is configured, preserving offline/test determinism and OPS 02 p95 latency budgets.
+    Guarantees 0ms network overhead when ``EMBEDDING_RUNTIME_ENABLED`` is False, no API key
+    is configured, or the circuit breaker is open, preserving OPS 02 p95 latency budgets.
     """
     cleaned = query.strip()
     if not cleaned or not settings.EMBEDDING_RUNTIME_ENABLED:
@@ -72,10 +87,16 @@ async def embed_query_safe(
     if not api_key:
         return None
 
+    breaker = circuit_breaker if circuit_breaker is not None else _EMBEDDING_CIRCUIT_BREAKER
+    if not breaker.allow_request():
+        logger.warning("runtime_query_embedding_circuit_open")
+        return None
+
     timeout = min(
         max(float(settings.EMBEDDING_TIMEOUT_SECONDS), 0.1),
         MAX_EMBEDDING_TIMEOUT_SECONDS,
     )
+    attempts = max(1, min(2, max_attempts))
     endpoint = f"{_resolve_embedding_base_url()}/embeddings"
     payload = {
         "model": settings.EMBEDDING_MODEL,
@@ -86,33 +107,43 @@ async def embed_query_safe(
         "Content-Type": "application/json",
     }
 
-    try:
-        if client is not None:
-            response = await client.post(
-                endpoint,
-                json=payload,
-                headers=headers,
-                timeout=timeout,
-            )
-        else:
-            async with httpx.AsyncClient(timeout=timeout) as owned_client:
-                response = await owned_client.post(endpoint, json=payload, headers=headers)
-        response.raise_for_status()
-        body = response.json()
-        data = body.get("data") if isinstance(body, dict) else None
-        if not isinstance(data, list) or not data or not isinstance(data[0], dict):
-            logger.warning("runtime_query_embedding_invalid_payload")
-            return None
-        vector = validate_embedding_vector(data[0].get("embedding"))
-        if vector is None:
+    for attempt in range(1, attempts + 1):
+        try:
+            if client is not None:
+                response = await client.post(
+                    endpoint,
+                    json=payload,
+                    headers=headers,
+                    timeout=timeout,
+                )
+            else:
+                async with httpx.AsyncClient(timeout=timeout) as owned_client:
+                    response = await owned_client.post(endpoint, json=payload, headers=headers)
+            response.raise_for_status()
+            body = response.json()
+            data = body.get("data") if isinstance(body, dict) else None
+            if not isinstance(data, list) or not data or not isinstance(data[0], dict):
+                logger.warning("runtime_query_embedding_invalid_payload")
+                return None
+            vector = validate_embedding_vector(data[0].get("embedding"))
+            if vector is None:
+                logger.warning(
+                    "runtime_query_embedding_invalid_vector",
+                    extra={"expected_dim": settings.EMBEDDING_DIM},
+                )
+                return None
+            breaker.record_success()
+            return vector
+        except Exception as exc:
+            transient = is_transient_http_error(exc)
+            if transient:
+                breaker.record_failure()
+                if attempt < attempts and breaker.allow_request():
+                    await asyncio.sleep(0.05)
+                    continue
             logger.warning(
-                "runtime_query_embedding_invalid_vector",
-                extra={"expected_dim": settings.EMBEDDING_DIM},
+                "runtime_query_embedding_fallback_to_lexical",
+                extra={"error": str(exc), "attempt": attempt},
             )
-        return vector
-    except Exception as exc:
-        logger.warning(
-            "runtime_query_embedding_fallback_to_lexical",
-            extra={"error": str(exc)},
-        )
-        return None
+            return None
+    return None

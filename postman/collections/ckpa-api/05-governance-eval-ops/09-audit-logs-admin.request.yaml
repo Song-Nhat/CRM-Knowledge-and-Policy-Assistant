@@ -1,0 +1,25 @@
+$kind: http-request
+name: GET Audit Logs (Admin)
+method: GET
+url: '{{base_url}}/api/v1/audit/logs?limit=10'
+order: 9000
+queryParams:
+  - key: limit
+    value: '10'
+auth:
+  type: bearer
+  credentials:
+    - key: token
+      value: '{{admin_token}}'
+scripts:
+  - type: afterResponse
+    language: text/javascript
+    code: |-
+      pm.test('Audit logs returns 200 non-empty array', () => {
+        pm.response.to.have.status(200);
+        const body = pm.response.json();
+        pm.expect(body).to.be.an('array');
+        pm.expect(body.length).to.be.above(0);
+        pm.expect(body[0]).to.have.property('metadata');
+        pm.expect(body[0].metadata).to.be.an('object');
+      });

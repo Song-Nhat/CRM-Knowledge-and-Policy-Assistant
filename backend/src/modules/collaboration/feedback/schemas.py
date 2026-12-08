@@ -1,6 +1,7 @@
 """Pydantic schemas for KNW 07 5-reason feedback and KNW 06 review queue."""
 
 from datetime import datetime
+from typing import Literal
 
 from pydantic import BaseModel, Field
 
@@ -37,3 +38,14 @@ class UnansweredTopicCount(BaseModel):
 
     topic: str
     count: int = Field(..., ge=5)
+
+
+class CurationExportResponse(BaseModel):
+    """PII-redacted manual curation queue for Steward/Policy Owner review (KNW 06)."""
+
+    exported_at_vn: datetime
+    auto_applied: Literal[False] = False
+    total_candidates: int = Field(..., ge=0)
+    k_anonymity_threshold: int = Field(default=5, ge=5)
+    candidates: list[FeedbackCandidateResponse] = Field(default_factory=list)
+    unanswered_topics: list[UnansweredTopicCount] = Field(default_factory=list)

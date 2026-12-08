@@ -14,11 +14,14 @@ VIETNAMESE_CRM_SYNONYMS: dict[str, tuple[str, ...]] = {
     "ck": ("chiết khấu", "giảm giá", "tỷ lệ chiết khấu", "discount", "rebate"),
     "hd": ("hợp đồng", "hợp đồng kinh tế", "hợp đồng nguyên tắc", "contract", "agreement"),
     "hđ": ("hợp đồng", "hợp đồng kinh tế", "hợp đồng nguyên tắc", "contract", "agreement"),
+    "hdnt": ("hợp đồng nguyên tắc", "hợp đồng khung", "framework contract"),
+    "hđnt": ("hợp đồng nguyên tắc", "hợp đồng khung", "framework contract"),
     "po": ("đơn đặt hàng", "lệnh đặt mua", "purchase order"),
     "vat": ("thuế giá trị gia tăng", "thuế gtgt", "value added tax"),
     "gtgt": ("giá trị gia tăng",),
     # Approval Roles & Governance
     "cvkd": ("chuyên viên kinh doanh", "nhân viên bán hàng", "sales executive", "sales rep"),
+    "nv": ("nhân viên", "chuyên viên kinh doanh"),
     "tpkd": ("trưởng phòng kinh doanh", "sales manager"),
     "gdkd": ("giám đốc kinh doanh", "sales director"),
     "gđkd": ("giám đốc kinh doanh", "sales director"),
@@ -42,6 +45,8 @@ VIETNAMESE_CRM_SYNONYMS: dict[str, tuple[str, ...]] = {
     "stock": ("hàng tồn kho", "hàng lưu kho sẵn có", "available inventory"),
     # Legal, Identity & Compliance
     "mst": ("mã số thuế", "tax code"),
+    "dkkd": ("giấy chứng nhận đăng ký kinh doanh", "đăng ký kinh doanh", "đkkd"),
+    "đkkd": ("giấy chứng nhận đăng ký kinh doanh", "đăng ký kinh doanh"),
     "cccd": ("căn cước công dân", "định danh cá nhân", "citizen identity"),
     "cmnd": ("chứng minh nhân dân", "identity card"),
     "nd": ("nghị định", "decree"),

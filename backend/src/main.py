@@ -5,6 +5,11 @@ Responsible: P1..P5 (Platform & Policy Engineering), S1..S5 (Service & Retrieval
 """
 
 import asyncio
+import errno
+import logging
+import re
+import time
+import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 
@@ -13,6 +18,7 @@ from fastapi import APIRouter, FastAPI, Request, Response, status
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from sqlalchemy import text
+from sqlalchemy.exc import SQLAlchemyError
 
 from src.config import settings
 from src.db import AsyncSessionLocal
@@ -61,6 +67,62 @@ async def lifespan(_application: FastAPI) -> AsyncIterator[None]:
 
 
 _HARDENED_ENVS = frozenset({"staging", "production"})
+_REQUEST_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
+_NETWORK_ERRNOS: frozenset[int] = frozenset(
+    code
+    for code in (
+        getattr(errno, "ECONNREFUSED", None),
+        getattr(errno, "ECONNRESET", None),
+        getattr(errno, "EHOSTUNREACH", None),
+        getattr(errno, "ENETUNREACH", None),
+        getattr(errno, "ETIMEDOUT", None),
+        1225,  # WinError 1225: remote computer refused network connection
+    )
+    if code is not None
+)
+logger = logging.getLogger("ckpa.http")
+
+
+def _is_authority_connectivity_error(exc: BaseException) -> bool:
+    """Detect DB/network connectivity errors including dual-stack asyncio OSError."""
+    if isinstance(exc, (SQLAlchemyError, ConnectionError, TimeoutError)):
+        return True
+    if isinstance(exc, OSError):
+        if exc.errno in _NETWORK_ERRNOS or getattr(exc, "winerror", None) == 1225:
+            return True
+        msg = str(exc).lower()
+        return "multiple exceptions" in msg or "connection refused" in msg
+    return False
+
+
+def _resolve_request_id(raw: str | None) -> str:
+    """Return a sanitized caller X-Request-ID or generate a compact correlation ID."""
+    if raw:
+        candidate = raw.strip()
+        if _REQUEST_ID_RE.match(candidate):
+            return candidate
+    return uuid.uuid4().hex[:16]
+
+
+def _apply_security_headers(
+    response: Response,
+    *,
+    path: str,
+    effective_env: str,
+    request_id: str,
+) -> Response:
+    """Attach mandatory SEC 06 security headers and correlation ID to every response."""
+    response.headers.setdefault("X-Content-Type-Options", "nosniff")
+    response.headers.setdefault("X-Frame-Options", "DENY")
+    response.headers.setdefault("Referrer-Policy", "no-referrer")
+    response.headers["X-Request-ID"] = request_id
+    if path.startswith("/api/"):
+        response.headers.setdefault("Cache-Control", "no-store")
+    if effective_env in _HARDENED_ENVS:
+        response.headers.setdefault(
+            "Strict-Transport-Security", "max-age=31536000; includeSubDomains"
+        )
+    return response
 
 
 def _build_app_docs_urls(env: str) -> dict[str, str | None]:
@@ -94,11 +156,12 @@ def _register_exception_handlers(application: FastAPI) -> None:
             _status: int = http_status,
             _code: str = code,
         ) -> JSONResponse:
-            _ = request
-            return JSONResponse(
-                status_code=_status,
-                content={"error_code": _code, "detail": str(exc)},
-            )
+            request.state.error_code = _code
+            request_id = getattr(request.state, "request_id", "")
+            body: dict[str, str] = {"error_code": _code, "detail": str(exc)}
+            if request_id:
+                body["request_id"] = request_id
+            return JSONResponse(status_code=_status, content=body)
 
         application.add_exception_handler(exc_cls, _handler)
 
@@ -122,17 +185,20 @@ _MOUNTED_ROUTERS: tuple[tuple[APIRouter, str, str], ...] = (
 
 
 async def _probe_runtime_dependencies() -> dict[str, str]:
-    """Probe database (SELECT 1) and Redis (PING) dependencies with short timeouts."""
-    db_status = "unavailable"
-    try:
-        async with AsyncSessionLocal() as session:
-            await asyncio.wait_for(session.execute(text("SELECT 1")), timeout=1.5)
-        db_status = "ok"
-    except Exception:
-        db_status = "unavailable"
+    """Probe database (SELECT 1) and Redis (PING) concurrently with bounded timeouts."""
+
+    async def _probe_db() -> str:
+        try:
+            async with AsyncSessionLocal() as session:
+                await asyncio.wait_for(session.execute(text("SELECT 1")), timeout=1.0)
+            return "ok"
+        except Exception:
+            return "unavailable"
 
     def _ping_redis() -> str:
-        client = redis.from_url(settings.REDIS_URL, socket_connect_timeout=1, socket_timeout=1)
+        client = redis.from_url(
+            settings.REDIS_URL, socket_connect_timeout=0.5, socket_timeout=0.5
+        )
         try:
             return "ok" if client.ping() else "unavailable"
         except Exception:
@@ -143,7 +209,10 @@ async def _probe_runtime_dependencies() -> dict[str, str]:
             except Exception:
                 pass
 
-    redis_status = await asyncio.to_thread(_ping_redis)
+    db_status, redis_status = await asyncio.gather(
+        _probe_db(),
+        asyncio.to_thread(_ping_redis),
+    )
     return {"database": db_status, "redis": redis_status}
 
 
@@ -173,17 +242,74 @@ def create_app(app_env: str | None = None) -> FastAPI:
         request: Request,
         call_next: Callable[[Request], Awaitable[Response]],
     ) -> Response:
-        response = await call_next(request)
-        response.headers.setdefault("X-Content-Type-Options", "nosniff")
-        response.headers.setdefault("X-Frame-Options", "DENY")
-        response.headers.setdefault("Referrer-Policy", "no-referrer")
-        if request.url.path.startswith("/api/"):
-            response.headers.setdefault("Cache-Control", "no-store")
+        started = time.perf_counter()
+        request_id = _resolve_request_id(request.headers.get("X-Request-ID"))
+        request.state.request_id = request_id
         effective_env = (app_env if app_env is not None else settings.APP_ENV).strip().lower()
-        if effective_env in _HARDENED_ENVS:
-            response.headers.setdefault(
-                "Strict-Transport-Security", "max-age=31536000; includeSubDomains"
-            )
+        error_code = ""
+        try:
+            response = await call_next(request)
+        except Exception as exc:
+            if _is_authority_connectivity_error(exc):
+                error_code = "AUTHORITY_UNAVAILABLE"
+                logger.warning(
+                    "http_authority_unavailable request_id=%s method=%s path=%s error_type=%s",
+                    request_id,
+                    request.method,
+                    request.url.path,
+                    type(exc).__name__,
+                )
+                response = JSONResponse(
+                    status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                    content={
+                        "error_code": error_code,
+                        "detail": (
+                            "Authoritative database service is temporarily unavailable; "
+                            "fail-closed enforced (INV-02)."
+                        ),
+                        "request_id": request_id,
+                    },
+                )
+            else:
+                error_code = "INTERNAL_SERVER_ERROR"
+                logger.exception(
+                    "http_unhandled_error request_id=%s method=%s path=%s",
+                    request_id,
+                    request.method,
+                    request.url.path,
+                )
+                response = JSONResponse(
+                    status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                    content={
+                        "error_code": error_code,
+                        "detail": "An unexpected internal error occurred.",
+                        "request_id": request_id,
+                    },
+                )
+
+        _apply_security_headers(
+            response,
+            path=request.url.path,
+            effective_env=effective_env,
+            request_id=request_id,
+        )
+        logged_error_code = error_code or getattr(request.state, "error_code", "") or "none"
+        duration_ms = (time.perf_counter() - started) * 1000.0
+        level = (
+            logging.ERROR
+            if response.status_code >= 500
+            else (logging.WARNING if response.status_code >= 400 else logging.INFO)
+        )
+        logger.log(
+            level,
+            "http_request request_id=%s method=%s path=%s status=%d duration_ms=%.1f error_code=%s",
+            request_id,
+            request.method,
+            request.url.path,
+            response.status_code,
+            duration_ms,
+            logged_error_code,
+        )
         return response
 
     _register_exception_handlers(application)

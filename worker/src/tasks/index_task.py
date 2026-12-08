@@ -5,8 +5,10 @@ import hashlib
 import json
 import math
 import os
+import re
 import struct
 import time
+import unicodedata
 import urllib.request
 from collections.abc import Callable
 from datetime import datetime
@@ -216,6 +218,130 @@ def _format_pgvector(vector: list[float]) -> str:
     return "[" + ",".join(f"{value:.8f}" for value in vector) + "]"
 
 
+_ZERO_WIDTH_RE = re.compile(r"[\u200b\u200c\u200d\ufeff]")
+
+
+def _normalize_text_nfc(text_value: str | None) -> str:
+    if not text_value:
+        return ""
+    return unicodedata.normalize("NFC", _ZERO_WIDTH_RE.sub("", text_value))
+
+
+def _build_contextual_passage_text(
+    *,
+    document_title: str | None,
+    clause_ref: str | None,
+    title: str | None,
+    content: str | None,
+) -> str:
+    """Build deterministic contextual text combining document/clause/title + body (0 LLM calls)."""
+    header_parts = [
+        _normalize_text_nfc(part).strip()
+        for part in (document_title, clause_ref, title)
+        if part and _normalize_text_nfc(part).strip()
+    ]
+    body = _normalize_text_nfc(content).strip()
+    if header_parts and body:
+        return f"{' | '.join(header_parts)}\n{body}"
+    if header_parts:
+        return " | ".join(header_parts)
+    return body
+
+
+def _compute_content_sha256(contextual_text: str, *, model_name: str, dim: int) -> str:
+    canonical = f"{model_name.strip()}|{int(dim)}|{_normalize_text_nfc(contextual_text)}"
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def _resolve_target_embedding_model(*, dim: int) -> str:
+    provider = os.getenv("EMBEDDING_PROVIDER", "").strip().lower()
+    if provider == "local":
+        return f"local-deterministic-sha256-{dim}"
+    return os.getenv("EMBEDDING_MODEL", "text-embedding-3-small")
+
+
+def _embed_passages_with_fallback(
+    passage_texts: list[str],
+    *,
+    dim: int,
+    embed_fn: Callable[[str], tuple[list[float], str]] | None = None,
+    embed_batch_fn: Callable[[list[str]], tuple[list[list[float]], str]] | None = None,
+) -> tuple[list[list[float] | None], str, int]:
+    """Embed texts in batch, falling back per item so one transient error cannot abort all rows."""
+    if not passage_texts:
+        return [], "", 0
+
+    if embed_batch_fn is not None:
+        try:
+            vectors, model_name = embed_batch_fn(passage_texts)
+            if len(vectors) != len(passage_texts):
+                raise ValueError(
+                    f"Embedding provider returned {len(vectors)} vectors for "
+                    f"{len(passage_texts)} passages."
+                )
+            return list(vectors), model_name, 0
+        except Exception as exc:
+            if len(passage_texts) == 1:
+                raise
+            logger.warning(
+                "embedding_batch_fallback_to_individual",
+                batch_size=len(passage_texts),
+                error=str(exc),
+            )
+            results: list[list[float] | None] = []
+            resolved_model = ""
+            failed = 0
+            for text_value in passage_texts:
+                try:
+                    single_vecs, single_model = embed_batch_fn([text_value])
+                    if len(single_vecs) != 1:
+                        raise ValueError("Expected 1 vector in single-item fallback.")
+                    results.append(single_vecs[0])
+                    resolved_model = resolved_model or single_model
+                except Exception as item_exc:
+                    failed += 1
+                    logger.warning("embedding_item_failed", error=str(item_exc))
+                    results.append(None)
+            if failed == len(passage_texts):
+                raise
+            return results, resolved_model, failed
+
+    if embed_fn is not None:
+        embedded = [embed_fn(text_value) for text_value in passage_texts]
+        vectors = [vector for vector, _ in embedded]
+        model_name = embedded[0][1] if embedded else f"unconfigured-{dim}"
+        if any(model != model_name for _, model in embedded):
+            raise ValueError("Embedding provider model changed within one indexing batch.")
+        return list(vectors), model_name, 0
+
+    try:
+        vectors, model_name = _generate_embeddings(passage_texts, dim=dim)
+        return list(vectors), model_name, 0
+    except Exception as exc:
+        if len(passage_texts) == 1:
+            raise
+        logger.warning(
+            "embedding_api_batch_fallback_to_individual",
+            batch_size=len(passage_texts),
+            error=str(exc),
+        )
+        results = []
+        resolved_model = _resolve_target_embedding_model(dim=dim)
+        failed = 0
+        for text_value in passage_texts:
+            try:
+                vec, item_model = _generate_embedding(text_value, dim=dim)
+                results.append(vec)
+                resolved_model = item_model
+            except Exception as item_exc:
+                failed += 1
+                logger.warning("embedding_api_item_failed", error=str(item_exc))
+                results.append(None)
+        if failed == len(passage_texts):
+            raise
+        return results, resolved_model, failed
+
+
 async def _index_passages_async(
     document_version_id: str,
     database_url: str,
@@ -223,11 +349,15 @@ async def _index_passages_async(
     embed_fn: Callable[[str], tuple[list[float], str]] | None = None,
     embed_batch_fn: Callable[[list[str]], tuple[list[list[float]], str]] | None = None,
 ) -> dict[str, object]:
-    """Upsert current pgvector embeddings for passages in one document version."""
+    """Upsert current pgvector embeddings for passages in one document version (SHA-256 delta)."""
     dim = int(os.getenv("EMBEDDING_DIM", "1536"))
+    max_concurrency = max(1, int(os.getenv("EMBEDDING_MAX_CONCURRENCY", "2")))
     engine = create_async_engine(database_url)
     indexed_count = 0
     deleted_count = 0
+    skipped_unchanged_count = 0
+    failed_count = 0
+    model_name = ""
     try:
         async with engine.begin() as connection:
             deleted = await connection.execute(
@@ -251,7 +381,7 @@ async def _index_passages_async(
                     await connection.execute(
                         text(
                             """
-                            SELECT id, title, content
+                            SELECT id, title, content, clause_ref, document_id
                             FROM passages
                             WHERE document_version_id = :dv_id
                               AND is_tombstoned = FALSE
@@ -264,27 +394,125 @@ async def _index_passages_async(
                 .mappings()
                 .all()
             )
+            doc_titles: dict[str, str] = {}
+            existing_fingerprints: dict[str, tuple[str, str | None]] = {}
+            if passages:
+                try:
+                    doc_rows = (
+                        await connection.execute(
+                            text(
+                                """
+                                SELECT d.id, d.title
+                                FROM documents AS d
+                                JOIN passages AS p ON p.document_id = d.id
+                                WHERE p.document_version_id = :dv_id
+                                """
+                            ),
+                            {"dv_id": document_version_id},
+                        )
+                    ).mappings().all()
+                    for row in doc_rows:
+                        if row.get("id") and row.get("title"):
+                            doc_titles[str(row["id"])] = str(row["title"])
+                except Exception:
+                    doc_titles = {}
+                try:
+                    emb_rows = (
+                        await connection.execute(
+                            text(
+                                """
+                                SELECT pe.passage_id, pe.embedding_model, pe.content_sha256
+                                FROM passage_embeddings AS pe
+                                JOIN passages AS p ON p.id = pe.passage_id
+                                WHERE p.document_version_id = :dv_id
+                                """
+                            ),
+                            {"dv_id": document_version_id},
+                        )
+                    ).mappings().all()
+                    for row in emb_rows:
+                        pid_val = row.get("passage_id")
+                        if pid_val:
+                            existing_fingerprints[str(pid_val)] = (
+                                str(row.get("embedding_model") or ""),
+                                str(row["content_sha256"]) if row.get("content_sha256") else None,
+                            )
+                except Exception:
+                    existing_fingerprints = {}
 
-        passage_texts = [f"{row['title']}\n{row['content']}".strip() for row in passages]
-        if not passage_texts:
-            vectors, model_name = [], ""
-        elif embed_batch_fn is not None:
-            vectors, model_name = embed_batch_fn(passage_texts)
-        elif embed_fn is not None:
-            embedded = [embed_fn(text_value) for text_value in passage_texts]
-            vectors = [vector for vector, _ in embedded]
-            model_name = embedded[0][1] if embedded else f"unconfigured-{dim}"
-            if any(model != model_name for _, model in embedded):
-                raise ValueError("Embedding provider model changed within one indexing batch.")
+        target_model = _resolve_target_embedding_model(dim=dim)
+        dirty_passages: list[tuple[dict[str, Any], str, str]] = []
+        for row in passages:
+            pid = str(row["id"])
+            doc_id = str(row.get("document_id") or "")
+            contextual_text = _build_contextual_passage_text(
+                document_title=doc_titles.get(doc_id),
+                clause_ref=str(row.get("clause_ref") or "") or None,
+                title=str(row.get("title") or ""),
+                content=str(row.get("content") or ""),
+            )
+            expected_sha = _compute_content_sha256(
+                contextual_text,
+                model_name=target_model,
+                dim=dim,
+            )
+            existing = existing_fingerprints.get(pid)
+            if (
+                existing is not None
+                and existing[1] is not None
+                and existing[0] == target_model
+                and existing[1] == expected_sha
+                and embed_fn is None
+                and embed_batch_fn is None
+            ):
+                skipped_unchanged_count += 1
+                continue
+            dirty_passages.append((dict(row), contextual_text, expected_sha))
+
+        if dirty_passages:
+            batch_size = max(1, int(os.getenv("EMBEDDING_BATCH_SIZE", "64")))
+            sem = asyncio.Semaphore(max_concurrency)
+
+            async def _embed_chunk(
+                chunk: list[tuple[dict[str, Any], str, str]],
+            ) -> tuple[list[list[float] | None], str, int]:
+                async with sem:
+                    return await asyncio.to_thread(
+                        _embed_passages_with_fallback,
+                        [item[1] for item in chunk],
+                        dim=dim,
+                        embed_fn=embed_fn,
+                        embed_batch_fn=embed_batch_fn,
+                    )
+
+            chunks = [
+                dirty_passages[i : i + batch_size]
+                for i in range(0, len(dirty_passages), batch_size)
+            ]
+            chunk_results = await asyncio.gather(*(_embed_chunk(c) for c in chunks))
+
+            vectors: list[list[float] | None] = []
+            for chunk_vecs, chunk_model, chunk_failed in chunk_results:
+                vectors.extend(chunk_vecs)
+                failed_count += chunk_failed
+                if chunk_model:
+                    if model_name and model_name != chunk_model:
+                        raise ValueError("Embedding provider model changed within one batch.")
+                    model_name = chunk_model
         else:
-            vectors, model_name = _generate_embeddings(passage_texts, dim=dim)
-        if len(vectors) != len(passages):
+            vectors = []
+            model_name = target_model if passages else ""
+
+        if len(vectors) != len(dirty_passages):
             raise ValueError(
-                f"Embedding provider returned {len(vectors)} vectors for {len(passages)} passages."
+                f"Embedding provider returned {len(vectors)} vectors for "
+                f"{len(dirty_passages)} passages."
             )
 
         prepared: list[dict[str, str]] = []
-        for passage, vector in zip(passages, vectors, strict=True):
+        for (passage, contextual_text, _), vector in zip(dirty_passages, vectors, strict=True):
+            if vector is None:
+                continue
             if len(vector) != dim:
                 raise ValueError(
                     f"Expected {dim}-dim embedding for passage {passage['id']}, got {len(vector)}."
@@ -293,11 +521,17 @@ async def _index_passages_async(
                 raise ValueError(
                     f"Embedding for passage {passage['id']} contains non-finite values."
                 )
+            final_sha = _compute_content_sha256(
+                contextual_text,
+                model_name=model_name or target_model,
+                dim=dim,
+            )
             prepared.append(
                 {
                     "pid": str(passage["id"]),
                     "dv_id": document_version_id,
-                    "model": model_name,
+                    "model": model_name or target_model,
+                    "sha": final_sha,
                     "vec": _format_pgvector(vector),
                 }
             )
@@ -308,9 +542,15 @@ async def _index_passages_async(
                     result = await connection.execute(
                         text(
                             """
-                            INSERT INTO passage_embeddings
-                                (passage_id, embedding_model, embedding, created_at, updated_at)
-                            SELECT p.id, :model, CAST(:vec AS vector), now(), now()
+                            INSERT INTO passage_embeddings (
+                                passage_id,
+                                embedding_model,
+                                content_sha256,
+                                embedding,
+                                created_at,
+                                updated_at
+                            )
+                            SELECT p.id, :model, :sha, CAST(:vec AS vector), now(), now()
                             FROM passages AS p
                             WHERE p.id = :pid
                               AND p.document_version_id = :dv_id
@@ -318,6 +558,7 @@ async def _index_passages_async(
                               AND p.status NOT IN ('withdrawn', 'quarantined')
                             ON CONFLICT (passage_id) DO UPDATE
                             SET embedding_model = EXCLUDED.embedding_model,
+                                content_sha256 = EXCLUDED.content_sha256,
                                 embedding = EXCLUDED.embedding,
                                 updated_at = now()
                             """
@@ -332,6 +573,8 @@ async def _index_passages_async(
         "document_version_id": document_version_id,
         "status": "indexed",
         "indexed_count": indexed_count,
+        "skipped_unchanged_count": skipped_unchanged_count,
+        "failed_count": failed_count,
         "deleted_count": deleted_count,
         "embedding_model": model_name if passages else None,
         "embedding_dim": dim,

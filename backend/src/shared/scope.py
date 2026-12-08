@@ -8,6 +8,11 @@ SCOPE_WILDCARDS: frozenset[str] = frozenset({"", "all", "*", "any", "unspecified
 _SCOPE_KEY_ALIASES: dict[str, str] = {"customer_category": "customer_group"}
 _COMPANY_VALUE_ALIASES: dict[str, str] = {"songnhat": "sn"}
 _ROLE_VALUE_ALIASES: dict[str, str] = {"cs": "crm", "warranty": "cskh"}
+_TRANSACTION_SCOPE_ALIASES: dict[str, str] = {
+    "quotation_standard": "standard_quotation",
+    "crm_contact_update": "contact_update",
+}
+_HIERARCHICAL_PARENTS: frozenset[str] = frozenset({"b2b", "b2c"})
 
 
 def normalize_scope_value(key: str, value: str) -> str:
@@ -18,6 +23,8 @@ def normalize_scope_value(key: str, value: str) -> str:
         return _COMPANY_VALUE_ALIASES.get(norm_val, norm_val)
     if norm_key == "role":
         return _ROLE_VALUE_ALIASES.get(norm_val, norm_val)
+    if norm_key == "transaction_scope":
+        return _TRANSACTION_SCOPE_ALIASES.get(norm_val, norm_val)
     return norm_val
 
 
@@ -75,6 +82,13 @@ def scope_matches_filter(candidate_scope: str, scope_filter: str) -> bool:
         cand_vals = cand_dims.get(key)
         if cand_vals is None:
             continue
-        if not (cand_vals & req_vals):
-            return False
+        if cand_vals & req_vals:
+            continue
+        if key == "customer_group" and any(
+            cv in _HIERARCHICAL_PARENTS and rv.startswith(f"{cv}_")
+            for cv in cand_vals
+            for rv in req_vals
+        ):
+            continue
+        return False
     return True

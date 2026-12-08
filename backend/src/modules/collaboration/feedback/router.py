@@ -5,6 +5,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.db import get_db
 from src.modules.collaboration.feedback.schemas import (
+    CurationExportResponse,
     FeedbackCandidateResponse,
     FeedbackCreateRequest,
     UnansweredTopicCount,
@@ -50,3 +51,16 @@ async def list_anonymous_unanswered_topics(
     """Return repeated unanswered topics without reporter or task identifiers (KNW 07)."""
     _ = current_user
     return await service.unanswered_topic_counts(db)
+
+
+@router.get("/curation-export", response_model=CurationExportResponse)
+async def export_curation_review_queue(
+    reason: FeedbackReason | None = Query(default=None),
+    db: AsyncSession = Depends(get_db),
+    current_user: AuthenticatedUser = Depends(
+        require_roles(UserRole.STEWARD, UserRole.POLICY_OWNER, UserRole.ADMINISTRATOR)
+    ),
+) -> CurationExportResponse:
+    """Export PII-redacted feedback candidates & k>=5 unanswered topics for manual curation."""
+    _ = current_user
+    return await service.build_curation_export(db, reason_filter=reason)

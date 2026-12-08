@@ -23,7 +23,11 @@ from zoneinfo import ZoneInfo
 
 import httpx
 
+from src.ai_gateway.prompts import compute_prompt_version
+from src.ai_gateway.resilience import CircuitBreaker, is_transient_http_error
+from src.ai_gateway.token_budget import count_tokens_vi
 from src.config import settings
+from src.modules.answer.citation_ux import extract_citation_excerpt
 from src.modules.answer.schemas import AnswerCitation
 from src.modules.audit.service import AuditService
 from src.modules.knowledge.schemas import PassageSummary
@@ -47,6 +51,7 @@ _RETRIEVED_PASSAGES_RE = re.compile(
     re.DOTALL,
 )
 _PASSAGE_BLOCK_RE = re.compile(r"\s*<passage\b[^>]*>.*?</passage>", re.DOTALL)
+_PASSAGE_ID_ATTR_RE = re.compile(r'<passage\b[^>]*\bid="([^"]+)"')
 
 
 class _TokenBudgetExceededError(ValueError):
@@ -68,6 +73,8 @@ class OpenAICompatibleGateway:
         max_output_tokens: int | None = None,
         timeout_seconds: int | None = None,
         client: httpx.AsyncClient | None = None,
+        circuit_breaker: CircuitBreaker | None = None,
+        max_transient_retries: int = 0,
     ) -> None:
         resolved_base_url = (
             base_url
@@ -100,11 +107,23 @@ class OpenAICompatibleGateway:
             else timeout_seconds
         )
         self._client = client
+        self._circuit_breaker = circuit_breaker or CircuitBreaker(
+            failure_threshold=settings.LLM_CIRCUIT_BREAKER_FAILURE_THRESHOLD,
+            recovery_seconds=settings.LLM_CIRCUIT_BREAKER_RECOVERY_SECONDS,
+            name="llm_gateway",
+        )
+        self._max_transient_retries = max(
+            0, min(max_transient_retries, settings.LLM_MAX_CALLS_PER_PACKAGE - 1)
+        )
         self._loop_clients: weakref.WeakKeyDictionary[
             asyncio.AbstractEventLoop, httpx.AsyncClient
         ] = weakref.WeakKeyDictionary()
 
         self._validate_policy_guards()
+
+    @property
+    def circuit_breaker(self) -> CircuitBreaker:
+        return self._circuit_breaker
 
     def _get_or_create_loop_client(self) -> httpx.AsyncClient:
         """Return an httpx.AsyncClient pooled per running event loop."""
@@ -145,32 +164,40 @@ class OpenAICompatibleGateway:
 
     @staticmethod
     def _estimate_token_split(system_prompt: str, envelope: str) -> tuple[int, int, int]:
-        """Estimate (instruction_tokens, envelope_tokens, total_tokens) at ~2 chars/token."""
-        total_tokens = (len(system_prompt) + len(envelope) + 1) // 2
-        instruction_tokens = (len(system_prompt) + 1) // 2
-        envelope_tokens = max(0, total_tokens - instruction_tokens)
-        return instruction_tokens, envelope_tokens, total_tokens
+        """Estimate (instruction, envelope, total) token counts calibrated for Vietnamese."""
+        instruction_tokens = count_tokens_vi(system_prompt)
+        envelope_tokens = count_tokens_vi(envelope)
+        return instruction_tokens, envelope_tokens, instruction_tokens + envelope_tokens
 
     @staticmethod
-    def _drop_last_passage(envelope: str) -> tuple[str, bool]:
-        """Drop the lowest-ranked <passage> block inside <retrieved_passages> preserving XML."""
+    def _drop_last_passage(envelope: str) -> tuple[str, str | None]:
+        """Drop the lowest-ranked <passage> block preserving XML and returning its passage_id."""
         section_match = _RETRIEVED_PASSAGES_RE.search(envelope)
         if section_match is None:
-            return envelope, False
+            return envelope, None
         inner = section_match.group(2)
         passage_matches = list(_PASSAGE_BLOCK_RE.finditer(inner))
         if len(passage_matches) <= 1:
-            return envelope, False
+            return envelope, None
         last = passage_matches[-1]
+        id_match = _PASSAGE_ID_ATTR_RE.search(last.group(0))
+        dropped_id = id_match.group(1) if id_match else "unknown"
         updated_inner = inner[: last.start()] + inner[last.end() :]
         updated_envelope = (
             envelope[: section_match.start(2)]
             + updated_inner
             + envelope[section_match.end(2) :]
         )
-        return updated_envelope, True
+        return updated_envelope, dropped_id
 
     def _build_payload(self, request: LLMGenerationRequest) -> tuple[dict[str, Any], float]:
+        """Build a strictly bounded OpenAI-compatible payload (2-tuple backward compat)."""
+        payload, effective_timeout, _, _ = self._build_payload_with_budget(request)
+        return payload, effective_timeout
+
+    def _build_payload_with_budget(
+        self, request: LLMGenerationRequest
+    ) -> tuple[dict[str, Any], float, tuple[str, ...], int]:
         """Build a strictly bounded, non-streaming OpenAI-compatible chat payload (OPS 08)."""
         effective_max_input = min(
             max(1, request.max_input_tokens),
@@ -191,8 +218,6 @@ class OpenAICompatibleGateway:
         )
 
         system_prompt = request.system_prompt
-        # Providers such as OpenAI/Groq reject response_format={"type":"json_object"}
-        # with HTTP 400 unless "json" appears in messages.
         if (
             "json" not in system_prompt.lower()
             and "json" not in request.user_prompt_envelope.lower()
@@ -204,29 +229,33 @@ class OpenAICompatibleGateway:
 
         audit_service = AuditService()
         bounded_envelope = request.user_prompt_envelope
+        dropped_ids: list[str] = []
 
-        def _within_budget(envelope_text: str) -> bool:
+        def _measure_budget(envelope_text: str) -> tuple[bool, int]:
             inst_toks, env_toks, total_toks = self._estimate_token_split(
                 system_prompt, envelope_text
             )
             if total_toks > effective_max_input:
-                return False
+                return False, total_toks
             check = audit_service.validate_token_budget(
                 input_tokens=env_toks,
                 instruction_tokens=inst_toks,
                 output_tokens=effective_max_output,
                 raise_on_exceed=False,
             )
-            return check.allowed
+            return check.allowed, total_toks
 
-        while not _within_budget(bounded_envelope):
-            candidate, dropped = self._drop_last_passage(bounded_envelope)
-            if not dropped:
+        allowed, estimated_tokens = _measure_budget(bounded_envelope)
+        while not allowed:
+            candidate, dropped_id = self._drop_last_passage(bounded_envelope)
+            if dropped_id is None:
                 raise _TokenBudgetExceededError(
                     "OPS_08_TOKEN_BUDGET_EXCEEDED: input exceeds max_input_tokens ceiling "
                     "without silent truncation."
                 )
+            dropped_ids.append(dropped_id)
             bounded_envelope = candidate
+            allowed, estimated_tokens = _measure_budget(bounded_envelope)
 
         payload: dict[str, Any] = {
             "model": self._model,
@@ -239,7 +268,7 @@ class OpenAICompatibleGateway:
                 {"role": "user", "content": bounded_envelope},
             ],
         }
-        return payload, effective_timeout
+        return payload, effective_timeout, tuple(dropped_ids), estimated_tokens
 
     @staticmethod
     def _safe_nonneg_int(value: Any) -> int:
@@ -306,7 +335,11 @@ class OpenAICompatibleGateway:
                         (q for q in verbatim_quotes if q in passage.content),
                         "",
                     )
-                    quote_text = matched_quote or passage.content
+                    if matched_quote:
+                        quote_text = matched_quote
+                    else:
+                        excerpt = extract_citation_excerpt(passage.content, max_words=60)
+                        quote_text = excerpt.raw_excerpt or passage.content
 
                 citations.append(_make_citation(passage, quote_text))
                 seen_ids.add(pid)
@@ -327,6 +360,11 @@ class OpenAICompatibleGateway:
         self,
         data: dict[str, Any],
         request: LLMGenerationRequest | None = None,
+        *,
+        llm_calls_used: int = 1,
+        dropped_passage_ids: tuple[str, ...] = (),
+        prompt_version: str = "",
+        estimated_input_tokens: int = 0,
     ) -> LLMGenerationResult:
         """Parse OpenAI-compatible JSON completion into ``LLMGenerationResult`` (fail-closed)."""
         raw_usage = data.get("usage")
@@ -456,13 +494,17 @@ class OpenAICompatibleGateway:
             uncertainty_note=uncertainty_note,
             input_tokens=input_tokens,
             output_tokens=output_tokens,
-            llm_calls_used=1,
+            llm_calls_used=llm_calls_used,
             model_name=model_name,
+            dropped_passage_ids=dropped_passage_ids,
+            prompt_version=prompt_version,
+            estimated_input_tokens=estimated_input_tokens,
         )
 
     async def generate(self, request: LLMGenerationRequest) -> LLMGenerationResult:
-        """Execute a single bounded, non-streaming constrained RAG call (fail-closed)."""
+        """Execute a bounded, non-streaming constrained RAG call (fail-closed + resilient)."""
         self._validate_policy_guards()
+        prompt_version = compute_prompt_version(request.system_prompt)
 
         if not self._api_key:
             return LLMGenerationResult(
@@ -473,10 +515,25 @@ class OpenAICompatibleGateway:
                 ),
                 llm_calls_used=0,
                 model_name=self._model,
+                prompt_version=prompt_version,
+            )
+
+        if not self._circuit_breaker.allow_request():
+            return LLMGenerationResult(
+                guidance_text="",
+                hold_reason=(
+                    "LLM_CIRCUIT_OPEN: upstream provider temporarily paused after repeated "
+                    "transient errors (OPS 02/06)."
+                ),
+                llm_calls_used=0,
+                model_name=self._model,
+                prompt_version=prompt_version,
             )
 
         try:
-            payload, timeout_seconds = self._build_payload(request)
+            payload, timeout_seconds, dropped_ids, est_tokens = self._build_payload_with_budget(
+                request
+            )
         except _TokenBudgetExceededError:
             return LLMGenerationResult(
                 guidance_text="",
@@ -486,6 +543,7 @@ class OpenAICompatibleGateway:
                 ),
                 llm_calls_used=0,
                 model_name=self._model,
+                prompt_version=prompt_version,
             )
         headers = {
             "Authorization": f"Bearer {self._api_key}",
@@ -494,43 +552,80 @@ class OpenAICompatibleGateway:
         }
         endpoint = f"{self._base_url}/chat/completions"
 
-        try:
-            client = (
-                self._client
-                if self._client is not None
-                else self._get_or_create_loop_client()
-            )
-            response = await client.post(
-                endpoint,
-                json=payload,
-                headers=headers,
-                timeout=timeout_seconds,
-            )
-            response.raise_for_status()
-            data = response.json()
-        except httpx.TimeoutException:
-            return LLMGenerationResult(
-                guidance_text="",
-                hold_reason=(
-                    f"LLM_TIMEOUT: provider exceeded {int(timeout_seconds)}s timeout (OPS 06)."
-                ),
-                llm_calls_used=1,
-                model_name=self._model,
-            )
-        except (httpx.HTTPError, ValueError) as exc:
-            return LLMGenerationResult(
-                guidance_text="",
-                hold_reason=f"LLM_GATEWAY_ERROR: {type(exc).__name__}.",
-                llm_calls_used=1,
-                model_name=self._model,
-            )
+        max_attempts = 1 + self._max_transient_retries
+        calls_used = 0
+        data: Any = None
+        for attempt in range(1, max_attempts + 1):
+            calls_used += 1
+            try:
+                client = (
+                    self._client
+                    if self._client is not None
+                    else self._get_or_create_loop_client()
+                )
+                response = await client.post(
+                    endpoint,
+                    json=payload,
+                    headers=headers,
+                    timeout=timeout_seconds,
+                )
+                response.raise_for_status()
+                data = response.json()
+                self._circuit_breaker.record_success()
+                break
+            except httpx.TimeoutException as exc:
+                self._circuit_breaker.record_failure()
+                if (
+                    attempt < max_attempts
+                    and is_transient_http_error(exc)
+                    and self._circuit_breaker.allow_request()
+                ):
+                    await asyncio.sleep(0.05)
+                    continue
+                return LLMGenerationResult(
+                    guidance_text="",
+                    hold_reason=(
+                        f"LLM_TIMEOUT: provider exceeded {int(timeout_seconds)}s timeout (OPS 06)."
+                    ),
+                    llm_calls_used=calls_used,
+                    model_name=self._model,
+                    dropped_passage_ids=dropped_ids,
+                    prompt_version=prompt_version,
+                    estimated_input_tokens=est_tokens,
+                )
+            except (httpx.HTTPError, ValueError) as exc:
+                transient = is_transient_http_error(exc)
+                if transient:
+                    self._circuit_breaker.record_failure()
+                    if attempt < max_attempts and self._circuit_breaker.allow_request():
+                        await asyncio.sleep(0.05)
+                        continue
+                return LLMGenerationResult(
+                    guidance_text="",
+                    hold_reason=f"LLM_GATEWAY_ERROR: {type(exc).__name__}.",
+                    llm_calls_used=calls_used,
+                    model_name=self._model,
+                    dropped_passage_ids=dropped_ids,
+                    prompt_version=prompt_version,
+                    estimated_input_tokens=est_tokens,
+                )
 
         if not isinstance(data, dict):
             return LLMGenerationResult(
                 guidance_text="",
                 hold_reason="LLM_INVALID_OUTPUT: provider response body is not a JSON object.",
-                llm_calls_used=1,
+                llm_calls_used=calls_used,
                 model_name=self._model,
+                dropped_passage_ids=dropped_ids,
+                prompt_version=prompt_version,
+                estimated_input_tokens=est_tokens,
             )
 
-        return self._parse_response(data, request)
+        return self._parse_response(
+            data,
+            request,
+            llm_calls_used=calls_used,
+            dropped_passage_ids=dropped_ids,
+            prompt_version=prompt_version,
+            estimated_input_tokens=est_tokens,
+        )

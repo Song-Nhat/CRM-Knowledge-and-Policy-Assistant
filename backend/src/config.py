@@ -54,6 +54,12 @@ class Settings(BaseSettings):
     ENABLE_ANSWER_STREAMING: bool = False
 
     LLM_MAX_CALLS_PER_PACKAGE: int = 2
+    LLM_REPAIR_ENABLED: bool = True
+    LLM_REPAIR_MAX_ELAPSED_MS: int = 12000
+    LLM_CIRCUIT_BREAKER_FAILURE_THRESHOLD: int = 5
+    LLM_CIRCUIT_BREAKER_RECOVERY_SECONDS: float = 30.0
+    LLM_INPUT_COST_PER_1M_VND: float = 63500.0
+    LLM_OUTPUT_COST_PER_1M_VND: float = 254000.0
     ANSWER_SYSTEM_PROMPT_PATH: str = "prompts/answer_system_vi.txt"
     ANSWER_MAX_PASSAGES: int = 8
     ANSWER_MAX_PACKAGES_PER_MONTH: int = 1000
@@ -66,6 +72,7 @@ class Settings(BaseSettings):
     IMPORT_OUTPUT_DIR: str = "data/output"
     IMPORT_MAX_ROWS_PER_BATCH: int = 500
     IMPORT_SNAPSHOT_STALENESS_HOURS: int = 25
+    INGESTION_AUTO_INDEX_ENABLED: bool = True
     ENABLE_O1_CONTEXT_IMPORT: bool = False
 
     CACHE_WITHDRAWAL_MAX_SECONDS: int = 300

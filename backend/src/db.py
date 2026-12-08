@@ -1,6 +1,7 @@
 """Database engine, session factory, Base model."""
 
 from datetime import datetime
+from typing import Any
 
 from sqlalchemy import DateTime, func
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
@@ -8,10 +9,21 @@ from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
 from src.config import settings
 
+
+def _build_engine_kwargs(database_url: str) -> dict[str, Any]:
+    """Build dialect-safe SQLAlchemy async engine kwargs with bounded PG connect timeout."""
+    kwargs: dict[str, Any] = {"echo": settings.SQL_ECHO}
+    lowered = database_url.strip().lower()
+    if not lowered.startswith("sqlite"):
+        kwargs["pool_size"] = settings.DATABASE_POOL_SIZE
+    if lowered.startswith("postgresql+asyncpg"):
+        kwargs["connect_args"] = {"timeout": 2}
+    return kwargs
+
+
 engine = create_async_engine(
     settings.DATABASE_URL,
-    pool_size=settings.DATABASE_POOL_SIZE,
-    echo=settings.SQL_ECHO,
+    **_build_engine_kwargs(settings.DATABASE_URL),
 )
 
 AsyncSessionLocal = async_sessionmaker(

@@ -847,7 +847,7 @@ class AdminService:
             try:
                 await db.execute(text("SELECT 1"))
                 db_ok = True
-            except SQLAlchemyError:
+            except (SQLAlchemyError, OSError, TimeoutError):
                 db_ok = False
 
         day_key = f"ckpa:ops06:uptime:{current_vn.strftime('%Y-%m-%d')}"
@@ -861,7 +861,7 @@ class AdminService:
             redis_client: Any = None
             try:
                 redis_client = redis.from_url(
-                    settings.REDIS_URL, socket_connect_timeout=2, socket_timeout=2
+                    settings.REDIS_URL, socket_connect_timeout=0.5, socket_timeout=0.5
                 )
                 r_ok = bool(redis_client.ping())
                 h_ok = db_ok and r_ok
@@ -903,6 +903,11 @@ class AdminService:
         ) = await asyncio.to_thread(_probe_redis_uptime_sync)
 
         if not redis_counts_available:
+            if not db_ok:
+                raise AuthorityUnavailable(
+                    "OPS 06 fail-closed: neither Redis counters nor a database "
+                    "session is available."
+                )
             total_probes, healthy_probes = await self._read_database_uptime_counts(
                 db,
                 day_key,
@@ -979,7 +984,7 @@ class AdminService:
             if record_sample:
                 await db.commit()
             return total_probes, healthy_probes
-        except SQLAlchemyError as exc:
+        except (SQLAlchemyError, OSError, TimeoutError) as exc:
             raise AuthorityUnavailable(
                 "OPS 06 fail-closed: unable to read or persist uptime counters "
                 "in Redis or database."
