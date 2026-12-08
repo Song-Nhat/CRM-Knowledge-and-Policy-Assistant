@@ -86,6 +86,9 @@ class LLMGenerationResult:
     output_tokens: int = 0
     llm_calls_used: int = 1
     model_name: str = ""
+    dropped_passage_ids: tuple[str, ...] = ()
+    prompt_version: str = ""
+    estimated_input_tokens: int = 0
 
 
 @runtime_checkable
@@ -200,6 +203,13 @@ class AuditMeterPort(Protocol):
         detail: str | None = None,
         metadata: dict[str, object] | None = None,
     ) -> None: ...
+
+
+@runtime_checkable
+class IndexingDispatchPort(Protocol):
+    """Port for best-effort async semantic indexing dispatch after accepted ingestion."""
+
+    def enqueue_document_versions(self, document_version_ids: Sequence[str]) -> int: ...
 
 
 @runtime_checkable
