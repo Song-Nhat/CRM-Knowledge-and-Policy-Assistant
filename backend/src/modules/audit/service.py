@@ -106,6 +106,7 @@ class AuditService:
                 resource_id=r.resource_id,
                 outcome=r.outcome,
                 detail=r.detail,
+                metadata=dict(r.metadata_json or {}),
                 created_at=r.created_at,
             )
             for r in rows
@@ -114,7 +115,7 @@ class AuditService:
     async def summarize_month_usage(
         self, db: AsyncSession, month_key: str | None = None
     ) -> CostMeterSummaryResponse:
-        """Aggregate monthly packages, LLM calls, tokens, holds, and errors (OPS 06)."""
+        """Aggregate monthly packages, LLM calls, tokens, holds, errors, and VND cost (OPS 06)."""
         target_month = month_key or datetime.now(ZoneInfo(settings.APP_TIMEZONE)).strftime("%Y-%m")
         stmt = select(
             func.count(UsageCostMeter.id),
@@ -123,10 +124,11 @@ class AuditService:
             func.coalesce(func.sum(UsageCostMeter.output_tokens), 0),
             func.coalesce(func.sum(case((UsageCostMeter.is_hold.is_(True), 1), else_=0)), 0),
             func.coalesce(func.sum(case((UsageCostMeter.is_error.is_(True), 1), else_=0)), 0),
+            func.coalesce(func.sum(UsageCostMeter.estimated_cost_vnd), 0.0),
         ).where(UsageCostMeter.month_key == target_month)
-        total_pkg, total_calls, total_in, total_out, holds, errors = (
-            await db.execute(stmt)
-        ).one()
+        row = (await db.execute(stmt)).one()
+        total_pkg, total_calls, total_in, total_out, holds, errors = row[:6]
+        total_cost_vnd = round(float(row[6]), 4) if len(row) > 6 and row[6] is not None else 0.0
 
         return CostMeterSummaryResponse(
             month_key=target_month,
@@ -138,6 +140,7 @@ class AuditService:
             total_output_tokens=int(total_out),
             hold_count=int(holds),
             error_count=int(errors),
+            total_estimated_cost_vnd=max(0.0, total_cost_vnd),
         )
 
     def build_open_export_manifest(self) -> OpenExportResponse:
