@@ -5,6 +5,38 @@ from pydantic import BaseModel, Field
 from src.shared.enums import EvalPartition, ReleaseGate
 
 
+class EvaluationCaseOutcome(BaseModel):
+    """Single evaluated case outcome recorded under Chinese Wall isolation."""
+
+    case_id: str = Field(..., min_length=1, max_length=64)
+    category: str = Field(..., min_length=1, max_length=64)
+    is_answerable: bool = True
+    passed: bool = False
+    critical_error: bool = False
+    recall_at_5_hit: bool | None = None
+    applicability_ok: bool | None = None
+    grounding_ok: bool | None = None
+    completeness_ok: bool | None = None
+    useful_ok: bool | None = None
+    fabricated_on_unanswerable: bool = False
+    latency_ms: float = Field(default=0.0, ge=0.0)
+    detail: str | None = None
+
+
+class EvaluationCaseResultResponse(BaseModel):
+    """Persisted per-case evaluation diagnostic returned by GET /evaluation/runs/{run_id}/cases."""
+
+    id: int
+    run_id: str
+    case_id: str
+    partition: EvalPartition
+    category: str
+    is_answerable: bool
+    passed: bool
+    critical_error: bool
+    detail: str | None = None
+
+
 class EvaluationRunCreateRequest(BaseModel):
     """Submit isolated partition metrics (never mixes challenges with real_200)."""
 
