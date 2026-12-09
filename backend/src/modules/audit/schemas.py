@@ -1,7 +1,7 @@
 """Pydantic schemas for restricted audit inspection, OPS 06 metering, and OPS 08 export."""
 
 from datetime import datetime
-from typing import Literal
+from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -17,6 +17,7 @@ class AuditLogResponse(BaseModel):
     resource_id: str
     outcome: str
     detail: str | None = None
+    metadata: dict[str, Any] = Field(default_factory=dict)
     created_at: datetime
 
 
@@ -32,6 +33,7 @@ class CostMeterSummaryResponse(BaseModel):
     total_output_tokens: int
     hold_count: int
     error_count: int
+    total_estimated_cost_vnd: float = Field(default=0.0, ge=0.0)
 
 
 class TokenBudgetCheckResponse(BaseModel):

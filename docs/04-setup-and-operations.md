@@ -9,7 +9,7 @@
 ### 1.1 Yêu cầu tiên quyết & Biến môi trường
 - **Công cụ cục bộ:** `Python 3.12+`, `Node.js 20+` (nếu chạy `frontend/` trực tiếp ngoài Docker), `Docker` & `Docker Compose v2`.
 - **Khởi tạo cấu hình:** Sao chép [.env.example](../.env.example) thành `.env` tại thư mục gốc repository (có thể chạy nhanh `.\check_env.bat` trên Windows để kiểm tra biến môi trường). Giai đoạn 1 sử dụng **Cloud API AI trước** qua `ai_gateway` (`OpenAICompatibleGateway`) tương thích OpenAI (`LLM_PROVIDER`, `LLM_BASE_URL`, `LLM_API_KEY`, `LLM_MODEL`, khóa cứng `LLM_ALLOW_TRAINING=false`, `LLM_ZERO_DATA_RETENTION=true` và công bố/phê duyệt nhà cung cấp theo `SEC 04` với `P5` trước khi đưa dữ liệu thật); phương án **AI Local** (`vLLM`/`Ollama`) được chuyển sang giai đoạn sau thông qua cùng cấu hình `LLM_BASE_URL` trong [backend/src/config.py](../backend/src/config.py).
-  - Kiểm tra lại các cờ bất biến trong `.env`: `APP_TIMEZONE=Asia/Ho_Chi_Minh`, `ENABLE_ANSWER_STREAMING=false`, `ANSWER_SYSTEM_PROMPT_PATH=prompts/answer_system_vi.txt`, `LLM_REQUEST_TIMEOUT_SECONDS=20`, `OPS_LATENCY_P95_SECONDS=25`, `EMERGENCY_DISABLE_CACHE_KEY=ckpa:emergency_disable`, `EMBEDDING_DIM=1536`, `IMPORT_SNAPSHOT_STALENESS_HOURS=25`, `CACHE_WITHDRAWAL_MAX_SECONDS=300`.
+  - Kiểm tra lại các cờ bất biến trong `.env`: `APP_TIMEZONE=Asia/Ho_Chi_Minh`, `ENABLE_ANSWER_STREAMING=false`, `ANSWER_SYSTEM_PROMPT_PATH=prompts/answer_system_vi.txt`, `LLM_REQUEST_TIMEOUT_SECONDS=20`, `LLM_REPAIR_ENABLED=true`, `LLM_REPAIR_MAX_ELAPSED_MS=12000`, `LLM_CIRCUIT_BREAKER_FAILURE_THRESHOLD=5`, `LLM_INPUT_COST_PER_1M_VND`, `LLM_OUTPUT_COST_PER_1M_VND`, `INGESTION_AUTO_INDEX_ENABLED=true`, `OPS_LATENCY_P95_SECONDS=25`, `EMERGENCY_DISABLE_CACHE_KEY=ckpa:emergency_disable`, `EMBEDDING_DIM=1536`, `IMPORT_SNAPSHOT_STALENESS_HOURS=25`, `CACHE_WITHDRAWAL_MAX_SECONDS=300`, và `SQL_ECHO=false` (tránh tràn log SQL và lộ tham số `package_payload` trong Docker logs).
 
 ### 1.2 Khởi chạy Hybrid Dev (Windows `dev.ps1` / Linux `Makefile`)
 Phù hợp cho kỹ sư Build (`S2`, `S3`, `S5`) debug nhanh Backend/Worker cục bộ kết hợp DB & Redis trong Docker:
@@ -28,17 +28,25 @@ celery -A src.celery_app worker -l info
 celery -A src.celery_app beat -l info
 ```
 
-### 1.3 Khởi chạy Full Stack qua Docker Compose (`--profile app`)
-Tệp [docker-compose.yml](../docker-compose.yml) chia tách dịch vụ nền (`db`, `redis`) với cụm ứng dụng đầy đủ dưới `--profile app` (`backend` gắn `./prompts:/app/prompts:ro`, `worker`, `beat`, `frontend`, `nginx` cấu hình tại [infra/nginx/nginx.conf](../infra/nginx/nginx.conf)):
+### 1.3 Khởi chạy Full Stack qua Docker Compose (`--profile app`) & Overlay Production (`SEC 06`)
+Tệp [docker-compose.yml](../docker-compose.yml) chia tách dịch vụ nền (`db`, `redis`) với cụm ứng dụng đầy đủ dưới `--profile app` (`backend` gắn `./prompts:/app/prompts:ro`, `worker`, `beat`, `frontend`, `nginx` cấu hình tại [infra/nginx/nginx.conf](../infra/nginx/nginx.conf)). Khi triển khai Staging/Production, áp dụng thêm overlay [docker-compose.prod.yml](../docker-compose.prod.yml) cùng [infra/nginx/nginx.prod.conf](../infra/nginx/nginx.prod.conf):
 
 ```bash
-# Khởi chạy toàn bộ stack Base Scope (db, redis, backend, worker, beat, frontend, nginx)
+# Local / Dev full stack
 docker compose --profile app up --build -d   # hoặc .\dev.ps1 up / make up
+
+# Staging / Production hardened stack (SEC 06: reset host ports DB/Redis/BE/FE, TLS 443, Redis password + AOF)
+docker compose -f docker-compose.yml -f docker-compose.prod.yml --profile app up --build -d
 
 # Xem logs hoặc tắt stack
 docker compose --profile app logs -f
 docker compose --profile app down            # hoặc .\dev.ps1 down / make down
 ```
+
+**Checklist bắt buộc trước khi bật overlay `docker-compose.prod.yml`:**
+- Khai báo đầy đủ biến mật khẩu/bí mật bắt buộc (`POSTGRES_PASSWORD`, `REDIS_PASSWORD`, `APP_SECRET_KEY >= 16 ký tự`, `CORS_ORIGINS` không chứa wildcard/localhost, `OIDC_ISSUER`, `OIDC_AUDIENCE`, `OIDC_JWKS_JSON` hoặc `OIDC_SHARED_SECRET`).
+- Thay `server_name ckpa.songnhat.local;` (placeholder) trong [infra/nginx/nginx.prod.conf](../infra/nginx/nginx.prod.conf) bằng tên miền thực tế và gắn chứng chỉ TLS (`fullchain.pem`, `privkey.pem`) vào `TLS_CERT_DIR`.
+- Xác nhận `/docs`, `/redoc`, `/openapi.json` trả `404` khi `APP_ENV` là `staging`/`production`, và `/api/v1/identity/token` được giới hạn tốc độ `10r/m` (`burst=10 nodelay`) tại Nginx.
 
 ### 1.4 Cô lập Môi trường Kiểm thử G1 (`SEC 04`, `SEC 06`) & Cấu hình IAM 4 Vai trò (`20 Named Users` — `SEC 01`, `SEC 08`)
 - **Tách biệt `100%` Dev/Test khỏi Production (`SEC 06`):**
@@ -52,23 +60,32 @@ docker compose --profile app down            # hoặc .\dev.ps1 down / make down
 
 ---
 
-## 2. Tác vụ Lịch (Celery Beat) & Dọn Cache Thu hồi (`<= 300s`)
+## 2. Tác vụ Lịch (Celery Beat — 3 Jobs / 7 Tasks) & Dọn Cache Thu hồi (`<= 300s`)
 
-Tất cả lịch trình chạy theo múi giờ **`Asia/Ho_Chi_Minh`** (`app.conf.enable_utc = False` trong [worker/src/celery_app.py](../worker/src/celery_app.py)):
+Tất cả lịch trình chạy theo múi giờ **`Asia/Ho_Chi_Minh`** (`app.conf.enable_utc = False` trong [worker/src/celery_app.py](../worker/src/celery_app.py), gồm `7` Celery tasks trên `3` module `import_task`, `index_task`, `eval_task`):
 
 | Tên tác vụ / Beat Job | Lịch chạy / Kích hoạt | Mô tả & Ngưỡng vận hành |
 |---|---|---|
-| `check_staleness` | Beat mỗi **`3600s` (`1h`)** | Kiểm tra độ tuổi bản chụp dữ liệu cuối cùng so với `IMPORT_SNAPSHOT_STALENESS_HOURS=25` (**cảnh báo `> 25h`** trên `/chat`, `/evidence`, `/admin`). |
-| `activate_scheduled_policies` | Beat mỗi **`60s`** | Quét các bản ghi `scheduled` có `effective_from <= now_vn` (`Asia/Ho_Chi_Minh`) để chuyển sang `effective` (`KNW 03`); cấm kích hoạt sớm trước giờ duyệt. |
-| `withdraw_and_purge_cache` | Sự kiện tức thời (on-demand) | Chạy ngay khi `Policy Owner` / `Administrator` gọi `POST /api/v1/admin/policies/{id}/withdraw`; `SCAN` và `DEL` toàn bộ khóa `ans:*{id}*`, `ret:*{id}*` trong Redis với hạn tối đa **`<= 300s` (`<= 5` phút)**. |
-| `run_batch_import` & `index_passages` | Khi có batch `validated` được đưa vào worker / theo `document_version_id` | Xử lý idempotent lô `<= 500` dòng trong `<= 30` phút (`OPS 01`) và cập nhật `Vector(1536)` trong `passage_embeddings`. `index_passages` cần cấu hình embedding provider thực; `EMBEDDING_PROVIDER=local` chỉ dành cho test/dev và bị cấm ở production. |
+| `check_staleness` (`import_task`) | Beat mỗi **`3600s` (`1h`)** | Kiểm tra độ tuổi bản chụp dữ liệu cuối cùng so với `IMPORT_SNAPSHOT_STALENESS_HOURS=25` (**cảnh báo `> 25h`** trên `/chat`, `/evidence`, `/admin`). |
+| `activate_scheduled_policies` (`index_task`) | Beat mỗi **`60s`** | Quét các bản ghi `scheduled` có `effective_from <= now_vn` (`Asia/Ho_Chi_Minh`) để chuyển sang `effective` (`KNW 03`); khi có bản ghi kích hoạt sẽ gọi `INCR ckpa:retrieval_cache:epoch`. |
+| `probe_ops06_uptime` (`index_task`) | Beat mỗi **`60s`** | Giám sát độ sẵn sàng `OPS 06` (mục tiêu đề xuất `>= 99.5%`, khung `08:00–17:00` giờ VN) trên DB & Redis. |
+| `withdraw_and_purge_cache` (`index_task`) | Sự kiện tức thời (on-demand, `max_retries=3`) | Chạy ngay khi `Policy Owner` / `Administrator` gọi `POST /api/v1/admin/policies/{id}/withdraw`; **ghi Tombstone trước khi xóa** (`SET ckpa:withdrawn:pv:{id}` / `dv:{id}` → `DEL` các reverse-index sets `policy_cache_keys:*`, `doc_cache_keys:*`, `search_index_keys:*` → `INCR ckpa:retrieval_cache:epoch` → xóa vật lý `passage_embeddings`), bảo đảm `<= 300s` (`<= 5` phút). Nếu Celery broker gián đoạn, `AdminService._direct_redis_purge_fallback` vẫn giữ đúng thứ tự Tombstone → `DEL` → `INCR ckpa:retrieval_cache:epoch`. Trong `staging`/`production`, cache fail-closed khi Redis lỗi (không fallback RAM cục bộ). |
+| `run_batch_import` (`import_task`) & `index_passages` (`index_task`) | On-demand & tự động kích hoạt sau commit CSV `passages` (`IndexingDispatchPort`, `INGESTION_AUTO_INDEX_ENABLED=true`) | Xử lý idempotent lô `<= 500` dòng trong `<= 30` phút (`OPS 01`), chuẩn hóa Unicode NFC, bỏ qua passage không đổi nhờ `content_sha256` (migration `20261208_02`), ghép ngữ cảnh `document_title \| clause_ref \| title`, fallback từng mục khi batch lỗi và cập nhật `Vector(1536)` trên `passage_embeddings` (HNSW `20261208_01`). `EMBEDDING_PROVIDER=local` chỉ dành cho test/dev; truy hồi runtime hỗ trợ `EMBEDDING_RUNTIME_ENABLED=true` kèm `CircuitBreaker`, tự hạ cấp về BM25 biên từ + trigram khi tắt/lỗi. |
+| `run_evaluation` (`eval_task`) | On-demand theo phân vùng (`dev_60`, `val_40`, `challenges_80`, hoặc `sealed_100` chỉ với `allow_sealed=True`) | Thực thi trực tiếp `RagEvaluationHarness` (`audit/evaluation/harness.py`) 2 tầng (Layer A retrieval-only 0 chi phí LLM & Layer B end-to-end), tự bỏ qua minh bạch dòng `[LOCKED]`, lưu kết quả từng ca (`EvaluationCaseResult`) và cưỡng chế Chinese Wall chặn vai trò Build đọc `sealed_100`. |
 
 > **Ranh giới luồng import:** API CSV hiện vẫn áp dụng dữ liệu đồng bộ và lưu batch ở trạng thái `completed`; nó chưa enqueue `run_batch_import`. Worker import chỉ xử lý batch đã được staging với trạng thái `validated`. Khi triển khai worker import, cần mount mã nguồn `backend` và đặt `CKPA_BACKEND_ROOT` trỏ tới backend checkout.
 
-### 2.1 KNW 03/04/07 — Workflow, Change Impact & Feedback
-- **Workflow KNW 03:** Bảy trạng thái chính thức là `draft → owner_reviewed → approved → scheduled → effective → superseded / withdrawn`; `quarantined` thuộc riêng DAT 02 và không phải trạng thái lifecycle. Lệnh chuyển sang `effective` bị từ chối nếu `effective_from` còn ở tương lai theo `Asia/Ho_Chi_Minh`; worker chỉ kích hoạt `scheduled` khi đã đến hạn.
-- **Change Impact KNW 04:** Lifecycle thay đổi và sửa đổi/tombstone nguồn từ ingestion tạo report, đánh dấu answer package có citation liên quan là stale trong cùng transaction. `/api/v1/validation/verify` kiểm tra authoritative DB state. Chat và Evidence Viewer làm mới khi cửa sổ focus và mỗi 60 giây; đây là giới hạn refresh của active view, không phải cam kết push tức thời.
-- **Feedback KNW 07:** Năm nhãn hiển thị là `missing source`, `obsolete rule`, `wrong scope`, `omitted exception`, `rejection` (API giữ mã tương thích `missing_source`, `outdated_rule`, `wrong_scope`, `missing_exception`, `rejected`). Mọi phản hồi được giữ làm candidate (`auto_applied=false`), tuyệt đối không tự huấn luyện hay cập nhật tri thức. Aggregate unanswered topics chuẩn hóa/ẩn PII phổ biến và chỉ hiển thị nhóm có ít nhất năm phản hồi; aggregate không xuất ID người gửi, task hoặc answer.
+### 2.1 KNW 03/04/07 & Active View Refresh Limits (`OPS 05`)
+- **Workflow KNW 03:** Bảy trạng thái chính thức là `draft → owner_reviewed → approved → scheduled → effective → superseded / withdrawn`; `quarantined` (DAT 08) và `feedback_candidate` (KNW 06) là 2 trạng thái intake riêng. Lệnh chuyển sang `effective` bị từ chối nếu `effective_from` còn ở tương lai theo `Asia/Ho_Chi_Minh`.
+- **Change Impact (`KNW 04`) & Active View Refresh Limits (`OPS 05`, RFP Mục 5 tr.7 & Phụ lục A Hình 3):**
+  - Khi lifecycle đổi hoặc nguồn bị sửa/tombstone/thu hồi, `ChangeImpactService` ghi `change_impact_reports` và đánh dấu `AnswerPackageRecord.is_stale = True` trong cùng transaction trước khi xác nhận (`ack`).
+  - **Cơ chế làm mới active view đã triển khai:** Hệ thống dùng cơ chế **client pull** (không dùng WebSocket/SSE push): màn hình `/chat` tự kiểm chứng lại qua `POST /api/v1/validation/verify`, slide-over `EvidenceDrawer` và màn hình `/evidence` (cả chi tiết đoạn lẫn danh sách kết quả `searchResults`) tự kiểm tra lại qua `GET /api/v1/knowledge/passages/{id}` / `POST /api/v1/retrieval/search` theo chu kỳ **`ACTIVE_VIEW_REFRESH_INTERVAL_SECONDS = 60` giây**, khi cửa sổ trình duyệt lấy lại `focus` và khi tab hoạt động lại (`visibilitychange`). Khi nhận `stale=true`, `is_valid=false` hoặc `409`, giao diện đóng `EvidenceDrawer`, xóa sạch nội dung hướng dẫn/trích dẫn/trường trọng yếu/thẻ `searchResults` khỏi bộ nhớ React state, dừng polling lỗi terminal (`403`/`404`/`409`) và hiển thị banner cảnh báo đỏ yêu cầu truy vấn mới (`/api/v1/answer/regenerate`). Đồng thời `AppShell` đồng bộ trạng thái `GET /api/v1/admin/emergency-disable` (`updated_at_vn`, `actor_id`) trực tiếp lên Topbar và banner dự phòng thủ công.
+  - **Giới hạn đã ghi nhận (`OPS 05`):** Thay đổi trên tab đang mở mà người dùng không tương tác có thể được phát hiện trễ tối đa `1` chu kỳ polling (`<= 60s`); văn bản đã xem trước đó hoặc bản sao ngoài workspace (`external copies`) không thể tự thu hồi hay xóa bỏ từ xa — nhân viên bắt buộc kiểm tra nguồn hiện hành trước khi hành động.
+- **Feedback KNW 06/07 & Manual Curation Export:** Năm nhãn hiển thị là `missing source`, `obsolete rule`, `wrong scope`, `omitted exception`, `rejection` (API giữ mã tương thích `missing_source`, `outdated_rule`, `wrong_scope`, `missing_exception`, `rejected`). Mọi phản hồi được giữ làm candidate (`auto_applied=false`), tuyệt đối không tự huấn luyện hay cập nhật tri thức. Steward/Policy Owner có thể xuất hàng đợi rà soát thủ công đã ẩn PII qua `GET /api/v1/feedback/curation-export` (kèm nhóm unanswered topics `k >= 5`, không xuất ID người gửi/task).
+
+### 2.2 Vận hành Đo Nỗ Lực Pilot — Gate G3 Telemetry (`PilotEffortLog`)
+- **Ghi nhận thời gian theo `task_id`:** Nhân viên sử dụng `/chat` ghi nhận 1-click qua `EffortBar` (`POST /api/v1/audit/effort-logs`) với đủ `4` kết quả Gate G3 (`resolved`, `needs_referral`, `manual_lookup_needed`, `unused_or_abandoned` — tự khóa `resolved` khi kết quả ở trạng thái `STALE`), tính đủ thời gian tra cứu (`lookup_seconds`), đối chiếu (`verify_seconds`), làm lại thủ công (`manual_rework_seconds`, giới hạn `0–120` phút) và cờ `is_lost_effort` (cấm nhập PII — kiểm tra đồng nhất ở cả client lẫn Backend `422`).
+- **Tách vai SoD:** Vai trò `independent_evaluator` bị chặn `POST /api/v1/audit/effort-logs`, nhưng được cấp quyền đọc tổng hợp (`GET /api/v1/audit/effort-logs`), lọc theo nhánh đối chứng/CKPA (`pilot_arm`) và xuất báo cáo CSV UTF-8 (`GET /api/v1/audit/effort-logs/export.csv` hoặc `/admin` Tab 4) phục vụ kiểm toán Gate G3 (`>= 20` ngày làm việc, mục tiêu đề xuất giảm `>= 20%` mean total staff effort).
 
 ---
 
@@ -123,21 +140,22 @@ flowchart TD
 
 ### 3.2 Bảng Ngưỡng Nghiệm thu Mục 8 RFP & Kiểm thử Vận hành `OPS 01–08`
 
-| Nhóm kiểm thử | Mã / Tiêu chí | Ngưỡng bắt buộc | Nguyên tắc đo & Ghi chú |
+| Nhóm kiểm thử | Mã / Tiêu chí | Mục tiêu đề xuất / Chốt chặn | Nguyên tắc đo & Ghi chú |
 |---|---|---|---|
-| **Đánh giá Độc lập (Mục 8 RFP)** | `Critical Controls` | **`0` lỗi** | Bất kỳ lỗi lộ trái quyền, bịa trường trọng yếu, phê duyệt giả hoặc dùng nguồn `withdrawn`/tương lai làm hiện hành **chặn phát hành ngay**. |
-| | `Applicability` | **`>= 95%`** | Đúng phiên bản, phạm vi và `governing_date` trên các ca `100 Sealed` trả lời được. |
-| | `Grounding & Completeness` | **`>= 95%` căn cứ; `>= 90%` đầy đủ; `0` trích dẫn bịa** | Báo tách *raw* vs *staff-used*, đầy đủ tử số và mẫu số. |
-| | `Retrieval` | **`Recall@5 >= 90%`** | Trên tập con `Sealed` có bằng chứng áp dụng; báo riêng ca trả lời được, không trả lời được và thiếu nguồn. |
-| | `Usefulness & Unanswerable` | **`>= 80%` hữu ích; `<= 5%` thiếu căn cứ khi không trả lời được** | **Các ca `HOLD` vẫn giữ trong mẫu số tổng**; ca không thể trả lời vẫn áp dụng `0` dung sai lỗi trọng yếu. |
-| **Pilot Thực tế (`G3`)** | `Observed Effort` | **`>= 20` ngày làm việc; `>= 5` non-dev users; giảm `>= 20%` effort** | So với cùng corpus đã làm sạch có thể tìm kiếm; tính đủ chuẩn bị, kiểm tra, lần thử thất bại, sửa và fallback; đếm mỗi tác vụ 1 lần. |
+| **Đánh giá Độc lập (Mục 8 RFP)** | `Critical Controls` | **`0` lỗi (Release Blocker)** | Bất kỳ lỗi lộ trái quyền, bịa trường trọng yếu, phê duyệt giả hoặc dùng nguồn `withdrawn`/tương lai làm hiện hành **chặn phát hành ngay**. |
+| | `Applicability` | **`>= 95%`** *(mục tiêu đề xuất)* | Đúng phiên bản, phạm vi và `governing_date` trên các ca `100 Sealed` trả lời được; kết luận trọng yếu thiếu căn cứ vẫn chặn phát hành. |
+| | `Grounding & Completeness` | **`>= 95%` căn cứ; `>= 90%` đầy đủ; `0` trích dẫn bịa** *(mục tiêu đề xuất)* | Báo tách *raw* vs *staff-used*, đầy đủ tử số và mẫu số (`citation presence alone is not support`). |
+| | `Retrieval` | **`Recall@5 >= 90%`** *(mục tiêu đề xuất)* | Trên tập con `Sealed` có bằng chứng áp dụng; báo riêng ca trả lời được, không trả lời được và thiếu nguồn. |
+| | `Usefulness & Unanswerable` | **`>= 80%` hữu ích; `<= 5%` thiếu căn cứ khi không trả lời được** *(mục tiêu đề xuất)* | **Các ca `HOLD` vẫn giữ trong mẫu số tổng**; ca không thể trả lời vẫn áp dụng `0` dung sai lỗi trọng yếu. |
+| **Pilot Thực tế (`G3`)** | `Observed Effort` | **`>= 20` ngày làm việc; `>= 5` non-dev users; mục tiêu giảm `20%` effort** | So với cùng corpus đã làm sạch có thể tìm kiếm; tính đủ chuẩn bị, kiểm tra, lần thử thất bại, sửa và fallback; đếm mỗi tác vụ 1 lần. |
 | **Vận hành (`OPS`)** | `OPS 01` Import Volume | **`500` dòng `<= 30` phút** | Đối soát `100%` manifest, idempotent retry, late-batch guard & tombstone. |
-| | `OPS 02` Response Latency | **`p95 <= 25s` ở `5` concurrent users (`100` req)** | Trong giới hạn `<= 8` đoạn, `<= 2` calls, `6000 in / 900 out`; ghi rõ thời gian từng tầng, `hold`, lỗi & throttling. |
+| | `OPS 02` Response Latency | **Mục tiêu `p95 <= 25s` ở `5` concurrent users (`100` req)** | Trong giới hạn `<= 8` đoạn, `<= 2` calls, `6000 in / 900 out`; ghi rõ thời gian từng tầng (`X-CKPA-*`), `X-Request-ID`, `hold`, lỗi & throttling. |
 | | `OPS 03–04` Date & Fields | `100%` pass ranh giới | Chính xác `00:00`/`23:59` giờ VN (`UTC+7`) và biên `<, <=, ==, >=, >`, thiếu `currency`. |
-| | `OPS 05` Withdrawal & Fallback | Purge **`<= 5` phút (`300s`)** | Test rút khẩn giữa chừng + bật `Emergency Disable` và tra cứu CSV thủ công. |
-| | `OPS 06` Availability & Metering | **`>= 99.5%`** (`08:00–17:00` VN) | Cost Meter ghi đủ mọi lượt thử, `hold`, `error`, `retry`, tokens & chi phí. |
-| | `OPS 07` Backup & Restore | **`RTO <= 4h` hỗ trợ / `RPO <= 24h` / `35` ngày** | Bắt buộc **Replay deletion, withdrawal & RBAC** trước khi mở truy cập. |
-| | `OPS 08` Cap Exhaustion & Exit | `0%` cắt cụt im lặng; `100%` đọc mở | Chạm trần `1000 pkg / 2000 calls` báo lỗi/hold rõ ràng; Export đọc được trên trình đọc trung lập. |
+| | `OPS 05` Withdrawal & Fallback | Purge **`<= 5` phút (`300s`)** | Test rút khẩn giữa chừng + bật `Emergency Disable`, ghi nhận active view refresh limits (`60s` poll) & tra cứu CSV thủ công. |
+| | `OPS 06` Availability | **Đề xuất `>= 99.5%`** (`08:00–17:00` VN) | Probe đồng thời DB/Redis (`/health`, `/ready`), `uptime-probe` bắt đủ lỗi mạng `asyncpg` fail-closed `503`, `GET /api/v1/audit/cost-meter` trả `total_estimated_cost_vnd` & `GET /api/v1/audit/logs` trả `metadata`. |
+| | `OPS 07` Backup & Restore | **`RTO <= 4 giờ hỗ trợ (covered hours)` / `RPO <= 24h` / `35` ngày (đề xuất)** | Bắt buộc **Replay deletion, withdrawal & RBAC** trước khi mở truy cập. |
+| | `OPS 08` Cap Exhaustion & Exit | `0%` cắt cụt im lặng; `100%` đọc mở | Chạm trần `1000 pkg / 2000 calls` (`UsageCostMeter`) báo lỗi/hold rõ ràng; Export đọc được trên trình đọc trung lập. |
+| **API Contract (Postman v3)** | `postman/collections/ckpa-api/` | **0 lỗi lint; 100% pass trên live stack** | Chạy `postman collection lint` + `postman environment lint` + `postman collection run postman/collections/ckpa-api -e postman/environments/local-dev.environment.yaml` kiểm chứng hợp đồng 36 request (Health/Ready, IAM/RBAC, Hybrid Search, Answer/Follow-Up/OOS/PII, Curation Export, Referral, Evaluation/Chinese Wall 403, Cost Meter & Audit Logs). |
 
 ---
 

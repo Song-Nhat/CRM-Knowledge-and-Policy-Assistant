@@ -1,0 +1,21 @@
+$kind: http-request
+name: POST Token (Independent Evaluator S4)
+method: POST
+url: '{{base_url}}/api/v1/identity/token'
+order: 4000
+headers:
+  - key: Content-Type
+    value: application/json
+body:
+  type: json
+  content: |-
+    {
+      "id_token": "sso:songnhat:g1:s4-quy-hai"
+    }
+scripts:
+  - type: afterResponse
+    language: text/javascript
+    code: |-
+      pm.test('Evaluator token issued (200)', () => pm.response.to.have.status(200));
+      const body = pm.response.json();
+      pm.environment.set('evaluator_token', body.access_token);

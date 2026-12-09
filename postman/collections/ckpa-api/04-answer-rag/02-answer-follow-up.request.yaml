@@ -1,0 +1,30 @@
+$kind: http-request
+name: POST Answer Follow-Up
+method: POST
+url: '{{base_url}}/api/v1/answer/follow-up'
+order: 2000
+auth:
+  type: bearer
+  credentials:
+    - key: token
+      value: '{{reader_token}}'
+headers:
+  - key: Content-Type
+    value: application/json
+body:
+  type: json
+  content: |-
+    {
+      "question": "Nếu quá thời hạn báo giá thì cần làm gì?",
+      "task_id": "{{last_task_id}}"
+    }
+scripts:
+  - type: afterResponse
+    language: text/javascript
+    code: |-
+      pm.test('Follow-up returns 200 preserving task_id', () => {
+        pm.response.to.have.status(200);
+        const body = pm.response.json();
+        pm.expect(body.task_id).to.eql(pm.environment.get('last_task_id'));
+        pm.expect(body.llm_calls_used).to.be.at.most(2);
+      });

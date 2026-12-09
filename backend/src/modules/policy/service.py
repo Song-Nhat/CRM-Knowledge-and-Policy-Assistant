@@ -401,21 +401,28 @@ class PolicyService:
                 continue
             visible_pvs.append((pv, tier))
 
-        candidates = [
-            ApplicabilityCandidate(
-                version_id=pv.document_version_id,
-                policy_id=pv.policy_id,
-                authority_tier=tier,
-                status=PolicyLifecycleStatus(pv.status),
-                effective_from=pv.effective_from,
-                effective_to=pv.effective_to,
-                scope=pv.scope,
+        candidates: list[ApplicabilityCandidate] = []
+        seen_candidate_keys: set[tuple[str, str | None]] = set()
+        for pv, tier in visible_pvs:
+            cand_key = (pv.document_version_id, pv.policy_id)
+            if cand_key in seen_candidate_keys:
+                continue
+            seen_candidate_keys.add(cand_key)
+            candidates.append(
+                ApplicabilityCandidate(
+                    version_id=pv.document_version_id,
+                    policy_id=pv.policy_id,
+                    authority_tier=tier,
+                    status=PolicyLifecycleStatus(pv.status),
+                    effective_from=pv.effective_from,
+                    effective_to=pv.effective_to,
+                    scope=pv.scope,
+                )
             )
-            for pv, tier in visible_pvs
-        ]
 
-        visible_pv_ids = [pv.id for pv, _ in visible_pvs]
+        visible_pv_ids = list(dict.fromkeys(pv.id for pv, _ in visible_pvs))
         critical_fields: list[CriticalFieldItem] = []
+        seen_cf_ids: set[str] = set()
         if visible_pv_ids:
             cf_rows = (
                 await db.execute(
@@ -427,11 +434,14 @@ class PolicyService:
                 )
             ).scalars().all()
             for r in cf_rows:
+                if r.id in seen_cf_ids:
+                    continue
                 audiences = [a.strip() for a in r.audience.split(",") if a.strip()]
                 if not check_policy_audience(user, audiences):
                     continue
                 if is_reader_only and r.status not in allowed_reader_statuses:
                     continue
+                seen_cf_ids.add(r.id)
                 critical_fields.append(self._to_critical_field_item(r))
 
         return candidates, critical_fields

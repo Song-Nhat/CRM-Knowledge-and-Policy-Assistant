@@ -772,6 +772,7 @@ def _summarize_results(
     records: list[RequestTelemetry],
     wall_time_s: float,
     mode: str,
+    target_release_tag: str = "v0.3.7-g2-rc",
 ) -> dict[str, Any]:
     latencies = sorted(r.latency_s for r in records)
     p95_s = round(_percentile(latencies, 95.0), 6)
@@ -835,7 +836,7 @@ def _summarize_results(
     return {
         "ticket": "CKPA-99",
         "requirement": "OPS 02 / G2-AC03 / Section 2 Limits",
-        "target_release_tag": "v0.3.0-g2-rc",
+        "target_release_tag": target_release_tag,
         "mode": mode,
         "ops02_passed": ops02_passed,
         "execution_scope": (
@@ -961,6 +962,7 @@ def run_benchmark(
     *,
     mode: str = "pipeline",
     base_url: str = "http://127.0.0.1:8000",
+    target_release_tag: str = "v0.3.7-g2-rc",
     json_out: Path | None = None,
     md_out: Path | None = None,
     transport: httpx.AsyncBaseTransport | None = None,
@@ -975,7 +977,9 @@ def run_benchmark(
         )
     else:
         records, wall_s = asyncio.run(_run_pipeline_benchmark(cases))
-    summary = _summarize_results(records, wall_s, mode=mode)
+    summary = _summarize_results(
+        records, wall_s, mode=mode, target_release_tag=target_release_tag
+    )
     if json_out is not None:
         json_out.parent.mkdir(parents=True, exist_ok=True)
         payload = {"summary": summary, "requests": [asdict(r) for r in records]}
@@ -991,6 +995,11 @@ def main() -> int:
     parser.add_argument("--mode", default="pipeline", choices=["pipeline", "http"])
     parser.add_argument("--base-url", default="http://127.0.0.1:8000")
     parser.add_argument(
+        "--target-release-tag",
+        default="v0.3.7-g2-rc",
+        help="Target RC tag stamped into the benchmark JSON/Markdown report.",
+    )
+    parser.add_argument(
         "--json-out",
         type=Path,
         default=_BACKEND_DIR / "tests" / "ops" / "CKPA-99_OPS02_Benchmark_Log.json",
@@ -1004,6 +1013,7 @@ def main() -> int:
     summary = run_benchmark(
         mode=args.mode,
         base_url=args.base_url,
+        target_release_tag=args.target_release_tag,
         json_out=args.json_out,
         md_out=args.md_out,
     )

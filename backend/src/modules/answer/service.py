@@ -5,7 +5,7 @@ import inspect
 import re
 import time
 import uuid
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import date
@@ -15,8 +15,18 @@ from typing import Any, cast
 from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from src.ai_gateway.embeddings import embed_query_safe
+from src.ai_gateway.prompts import (
+    PromptSnapshot,
+    compute_prompt_version,
+    get_default_prompt_registry,
+)
 from src.config import settings
-from src.modules.answer.citation_ux import count_vietnamese_words, normalize_vietnamese_nfc
+from src.modules.answer.citation_ux import (
+    assess_guidance_length,
+    count_vietnamese_words,
+    normalize_vietnamese_nfc,
+)
 from src.modules.answer.models import AnswerCitationRecord, AnswerPackageRecord
 from src.modules.answer.schemas import AnswerCitation, AnswerPackage, AnswerQueryRequest
 from src.modules.answer.validation.service import ValidationService
@@ -34,16 +44,18 @@ from src.modules.policy.selection.schemas import ScopeDimensions
 from src.modules.policy.selection.service import SelectionService
 from src.modules.policy.service import PolicyService
 from src.shared.auth import AuthenticatedUser
+from src.shared.callbacks import CallbackManager, PipelineStageEvent
 from src.shared.contracts import (
     AuditMeterPort,
     HybridQuerySpec,
     LLMGenerationRequest,
+    LLMGenerationResult,
     LLMGeneratorPort,
     PolicyGatePort,
     RetrievalPort,
     ValidationGatePort,
 )
-from src.shared.enums import AnswerStatus, UserRole
+from src.shared.enums import AnswerStatus, PolicyLifecycleStatus, UserRole
 from src.shared.exceptions import AccessDenied
 from src.shared.injection_guard import (
     UntrustedSource,
@@ -121,9 +133,101 @@ def parse_scope_dimensions_6dim(scope_str: str) -> dict[str, str]:
     return parsed
 
 
+_DEFAULT_ALL_SCOPE = (
+    "company:SN;branch:all;role:all;"
+    "customer_category:all;product:all;transaction_scope:all"
+)
+
+_NON_RECOVERABLE_HOLD_MARKERS: tuple[str, ...] = (
+    "withdrawn",
+    "tombston",
+    "quarantin",
+    "access_denied",
+    "audience",
+    "emergency",
+    "leak",
+    "sc-09",
+    "secret",
+    "injection",
+    "conflict",
+    "dat 05",
+    "dat 08",
+    "attachment",
+    "scheduled",
+    "draft",
+    "superseded",
+    "not_effective",
+    "unconfigured",
+    "circuit_open",
+    "token_budget",
+    "quota",
+    "timeout",
+    "gateway_error",
+    "thu hồi",
+    "quyền",
+)
+
+_RECOVERABLE_HOLD_MARKERS: tuple[str, ...] = (
+    "llm_invalid_output",
+    "llm_empty_guidance",
+    "verbatim",
+    "citation",
+    "trích dẫn",
+    "nguyên văn",
+    "critical_field",
+    "critical field",
+    "trường trọng yếu",
+    "missing_citation",
+)
+
+
+def compute_estimated_cost_vnd(input_tokens: int, output_tokens: int) -> float:
+    """Calculate estimated VND cost from configured per-1M token pricing."""
+    in_tok = max(0, input_tokens)
+    out_tok = max(0, output_tokens)
+    if in_tok == 0 and out_tok == 0:
+        return 0.0
+    raw = (
+        in_tok * settings.LLM_INPUT_COST_PER_1M_VND
+        + out_tok * settings.LLM_OUTPUT_COST_PER_1M_VND
+    ) / 1_000_000.0
+    return round(raw, 4)
+
+
+def _is_recoverable_hold_reason(
+    hold_reason: str | None,
+    *,
+    authoritative_passages: dict[str, PassageSummary] | None = None,
+) -> bool:
+    """Return True only when failure is a repairable LLM output/citation/CF omission glitch."""
+    if not hold_reason:
+        return False
+    lowered = hold_reason.lower()
+    if any(marker in lowered for marker in _NON_RECOVERABLE_HOLD_MARKERS):
+        return False
+    if authoritative_passages is not None:
+        if not authoritative_passages:
+            return False
+        for p in authoritative_passages.values():
+            if (
+                p.is_tombstoned
+                or not p.has_essential_attachments
+                or p.status
+                in {
+                    PolicyLifecycleStatus.WITHDRAWN,
+                    PolicyLifecycleStatus.QUARANTINED,
+                    PolicyLifecycleStatus.DRAFT,
+                    PolicyLifecycleStatus.OWNER_REVIEWED,
+                    PolicyLifecycleStatus.APPROVED,
+                }
+            ):
+                return False
+    return any(marker in lowered for marker in _RECOVERABLE_HOLD_MARKERS)
+
+
 @dataclass(frozen=True, slots=True)
 class PipelineStageTimings:
-    """Measured per-stage durations (ms) and token usage for OPS 02/06 telemetry."""
+    """Measured per-stage durations (ms) and token usage for OPS 02/06/08 telemetry."""
 
     layer1_guard_quota_ms: float = 0.0
     layer2_policy_gate_ms: float = 0.0
@@ -135,6 +239,12 @@ class PipelineStageTimings:
     total_ms: float = 0.0
     input_tokens: int = 0
     output_tokens: int = 0
+    prompt_version: str = ""
+    dropped_passage_ids: tuple[str, ...] = ()
+    repair_attempted: bool = False
+    repair_succeeded: bool = False
+    guidance_length_status: str = ""
+    estimated_cost_vnd: float = 0.0
 
     def as_dict(self) -> dict[str, float]:
         """Return stage duration timings (ms) as a JSON-serializable dict."""
@@ -188,9 +298,63 @@ def bound_deterministic_critical_fields(
     return bounded, (" ".join(warnings) if warnings else None)
 
 
+def _dedupe_and_prioritize_critical_fields(
+    fields: Sequence[CriticalFieldItem],
+    passages: Sequence[PassageSummary],
+    question: str,
+) -> list[CriticalFieldItem]:
+    """Deduplicate critical fields by field_id and rank passage/query-relevant fields first."""
+    unique: list[CriticalFieldItem] = []
+    seen_ids: set[str] = set()
+    for cf in fields:
+        if cf.field_id not in seen_ids:
+            seen_ids.add(cf.field_id)
+            unique.append(cf)
+    if len(unique) <= settings.ANSWER_MAX_PASSAGES:
+        return unique
+    dv_rank = {p.document_version_id: idx for idx, p in enumerate(passages)}
+    q_tokens = set(re.findall(r"\w{2,}", question.lower()))
+
+    def _sort_key(item: tuple[int, CriticalFieldItem]) -> tuple[int, int, int]:
+        orig_idx, cf = item
+        hay = f"{cf.field_name} {cf.source_clause} {cf.value}".lower()
+        overlap = sum(1 for tok in q_tokens if tok in hay)
+        return (-overlap, dv_rank.get(cf.document_version_id, len(passages)), orig_idx)
+
+    return [cf for _, cf in sorted(enumerate(unique), key=_sort_key)]
+
+
 def _format_scope_from_dimensions(dims: ScopeDimensions) -> str:
     data = dims.model_dump()
     return ";".join(f"{k}:{data.get(k) or 'all'}" for k in _SCOPE_DIMENSION_KEYS)
+
+
+def _port_supports_db(port: RetrievalPort) -> bool:
+    """Return True when a RetrievalPort implementation accepts a DB session argument."""
+    params = inspect.signature(port.search_hybrid).parameters
+    return "db" in params or any(
+        p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()
+    )
+
+
+async def _invoke_retrieval_search(
+    port: RetrievalPort,
+    user: AuthenticatedUser,
+    spec: HybridQuerySpec,
+    *,
+    db: AsyncSession | None = None,
+    query_embedding: Sequence[float] | None = None,
+) -> list[PassageSummary]:
+    """Dispatch RetrievalPort.search_hybrid via signature inspection (supports 2-arg stubs)."""
+    params = inspect.signature(port.search_hybrid).parameters
+    accepts_var_kw = any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
+    kwargs: dict[str, object] = {}
+    if db is not None and (accepts_var_kw or "db" in params):
+        kwargs["db"] = db
+    if query_embedding is not None and (accepts_var_kw or "query_embedding" in params):
+        kwargs["query_embedding"] = query_embedding
+    search_fn = cast(Callable[..., Awaitable[list[PassageSummary]]], port.search_hybrid)
+    return await search_fn(user, spec, **kwargs)
 
 
 class AnswerOrchestratorService:
@@ -204,6 +368,8 @@ class AnswerOrchestratorService:
         validation_gate: ValidationGatePort | None = None,
         audit_meter: AuditMeterPort | None = None,
         selection_service: SelectionService | None = None,
+        query_embedder: Callable[[str], Awaitable[Sequence[float] | None]] | None = None,
+        callback_manager: CallbackManager | None = None,
     ) -> None:
         self._policy_service = PolicyService()
         self._policy_gate: PolicyGatePort = policy_gate or self._policy_service
@@ -217,6 +383,10 @@ class AnswerOrchestratorService:
         self._llm_generator: LLMGeneratorPort | None = llm_generator
         self._validation_gate: ValidationGatePort = validation_gate or ValidationService()
         self._audit_meter: AuditMeterPort = audit_meter or AuditService()
+        self._query_embedder: Callable[[str], Awaitable[Sequence[float] | None]] = (
+            query_embedder or embed_query_safe
+        )
+        self._callback_manager: CallbackManager | None = callback_manager
         self._prompt_cache: dict[str, tuple[int, int, str]] = {}
 
     @property
@@ -224,35 +394,34 @@ class AnswerOrchestratorService:
         """Return the current async context's stage timings without cross-request races."""
         return _LAST_STAGE_TIMINGS.get()
 
-    def load_system_prompt(self, prompt_path: str | Path | None = None) -> str:
-        """Load the authoritative Vietnamese system prompt with mtime-safe caching."""
+    def load_system_prompt_snapshot(
+        self, prompt_path: str | Path | None = None
+    ) -> PromptSnapshot:
+        """Load the validated, SHA-256-versioned Vietnamese system prompt via PromptRegistry."""
         raw_path = Path(prompt_path or settings.ANSWER_SYSTEM_PROMPT_PATH)
         candidates = (
             (raw_path,)
             if raw_path.is_absolute()
             else (raw_path, _BACKEND_ROOT / raw_path, _REPO_ROOT / raw_path)
         )
+        registry = get_default_prompt_registry()
         for candidate in candidates:
             if candidate.is_file():
-                resolved_key = str(candidate.resolve())
-                stat = candidate.stat()
-                cached = self._prompt_cache.get(resolved_key)
-                if (
-                    cached is not None
-                    and cached[0] == stat.st_mtime_ns
-                    and cached[1] == stat.st_size
-                ):
-                    return cached[2]
-                text = candidate.read_text(encoding="utf-8").strip()
-                self._prompt_cache[resolved_key] = (stat.st_mtime_ns, stat.st_size, text)
-                return text
+                return registry.get_snapshot(candidate, validate_contract=True)
         raise FileNotFoundError(f"Answer system prompt file not found: {raw_path}")
+
+    def load_system_prompt(self, prompt_path: str | Path | None = None) -> str:
+        """Load the authoritative Vietnamese system prompt with atomic mtime-safe caching."""
+        return self.load_system_prompt_snapshot(prompt_path).content
 
     def build_untrusted_prompt_envelope(
         self,
         question: str,
-        passages: list[PassageSummary],
+        passages: Sequence[PassageSummary],
         critical_fields: list[CriticalFieldItem],
+        *,
+        previous_question: str | None = None,
+        repair_feedback: str | None = None,
     ) -> str:
         """Isolate untrusted question/passages from system rules with explicit XML boundaries."""
         safe_question = _escape_xml_value(question)
@@ -285,9 +454,25 @@ class AnswerOrchestratorService:
         ]
         passages_xml = "\n".join(passage_blocks) if passage_blocks else "  <!-- none -->"
         cf_xml = "\n".join(cf_blocks) if cf_blocks else "  <!-- none -->"
+        extra_sections: list[str] = []
+        if previous_question:
+            extra_sections.append(
+                f"<previous_question>\n{_escape_xml_value(previous_question)}\n"
+                "</previous_question>\n"
+            )
+        if repair_feedback:
+            extra_sections.append(
+                "<repair_feedback>\n"
+                f"{_escape_xml_value(repair_feedback)}\n"
+                "Hãy sửa duy nhất lỗi trên: trả JSON hợp lệ, trích nguyên văn chính xác từ "
+                "<retrieved_passages> và giữ đúng mọi giá trị trong <critical_fields>.\n"
+                "</repair_feedback>\n"
+            )
+        extra_xml = ("\n" + "\n".join(extra_sections)) if extra_sections else ""
         return (
             "<prompt_envelope>\n"
-            f"<user_question>\n{safe_question}\n</user_question>\n\n"
+            f"<user_question>\n{safe_question}\n</user_question>\n"
+            f"{extra_xml}\n"
             f"<retrieved_passages>\n{passages_xml}\n</retrieved_passages>\n\n"
             f"<critical_fields>\n{cf_xml}\n</critical_fields>\n"
             "</prompt_envelope>"
@@ -435,6 +620,8 @@ class AnswerOrchestratorService:
         emergency_disabled: bool = False,
         emergency_disable_checker: Callable[[], Awaitable[bool]] | None = None,
         is_regenerate: bool = False,
+        is_follow_up: bool = False,
+        snapshot_age_hours: float | None = None,
     ) -> AnswerPackage:
         """Execute 5-layer Modular Monolith + Deterministic Policy Gate + Constrained RAG flow."""
         pkg, _timings = await self.execute_pipeline_with_timings(
@@ -446,6 +633,8 @@ class AnswerOrchestratorService:
             emergency_disabled=emergency_disabled,
             emergency_disable_checker=emergency_disable_checker,
             is_regenerate=is_regenerate,
+            is_follow_up=is_follow_up,
+            snapshot_age_hours=snapshot_age_hours,
         )
         return pkg
 
@@ -460,6 +649,8 @@ class AnswerOrchestratorService:
         emergency_disabled: bool = False,
         emergency_disable_checker: Callable[[], Awaitable[bool]] | None = None,
         is_regenerate: bool = False,
+        is_follow_up: bool = False,
+        snapshot_age_hours: float | None = None,
     ) -> tuple[AnswerPackage, PipelineStageTimings]:
         """Execute 5-layer flow and return (AnswerPackage, PipelineStageTimings) [CKPA-105]."""
         t_start = time.perf_counter()
@@ -472,10 +663,22 @@ class AnswerOrchestratorService:
         t_l5_persist = 0.0
         in_tokens = 0
         out_tokens = 0
+        prompt_version = ""
+        dropped_passage_ids: tuple[str, ...] = ()
+        repair_attempted = False
+        repair_succeeded = False
+        guidance_length_status = ""
+        estimated_cost_vnd = 0.0
 
         def _finish(
             pkg_out: AnswerPackage,
         ) -> tuple[AnswerPackage, PipelineStageTimings]:
+            nonlocal guidance_length_status
+            if not guidance_length_status and pkg_out.status in {
+                AnswerStatus.ANSWERED,
+                AnswerStatus.ANSWERED_WITH_CONDITIONS,
+            }:
+                guidance_length_status = assess_guidance_length(pkg_out.guidance_text).status
             timings = PipelineStageTimings(
                 layer1_guard_quota_ms=round(t_l1, 3),
                 layer2_policy_gate_ms=round(t_l2, 3),
@@ -487,8 +690,34 @@ class AnswerOrchestratorService:
                 total_ms=round((time.perf_counter() - t_start) * 1000.0, 3),
                 input_tokens=in_tokens,
                 output_tokens=out_tokens,
+                prompt_version=prompt_version,
+                dropped_passage_ids=dropped_passage_ids,
+                repair_attempted=repair_attempted,
+                repair_succeeded=repair_succeeded,
+                guidance_length_status=guidance_length_status,
+                estimated_cost_vnd=estimated_cost_vnd,
             )
             _LAST_STAGE_TIMINGS.set(timings)
+            if self._callback_manager is not None:
+                self._callback_manager.emit(
+                    PipelineStageEvent(
+                        event_type="on_pipeline_complete",
+                        stage="answer_pipeline",
+                        duration_ms=timings.total_ms,
+                        outcome=pkg_out.status.value,
+                        input_tokens=in_tokens,
+                        output_tokens=out_tokens,
+                        estimated_cost_vnd=estimated_cost_vnd,
+                        metadata={
+                            "prompt_version": prompt_version,
+                            "repair_attempted": repair_attempted,
+                            "repair_succeeded": repair_succeeded,
+                            "dropped_passage_count": len(dropped_passage_ids),
+                            "guidance_length_status": guidance_length_status or "na",
+                            "llm_calls_used": pkg_out.llm_calls_used,
+                        },
+                    )
+                )
             return pkg_out, timings
 
         t1_s = time.perf_counter()
@@ -498,16 +727,31 @@ class AnswerOrchestratorService:
                 "FUTURE_PREVIEW_FORBIDDEN: Chỉ Policy Owner, Steward hoặc Administrator "
                 "mới được xem trước chính sách chưa hiệu lực (SEC 01)."
             )
+        prior_question_for_followup: str | None = None
         if request.task_id and db is not None:
-            existing_owner_id = (
+            prior_record = (
                 await db.execute(
-                    select(AnswerPackageRecord.user_id)
+                    select(AnswerPackageRecord)
                     .where(AnswerPackageRecord.task_id == request.task_id)
+                    .order_by(AnswerPackageRecord.created_at.desc())
                     .limit(1)
                 )
             ).scalar_one_or_none()
-            if existing_owner_id is not None and existing_owner_id != user.user_id:
-                raise AccessDenied("Task belongs to another user.")
+            if prior_record is not None:
+                if prior_record.user_id != user.user_id:
+                    raise AccessDenied("Task belongs to another user.")
+                if is_follow_up:
+                    # Carry forward ONLY sanitized question/scope/date; NEVER prior guidance text.
+                    prior_q = (prior_record.original_question or "").strip()
+                    if prior_q:
+                        prior_question_for_followup = scan_query_for_pii(prior_q).redacted_preview
+                    updates: dict[str, object] = {}
+                    if request.scope == _DEFAULT_ALL_SCOPE and prior_record.scope:
+                        updates["scope"] = prior_record.scope
+                    if request.governing_date is None and prior_record.governing_date is not None:
+                        updates["governing_date"] = prior_record.governing_date
+                    if updates:
+                        request = request.model_copy(update=updates)
         o1_enabled, o1_record, effective_scope = self._resolve_o1_context(request)
 
         task_id = request.task_id or f"TASK-{uuid.uuid4().hex[:8].upper()}"
@@ -552,6 +796,7 @@ class AnswerOrchestratorService:
                     "— không stream nội dung chưa kiểm chứng."
                 ),
                 pii_warning=pii_warning,
+                snapshot_age_hours=snapshot_age_hours,
             )
             tp_s = time.perf_counter()
             out = await self._record_and_return(db, user, pkg)
@@ -582,6 +827,7 @@ class AnswerOrchestratorService:
                 hold_reason="OPS 05 Emergency Disable active; fail-closed HOLD enforced.",
                 uncertainty_note="Chế độ Manual Search & Local Referral vẫn hoạt động (<5s).",
                 pii_warning=pii_warning,
+                snapshot_age_hours=snapshot_age_hours,
             )
             tp_s = time.perf_counter()
             out = await self._record_and_return(db, user, pkg)
@@ -609,6 +855,7 @@ class AnswerOrchestratorService:
                 hold_reason=refusal_reason,
                 uncertainty_note="Ngoài ranh giới nghiệp vụ Base Scope (`ANS 07`).",
                 pii_warning=pii_warning,
+                snapshot_age_hours=snapshot_age_hours,
             )
             tp_s = time.perf_counter()
             out = await self._record_and_return(db, user, pkg)
@@ -635,6 +882,7 @@ class AnswerOrchestratorService:
                 ),
                 hold_reason=quota.reason or "Common Bid Basis monthly quota exceeded.",
                 pii_warning=pii_warning,
+                snapshot_age_hours=snapshot_age_hours,
             )
             tp_s = time.perf_counter()
             out = await self._record_and_return(db, user, pkg)
@@ -651,7 +899,7 @@ class AnswerOrchestratorService:
         if (
             db is not None
             and resolved_candidates is None
-            and isinstance(self._retrieval_port, RetrievalService)
+            and _port_supports_db(self._retrieval_port)
         ):
             t3_pre_s = time.perf_counter()
             pre_spec = HybridQuerySpec(
@@ -663,8 +911,17 @@ class AnswerOrchestratorService:
                 allow_future_preview=is_future_preview,
                 top_k=settings.ANSWER_MAX_PASSAGES,
             )
-            pre_retrieved_passages = await self._retrieval_port.search_hybrid(
-                user, pre_spec, db=db
+            pre_query_embedding: Sequence[float] | None = None
+            try:
+                pre_query_embedding = await self._query_embedder(llm_question)
+            except Exception:
+                pre_query_embedding = None
+            pre_retrieved_passages = await _invoke_retrieval_search(
+                self._retrieval_port,
+                user,
+                pre_spec,
+                db=db,
+                query_embedding=pre_query_embedding,
             )
             t_l3 += (time.perf_counter() - t3_pre_s) * 1000.0
             if pre_retrieved_passages:
@@ -685,28 +942,36 @@ class AnswerOrchestratorService:
 
         scope_dims = self._build_scope_dimensions(request, effective_scope, o1_record)
         gate_scope_filter = _format_scope_from_dimensions(scope_dims)
+        is_snapshot_stale = bool(
+            snapshot_age_hours is not None
+            and snapshot_age_hours > settings.IMPORT_SNAPSHOT_STALENESS_HOURS
+        )
         if isinstance(self._policy_gate, PolicyService):
             gate = self._policy_gate.evaluate_policy_gate(
                 resolved_candidates or [],
                 requested_date=effective_requested_date,
                 allow_future_preview=request.allow_future_preview,
                 critical_fields=resolved_critical_fields,
-                scope_filter=gate_scope_filter,
-            )
-        elif "scope_filter" in inspect.signature(self._policy_gate.evaluate_policy_gate).parameters:
-            gate = cast(Any, self._policy_gate).evaluate_policy_gate(
-                resolved_candidates or [],
-                requested_date=effective_requested_date,
-                allow_future_preview=request.allow_future_preview,
-                critical_fields=resolved_critical_fields,
+                snapshot_age_hours=snapshot_age_hours,
+                is_snapshot_stale=is_snapshot_stale,
                 scope_filter=gate_scope_filter,
             )
         else:
-            gate = self._policy_gate.evaluate_policy_gate(
+            gate_params = inspect.signature(self._policy_gate.evaluate_policy_gate).parameters
+            gate_kwargs: dict[str, Any] = {
+                "requested_date": effective_requested_date,
+                "allow_future_preview": request.allow_future_preview,
+                "critical_fields": resolved_critical_fields,
+            }
+            if "snapshot_age_hours" in gate_params:
+                gate_kwargs["snapshot_age_hours"] = snapshot_age_hours
+            if "is_snapshot_stale" in gate_params:
+                gate_kwargs["is_snapshot_stale"] = is_snapshot_stale
+            if "scope_filter" in gate_params:
+                gate_kwargs["scope_filter"] = gate_scope_filter
+            gate = cast(Any, self._policy_gate).evaluate_policy_gate(
                 resolved_candidates or [],
-                requested_date=effective_requested_date,
-                allow_future_preview=request.allow_future_preview,
-                critical_fields=resolved_critical_fields,
+                **gate_kwargs,
             )
         selection = self._selection_service.run_selection(
             task_id=task_id,
@@ -780,10 +1045,18 @@ class AnswerOrchestratorService:
                 allow_future_preview=gate.is_future_preview,
                 top_k=settings.ANSWER_MAX_PASSAGES,
             )
-            if db is not None and isinstance(self._retrieval_port, RetrievalService):
-                passages = await self._retrieval_port.search_hybrid(user, spec, db=db)
-            else:
-                passages = await self._retrieval_port.search_hybrid(user, spec)
+            query_embedding: Sequence[float] | None = None
+            try:
+                query_embedding = await self._query_embedder(llm_question)
+            except Exception:
+                query_embedding = None
+            passages = await _invoke_retrieval_search(
+                self._retrieval_port,
+                user,
+                spec,
+                db=db,
+                query_embedding=query_embedding,
+            )
         t_l3 += (time.perf_counter() - t3_s) * 1000.0
 
         # --- CKPA-97 / SC-06: Scan retrieved policy chunks for injection patterns ---
@@ -892,9 +1165,23 @@ class AnswerOrchestratorService:
             return _finish(out)
 
         t4p_s = time.perf_counter()
+        effective_critical_fields = tuple(
+            _dedupe_and_prioritize_critical_fields(
+                effective_critical_fields, passages, llm_question
+            )
+        )
+        prompt_critical_fields, _ = bound_deterministic_critical_fields(
+            list(effective_critical_fields)
+        )
         system_prompt = self.load_system_prompt()
+        prompt_version = compute_prompt_version(system_prompt)
+        # Token-budget pruning & OPS 08 ceiling are enforced inside LLMGeneratorPort
+        # (OpenAICompatibleGateway._build_payload) and reported via dropped_passage_ids.
         envelope = self.build_untrusted_prompt_envelope(
-            llm_question, passages, list(effective_critical_fields)
+            llm_question,
+            passages,
+            prompt_critical_fields,
+            previous_question=prior_question_for_followup,
         )
 
         # --- CKPA-97 / ANS 08: Assert prompt không chứa secret/credential ---
@@ -922,7 +1209,9 @@ class AnswerOrchestratorService:
                 snapshot_age_hours=gate.snapshot_age_hours,
             )
             tp_s = time.perf_counter()
-            out = await self._record_and_return(db, user, pkg)
+            out = await self._record_and_return(
+                db, user, pkg, prompt_version=prompt_version
+            )
             t_l5_persist = (time.perf_counter() - tp_s) * 1000.0
             return _finish(out)
 
@@ -933,7 +1222,7 @@ class AnswerOrchestratorService:
             user_prompt_envelope=envelope,
             governing_date=gate.governing_date,
             passages=tuple(passages),
-            critical_fields=effective_critical_fields,
+            critical_fields=tuple(prompt_critical_fields),
             max_input_tokens=settings.LLM_MAX_INPUT_TOKENS,
             max_output_tokens=settings.LLM_MAX_OUTPUT_TOKENS,
             timeout_seconds=settings.LLM_REQUEST_TIMEOUT_SECONDS,
@@ -978,7 +1267,9 @@ class AnswerOrchestratorService:
                     snapshot_age_hours=gate.snapshot_age_hours,
                 )
                 tp_s = time.perf_counter()
-                out = await self._record_and_return(db, user, pkg)
+                out = await self._record_and_return(
+                    db, user, pkg, prompt_version=prompt_version
+                )
                 t_l5_persist = (time.perf_counter() - tp_s) * 1000.0
                 return _finish(out)
 
@@ -987,21 +1278,30 @@ class AnswerOrchestratorService:
         t_l4_llm = (time.perf_counter() - t4l_s) * 1000.0
         in_tokens = gen_res.input_tokens
         out_tokens = gen_res.output_tokens
-
-        # --- CKPA-97 / SEC 05 / SC-09: Final Non-Streaming Gate ---
-        # LLM output đã được buffer hoàn toàn ở server (không stream). Kiểm tra leak TRƯỚC
-        # khi cho phép bất kỳ byte nào đi tiếp vào Layer 5 rồi ra client.
-        combined_llm_output = "\n".join(
-            part
-            for part in (
-                gen_res.guidance_text,
-                gen_res.uncertainty_note,
-                *(gen_res.missing_facts or ()),
+        total_calls_used = gen_res.llm_calls_used
+        if gen_res.dropped_passage_ids:
+            dropped_passage_ids = tuple(
+                dict.fromkeys((*dropped_passage_ids, *gen_res.dropped_passage_ids))
             )
-            if part
-        )
-        output_leak = scan_llm_output_for_leaks(combined_llm_output)
-        if not output_leak.is_clean:
+        if gen_res.prompt_version:
+            prompt_version = gen_res.prompt_version
+        estimated_cost_vnd = compute_estimated_cost_vnd(in_tokens, out_tokens)
+
+        def _check_output_leak(result: LLMGenerationResult) -> list[str]:
+            combined = "\n".join(
+                part
+                for part in (
+                    result.guidance_text,
+                    result.uncertainty_note,
+                    *(result.missing_facts or ()),
+                )
+                if part
+            )
+            leak = scan_llm_output_for_leaks(combined)
+            return [] if leak.is_clean else list(leak.leak_signals)
+
+        leak_signals = _check_output_leak(gen_res)
+        if leak_signals:
             pkg = self._build_answer_package(
                 answer_id=answer_id,
                 task_id=task_id,
@@ -1020,26 +1320,27 @@ class AnswerOrchestratorService:
                 ),
                 critical_fields=list(effective_critical_fields),
                 hold_reason=(
-                    f"Final gate blocked: output leak signals detected (SC-09): "
-                    f"{list(output_leak.leak_signals)}."
+                    f"Final gate blocked: output leak signals detected (SC-09): {leak_signals}."
                 ),
                 pii_warning=pii_warning,
                 snapshot_age_hours=gate.snapshot_age_hours,
-                llm_calls_used=gen_res.llm_calls_used,
+                llm_calls_used=total_calls_used,
             )
             tp_s = time.perf_counter()
             out = await self._record_and_return(
                 db,
                 user,
                 pkg,
-                input_tokens=gen_res.input_tokens,
-                output_tokens=gen_res.output_tokens,
+                input_tokens=in_tokens,
+                output_tokens=out_tokens,
+                estimated_cost_vnd=estimated_cost_vnd,
+                prompt_version=prompt_version,
                 is_error=True,
             )
             t_l5_persist = (time.perf_counter() - tp_s) * 1000.0
             return _finish(out)
 
-        if gen_res.llm_calls_used > settings.LLM_MAX_CALLS_PER_PACKAGE:
+        if total_calls_used > settings.LLM_MAX_CALLS_PER_PACKAGE:
             pkg = self._build_answer_package(
                 answer_id=answer_id,
                 task_id=task_id,
@@ -1063,52 +1364,80 @@ class AnswerOrchestratorService:
                 db,
                 user,
                 pkg,
-                input_tokens=gen_res.input_tokens,
-                output_tokens=gen_res.output_tokens,
+                input_tokens=in_tokens,
+                output_tokens=out_tokens,
+                estimated_cost_vnd=estimated_cost_vnd,
+                prompt_version=prompt_version,
                 is_error=True,
             )
             t_l5_persist = (time.perf_counter() - tp_s) * 1000.0
             return _finish(out)
 
-        has_conditions = (
-            gate.is_historical
-            or gate.is_future_preview
-            or bool(gen_res.uncertainty_note)
-            or bool(gen_res.missing_facts)
-            or any(cf.exception_condition for cf in effective_critical_fields)
-        )
-        if gen_res.hold_reason:
-            resolved_status = AnswerStatus.HOLD
-        elif has_conditions:
-            resolved_status = AnswerStatus.ANSWERED_WITH_CONDITIONS
-        else:
-            resolved_status = AnswerStatus.ANSWERED
+        def _assemble_candidate(result: LLMGenerationResult, calls_count: int) -> AnswerPackage:
+            merged_uncertainty = result.uncertainty_note
+            if dropped_passage_ids:
+                drop_note = (
+                    f"Lưu ý ngân sách token (OPS 08): đã bỏ qua {len(dropped_passage_ids)} "
+                    f"đoạn xếp hạng thấp hơn ({', '.join(dropped_passage_ids)}) để không cắt "
+                    "cụt âm thầm."
+                )
+                merged_uncertainty = (
+                    f"{merged_uncertainty} {drop_note}".strip()
+                    if merged_uncertainty
+                    else drop_note
+                )
+            has_conds = (
+                gate.is_historical
+                or gate.is_future_preview
+                or bool(merged_uncertainty)
+                or bool(result.missing_facts)
+                or any(cf.exception_condition for cf in effective_critical_fields)
+            )
+            if result.hold_reason:
+                resolved_st = AnswerStatus.HOLD
+            elif has_conds:
+                resolved_st = AnswerStatus.ANSWERED_WITH_CONDITIONS
+            else:
+                resolved_st = AnswerStatus.ANSWERED
 
-        candidate_pkg = self._build_answer_package(
-            answer_id=answer_id,
-            task_id=task_id,
-            status=resolved_status,
-            request=request,
-            effective_scope=effective_scope,
-            o1_enabled=o1_enabled,
-            o1_record=o1_record,
-            governing_date=gate.governing_date,
-            is_historical=gate.is_historical,
-            is_future_preview=gate.is_future_preview,
-            guidance_text=gen_res.guidance_text,
-            verbatim_quotes=list(gen_res.verbatim_quotes),
-            citations=list(gen_res.citations),
-            critical_fields=list(effective_critical_fields),
-            missing_facts=list(gen_res.missing_facts),
-            hold_reason=gen_res.hold_reason,
-            uncertainty_note=gen_res.uncertainty_note,
-            referral_target="policy_owner" if gen_res.hold_reason else None,
-            pii_warning=pii_warning,
-            snapshot_age_hours=gate.snapshot_age_hours,
-            llm_calls_used=gen_res.llm_calls_used,
-        )
+            resolved_g = result.guidance_text
+            if resolved_st == AnswerStatus.HOLD and not (resolved_g or "").strip():
+                resolved_g = (
+                    "Chưa đủ điều kiện sinh hướng dẫn tự động từ kho chính sách hiệu lực. "
+                    "Vui lòng kiểm tra lý do tạm dừng phía trên, đối chiếu trực tiếp tại "
+                    "Kho nguồn hoặc chuyển Chủ sở hữu chính sách."
+                )
+            return self._build_answer_package(
+                answer_id=answer_id,
+                task_id=task_id,
+                status=resolved_st,
+                request=request,
+                effective_scope=effective_scope,
+                o1_enabled=o1_enabled,
+                o1_record=o1_record,
+                governing_date=gate.governing_date,
+                is_historical=gate.is_historical,
+                is_future_preview=gate.is_future_preview,
+                guidance_text=resolved_g,
+                verbatim_quotes=list(result.verbatim_quotes),
+                citations=list(result.citations),
+                critical_fields=list(effective_critical_fields),
+                missing_facts=list(result.missing_facts),
+                hold_reason=result.hold_reason,
+                uncertainty_note=merged_uncertainty,
+                referral_target="policy_owner" if result.hold_reason else None,
+                pii_warning=pii_warning,
+                snapshot_age_hours=(
+                    gate.snapshot_age_hours
+                    if gate.snapshot_age_hours is not None
+                    else snapshot_age_hours
+                ),
+                llm_calls_used=calls_count,
+            )
 
-        # Layer 5: Post-generation authoritative re-fetch, validation & usage/audit metering.
+        candidate_pkg = _assemble_candidate(gen_res, total_calls_used)
+
+        # Layer 5: Post-generation authoritative re-fetch, validation & optional bounded Repair #2.
         t5v_s = time.perf_counter()
         passage_ids = list(
             dict.fromkeys(
@@ -1128,13 +1457,137 @@ class AnswerOrchestratorService:
         )
         t_l5_val = (time.perf_counter() - t5v_s) * 1000.0
 
+        # Bounded single-step Repair Call #2 (strictly within <= 2 calls/package & latency budget)
+        elapsed_so_far_ms = (time.perf_counter() - t_start) * 1000.0
+        repair_trigger_reason = gen_res.hold_reason or verified.hold_reason
+        if (
+            settings.LLM_REPAIR_ENABLED
+            and not emergency_disabled
+            and verified.status == AnswerStatus.HOLD
+            and total_calls_used < settings.LLM_MAX_CALLS_PER_PACKAGE
+            and elapsed_so_far_ms < float(settings.LLM_REPAIR_MAX_ELAPSED_MS)
+            and _is_recoverable_hold_reason(
+                repair_trigger_reason,
+                authoritative_passages=authoritative_passages,
+            )
+        ):
+            repair_quota_ok = True
+            if db is not None:
+                q_check = await self._audit_meter.check_monthly_quota(db)
+                repair_quota_ok = q_check.allowed and (
+                    q_check.llm_calls_used + total_calls_used < q_check.llm_call_quota
+                )
+            if repair_quota_ok:
+                repair_attempted = True
+                repair_envelope = self.build_untrusted_prompt_envelope(
+                    llm_question,
+                    passages,
+                    prompt_critical_fields,
+                    previous_question=prior_question_for_followup,
+                    repair_feedback=repair_trigger_reason,
+                )
+                repair_req = LLMGenerationRequest(
+                    task_id=task_id,
+                    question=llm_question,
+                    system_prompt=system_prompt,
+                    user_prompt_envelope=repair_envelope,
+                    governing_date=gate.governing_date,
+                    passages=tuple(passages),
+                    critical_fields=tuple(prompt_critical_fields),
+                    max_input_tokens=settings.LLM_MAX_INPUT_TOKENS,
+                    max_output_tokens=settings.LLM_MAX_OUTPUT_TOKENS,
+                    timeout_seconds=min(
+                        settings.LLM_REQUEST_TIMEOUT_SECONDS,
+                        max(
+                            1,
+                            int(
+                                (settings.OPS_LATENCY_P95_SECONDS * 1000 - elapsed_so_far_ms)
+                                / 1000
+                            ),
+                        ),
+                    ),
+                )
+                t4r_s = time.perf_counter()
+                repair_res = await self._llm_generator.generate(repair_req)
+                t_l4_llm += (time.perf_counter() - t4r_s) * 1000.0
+                in_tokens += repair_res.input_tokens
+                out_tokens += repair_res.output_tokens
+                total_calls_used = min(
+                    settings.LLM_MAX_CALLS_PER_PACKAGE,
+                    total_calls_used + max(1, repair_res.llm_calls_used),
+                )
+                if repair_res.dropped_passage_ids:
+                    dropped_passage_ids = tuple(
+                        dict.fromkeys((*dropped_passage_ids, *repair_res.dropped_passage_ids))
+                    )
+                estimated_cost_vnd = compute_estimated_cost_vnd(in_tokens, out_tokens)
+
+                repair_leaks = _check_output_leak(repair_res)
+                if repair_leaks:
+                    verified = self._build_answer_package(
+                        answer_id=answer_id,
+                        task_id=task_id,
+                        status=AnswerStatus.HOLD,
+                        request=request,
+                        effective_scope=effective_scope,
+                        o1_enabled=o1_enabled,
+                        o1_record=o1_record,
+                        governing_date=gate.governing_date,
+                        is_historical=gate.is_historical,
+                        is_future_preview=gate.is_future_preview,
+                        guidance_text=(
+                            "Cổng kiểm tra máy chủ cuối cùng phát hiện tín hiệu rò rỉ trong lượt "
+                            "sửa lỗi AI; nội dung bị chặn an toàn (SC-09)."
+                        ),
+                        critical_fields=list(effective_critical_fields),
+                        hold_reason=(
+                            f"Final gate blocked on repair: leak signals (SC-09): {repair_leaks}."
+                        ),
+                        pii_warning=pii_warning,
+                        snapshot_age_hours=gate.snapshot_age_hours,
+                        llm_calls_used=total_calls_used,
+                    )
+                else:
+                    repaired_candidate = _assemble_candidate(repair_res, total_calls_used)
+                    t5r_s = time.perf_counter()
+                    repair_pids = list(
+                        dict.fromkeys(
+                            [c.passage_id for c in repaired_candidate.citations]
+                            + [p.passage_id for p in passages]
+                        )
+                    )
+                    fresh_auth = await self._retrieval_port.fetch_authoritative_passages(
+                        user, repair_pids, db
+                    )
+                    if not emergency_disabled and emergency_disable_checker is not None:
+                        emergency_disabled = bool(await emergency_disable_checker())
+                    verified = self._validation_gate.verify_final_delivery(
+                        user,
+                        repaired_candidate,
+                        fresh_auth,
+                        emergency_disabled=emergency_disabled,
+                    )
+                    t_l5_val += (time.perf_counter() - t5r_s) * 1000.0
+                    repair_succeeded = verified.status in {
+                        AnswerStatus.ANSWERED,
+                        AnswerStatus.ANSWERED_WITH_CONDITIONS,
+                    }
+
+        if verified.status in {AnswerStatus.ANSWERED, AnswerStatus.ANSWERED_WITH_CONDITIONS}:
+            guidance_length_status = assess_guidance_length(verified.guidance_text).status
+
         tp_s = time.perf_counter()
         out = await self._record_and_return(
             db,
             user,
             verified,
-            input_tokens=gen_res.input_tokens,
-            output_tokens=gen_res.output_tokens,
+            input_tokens=in_tokens,
+            output_tokens=out_tokens,
+            estimated_cost_vnd=estimated_cost_vnd,
+            prompt_version=prompt_version,
+            repair_attempted=repair_attempted,
+            dropped_passage_ids=dropped_passage_ids,
+            guidance_length_status=guidance_length_status,
         )
         t_l5_persist = (time.perf_counter() - tp_s) * 1000.0
         return _finish(out)
@@ -1211,6 +1664,11 @@ class AnswerOrchestratorService:
         *,
         input_tokens: int = 0,
         output_tokens: int = 0,
+        estimated_cost_vnd: float = 0.0,
+        prompt_version: str = "",
+        repair_attempted: bool = False,
+        dropped_passage_ids: tuple[str, ...] = (),
+        guidance_length_status: str = "",
         is_error: bool = False,
     ) -> AnswerPackage:
         is_hold = package.status in {
@@ -1236,6 +1694,7 @@ class AnswerOrchestratorService:
                 output_tokens=output_tokens,
                 is_hold=is_hold,
                 is_error=is_error,
+                estimated_cost_vnd=estimated_cost_vnd,
                 fail_closed=False,
             )
             if (
@@ -1275,7 +1734,15 @@ class AnswerOrchestratorService:
                 output_tokens=output_tokens,
                 is_hold=is_hold,
                 is_error=is_error,
+                estimated_cost_vnd=estimated_cost_vnd,
             )
+        audit_meta: dict[str, object] = {
+            "prompt_version": prompt_version,
+            "repair_attempted": repair_attempted,
+            "dropped_passage_ids": list(dropped_passage_ids),
+            "guidance_length_status": guidance_length_status or "na",
+            "estimated_cost_vnd": estimated_cost_vnd,
+        }
         await self._audit_meter.record_audit_event(
             db,
             actor_id=user.user_id,
@@ -1285,6 +1752,7 @@ class AnswerOrchestratorService:
             resource_id=package.answer_id,
             outcome=package.status.value,
             detail=package.hold_reason,
+            metadata=audit_meta,
         )
         return package
 

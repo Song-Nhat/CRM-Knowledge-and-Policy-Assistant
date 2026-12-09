@@ -5,6 +5,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.db import get_db
 from src.modules.audit.evaluation.schemas import (
+    EvaluationCaseResultResponse,
     EvaluationRunCreateRequest,
     EvaluationRunResponse,
 )
@@ -36,3 +37,13 @@ async def list_evaluation_runs(
 ) -> list[EvaluationRunResponse]:
     """Read evaluation metrics for a requested partition (blocks dev access to sealed_100)."""
     return await service.list_runs(db, current_user, partition)
+
+
+@router.get("/runs/{run_id}/cases", response_model=list[EvaluationCaseResultResponse])
+async def list_evaluation_run_cases(
+    run_id: str,
+    db: AsyncSession = Depends(get_db),
+    current_user: AuthenticatedUser = Depends(get_current_user),
+) -> list[EvaluationCaseResultResponse]:
+    """Read per-case evaluation diagnostics for a run under Chinese Wall isolation."""
+    return await service.list_run_cases(db, current_user, run_id)

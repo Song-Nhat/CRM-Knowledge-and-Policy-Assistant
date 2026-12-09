@@ -1,0 +1,22 @@
+$kind: http-request
+name: GET Admin Ops Summary
+method: GET
+url: '{{base_url}}/api/v1/admin/ops-summary'
+order: 10000
+auth:
+  type: bearer
+  credentials:
+    - key: token
+      value: '{{admin_token}}'
+scripts:
+  - type: afterResponse
+    language: text/javascript
+    code: |-
+      pm.test('Admin ops summary enforces Base Scope bounds', () => {
+        pm.response.to.have.status(200);
+        const body = pm.response.json();
+        pm.expect(body.timezone).to.eql('Asia/Ho_Chi_Minh');
+        pm.expect(body.answer_streaming_enabled).to.eql(false);
+        pm.expect(body.pilot_max_named_users).to.eql(20);
+        pm.expect(body.pilot_max_concurrent_sessions).to.eql(5);
+      });

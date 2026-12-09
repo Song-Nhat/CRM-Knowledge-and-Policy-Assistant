@@ -7,11 +7,12 @@
  */
 
 import Link from "next/link";
-import { memo, useEffect, useRef, useState, type CSSProperties } from "react";
+import { memo, useEffect, useRef, useState, type CSSProperties, type KeyboardEvent as ReactKeyboardEvent } from "react";
 
 import { formatApiError } from "../lib/api";
 import {
   buildInternalCopyText,
+  detectSuspectedPii,
   formatScopeValueVi,
   formatVnDate,
   normalizeVi,
@@ -315,6 +316,8 @@ function Layer1GuidanceSummary({
 
   return (
     <section
+      id="mobile-panel-guidance"
+      role="tabpanel"
       aria-label="Lớp 1: Tóm tắt hướng dẫn"
       className={["ckpa-card", hiddenOnMobile ? styles.hiddenOnMobile : ""].filter(Boolean).join(" ")}
       style={{ display: "grid", gap: 12 }}
@@ -330,34 +333,31 @@ function Layer1GuidanceSummary({
           />
         </div>
 
-        <button
-          type="button"
-          data-testid="copy-internal-summary"
-          onClick={() => void handleCopyInternalSummary()}
-          disabled={copying || isStale}
-          title={
-            isStale
-              ? "Không thể sao chép vì câu trả lời đã hết hiệu lực. Vui lòng tạo lại để cập nhật nguồn mới."
-              : undefined
-          }
-          className="ckpa-btn ckpa-btn-secondary ckpa-btn-sm"
-        >
-          <svg
-            width="14"
-            height="14"
-            viewBox="0 0 24 24"
-            fill="none"
-            stroke="currentColor"
-            strokeWidth="2"
-            strokeLinecap="round"
-            strokeLinejoin="round"
-            aria-hidden="true"
+        {!isStale && (
+          <button
+            type="button"
+            data-testid="copy-internal-summary"
+            onClick={() => void handleCopyInternalSummary()}
+            disabled={copying}
+            className="ckpa-btn ckpa-btn-secondary ckpa-btn-sm"
           >
-            <rect x="9" y="9" width="13" height="13" rx="2" ry="2" />
-            <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" />
-          </svg>
-          {copying ? "Đang sao chép..." : "Sao chép tham khảo nội bộ"}
-        </button>
+            <svg
+              width="14"
+              height="14"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="2"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+              aria-hidden="true"
+            >
+              <rect x="9" y="9" width="13" height="13" rx="2" ry="2" />
+              <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" />
+            </svg>
+            {copying ? "Đang sao chép..." : "Sao chép tham khảo nội bộ"}
+          </button>
+        )}
       </div>
 
       {/* Compact metadata chips */}
@@ -462,7 +462,10 @@ function Layer1GuidanceSummary({
           <span style={{ fontSize: 12.5, fontWeight: 700, color: "var(--text-secondary)" }}>
             Hướng dẫn thực hiện
           </span>
-          {pkg.status !== "hold" && (
+          {pkg.status !== "hold" &&
+            pkg.status !== "hold_and_refer" &&
+            pkg.status !== "stale" &&
+            pkg.status !== "refused_out_of_scope" && (
             <span
               data-testid="guidance-word-count"
               className="ckpa-chip mono"
@@ -499,7 +502,11 @@ function Layer1GuidanceSummary({
             color: "var(--text-primary)",
           }}
         >
-          {normalizedGuidance}
+          {normalizedGuidance.trim()
+            ? normalizedGuidance
+            : pkg.hold_reason
+              ? `Hệ thống tạm dừng kết luận tự động (${normalizeVi(pkg.hold_reason)}). Vui lòng tra cứu trực tiếp tại Kho nguồn hoặc chuyển Chủ sở hữu chính sách.`
+              : "Chưa có hướng dẫn tự động từ kho chính sách hiệu lực cho yêu cầu này. Vui lòng đối chiếu Kho nguồn hoặc tạo phiếu chuyển xử lý."}
         </div>
       </div>
 
@@ -619,17 +626,22 @@ function CriticalFieldRow({ cf }: { cf: CriticalFieldItem }) {
 function Layer2CriticalFields({
   fields,
   capWarning,
+  isStale,
   hiddenOnMobile,
 }: {
   fields: CriticalFieldItem[];
   capWarning?: string | null;
+  isStale: boolean;
   hiddenOnMobile: boolean;
 }) {
-  const shown = fields.slice(0, MAX_CRITICAL_FIELDS);
-  const overflow = fields.length > MAX_CRITICAL_FIELDS;
+  const safeFields = isStale ? [] : fields;
+  const shown = safeFields.slice(0, MAX_CRITICAL_FIELDS);
+  const overflow = safeFields.length > MAX_CRITICAL_FIELDS;
 
   return (
     <section
+      id="mobile-panel-critical"
+      role="tabpanel"
       aria-label="Lớp 2: Thông số trọng yếu"
       className={["ckpa-card", hiddenOnMobile ? styles.hiddenOnMobile : ""].filter(Boolean).join(" ")}
       style={{
@@ -648,17 +660,19 @@ function Layer2CriticalFields({
         </span>
       </div>
 
-      {(capWarning || overflow) && (
+      {!isStale && (capWarning || overflow) && (
         <div role="alert" style={ALERT_STYLE("warning")}>
           {capWarning
             ? normalizeVi(capWarning)
-            : `Số thông số (${fields.length}) vượt giới hạn hiển thị ${MAX_CRITICAL_FIELDS}.`}
+            : `Số thông số (${safeFields.length}) vượt giới hạn hiển thị ${MAX_CRITICAL_FIELDS}.`}
         </div>
       )}
 
       {shown.length === 0 ? (
         <p style={{ color: "var(--text-muted)", margin: 0, fontSize: 13 }}>
-          Không có thông số hoặc ngưỡng phê duyệt chuẩn hóa áp dụng cho câu hỏi này.
+          {isStale
+            ? "Thông số trọng yếu đã được gỡ bỏ vì nguồn chính sách liên quan đã hết hiệu lực hoặc bị thu hồi."
+            : "Không có thông số hoặc ngưỡng phê duyệt chuẩn hóa áp dụng cho câu hỏi này."}
         </p>
       ) : (
         <div className="ckpa-table-wrap">
@@ -805,18 +819,24 @@ function Layer3Citations({
   onOpenEvidence?: (passageId: string, quotedText?: string) => void;
   hiddenOnMobile: boolean;
 }) {
-  const shown = citations.slice(0, MAX_CITATIONS);
-  const overflow = citations.length > MAX_CITATIONS;
+  const isStale = status === "stale";
+  const safeCitations = isStale ? [] : citations;
+  const shown = safeCitations.slice(0, MAX_CITATIONS);
+  const overflow = safeCitations.length > MAX_CITATIONS;
 
   const citationQuoteSet = new Set(
     shown.map((cit) => normalizeVi(cit.quoted_text).trim()).filter(Boolean)
   );
-  const extraQuotes = verbatimQuotes
-    .map((q) => normalizeVi(q))
-    .filter((q) => q.trim().length > 0 && !citationQuoteSet.has(q.trim()));
+  const extraQuotes = isStale
+    ? []
+    : verbatimQuotes
+        .map((q) => normalizeVi(q))
+        .filter((q) => q.trim().length > 0 && !citationQuoteSet.has(q.trim()));
 
   return (
     <section
+      id="mobile-panel-citations"
+      role="tabpanel"
       aria-label="Lớp 3: Trích dẫn nguyên văn liên kết"
       className={["ckpa-card", hiddenOnMobile ? styles.hiddenOnMobile : ""].filter(Boolean).join(" ")}
       style={{ display: "grid", gap: 12 }}
@@ -968,6 +988,7 @@ function ActionFooterBar({
   }
 
   const isReferralBusy = Boolean(referralSubmitting) || localReferralBusy;
+  const flagPiiHits = comment.trim() ? detectSuspectedPii(comment) : [];
 
   return (
     <section
@@ -1070,6 +1091,14 @@ function ActionFooterBar({
             </label>
           </div>
 
+          {flagPiiHits.length > 0 && (
+            <div role="alert" data-testid="flag-pii-warning" style={ALERT_STYLE("warning")}>
+              <strong>Lưu ý bảo mật dữ liệu (SEC 02):</strong> Phát hiện thông tin nhạy cảm (
+              {flagPiiHits.join(", ")}) trong nội dung phản hồi. Vui lòng ẩn danh SĐT, email hoặc
+              CCCD/MST trước khi gửi.
+            </div>
+          )}
+
           {flagError && (
             <div role="alert" style={ALERT_STYLE("danger")}>
               {flagError}
@@ -1125,7 +1154,32 @@ const AnswerPackageRenderer = memo(function AnswerPackageRenderer({
   showO1,
 }: AnswerPackageRendererProps) {
   const [mobileTab, setMobileTab] = useState<MobileLayerTab>("guidance");
+  const mobileTabRefs = useRef<Partial<Record<MobileLayerTab, HTMLButtonElement | null>>>({});
   const o1Enabled = showO1 ?? Boolean(pkg.o1_enabled || pkg.o1_record);
+  const mobileTabs: readonly { key: MobileLayerTab; label: string }[] = [
+    { key: "guidance", label: "Hướng dẫn" },
+    { key: "critical", label: "Thông số trọng yếu" },
+    { key: "citations", label: "Trích dẫn" },
+  ];
+
+  function handleMobileTabKeyDown(
+    event: ReactKeyboardEvent<HTMLButtonElement>,
+    currentKey: MobileLayerTab
+  ) {
+    const idx = mobileTabs.findIndex((t) => t.key === currentKey);
+    if (idx === -1) return;
+    let nextIdx: number | null = null;
+    if (event.key === "ArrowRight") nextIdx = (idx + 1) % mobileTabs.length;
+    else if (event.key === "ArrowLeft") nextIdx = (idx - 1 + mobileTabs.length) % mobileTabs.length;
+    else if (event.key === "Home") nextIdx = 0;
+    else if (event.key === "End") nextIdx = mobileTabs.length - 1;
+    if (nextIdx !== null) {
+      event.preventDefault();
+      const nextKey = mobileTabs[nextIdx].key;
+      setMobileTab(nextKey);
+      mobileTabRefs.current[nextKey]?.focus();
+    }
+  }
 
   useEffect(() => {
     setMobileTab("guidance");
@@ -1135,29 +1189,33 @@ const AnswerPackageRenderer = memo(function AnswerPackageRenderer({
     <article aria-label="Chi tiết câu trả lời" style={{ display: "grid", gap: 14, minWidth: 0 }}>
       {/* Mobile (<768px) quick sub-tabs across the 3 layers */}
       <div className={styles.mobileSubTabs} role="tablist" aria-label="Chuyển lớp kết quả">
-        {(
-          [
-            { key: "guidance", label: "Hướng dẫn" },
-            { key: "critical", label: "Thông số trọng yếu" },
-            { key: "citations", label: "Trích dẫn" },
-          ] as const
-        ).map((tab) => (
-          <button
-            key={tab.key}
-            type="button"
-            role="tab"
-            aria-selected={mobileTab === tab.key}
-            onClick={() => setMobileTab(tab.key)}
-            className={[
-              styles.mobileSubTab,
-              mobileTab === tab.key ? styles.mobileSubTabActive : "",
-            ]
-              .filter(Boolean)
-              .join(" ")}
-          >
-            {tab.label}
-          </button>
-        ))}
+        {mobileTabs.map((tab) => {
+          const selected = mobileTab === tab.key;
+          return (
+            <button
+              key={tab.key}
+              id={`mobile-tab-${tab.key}`}
+              ref={(el) => {
+                mobileTabRefs.current[tab.key] = el;
+              }}
+              type="button"
+              role="tab"
+              aria-selected={selected}
+              aria-controls={`mobile-panel-${tab.key}`}
+              tabIndex={selected ? 0 : -1}
+              onClick={() => setMobileTab(tab.key)}
+              onKeyDown={(e) => handleMobileTabKeyDown(e, tab.key)}
+              className={[
+                styles.mobileSubTab,
+                selected ? styles.mobileSubTabActive : "",
+              ]
+                .filter(Boolean)
+                .join(" ")}
+            >
+              {tab.label}
+            </button>
+          );
+        })}
       </div>
 
       {/* Layer 1: Tóm tắt hướng dẫn */}
@@ -1169,8 +1227,9 @@ const AnswerPackageRenderer = memo(function AnswerPackageRenderer({
 
       {/* Layer 2: Thông số trọng yếu */}
       <Layer2CriticalFields
-        fields={pkg.critical_fields}
-        capWarning={pkg.critical_field_cap_warning}
+        fields={pkg.status === "stale" ? [] : pkg.critical_fields}
+        capWarning={pkg.status === "stale" ? null : pkg.critical_field_cap_warning}
+        isStale={pkg.status === "stale"}
         hiddenOnMobile={mobileTab !== "critical"}
       />
 

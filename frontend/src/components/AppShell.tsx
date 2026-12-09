@@ -4,12 +4,16 @@ import Link from "next/link";
 import { usePathname, useRouter } from "next/navigation";
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import {
+  consumeSessionExpiredFlag,
+  getEmergencyDisableState,
   getStoredAccessToken,
   getStoredUserProfile,
   logoutSession,
   subscribeAuthChange,
   type UserProfile,
 } from "../lib/api";
+import { formatVnDateTime } from "../lib/format";
+import type { EmergencyDisableState } from "../types/answer";
 import { StatusBadge } from "./ui/StatusBadge";
 
 const NAV_ITEMS = [
@@ -88,6 +92,8 @@ export default function AppShell({ children }: { children: ReactNode }) {
   const [profile, setProfile] = useState<UserProfile | null>(null);
   const [hasToken, setHasToken] = useState(false);
   const [loggingOut, setLoggingOut] = useState(false);
+  const [emergencyStatus, setEmergencyStatus] = useState<EmergencyDisableState | null>(null);
+  const [emergencyCheckFailed, setEmergencyCheckFailed] = useState(false);
   const isLoggingOutRef = useRef(false);
 
   const title = ROUTE_TITLES[pathname] ?? "SongNhat CKPA";
@@ -122,6 +128,45 @@ export default function AppShell({ children }: { children: ReactNode }) {
     return () => window.removeEventListener("keydown", handleKeyDown);
   }, [fallbackOpen, mobileNavOpen]);
 
+  useEffect(() => {
+    if (!authReady || !hasToken) {
+      setEmergencyStatus(null);
+      setEmergencyCheckFailed(false);
+      return;
+    }
+    let cancelled = false;
+    const refreshEmergency = async () => {
+      try {
+        const state = await getEmergencyDisableState();
+        if (!cancelled) {
+          setEmergencyStatus(state);
+          setEmergencyCheckFailed(false);
+        }
+      } catch {
+        if (!cancelled) {
+          setEmergencyCheckFailed(true);
+        }
+      }
+    };
+    void refreshEmergency();
+    const onFocus = () => void refreshEmergency();
+    const onEmergencyChanged = () => void refreshEmergency();
+    const onVisibilityChange = () => {
+      if (document.visibilityState === "visible") {
+        void refreshEmergency();
+      }
+    };
+    window.addEventListener("focus", onFocus);
+    window.addEventListener("ckpa-emergency-change", onEmergencyChanged);
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    return () => {
+      cancelled = true;
+      window.removeEventListener("focus", onFocus);
+      window.removeEventListener("ckpa-emergency-change", onEmergencyChanged);
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+    };
+  }, [authReady, hasToken]);
+
   const isLoginRoute = pathname === "/login";
 
   useEffect(() => {
@@ -130,15 +175,22 @@ export default function AppShell({ children }: { children: ReactNode }) {
       return;
     }
     if (authReady && !hasToken) {
+      const wasExpired = consumeSessionExpiredFlag();
       if (isLoggingOutRef.current) {
         router.replace("/login");
         return;
       }
       const currentUrl =
         typeof window !== "undefined" ? pathname + window.location.search : pathname;
-      const target =
-        pathname === "/" ? "/login" : `/login?next=${encodeURIComponent(currentUrl)}`;
-      router.replace(target);
+      const params = new URLSearchParams();
+      if (pathname !== "/") {
+        params.set("next", currentUrl);
+      }
+      if (wasExpired) {
+        params.set("reason", "expired");
+      }
+      const qs = params.toString();
+      router.replace(qs ? `/login?${qs}` : "/login");
     }
   }, [authReady, hasToken, isLoginRoute, pathname, router]);
 
@@ -276,7 +328,25 @@ export default function AppShell({ children }: { children: ReactNode }) {
         <header className="ckpa-topbar">
           <div className="ckpa-topbar-title">{title}</div>
           <div className="ckpa-topbar-actions">
-            <StatusBadge tone="ok" label="Đã xác thực nguồn" />
+            {emergencyStatus?.disabled ? (
+              <StatusBadge
+                tone="err"
+                label="Đang tạm khóa khẩn cấp"
+                data-testid="topbar-system-status"
+              />
+            ) : emergencyCheckFailed || !emergencyStatus ? (
+              <StatusBadge
+                tone="warn"
+                label="Chưa xác minh trạng thái"
+                data-testid="topbar-system-status"
+              />
+            ) : (
+              <StatusBadge
+                tone="ok"
+                label="Đã xác thực nguồn"
+                data-testid="topbar-system-status"
+              />
+            )}
             <button
               type="button"
               onClick={() => setFallbackOpen((open) => !open)}
@@ -302,6 +372,38 @@ export default function AppShell({ children }: { children: ReactNode }) {
             )}
           </div>
         </header>
+
+        {emergencyStatus?.disabled && (
+          <div
+            role="alert"
+            data-testid="emergency-disable-banner"
+            className="ckpa-fallback-banner"
+            style={{
+              background: "var(--err-bg)",
+              borderColor: "var(--err-border)",
+              color: "var(--err-fg)",
+            }}
+          >
+            <span>
+              <strong>Chế độ tạm khóa khẩn cấp (OPS 05):</strong> Hệ thống đang tạm ngưng sinh câu
+              trả lời tự động
+              {emergencyStatus.reason ? ` — Lý do: ${emergencyStatus.reason}` : ""}.
+              {emergencyStatus.updated_at_vn
+                ? ` Cập nhật: ${formatVnDateTime(emergencyStatus.updated_at_vn)}`
+                : ""}
+              {emergencyStatus.actor_id ? ` (${emergencyStatus.actor_id})` : ""}. Vui lòng tra cứu
+              trực tiếp tại{" "}
+              <Link href="/evidence" style={{ color: "inherit", fontWeight: 700, textDecoration: "underline" }}>
+                Kho nguồn
+              </Link>{" "}
+              hoặc tạo phiếu{" "}
+              <Link href="/referrals" style={{ color: "inherit", fontWeight: 700, textDecoration: "underline" }}>
+                Chuyển xử lý
+              </Link>
+              .
+            </span>
+          </div>
+        )}
 
         {fallbackOpen && (
           <div role="note" className="ckpa-fallback-banner">

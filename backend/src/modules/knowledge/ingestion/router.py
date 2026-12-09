@@ -1,7 +1,10 @@
 """Ingestion HTTP router (/api/v1/ingestion/*) for Base Scope 2-CSV validation & quarantine."""
 
+import logging
+from collections.abc import Sequence
 from datetime import datetime
 
+from celery import Celery
 from fastapi import APIRouter, Depends, File, HTTPException, Query, UploadFile
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -17,8 +20,40 @@ from src.modules.knowledge.ingestion.service import (
 from src.shared.auth import AuthenticatedUser, require_roles
 from src.shared.enums import BatchType, UserRole
 
+logger = logging.getLogger(__name__)
+
+
+class _CeleryIndexingDispatcher:
+    """Thin IndexingDispatchPort adapter enqueueing worker index_passages without worker import."""
+
+    def __init__(self) -> None:
+        self._celery: Celery | None = None
+
+    def _client(self) -> Celery:
+        if self._celery is None:
+            self._celery = Celery(
+                "ckpa_backend_dispatch",
+                broker=settings.CELERY_BROKER_URL,
+                backend=settings.CELERY_RESULT_BACKEND,
+            )
+        return self._celery
+
+    def enqueue_document_versions(self, document_version_ids: Sequence[str]) -> int:
+        if not document_version_ids:
+            return 0
+        count = 0
+        client = self._client()
+        for dv_id in dict.fromkeys(document_version_ids):
+            try:
+                client.send_task("src.tasks.index_task.index_passages", args=[dv_id])
+                count += 1
+            except Exception as exc:  # pragma: no cover - broker unavailable in offline env
+                logger.warning("celery_index_dispatch_failed dv_id=%s error=%s", dv_id, exc)
+        return count
+
+
 router = APIRouter()
-service = IngestionService()
+service = IngestionService(indexing_dispatcher=_CeleryIndexingDispatcher())
 MAX_CSV_UPLOAD_BYTES = 10 * 1024 * 1024
 _UPLOAD_CHUNK_BYTES = 64 * 1024
 

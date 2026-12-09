@@ -5,14 +5,19 @@ from __future__ import annotations
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+
 from src.tasks import import_task, index_task
 
 
 @pytest.mark.asyncio
 async def test_run_batch_import_bumps_retrieval_cache_epoch_after_commit() -> None:
     fake_session = AsyncMock()
-    fake_session.begin = MagicMock(return_value=AsyncMock(__aenter__=AsyncMock(), __aexit__=AsyncMock()))
-    fake_session_cm = AsyncMock(__aenter__=AsyncMock(return_value=fake_session), __aexit__=AsyncMock())
+    fake_session.begin = MagicMock(
+        return_value=AsyncMock(__aenter__=AsyncMock(), __aexit__=AsyncMock())
+    )
+    fake_session_cm = AsyncMock(
+        __aenter__=AsyncMock(return_value=fake_session), __aexit__=AsyncMock()
+    )
     fake_engine = MagicMock()
     fake_engine.dispose = AsyncMock()
     fake_service = MagicMock()

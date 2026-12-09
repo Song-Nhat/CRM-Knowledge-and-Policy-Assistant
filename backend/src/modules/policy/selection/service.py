@@ -29,11 +29,6 @@ from functools import lru_cache
 from zoneinfo import ZoneInfo
 
 from src.config import settings
-from src.modules.knowledge.retrieval.models import (
-    VIETNAMESE_CRM_SYNONYMS,
-    VIETNAMESE_TECHNICAL_TERMS,
-    VIETNAMESE_UNACCENT_MAPPINGS,
-)
 from src.modules.policy.schemas import ApplicabilityCandidate, CriticalFieldItem
 from src.modules.policy.selection.schemas import (
     CriticalFieldLookupRequest,
@@ -53,6 +48,11 @@ from src.shared.enums import (
     PolicyLifecycleStatus,
 )
 from src.shared.scope import normalize_scope_value
+from src.shared.vn_glossary import (
+    VIETNAMESE_CRM_SYNONYMS,
+    VIETNAMESE_TECHNICAL_TERMS,
+    VIETNAMESE_UNACCENT_MAPPINGS,
+)
 
 # ---------------------------------------------------------------------------
 # Internal helpers
@@ -334,14 +334,17 @@ class SelectionService:
         """
         cap = settings.CORPUS_MAX_CRITICAL_FIELDS  # ≤ 50
         results: list[CriticalFieldLookupResult] = []
+        seen_field_ids: set[str] = set()
 
-        for version_id in request.version_ids:
+        for version_id in dict.fromkeys(request.version_ids):
             matching: list[CriticalFieldItem] = []
             for cf in all_critical_fields:
                 if (
                     cf.policy_version_id != version_id
                     and cf.document_version_id != version_id
                 ):
+                    continue
+                if cf.field_id in seen_field_ids:
                     continue
                 # Exclude non-queryable lifecycle states (DAT 08)
                 if cf.status in {
@@ -353,6 +356,7 @@ class SelectionService:
                     PolicyLifecycleStatus.FEEDBACK_CANDIDATE,
                 }:
                     continue
+                seen_field_ids.add(cf.field_id)
                 matching.append(cf)
                 if len(matching) >= cap:
                     break
@@ -575,7 +579,12 @@ class SelectionService:
                 AuthorityTier.CUSTOMER_CONTRACT in tiers
                 and AuthorityTier.POLICY in tiers
             )
-            multiple_versions = len(non_note) > 1
+            by_policy_tier: dict[tuple[str, AuthorityTier], list[ApplicabilityCandidate]] = {}
+            for c in non_note:
+                by_policy_tier.setdefault(
+                    (c.policy_id or "__default__", c.authority_tier), []
+                ).append(c)
+            multiple_versions = any(len(group) > 1 for group in by_policy_tier.values())
             has_conflict = contract_vs_policy or multiple_versions
         else:
             has_conflict = gate_decision.has_conflict

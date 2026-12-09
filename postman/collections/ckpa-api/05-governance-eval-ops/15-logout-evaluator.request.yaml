@@ -1,0 +1,15 @@
+$kind: http-request
+name: POST Logout Evaluator
+method: POST
+url: '{{base_url}}/api/v1/identity/logout'
+order: 15000
+auth:
+  type: bearer
+  credentials:
+    - key: token
+      value: '{{evaluator_token}}'
+scripts:
+  - type: afterResponse
+    language: text/javascript
+    code: |-
+      pm.test('Evaluator session logged out (200)', () => pm.response.to.have.status(200));

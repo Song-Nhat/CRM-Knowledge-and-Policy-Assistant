@@ -1,5 +1,6 @@
 """Shared 5-layer architecture value objects and runtime-checkable module ports."""
 
+from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import date
 from typing import Protocol, runtime_checkable
@@ -85,6 +86,9 @@ class LLMGenerationResult:
     output_tokens: int = 0
     llm_calls_used: int = 1
     model_name: str = ""
+    dropped_passage_ids: tuple[str, ...] = ()
+    prompt_version: str = ""
+    estimated_input_tokens: int = 0
 
 
 @runtime_checkable
@@ -122,6 +126,9 @@ class RetrievalPort(Protocol):
         self,
         user: AuthenticatedUser,
         spec: HybridQuerySpec,
+        *,
+        db: object | None = None,
+        query_embedding: Sequence[float] | None = None,
     ) -> list[PassageSummary]: ...
 
     async def fetch_authoritative_passages(
@@ -199,6 +206,13 @@ class AuditMeterPort(Protocol):
 
 
 @runtime_checkable
+class IndexingDispatchPort(Protocol):
+    """Port for best-effort async semantic indexing dispatch after accepted ingestion."""
+
+    def enqueue_document_versions(self, document_version_ids: Sequence[str]) -> int: ...
+
+
+@runtime_checkable
 class CachePurgePort(Protocol):
     """Port for invalidating cached retrieval/answer entries within <= 5 minutes (KNW 04)."""
 
@@ -207,3 +221,30 @@ class CachePurgePort(Protocol):
         policy_version_id: str,
         document_version_id: str,
     ) -> int: ...
+
+
+@runtime_checkable
+class AnswerStalePort(Protocol):
+    """Port for marking stored answer packages stale on KNW 04 source/policy changes."""
+
+    async def mark_answers_stale(
+        self,
+        db: AsyncSession,
+        *,
+        document_version_id: str | None = None,
+        policy_version_id: str | None = None,
+    ) -> int: ...
+
+
+_DEFAULT_ANSWER_STALE_PORT: AnswerStalePort | None = None
+
+
+def register_default_answer_stale_port(port: AnswerStalePort) -> None:
+    """Register the Answer BC implementation of AnswerStalePort without upward imports."""
+    global _DEFAULT_ANSWER_STALE_PORT
+    _DEFAULT_ANSWER_STALE_PORT = port
+
+
+def get_default_answer_stale_port() -> AnswerStalePort | None:
+    """Return the registered AnswerStalePort implementation if initialized."""
+    return _DEFAULT_ANSWER_STALE_PORT

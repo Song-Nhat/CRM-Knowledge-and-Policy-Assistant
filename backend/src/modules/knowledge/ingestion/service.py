@@ -4,7 +4,10 @@ import asyncio
 import csv
 import hashlib
 import io
+import logging
 import re
+import time
+from collections.abc import Iterable
 from contextlib import nullcontext
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -33,6 +36,8 @@ from src.modules.knowledge.ingestion.schemas import (
 from src.modules.knowledge.models import Document, DocumentVersion, Passage
 from src.modules.knowledge.retrieval.cache import get_shared_retrieval_cache
 from src.modules.policy.models import CriticalField, Policy, PolicyVersion
+from src.shared.callbacks import CallbackManager, PipelineStageEvent
+from src.shared.contracts import IndexingDispatchPort
 from src.shared.enums import (
     AuthorityTier,
     BatchType,
@@ -44,6 +49,10 @@ from src.shared.enums import (
     UserRole,
 )
 from src.shared.exceptions import SourceConflict
+from src.shared.text_utils import normalize_text_nfc
+
+logger = logging.getLogger(__name__)
+_NFC_NORMALIZED_COLUMNS: frozenset[str] = frozenset({"title", "content", "clause_ref"})
 
 PASSAGES_CSV_COLUMNS: tuple[str, ...] = (
     "passage_id",
@@ -180,8 +189,15 @@ class CorpusCeilingExceeded(Exception):
 class IngestionService:
     """Validates, isolates, and stages Base Scope 2-CSV imports."""
 
-    def __init__(self) -> None:
+    def __init__(
+        self,
+        *,
+        indexing_dispatcher: IndexingDispatchPort | None = None,
+        callback_manager: CallbackManager | None = None,
+    ) -> None:
         self._change_impact = ChangeImpactService()
+        self._indexing_dispatcher = indexing_dispatcher
+        self._callback_manager = callback_manager
 
     def validate_csv_bytes(
         self,
@@ -345,7 +361,64 @@ class IngestionService:
         )
         await db.commit()
         await asyncio.to_thread(get_shared_retrieval_cache().invalidate_all)
+        self._dispatch_delta_indexing(
+            source_type=source_type,
+            changed_sources=changed_sources,
+            batch_id=batch_id,
+            applied_rows=applied_rows,
+            quarantined_rows=report.quarantined_rows,
+        )
         return report
+
+    def _dispatch_delta_indexing(
+        self,
+        *,
+        source_type: str,
+        changed_sources: Iterable[tuple[str | None, str | None]],
+        batch_id: str,
+        applied_rows: int,
+        quarantined_rows: int,
+    ) -> int:
+        """Best-effort enqueue semantic delta indexing for changed passage document versions."""
+        t0 = time.perf_counter()
+        dispatched = 0
+        doc_version_ids = list(
+            dict.fromkeys(
+                dv_id for dv_id, _ in changed_sources if dv_id and source_type == "passages"
+            )
+        )
+        if (
+            doc_version_ids
+            and settings.INGESTION_AUTO_INDEX_ENABLED
+            and self._indexing_dispatcher is not None
+        ):
+            try:
+                dispatched = int(
+                    self._indexing_dispatcher.enqueue_document_versions(doc_version_ids)
+                )
+            except Exception as exc:
+                logger.warning(
+                    "ingestion_delta_index_dispatch_failed batch_id=%s error=%s",
+                    batch_id,
+                    exc,
+                )
+        if self._callback_manager is not None:
+            self._callback_manager.emit(
+                PipelineStageEvent(
+                    event_type="on_ingest_complete",
+                    stage="ingestion",
+                    duration_ms=(time.perf_counter() - t0) * 1000.0,
+                    outcome="ok",
+                    metadata={
+                        "batch_id": batch_id,
+                        "source_type": source_type,
+                        "applied_rows": applied_rows,
+                        "quarantined_rows": quarantined_rows,
+                        "indexed_versions_dispatched": dispatched,
+                    },
+                )
+            )
+        return dispatched
 
     async def process_staged_batch(
         self,
@@ -1008,7 +1081,14 @@ class IngestionService:
 
     @staticmethod
     def _normalize_row(row: dict[str | None, str | None]) -> dict[str, str | None]:
-        normalized = {key: value for key, value in row.items() if key is not None}
+        normalized: dict[str, str | None] = {}
+        for key, value in row.items():
+            if key is None:
+                continue
+            if value is not None and key in _NFC_NORMALIZED_COLUMNS:
+                normalized[key] = normalize_text_nfc(value)
+            else:
+                normalized[key] = value
         if None in row:
             normalized["_extra_columns"] = "|".join(value or "" for value in row[None] or [])
         return normalized

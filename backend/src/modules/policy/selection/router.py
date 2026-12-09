@@ -52,10 +52,14 @@ class SelectionRequest(BaseModel):
         default=False,
         description="Allow preview of SCHEDULED future versions (requires explicit permission).",
     )
-    # Caller may supply a pre-computed gate decision from the policy layer
+    # Deprecated wire field retained for compatibility only; ALWAYS ignored server-side (INV-01).
     gate_decision: PolicyGateDecision | None = Field(
         default=None,
-        description="Pre-computed Layer-2 gate decision. Auto-synthesised when absent.",
+        deprecated=True,
+        description=(
+            "Deprecated and ignored server-side for INV-01 security; "
+            "server always evaluates Layer-2 PolicyGateDecision deterministically."
+        ),
     )
 
 

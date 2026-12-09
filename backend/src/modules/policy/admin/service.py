@@ -84,6 +84,8 @@ class AdminService:
     def __init__(self) -> None:
         self._emergency_disabled: bool = False
         self._emergency_disable_reason: str | None = None
+        self._emergency_disable_actor_id: str | None = None
+        self._emergency_disable_updated_at_vn: str | None = None
         self._change_impact = ChangeImpactService()
         self._redis_lock = threading.Lock()
         self._redis_client: Any = None
@@ -497,8 +499,10 @@ class AdminService:
                     keys_to_delete.update(members)
             purged = int(client.delete(*keys_to_delete)) if keys_to_delete else 0
             client.delete(*index_sets)
+            cache_epoch = int(client.incr("ckpa:retrieval_cache:epoch"))
             return {
                 "purged_keys": purged,
+                "cache_epoch": cache_epoch,
                 "worker_duration_seconds": round(time.perf_counter() - started, 6),
                 "completed_at": now_vn,
                 "source": "direct_redis_fallback",
@@ -688,6 +692,8 @@ class AdminService:
 
         self._emergency_disabled = disabled
         self._emergency_disable_reason = reason
+        self._emergency_disable_actor_id = user.user_id
+        self._emergency_disable_updated_at_vn = now_vn_iso
 
         if db is not None:
             db.add(
@@ -756,6 +762,8 @@ class AdminService:
                     return {
                         "disabled": disabled,
                         "reason": parsed.get("reason"),
+                        "actor_id": parsed.get("actor_id"),
+                        "updated_at_vn": parsed.get("updated_at_vn"),
                         "fallback_mode": (
                             "manual_search_and_referral" if disabled else "normal"
                         ),
@@ -768,6 +776,8 @@ class AdminService:
                     return {
                         "disabled": disabled,
                         "reason": self._emergency_disable_reason,
+                        "actor_id": self._emergency_disable_actor_id,
+                        "updated_at_vn": self._emergency_disable_updated_at_vn,
                         "fallback_mode": (
                             "manual_search_and_referral" if disabled else "normal"
                         ),
@@ -780,6 +790,8 @@ class AdminService:
                 return {
                     "disabled": True,
                     "reason": "OPS 05 fail-closed: Redis unavailable in production/staging.",
+                    "actor_id": None,
+                    "updated_at_vn": None,
                     "fallback_mode": "manual_search_and_referral",
                     "manual_search_endpoint": "/api/v1/retrieval/search",
                     "referral_endpoint": "/api/v1/referral",
@@ -789,6 +801,8 @@ class AdminService:
         return {
             "disabled": self._emergency_disabled,
             "reason": self._emergency_disable_reason,
+            "actor_id": self._emergency_disable_actor_id,
+            "updated_at_vn": self._emergency_disable_updated_at_vn,
             "fallback_mode": (
                 "manual_search_and_referral" if self._emergency_disabled else "normal"
             ),
@@ -833,7 +847,7 @@ class AdminService:
             try:
                 await db.execute(text("SELECT 1"))
                 db_ok = True
-            except SQLAlchemyError:
+            except (SQLAlchemyError, OSError, TimeoutError):
                 db_ok = False
 
         day_key = f"ckpa:ops06:uptime:{current_vn.strftime('%Y-%m-%d')}"
@@ -847,7 +861,7 @@ class AdminService:
             redis_client: Any = None
             try:
                 redis_client = redis.from_url(
-                    settings.REDIS_URL, socket_connect_timeout=2, socket_timeout=2
+                    settings.REDIS_URL, socket_connect_timeout=0.5, socket_timeout=0.5
                 )
                 r_ok = bool(redis_client.ping())
                 h_ok = db_ok and r_ok
@@ -889,6 +903,11 @@ class AdminService:
         ) = await asyncio.to_thread(_probe_redis_uptime_sync)
 
         if not redis_counts_available:
+            if not db_ok:
+                raise AuthorityUnavailable(
+                    "OPS 06 fail-closed: neither Redis counters nor a database "
+                    "session is available."
+                )
             total_probes, healthy_probes = await self._read_database_uptime_counts(
                 db,
                 day_key,
@@ -965,7 +984,7 @@ class AdminService:
             if record_sample:
                 await db.commit()
             return total_probes, healthy_probes
-        except SQLAlchemyError as exc:
+        except (SQLAlchemyError, OSError, TimeoutError) as exc:
             raise AuthorityUnavailable(
                 "OPS 06 fail-closed: unable to read or persist uptime counters "
                 "in Redis or database."

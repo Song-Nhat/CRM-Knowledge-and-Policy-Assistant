@@ -16,6 +16,7 @@ export interface ConfirmDialogProps {
   reasonMinLength?: number;
   initialReason?: string;
   busy?: boolean;
+  errorMessage?: string | null;
   onCancel: () => void;
   onConfirm: (reason: string) => void | Promise<void>;
 }
@@ -38,6 +39,7 @@ export function ConfirmDialog({
   reasonMinLength = 5,
   initialReason = "",
   busy = false,
+  errorMessage = null,
   onCancel,
   onConfirm,
 }: ConfirmDialogProps) {
@@ -218,6 +220,24 @@ export function ConfirmDialog({
               />
               <span>{requireCheckLabel}</span>
             </label>
+          )}
+
+          {errorMessage && (
+            <div
+              role="alert"
+              data-testid="confirm-dialog-error"
+              style={{
+                padding: "9px 11px",
+                background: "var(--err-bg)",
+                border: "1px solid var(--err-border)",
+                color: "var(--err-fg)",
+                borderRadius: "var(--radius-sm)",
+                fontSize: 12.5,
+                lineHeight: 1.45,
+              }}
+            >
+              {errorMessage}
+            </div>
           )}
         </div>
 

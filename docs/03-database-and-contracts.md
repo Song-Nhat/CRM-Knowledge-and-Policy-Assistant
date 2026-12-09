@@ -1,6 +1,6 @@
 # 03 — Cơ sở Dữ liệu & Hợp đồng Dữ liệu / API
 
-> Tài liệu đặc tả lược đồ cơ sở dữ liệu PostgreSQL 16 (`24` bảng ORM trên `9` module lưu trữ), chiến lược đánh chỉ mục tìm kiếm lai, hợp đồng `2` tệp CSV UTF-8, danh mục `13` nhóm API `/api/v1/*`, bảng mã lỗi Fail-Closed, cấu trúc JSON `AnswerPackage` `7` phần và thiết kế `shared/contracts.py` cho Baseline G2-RC (`v0.3.0-g2-rc`).
+> Tài liệu đặc tả lược đồ cơ sở dữ liệu PostgreSQL 16 (**`25` bảng ORM** trên `9` module lưu trữ, **`8` Alembic migrations** tới `20261208_01`), hiện trạng đánh chỉ mục (`54` B-Tree + `2` GIN trigram + `1` HNSW `vector_cosine_ops`), hợp đồng `2` tệp CSV UTF-8, danh mục `13` nhóm API `/api/v1/*` (`46` endpoints + `2` probes `/health`, `/ready`), header telemetry `X-CKPA-*`, bảng mã lỗi Fail-Closed, cấu trúc JSON `AnswerPackage` `7` phần và hợp đồng `7` Ports trong `shared/contracts.py` cho mốc `v0.3.6-g2-rc` / `fix/issue-78` + `001-architecture-hardening`.
 
 ---
 
@@ -10,16 +10,16 @@ Cấu hình khởi tạo CSDL nằm tại [infra/db/init.sql](../infra/db/init.s
 
 | Extension | Trạng thái hiện tại | Vai trò kỹ thuật |
 |---|---|---|
-| `vector` (`pgvector 0.8+`) | Đã cài trong `init.sql` | Lưu trữ vector `PassageEmbedding.embedding` với `Vector(settings.EMBEDDING_DIM)` (mặc định `1536` khớp `EMBEDDING_MODEL = "text-embedding-3-small"`). |
-| `unaccent` | Đã cài trong `init.sql` | Chuẩn hóa truy vấn và văn bản tiếng Việt bỏ dấu cho PostgreSQL Full-Text Search (`VN 01`). |
-| `uuid-ossp` | Đã cài trong `init.sql` | Sinh định danh UUID khi cần tạo khóa tham chiếu nội bộ. |
-| `pg_trgm` | Đã cài trong `init.sql` | Hỗ trợ tìm kiếm mờ trigram (`trgm_rank` trong RRF) cho lỗi gõ/thuật ngữ tiếng Việt kết hợp `unaccent`. |
+| `vector` (`pgvector 0.8+`) | Đã cài trong `init.sql` & migrations `b01d4334f030`, `20261208_01` | Lưu trữ vector `PassageEmbedding.embedding` với `Vector(settings.EMBEDDING_DIM)` (mặc định `1536` khớp `EMBEDDING_MODEL = "text-embedding-3-small"`) và index HNSW `ix_passage_embeddings_embedding_hnsw`. |
+| `unaccent` | Đã cài trong `init.sql` & migration `20261208_01` | Chuẩn hóa truy vấn và văn bản tiếng Việt bỏ dấu cho tìm kiếm tiếng Việt (`VN 01`). |
+| `uuid-ossp` | Đã cài trong `init.sql` *(chưa có trong Alembic migration)* | Sinh định danh UUID khi cần tạo khóa tham chiếu nội bộ. |
+| `pg_trgm` | Đã cài trong `init.sql` & migration `20261208_01` | Hỗ trợ tìm kiếm mờ trigram với 2 GIN index (`ix_passages_title_trgm`, `ix_passages_content_trgm`) song hành cùng 3-gram RRF trong `RetrievalService`. |
 
 ---
 
-## 2. Sơ đồ Thực thể Quan hệ (`erDiagram`) & Danh mục Bảng ORM
+## 2. Sơ đồ Thực thể Quan hệ (`erDiagram`) & Danh mục 25 Bảng ORM
 
-Tệp [backend/migrations/env.py](../backend/migrations/env.py) nạp `9` module có mô hình ORM, tạo thành **`24` bảng ORM** (`18` bảng thực thể nghiệp vụ lõi + `6` bảng liên kết/sự kiện/đối soát phụ trợ gồm `user_roles`, `import_manifests`, `import_records`, `policy_lifecycle_events`, `answer_citations`, `evaluation_case_results`). Bốn module `admin`, `retrieval`, `selection`, `validation` xử lý logic miền không tạo bảng riêng.
+Tệp [backend/migrations/env.py](../backend/migrations/env.py) nạp `9` module có mô hình ORM, tạo thành **`25` bảng ORM** thông qua chuỗi **`8` Alembic migrations** tại `backend/migrations/versions/` (`b01d4334f030` → `20261121_01` → `20261123_01` → `20261127_01` → `20261128_01` → `20261130_01` → `20261207_01` → `20261208_01`). Bốn sub-module `policy/admin`, `knowledge/retrieval`, `policy/selection`, `answer/validation` xử lý logic miền không tạo bảng riêng.
 
 ```mermaid
 erDiagram
@@ -271,6 +271,20 @@ erDiagram
         boolean is_error
         numeric estimated_cost_vnd
     }
+    pilot_effort_logs {
+        string id PK
+        string task_id
+        string answer_package_id
+        string actor_id
+        string pilot_arm
+        string outcome
+        int lookup_seconds
+        int verify_seconds
+        int manual_rework_seconds
+        int total_seconds
+        boolean is_lost_effort
+        text note
+    }
     evaluation_runs {
         string id PK
         string release_gate
@@ -300,21 +314,21 @@ erDiagram
     }
 ```
 
-### 2.1 Tóm tắt 24 Bảng ORM theo Module & Chiến lược Index
+### 2.1 Tóm tắt 25 Bảng ORM theo Bounded Context & Hiện trạng Index
 
-| Module | Danh sách Bảng ORM (`__tablename__`) | Ghi chú khóa & Chiến lược Index (Hiện tại + Migration G1) |
+| Bounded Context / Module | Danh sách Bảng ORM (`__tablename__`) | Hiện trạng Khóa & Index trong 8 Alembic Migrations (`54` B-Tree + `2` GIN + `1` HNSW) |
 |---|---|---|
 | `identity` | `users`, `user_roles` | `users.email` (`unique, index`), `user_roles(user_id, role_name)` (`uq_user_role`). |
-| `knowledge` | `documents`, `document_versions`, `passages`, `passage_embeddings`, `change_impact_reports` | `status`, `document_id`, `document_version_id`, `is_tombstoned` đánh B-Tree index. **G1 bổ sung:** (1) Composite B-Tree `(status, is_tombstoned, has_essential_attachments)` trên `passages` cho Pre-retrieval Filter; (2) GIN `to_tsvector('simple', unaccent(content))` + GIN `gin_trgm_ops` trên `passages.content`; (3) HNSW `vector_cosine_ops` trên `passage_embeddings.embedding` (`Vector(EMBEDDING_DIM)` = `1536`). `change_impact_reports` lưu thay đổi nguồn, số answer bị stale và giới hạn refresh view chủ động. |
-| `policy` | `authority_matrix`, `policies`, `policy_versions`, `critical_fields`, `policy_lifecycle_events` | **G1 bổ sung:** Composite B-Tree `(status, effective_from, effective_to)` trên `policy_versions` phục vụ lọc `governing_date` giờ VN; giữ audit bất biến trên `policy_lifecycle_events`. |
-| `ingestion` | `import_batches`, `import_manifests`, `import_records`, `quarantine_rows` | `import_batches.idempotency_key` (`unique`) đảm bảo retry idempotent; `import_records` lưu staging dòng hợp lệ, `quarantine_rows(batch_id, resolved)` hỗ trợ Steward xử lý hàng đợi lỗi. |
-| `answer` | `answer_packages`, `answer_citations` | Answer package và citations được lưu đồng bộ sau validation; index `task_id`, `user_id`, `status`, `is_stale`, `answer_citations.document_version_id` hỗ trợ đánh dấu stale khi lifecycle hoặc nguồn authoritative đổi. |
-| `referral` | `local_referrals` | Index `task_id`, `answer_package_id`, `requester_id`, `target_owner`, `status`. |
-| `feedback` | `feedback_candidates` | Index `task_id`, `answer_package_id`, `reporter_id`, `reason`; mặc định `auto_applied=False`. |
-| `audit` | `audit_logs`, `usage_cost_meters` | Index `actor_id`, `action`, `month_key`, `task_id` phục vụ tổng hợp quota tháng (`1.000` pkg / `2.000` calls). |
-| `evaluation` | `evaluation_runs`, `evaluation_case_results` | Index `release_gate`, `partition`, `run_id`, `case_id` tách biệt `real_200` (`dev_60/val_40/sealed_100`) và `challenges_80`. |
+| `knowledge` | `documents`, `document_versions`, `passages`, `passage_embeddings`, `change_impact_reports` | B-Tree đơn trên `status`, `document_id`, `document_version_id`, `is_tombstoned`, `policy_version_id`; migration `20261208_01` (dialect-guarded PostgreSQL) bổ sung `CREATE EXTENSION IF NOT EXISTS unaccent/pg_trgm`, 2 GIN trigram index (`ix_passages_title_trgm`, `ix_passages_content_trgm`) và 1 HNSW index (`ix_passage_embeddings_embedding_hnsw` `vector_cosine_ops`). `change_impact_reports` lưu thay đổi nguồn, số answer bị stale (qua `AnswerStalePort`) và `active_view_refresh_interval_seconds=60`. |
+| `knowledge/ingestion` | `import_batches`, `import_manifests`, `import_records`, `quarantine_rows` | `import_batches.idempotency_key` (`unique`), `uq_import_record_batch_id` đảm bảo retry idempotent; `import_records` lưu staging dòng hợp lệ; `quarantine_rows` hỗ trợ Steward xử lý hàng đợi lỗi. |
+| `policy` | `authority_matrix`, `policies`, `policy_versions`, `critical_fields`, `policy_lifecycle_events` | B-Tree đơn trên `status`, `policy_id`, `policy_version_id`, `document_version_id`, `is_tombstoned`; giữ audit bất biến trên `policy_lifecycle_events`. *(Composite `(status, effective_from, effective_to)` chưa tạo trong migration — đủ nhanh với trần Base Scope `<= 30` tài liệu.)* |
+| `answer` | `answer_packages`, `answer_citations` | Lưu đồng bộ sau validation; index `task_id`, `user_id`, `status`, `is_stale`, `answer_citations.document_version_id` & `policy_version_id` (`20261130_01`) hỗ trợ đánh dấu stale theo `KNW 04`. |
+| `collaboration/referral` | `local_referrals` | Index `task_id`, `answer_package_id`, `requester_id`, `target_owner`, `status`, `owner_role`, `hold_reason` (`20261127_01`). |
+| `collaboration/feedback` | `feedback_candidates` | Index `task_id`, `answer_package_id`, `reporter_id`, `reason`; mặc định `auto_applied=False`. |
+| `audit` | `audit_logs`, `usage_cost_meters`, `pilot_effort_logs` | Index `actor_id`, `action`, `month_key`, `task_id`; bảng `pilot_effort_logs` (`20261207_01`, Gate G3 Telemetry) có 5 index (`task_id`, `answer_package_id`, `actor_id`, `outcome`, `is_lost_effort`). |
+| `audit/evaluation` | `evaluation_runs`, `evaluation_case_results` | Index `release_gate`, `partition`, `run_id`, `case_id` tách biệt `real_200` (`dev_60/val_40/sealed_100`) và `challenges_80`. |
 
-*(Lưu ý: Toàn bộ 24 bảng đều kế thừa `TimestampMixin` với cột `created_at` và `updated_at` kiểu `DateTime(timezone=True)`.)*
+*(Lưu ý: Toàn bộ 25 bảng đều kế thừa `TimestampMixin` với cột `created_at` và `updated_at` kiểu `DateTime(timezone=True)`; hiện chưa bật PostgreSQL Row-Level Security — phân quyền thực thi bằng SQL/Python tầng ứng dụng và Layer 5 re-fetch.)*
 
 **KNW 04 Change Impact:** Khi lifecycle sang `effective`, `superseded` hoặc `withdrawn`, khi thu hồi tức thời, hoặc khi ingestion thay đổi/tombstone nguồn authoritative, hệ thống ghi `change_impact_reports` và đồng bộ đánh dấu stale các answer package có citation đến document version bị ảnh hưởng. `POST /api/v1/validation/verify` đọc trạng thái stale đã lưu và kiểm tra lại passage/citation từ DB; không tin trạng thái do client gửi. Giao diện Chat/Evidence kiểm tra khi focus và polling mỗi `60` giây; thay đổi đang mở có thể được phát hiện trễ tối đa một chu kỳ polling.
 
@@ -407,25 +421,25 @@ Khớp 100% `CRITICAL_FIELDS_CSV_COLUMNS` trong [backend/src/modules/knowledge/i
 
 ## 4. Danh mục 13 Nhóm API `/api/v1/*` & Bảng Mã lỗi Fail-Closed
 
-### 4.1 Danh mục Endpoints Thực tế (`backend/src/main.py` & `modules/*/router.py`)
-*(Không có endpoint công khai nào ngoài `GET /health`, `GET /api/v1/selection/health` và `POST /api/v1/identity/token`.)*
+### 4.1 Danh mục Endpoints Thực tế (`backend/src/main.py` — `46` endpoints `/api/v1/*` + `2` probes)
+*(Không có endpoint công khai nào ngoài `GET /health`, `GET /ready`, `GET /api/v1/selection/health` và `POST /api/v1/identity/token`. Trong `staging`/`production`, `/docs`, `/redoc`, `/openapi.json` bị tắt hoàn toàn.)*
 
 | Nhóm Prefix | Endpoint cụ thể | Quyền RBAC yêu cầu | Chức năng chính |
 |---|---|---|---|
-| **Health** | `GET /health` | Public | Trả telemetry: `status`, `timezone`, `streaming_enabled` (`false`), `mounted_modules` (`13`). |
-| **1. `identity`** | `POST /api/v1/identity/token`, `GET /api/v1/identity/me`, `POST /api/v1/identity/check-permission` | Public (`/token`) / Authenticated | Xác thực OIDC/JWT (G1), trả hồ sơ & kiểm tra quyền `audience`. |
-| **2. `ingestion`** | `POST /api/v1/ingestion/csv/validate`, `POST /api/v1/ingestion/csv/import`, `GET /api/v1/ingestion/quarantine` | `steward`, `policy_owner`, `administrator` | Dry-run hoặc nạp có kiểm soát `2` CSV UTF-8 (`21`/`23` cột) với manifest checksum; xem danh sách dòng `QuarantineRow`. |
+| **Probes** | `GET /health`, `GET /ready` | Public | Liveness & readiness probe kiểm tra sống DB (`SELECT 1`) + Redis (`PING`), `timezone`, `streaming_enabled` (`false`), `mounted_modules` (`13`). |
+| **1. `identity`** | `POST /api/v1/identity/token`, `POST /api/v1/identity/logout`, `GET /api/v1/identity/me`, `POST /api/v1/identity/check-permission`, `GET /api/v1/identity/iam-status` | Public (`/token`); Authenticated (`/logout`, `/me`, `/check-permission`); `administrator`, `privacy_security_owner` (`/iam-status`) | Xác thực OIDC/JWT (ép OIDC ở `staging`/`production`), giải phóng slot phiên đồng thời (`<= 5`), kiểm tra quyền `audience` & trạng thái cô lập `SEC 06`. |
+| **2. `ingestion`** | `POST /api/v1/ingestion/csv/validate`, `POST /api/v1/ingestion/csv/import`, `POST /api/v1/ingestion/o1/context/import`, `GET /api/v1/ingestion/quarantine` | `steward`, `policy_owner`, `administrator` | Dry-run hoặc nạp có kiểm soát `2` CSV UTF-8 (`21`/`23` cột, `<= 10 MB`) kèm manifest checksum; chốt chặn `O1` fail-closed `403` (hoặc `501` nếu bật cờ); xem hàng đợi `QuarantineRow`. |
 | **3. `knowledge`** | `GET /api/v1/knowledge/passages/{passage_id}`, `GET /api/v1/knowledge/documents/{document_id}/lineage`, `GET /api/v1/knowledge/snapshot-age` | Authenticated (`audience` checked) | Xem chi tiết nguồn trực tiếp (thực thi `403`/`409` đồng nhất với `/chat`), lịch sử `supersedes` & độ tuổi snapshot. |
 | **4. `policy`** | `GET /api/v1/policy/authority-matrix`, `GET /api/v1/policy/versions/{policy_version_id}/critical-fields`, `POST /api/v1/policy/threshold-check` | Authenticated | Đọc `5` lớp thẩm quyền, lấy `CriticalField` từ DB & tính so sánh biên ngoài LLM. |
-| **5. `retrieval`** | `POST /api/v1/retrieval/search` | Authenticated | Chuẩn hóa truy vấn tiếng Việt + tìm kiếm lai đã pre-filter (`<= 8` đoạn). |
-| **6. `answer`** | `POST /api/v1/answer`, `POST /api/v1/answer/follow-up`, `POST /api/v1/answer/regenerate` | Authenticated | Trả `AnswerPackage` `7` phần đồng bộ sau validation (không stream), giữ `task_id`. |
-| **7. `validation`** | `POST /api/v1/validation/verify` | Authenticated | Đọc stale flag đã lưu và kiểm tra lại từng citation/passage từ DB ngay trước hiển thị; trả `active_view_refresh_interval_seconds=60` (`KNW 04`). |
-| **8. `referral`** | `POST /api/v1/referral`, `GET /api/v1/referral`, `PATCH /api/v1/referral/{referral_id}` | Authenticated (`PATCH`: `policy_owner`, `referral_handler`, `steward`, `administrator`) | Tạo và cập nhật phiếu chuyển xử lý nội bộ (`referred` → `owner_responded` → `closed`). |
+| **5. `retrieval`** | `POST /api/v1/retrieval/search` | Authenticated | Chuẩn hóa truy vấn tiếng Việt + tìm kiếm pre-filtered (`<= 8` đoạn). |
+| **6. `answer`** | `POST /api/v1/answer`, `POST /api/v1/answer/follow-up`, `POST /api/v1/answer/regenerate` | Authenticated (`allow_future_preview`: `policy_owner`, `steward`, `administrator`) | Trả `AnswerPackage` `7` phần đồng bộ sau Layer 5 validation (không stream), giữ `task_id` và gắn headers telemetry `X-CKPA-Input-Tokens`, `X-CKPA-Output-Tokens`, `X-CKPA-Stage-Timings-Ms`, `X-CKPA-Silent-Truncation`. |
+| **7. `validation`** | `POST /api/v1/validation/verify` | Authenticated | Đọc stale flag đã lưu và kiểm tra lại từng citation/passage/critical field từ DB ngay trước hiển thị; trả `active_view_refresh_interval_seconds=60` (`KNW 04`, `OPS 05`). |
+| **8. `referral`** | `POST /api/v1/referral`, `POST /api/v1/referral/annex-b`, `GET /api/v1/referral`, `GET /api/v1/referral/{referral_id}`, `PATCH /api/v1/referral/{referral_id}` | Authenticated (`PATCH`: `policy_owner`, `referral_handler`, `steward`, `administrator`) | Tạo, đánh giá 9 ca Phụ lục B (`SC-01..SC-09`), tra cứu và cập nhật phiếu chuyển xử lý nội bộ (`referred` → `owner_responded` → `closed`). |
 | **9. `feedback`** | `POST /api/v1/feedback`, `GET /api/v1/feedback/candidates`, `GET /api/v1/feedback/unanswered-topics` | Authenticated; danh sách/aggregate: `steward`, `policy_owner`, `administrator` | Ghi nhận đúng `5` phân loại `KNW 07` vào hàng đợi (`auto_applied=false`); thống kê topic ẩn danh chỉ trả nhóm có `k >= 5`, không trả reporter/task/answer IDs. |
-| **10. `audit`** | `GET /api/v1/audit/logs`, `GET /api/v1/audit/cost-meter`, `GET /api/v1/audit/export-open` | `privacy_security_owner`, `administrator` (`/logs`); `policy_owner`, `steward`, `administrator` | Xem audit log hạn chế quyền, theo dõi quota tháng & xuất dữ liệu mở `OPS 08`. |
+| **10. `audit`** | `GET /api/v1/audit/logs`, `GET /api/v1/audit/cost-meter`, `GET /api/v1/audit/export-open`, `POST /api/v1/audit/effort-logs`, `GET /api/v1/audit/effort-logs`, `GET /api/v1/audit/effort-logs/export.csv` | `/logs`: `privacy_security_owner`, `administrator`; `/cost-meter`: `administrator`, `policy_owner`; `/export-open`: `administrator`, `policy_owner`, `steward`; `POST/GET /effort-logs`: Authenticated (`POST` chặn `independent_evaluator` theo SoD); `/export.csv`: `administrator`, `policy_owner`, `steward`, `privacy_security_owner`, `independent_evaluator` | Audit log hạn chế quyền, theo dõi quota tháng, xuất mở `OPS 08`, và thu thập/xuất CSV nỗ lực Pilot Gate G3 (`PilotEffortLog`). |
 | **11. `evaluation`** | `POST /api/v1/evaluation/runs`, `GET /api/v1/evaluation/runs` | `independent_evaluator`, `administrator` (chặn dev truy cập `sealed_100`) | Ghi nhận & đọc kết quả đánh giá theo phân vùng độc lập Chinese Wall. |
 | **12. `selection`** | `POST /api/v1/selection/run`, `GET /api/v1/selection/health` | Authenticated (`allow_future_preview`: `policy_owner`, `steward`, `administrator`); Public (`/health`) | Phân giải `governing_date` (UTC+7), khớp `6` chiều `scope` (`DAT 04`), tra cứu `critical_fields` và quyết định `HOLD` xác định (0% LLM). |
-| **13. `admin`** | `POST /api/v1/admin/policies/{policy_version_id}/transition`, `POST /api/v1/admin/policies/{policy_version_id}/withdraw`, `POST /api/v1/admin/emergency-disable`, `GET /api/v1/admin/ops-summary`, `GET /api/v1/admin/change-impacts` | `steward`/`policy_owner`/`administrator` (`withdraw`: `policy_owner`, `administrator`; `emergency-disable`: `administrator`) | Chuyển trạng thái vòng đời, xem Change Impact, rút chính sách tức thời (`<= 300s`), tắt khẩn cấp & xem cấu hình. |
+| **13. `admin`** | `POST /api/v1/admin/policies/{policy_version_id}/transition`, `POST /api/v1/admin/policies/{policy_version_id}/withdraw`, `POST /api/v1/admin/emergency-disable`, `GET /api/v1/admin/emergency-disable`, `GET /api/v1/admin/ops-summary`, `GET /api/v1/admin/uptime-probe`, `GET /api/v1/admin/change-impacts`, `GET /api/v1/admin/manual-csv-fallback` | `transition`/`withdraw`/`POST emergency-disable`: `policy_owner`, `administrator`; `ops-summary`/`uptime-probe`/`change-impacts`: `steward`, `policy_owner`, `administrator`; `GET emergency-disable` & `manual-csv-fallback`: Authenticated | Chuyển trạng thái vòng đời, rút chính sách tức thời (`<= 300s`), tắt khẩn cấp trên Redis shared state, đo uptime `OPS 06`, xem Change Impact & tải CSV dự phòng đã lọc RBAC. |
 
 ### 4.2 Bảng Mã lỗi Fail-Closed (`backend/src/main.py` & `shared/auth.py`)
 
@@ -444,10 +458,10 @@ Mọi domain exception được ánh xạ thống nhất qua `_EXCEPTION_STATUS_
 
 ---
 
-## 5. Hợp đồng JSON `AnswerPackage` 7 Phần & Thiết kế `shared/contracts.py` cho G1
+## 5. Hợp đồng JSON `AnswerPackage` 7 Phần & Hợp đồng `shared/contracts.py`
 
 ### 5.1 Hợp đồng JSON `AnswerPackage` 7 Phần
-Khớp hoàn toàn giữa [backend/src/modules/answer/schemas.py](../backend/src/modules/answer/schemas.py) và [frontend/src/types/answer.ts](../frontend/src/types/answer.ts):
+Khớp hoàn toàn giữa [backend/src/modules/answer/schemas.py](../backend/src/modules/answer/schemas.py) (`extra="forbid"`) và [frontend/src/types/answer.ts](../frontend/src/types/answer.ts):
 
 ```json
 {
@@ -457,10 +471,19 @@ Khớp hoàn toàn giữa [backend/src/modules/answer/schemas.py](../backend/src
   "original_question": "Báo giá chiết khấu 12% cho động cơ tiêu chuẩn cần ai phê duyệt?",
   "governing_date": "2026-11-18",
   "timezone": "Asia/Ho_Chi_Minh",
-  "scope": "company:SN;branch:all;role:sales;customer_group:all;product:all",
+  "scope": "company:SN;branch:all;role:sales;customer_category:all;product:all;transaction_scope:all",
+  "scope_matched_dimensions": {
+    "company": "SN",
+    "branch": "all",
+    "role": "sales",
+    "customer_category": "all",
+    "product": "all",
+    "transaction_scope": "all"
+  },
   "is_historical": false,
   "is_future_preview": false,
   "guidance_text": "Mức chiết khấu tiêu chuẩn tối đa là 10%. Với mức đề xuất 12% (vượt ngưỡng 10%), nhân viên phải trình Giám đốc Kinh doanh phê duyệt ngoại lệ bằng văn bản trước khi gửi báo giá.",
+  "guidance_word_count": 37,
   "verbatim_quotes": [
     "Chiết khấu tối đa cho đơn hàng tiêu chuẩn là 10%; mọi trường hợp vượt 10% phải chuyển Giám đốc Kinh doanh phê duyệt bằng văn bản trước khi báo giá."
   ],
@@ -473,7 +496,9 @@ Khớp hoàn toàn giữa [backend/src/modules/answer/schemas.py](../backend/src
       "page_number": 4,
       "clause_ref": "Điều 2.3",
       "quoted_text": "Chiết khấu tối đa cho đơn hàng tiêu chuẩn là 10%; mọi trường hợp vượt 10% phải chuyển Giám đốc Kinh doanh phê duyệt bằng văn bản trước khi báo giá.",
-      "evidence_url": "/evidence?passage_id=PAS-001"
+      "evidence_url": "/evidence?passage_id=PAS-001",
+      "effective_date": "2026-11-01",
+      "owner": "policy_owner"
     }
   ],
   "critical_fields": [
@@ -496,27 +521,31 @@ Khớp hoàn toàn giữa [backend/src/modules/answer/schemas.py](../backend/src
       "status": "effective"
     }
   ],
+  "critical_field_cap_warning": null,
   "missing_facts": [],
   "hold_reason": null,
   "uncertainty_note": null,
   "referral_target": "policy_owner",
   "internal_use_warning": "Hướng dẫn làm việc nội bộ — nhân viên phải kiểm tra hoàn cảnh, nguồn hiện hành và thẩm quyền trước khi hành động; không thay thế phê duyệt hay thực thi.",
+  "o1_enabled": false,
+  "o1_record": null,
   "pii_warning": null,
   "snapshot_age_hours": 2.5,
   "llm_calls_used": 1
 }
 ```
 
-### 5.2 Hợp đồng [backend/src/shared/contracts.py](../backend/src/shared/contracts.py) — Baseline G2-RC (`v0.3.0-g2-rc`)
-Tệp [backend/src/shared/contracts.py](../backend/src/shared/contracts.py) chuẩn hóa `5` value objects (`@dataclass(frozen=True, slots=True)`) và `6` `@runtime_checkable` `Protocol` ports làm ranh giới giao tiếp chuẩn giữa `5` tầng trong Baseline G2-RC (`v0.3.0-g2-rc`) và khi tách sang 6 Bounded Contexts + `ai_gateway`:
+### 5.2 Hợp đồng [backend/src/shared/contracts.py](../backend/src/shared/contracts.py) — Baseline `v0.3.6-g2-rc` + `001-architecture-hardening`
+Tệp [backend/src/shared/contracts.py](../backend/src/shared/contracts.py) chuẩn hóa `5` value objects (`@dataclass(frozen=True, slots=True)`) và `7` `@runtime_checkable` `Protocol` ports làm ranh giới giao tiếp chuẩn giữa `5` tầng trong kiến trúc `6 Bounded Contexts + 1 ai_gateway`:
 
 - **Value Objects chuẩn:** `QuotaStatus`, `PolicyGateDecision`, `HybridQuerySpec`, `LLMGenerationRequest`, `LLMGenerationResult`.
 
-| Port (`Protocol`) | Tầng & Module cài đặt | Phương thức & Hợp đồng Chuẩn (`contracts.py`) |
+| Port (`Protocol`) | Tầng & Module cài đặt thực tế | Phương thức & Hợp đồng Chuẩn (`contracts.py`) |
 |---|---|---|
 | **`PolicyGatePort`** | Tầng 2 (`modules/policy/service.py`) | `resolve_governing_date_vn(requested_date)` và `evaluate_policy_gate(candidates, requested_date, allow_future_preview, critical_fields, snapshot_age_hours, is_snapshot_stale) -> PolicyGateDecision` — chốt `governing_date` giờ VN, phát hiện xung đột `DAT 05` và lọc `CriticalFieldItem` xác định. |
-| **`RetrievalPort`** | Tầng 3 (`modules/retrieval/service.py`) | `compute_rrf_score(vector_rank, fts_rank, trgm_rank, k=60)`, `async search_hybrid(user, spec: HybridQuerySpec) -> list[PassageSummary]` (pre-filter `audience` + `status` + `has_essential_attachments=True` trước RRF, `<= 8` đoạn) và `async fetch_authoritative_passages(user, passage_ids) -> dict[str, PassageSummary]` (live re-fetch ngay trước Tầng 5 `verify_final_delivery`). |
-| **`LLMGeneratorPort`** | Tầng 4 (`backend/src/ai_gateway/`, gọi từ `modules/answer/`) | `async generate(request: LLMGenerationRequest) -> LLMGenerationResult` — cài đặt bởi `OpenAICompatibleGateway` (Cloud API AI trước, chuyển AI Local `vLLM`/`Ollama`/`llama.cpp` sau qua `LLM_BASE_URL`); nhận `system_prompt`, `user_prompt_envelope` XML đã `html.escape`, tối đa `8` đoạn, `stream=False`, `max_input_tokens=6000`, `max_output_tokens=900`, `timeout_seconds=20`, Structured JSON. |
-| **`ValidationGatePort`** | Tầng 5 (`modules/validation/service.py`) | `verify_critical_fields_integrity(guidance_text, critical_fields)` và `verify_final_delivery(user, package, authoritative_passages, emergency_disabled=False) -> AnswerPackage` — re-check quyền + authoritative state cuối DB, chống *Worked Case 9* (`AnswerStatus.STALE` / `HOLD`). |
+| **`RetrievalPort`** | Tầng 3 (`modules/knowledge/retrieval/service.py`) | `compute_rrf_score(vector_rank, fts_rank, trgm_rank, k=60)`, `async search_hybrid(user, spec: HybridQuerySpec, *, db=None, query_embedding=None) -> list[PassageSummary]` (gọi qua signature-aware `_invoke_retrieval_search`, không dùng `isinstance`) và `async fetch_authoritative_passages(user, passage_ids, db=None) -> dict[str, PassageSummary]` (live re-fetch ngay trước Tầng 5 `verify_final_delivery`). |
+| **`LLMGeneratorPort`** | Tầng 4 (`backend/src/ai_gateway/gateway.py`, gọi từ `modules/answer/`) | `async generate(request: LLMGenerationRequest) -> LLMGenerationResult` — cài đặt bởi `OpenAICompatibleGateway` (Cloud API AI trước, chuyển AI Local `vLLM`/`Ollama`/`llama.cpp` sau qua `LLM_BASE_URL`); nhận `system_prompt`, `user_prompt_envelope` XML đã `html.escape`, tối đa `8` đoạn, `stream=False`, `max_input_tokens=6000`, `max_output_tokens=900`, `timeout_seconds=20`, Structured JSON. |
+| **`ValidationGatePort`** | Tầng 5 (`modules/answer/validation/service.py`) | `verify_critical_fields_integrity(guidance_text, critical_fields)` và `verify_final_delivery(user, package, authoritative_passages, emergency_disabled=False) -> AnswerPackage` — re-check quyền + authoritative state cuối DB, chống *Worked Case 9* (`AnswerStatus.STALE` / `HOLD`). |
 | **`AuditMeterPort`** | Tầng 1 & 5 (`modules/audit/service.py`) | `async check_monthly_quota(db=None, month_key=None) -> QuotaStatus`, `async record_usage_meter(...)` và `async record_audit_event(...)` — kiểm soát trần `1.000` pkg / `2.000` calls và ghi đủ `hold`/`error`/tokens. |
-| **`CachePurgePort`** | Tầng 5 & Admin (`worker/src/tasks/index_task.py`) | `async purge_policy_caches(policy_version_id, document_version_id) -> int` — bảo đảm xóa vật lý khóa `ans:*` và `ret:*` trong Redis `<= 300s` sau transaction DB `withdrawn`. |
+| **`CachePurgePort`** | Tầng 5 & Admin (`modules/knowledge/retrieval/cache.py`, `worker/src/tasks/index_task.py`) | `async purge_policy_caches(policy_version_id, document_version_id) -> int` — ghi Redis tombstone trước khi xóa reverse-index keys và tăng `ckpa:retrieval_cache:epoch`, bảo đảm dọn vật lý `<= 300s` sau transaction DB `withdrawn`. |
+| **`AnswerStalePort`** | Tầng 5 (`modules/answer/stale.py`, gọi từ `modules/knowledge/change_impact.py`) | `async mark_answers_stale(db, *, document_version_id=None, policy_version_id=None) -> int` — đánh dấu `AnswerPackageRecord.is_stale = True` trong cùng transaction `KNW 04` mà không tạo vòng import `knowledge -> answer`. |
