@@ -2,26 +2,42 @@
 
 /**
  * Chat Workspace (/chat) — Synchronous Policy Lookup, 3-Step Verification Progress,
- * 3-Layer Answer Package, Pilot Effort Bar, and Verbatim Evidence Drawer.
+ * 3-Layer Answer Package, Pilot Effort Bar, and Verbatim Evidence Drawer (Astryx).
  * Invariants: non-streaming (INV-03), no client persistence (INV-06), 60s STALE verification.
  */
 
-import Link from "next/link";
 import {
   useCallback,
   useEffect,
   useRef,
   useState,
-  type CSSProperties,
   type FormEvent,
   type KeyboardEvent,
 } from "react";
 
+import { Banner } from "@astryxdesign/core/Banner";
+import { Button } from "@astryxdesign/core/Button";
+import { Card } from "@astryxdesign/core/Card";
+import { CheckboxInput } from "@astryxdesign/core/CheckboxInput";
+import { DateInput } from "@astryxdesign/core/DateInput";
+import { Divider } from "@astryxdesign/core/Divider";
+import { Grid } from "@astryxdesign/core/Grid";
+import { Heading } from "@astryxdesign/core/Heading";
+import { HStack } from "@astryxdesign/core/HStack";
+import { Kbd } from "@astryxdesign/core/Kbd";
+import { Selector } from "@astryxdesign/core/Selector";
+import { Step, Stepper } from "@astryxdesign/core/Stepper";
+import { Text } from "@astryxdesign/core/Text";
+import { TextArea } from "@astryxdesign/core/TextArea";
+import { TextInput } from "@astryxdesign/core/TextInput";
+import { Token } from "@astryxdesign/core/Token";
+import { VStack } from "@astryxdesign/core/VStack";
 import AnswerPackageRenderer from "../../components/AnswerPackageRenderer";
 import EffortBar from "../../components/EffortBar";
 import EvidenceDrawer from "../../components/EvidenceDrawer";
 import { EmptyState } from "../../components/ui/EmptyState";
 import { SkeletonCard } from "../../components/ui/Skeleton";
+import { StatusBadge } from "../../components/ui/StatusBadge";
 import { useToast } from "../../components/ui/ToastProvider";
 import { useEffortTimer } from "../../hooks/useEffortTimer";
 import {
@@ -37,8 +53,7 @@ import {
   verifyAnswerCurrentState,
   type UserProfile,
 } from "../../lib/api";
-import { detectSuspectedPii, formatScopeValueVi } from "../../lib/format";
-import styles from "../../styles/Workspace.module.css";
+import { detectSuspectedPii, formatScopeValueVi, toIsoDateString } from "../../lib/format";
 import type { AnswerPackage, FeedbackReason, PolicyFamily } from "../../types/answer";
 
 /** Lightweight authoritative status check (0 LLM tokens / 0 AnswerPackage quota). */
@@ -409,7 +424,17 @@ export default function ChatWorkspacePage() {
         }
       }
     },
-    [allowFuture, canPreviewFuture, governingDate, markAnswerArrived, question, resetCase, scope, startLookup, taskId]
+    [
+      allowFuture,
+      canPreviewFuture,
+      governingDate,
+      markAnswerArrived,
+      question,
+      resetCase,
+      scope,
+      startLookup,
+      taskId,
+    ]
   );
 
   function handleAsk(event: FormEvent) {
@@ -417,7 +442,7 @@ export default function ChatWorkspacePage() {
     void runQuery("ask");
   }
 
-  function handleTextareaKeyDown(event: KeyboardEvent<HTMLTextAreaElement>) {
+  function handleFormKeyDown(event: KeyboardEvent<HTMLElement>) {
     if ((event.ctrlKey || event.metaKey) && event.key === "Enter") {
       event.preventDefault();
       if (!loading && question.trim().length >= 2) {
@@ -528,391 +553,298 @@ export default function ChatWorkspacePage() {
   const isIndependentEvaluator = Boolean(profile?.roles.includes("independent_evaluator"));
 
   return (
-    <div className={styles.workspace}>
-      {/* Compact Workspace Header */}
-      <header className={styles.panelHeader}>
-        <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
-          <h1
-            style={{
-              margin: 0,
-              fontSize: 18,
-              fontWeight: 700,
-              color: "var(--brand-primary)",
-              letterSpacing: "-0.01em",
-            }}
-          >
-            Tra cứu chính sách
-          </h1>
-          {activeTaskId && (
-            <span className="ckpa-chip mono" style={{ fontSize: 11.5 }}>
-              Mã ca: {activeTaskId}
-            </span>
-          )}
-        </div>
+    <VStack gap={4}>
+      <HStack justify="between" align="center" wrap="wrap" gap={2}>
+        <HStack align="center" wrap="wrap" gap={2}>
+          <Heading level={1}>Tra cứu chính sách</Heading>
+          {activeTaskId && <Token label={`Mã ca: ${activeTaskId}`} size="sm" />}
+        </HStack>
 
-        <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+        <HStack align="center" wrap="wrap" gap={2}>
           {lastLatencyMs !== null && (
-            <span
+            <StatusBadge
+              tone={lastLatencyMs <= 25_000 ? "ok" : "err"}
+              label={`Thời gian xử lý: ${(lastLatencyMs / 1000).toFixed(2)}s (mục tiêu ≤ 25s)`}
+              dot={false}
               data-testid="workspace-latency-badge"
-              className="ckpa-pill mono"
-              style={{
-                background: lastLatencyMs <= 25_000 ? "var(--ok-bg)" : "var(--err-bg)",
-                color: lastLatencyMs <= 25_000 ? "var(--ok-fg)" : "var(--err-fg)",
-                border: `1px solid ${lastLatencyMs <= 25_000 ? "var(--ok-border)" : "var(--err-border)"}`,
-              }}
-            >
-              Thời gian xử lý: {(lastLatencyMs / 1000).toFixed(2)}s (mục tiêu ≤ 25s)
-            </span>
+            />
           )}
           {hasActiveCase && (
-            <button
-              type="button"
-              onClick={handleNewCase}
-              className="ckpa-btn ckpa-btn-secondary ckpa-btn-sm"
-            >
-              Ca mới
-            </button>
+            <Button label="Ca mới" variant="secondary" size="sm" onClick={handleNewCase} />
           )}
-        </div>
-      </header>
+        </HStack>
+      </HStack>
 
-      <div className={styles.splitGrid}>
-        {/* Left Pane: Query Composer */}
-        <aside className={`ckpa-card ${styles.leftPane}`}>
-          {/* PII Reminder */}
-          <div
-            role="note"
-            style={{
-              fontSize: 12,
-              color: "var(--warn-fg)",
-              background: "var(--warn-bg)",
-              border: "1px solid var(--warn-border)",
-              borderRadius: "var(--radius-sm)",
-              padding: "8px 10px",
-              lineHeight: 1.45,
-            }}
-          >
-            <strong>Bảo mật thông tin khách hàng:</strong> Không nhập SĐT, email, CCCD/MST hoặc
-            số tài khoản ngân hàng vào câu hỏi.
-          </div>
+      <Grid columns={{ minWidth: 320, max: 2 }} gap={4} align="start">
+        <Card padding={4} aria-label="Khung đặt câu hỏi tra cứu">
+          <VStack gap={4}>
+            <Banner
+              status="warning"
+              collapsible={false}
+              role="note"
+              title="Bảo mật thông tin khách hàng"
+              description="Không nhập SĐT, email, CCCD/MST hoặc số tài khoản ngân hàng vào câu hỏi."
+            />
 
-          {/* Quick Prompt Chips */}
-          <div style={{ display: "grid", gap: 6 }}>
-            <span style={{ fontSize: 12, fontWeight: 600, color: "var(--text-muted)" }}>
-              Tình huống mẫu thường gặp
-            </span>
-            <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
-              {SAMPLE_QUESTIONS.map((sample) => (
-                <button
-                  key={sample.label}
-                  type="button"
-                  className="ckpa-chip"
-                  disabled={loading}
-                  onClick={() => handleSelectSample(sample.query)}
-                  style={{ borderColor: "var(--border-subtle)" }}
-                >
-                  {sample.label}
-                </button>
-              ))}
-            </div>
-          </div>
+            <VStack gap={2}>
+              <Text type="supporting" weight="semibold" color="secondary">
+                Tình huống mẫu thường gặp
+              </Text>
+              <HStack wrap="wrap" gap={1.5}>
+                {SAMPLE_QUESTIONS.map((sample) => (
+                  <Button
+                    key={sample.label}
+                    label={sample.label}
+                    variant="secondary"
+                    size="sm"
+                    isDisabled={loading}
+                    onClick={() => handleSelectSample(sample.query)}
+                  />
+                ))}
+              </HStack>
+            </VStack>
 
-          <form onSubmit={handleAsk} style={{ display: "grid", gap: 12 }}>
-            <label style={LABEL_STYLE}>
-              <span style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-                <span>Câu hỏi nghiệp vụ</span>
-                <span className="mono" style={{ color: "var(--text-muted)", fontWeight: 500, fontSize: 11.5 }}>
-                  {question.length}/2000
-                </span>
-              </span>
-              <textarea
-                ref={textareaRef}
-                className="ckpa-textarea"
-                rows={4}
-                placeholder="Ví dụ: Báo giá chiết khấu 12% cho khách B2B cần ai duyệt?"
-                value={question}
-                onChange={(e) => setQuestion(e.target.value)}
-                onKeyDown={handleTextareaKeyDown}
-                style={{ resize: "vertical" }}
-                required
-                minLength={2}
-                maxLength={2000}
-              />
-              <span style={{ fontSize: 11.5, color: "var(--text-muted)", fontWeight: 400 }}>
-                Nhấn <kbd className="mono">Ctrl+Enter</kbd> (hoặc <kbd className="mono">⌘+Enter</kbd>) để tra cứu nhanh.
-              </span>
-            </label>
+            <VStack as="form" gap={3} onSubmit={handleAsk} onKeyDown={handleFormKeyDown}>
+              <VStack gap={1}>
+                <TextArea
+                  ref={textareaRef}
+                  label="Câu hỏi nghiệp vụ"
+                  rows={4}
+                  placeholder="Ví dụ: Báo giá chiết khấu 12% cho khách B2B cần ai duyệt?"
+                  value={question}
+                  onChange={(val) => setQuestion(val)}
+                  isRequired
+                  maxLength={2000}
+                  description={`${question.length}/2000 ký tự`}
+                />
+                <HStack align="center" gap={1} wrap="wrap">
+                  <Text type="supporting" color="secondary">
+                    Nhấn
+                  </Text>
+                  <Kbd keys="Ctrl+Enter" />
+                  <Text type="supporting" color="secondary">
+                    để tra cứu nhanh.
+                  </Text>
+                </HStack>
+              </VStack>
 
-            {piiMatches.length > 0 && (
-              <div
+              {piiMatches.length > 0 && (
+                <Banner
+                  status="error"
+                  collapsible={false}
+                  role="alert"
+                  data-testid="client-pii-warning"
+                  title={`Phát hiện dữ liệu nhạy cảm (${piiMatches.join(", ")})`}
+                  description="Vui lòng ẩn danh trước khi gửi câu hỏi."
+                />
+              )}
+
+              <Grid columns={{ minWidth: 180 }} gap={3} align="end">
+                <DateInput
+                  label="Ngày hiệu lực"
+                  value={toIsoDateString(governingDate)}
+                  onChange={(val) => setGoverningDate(val ?? "")}
+                  hasClear
+                  placeholder="Chọn ngày"
+                />
+
+                {canPreviewFuture && (
+                  <CheckboxInput
+                    label="Xem trước sắp hiệu lực"
+                    value={allowFuture}
+                    onChange={(nextChecked) => setAllowFuture(nextChecked)}
+                  />
+                )}
+              </Grid>
+
+              <VStack gap={2}>
+                <HStack justify="between" align="center" gap={2}>
+                  <Text type="label" weight="semibold" color="secondary">
+                    Phạm vi tra cứu (6 chiều)
+                  </Text>
+                  <Button
+                    label={showRawScope ? "Bộ chọn" : "Nhập mã"}
+                    variant="ghost"
+                    size="sm"
+                    onClick={() => setShowRawScope((prev) => !prev)}
+                  />
+                </HStack>
+
+                {showRawScope ? (
+                  <TextInput
+                    label="Phạm vi tra cứu (6 chiều)"
+                    isLabelHidden
+                    value={scope}
+                    onChange={(val) => setScope(val)}
+                    placeholder={DEFAULT_SCOPE}
+                  />
+                ) : (
+                  <Grid columns={{ minWidth: 150 }} gap={2} data-testid="scope-grid">
+                    {SCOPE_DIMENSIONS.map((dim) => {
+                      const currentVal = scopeDims[dim.key];
+                      const options = (
+                        dim.options.includes(currentVal)
+                          ? dim.options
+                          : [...dim.options, currentVal]
+                      ).map((opt) => ({
+                        value: opt,
+                        label: formatScopeValueVi(opt),
+                      }));
+                      return (
+                        <Selector
+                          key={dim.key}
+                          label={dim.label}
+                          size="sm"
+                          options={options}
+                          value={currentVal}
+                          onChange={(nextVal) => {
+                            if (nextVal) {
+                              setScope(buildScope({ ...scopeDims, [dim.key]: nextVal }));
+                            }
+                          }}
+                        />
+                      );
+                    })}
+                  </Grid>
+                )}
+              </VStack>
+
+              <VStack gap={2}>
+                <Button
+                  type="submit"
+                  label={loading ? "Đang kiểm định..." : "Tra cứu chính sách"}
+                  variant="primary"
+                  width="100%"
+                  isLoading={loading}
+                  isDisabled={loading || question.trim().length < 2}
+                />
+
+                {answer && activeTaskId && (
+                  <Grid columns={2} gap={2}>
+                    <Button
+                      label="Hỏi tiếp"
+                      variant="secondary"
+                      width="100%"
+                      isDisabled={loading || question.trim().length < 2}
+                      onClick={() => void runQuery("follow_up")}
+                    />
+                    <Button
+                      label="Tạo lại"
+                      variant="secondary"
+                      width="100%"
+                      isDisabled={loading || question.trim().length < 2}
+                      onClick={() => void runQuery("regenerate")}
+                    />
+                  </Grid>
+                )}
+              </VStack>
+            </VStack>
+
+            {errorMessage && (
+              <Banner
+                status="error"
+                collapsible={false}
                 role="alert"
-                data-testid="client-pii-warning"
-                style={{
-                  fontSize: 12,
-                  color: "var(--err-fg)",
-                  background: "var(--err-bg)",
-                  border: "1px solid var(--err-border)",
-                  borderRadius: "var(--radius-sm)",
-                  padding: "8px 10px",
-                  lineHeight: 1.45,
-                }}
-              >
-                Phát hiện dữ liệu nhạy cảm ({piiMatches.join(", ")}). Vui lòng ẩn danh trước khi gửi
-                câu hỏi.
-              </div>
+                title="Lỗi tra cứu"
+                description={errorMessage}
+              />
             )}
 
-            <div
-              style={{
-                display: "grid",
-                gridTemplateColumns: canPreviewFuture ? "1fr 1fr" : "1fr",
-                gap: 8,
-              }}
-            >
-              <label style={LABEL_STYLE}>
-                <span>Ngày hiệu lực</span>
-                <input
-                  className="ckpa-input"
-                  type="date"
-                  value={governingDate}
-                  onChange={(e) => setGoverningDate(e.target.value)}
-                />
-              </label>
+            <Divider />
 
-              {canPreviewFuture && (
-                <label
-                  style={{
-                    ...LABEL_STYLE,
-                    display: "flex",
-                    flexDirection: "row",
-                    alignItems: "center",
-                    gap: 6,
-                    alignSelf: "end",
-                    paddingBottom: 9,
-                    fontWeight: 500,
-                  }}
-                >
-                  <input
-                    type="checkbox"
-                    checked={allowFuture}
-                    onChange={(e) => setAllowFuture(e.target.checked)}
-                  />
-                  <span>Xem trước sắp hiệu lực</span>
-                </label>
-              )}
-            </div>
+            <Text type="supporting" color="secondary">
+              <Text weight="semibold" color="primary">
+                Lưu ý nội bộ:
+              </Text>{" "}
+              Kết quả chỉ hiển thị sau khi hoàn tất đối soát nguồn hiệu lực (không phát trực tiếp
+              từng chữ). Kiểm tra thẩm quyền trước khi thực thi.
+            </Text>
+          </VStack>
+        </Card>
 
-            {/* 6-Dimension Scope Grid (exact 6 native <select> elements) */}
-            <div style={{ display: "grid", gap: 6 }}>
-              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-                <span style={{ fontSize: 12.5, fontWeight: 600, color: "var(--text-secondary)" }}>
-                  Phạm vi tra cứu (6 chiều)
-                </span>
-                <button
-                  type="button"
-                  className="ckpa-chip"
-                  onClick={() => setShowRawScope((prev) => !prev)}
-                  style={{ fontSize: 11 }}
-                >
-                  {showRawScope ? "Bộ chọn" : "Nhập mã"}
-                </button>
-              </div>
-
-              {showRawScope ? (
-                <input
-                  className="ckpa-input mono"
-                  type="text"
-                  value={scope}
-                  onChange={(e) => setScope(e.target.value)}
-                  placeholder={DEFAULT_SCOPE}
-                  aria-label="Phạm vi tra cứu (6 chiều)"
-                  style={{ fontSize: 11.5 }}
-                />
-              ) : (
-                <div className="ckpa-scope-grid">
-                  {SCOPE_DIMENSIONS.map((dim) => {
-                    const currentVal = scopeDims[dim.key];
-                    const options = dim.options.includes(currentVal)
-                      ? dim.options
-                      : [...dim.options, currentVal];
-                    return (
-                      <label key={dim.key} style={LABEL_STYLE}>
-                        <span style={{ fontSize: 11.5 }}>{dim.label}</span>
-                        <select
-                          className="ckpa-select"
-                          value={currentVal}
-                          onChange={(e) =>
-                            setScope(buildScope({ ...scopeDims, [dim.key]: e.target.value }))
-                          }
-                          style={{ fontSize: 12.5, padding: "6px 8px" }}
-                        >
-                          {options.map((opt) => (
-                            <option key={opt} value={opt}>
-                              {formatScopeValueVi(opt)}
-                            </option>
-                          ))}
-                        </select>
-                      </label>
-                    );
-                  })}
-                </div>
-              )}
-            </div>
-
-            <div style={{ display: "grid", gap: 8, marginTop: 2 }}>
-              <button
-                type="submit"
-                disabled={loading || question.trim().length < 2}
-                className="ckpa-btn ckpa-btn-primary"
-              >
-                {loading ? "Đang kiểm định..." : "Tra cứu chính sách"}
-              </button>
-
-              {answer && activeTaskId && (
-                <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8 }}>
-                  <button
-                    type="button"
-                    onClick={() => void runQuery("follow_up")}
-                    disabled={loading || question.trim().length < 2}
-                    className="ckpa-btn ckpa-btn-secondary"
-                  >
-                    Hỏi tiếp
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => void runQuery("regenerate")}
-                    disabled={loading || question.trim().length < 2}
-                    className="ckpa-btn ckpa-btn-secondary"
-                  >
-                    Tạo lại
-                  </button>
-                </div>
-              )}
-            </div>
-          </form>
-
-          {errorMessage && (
-            <div
-              role="alert"
-              style={{
-                padding: "9px 11px",
-                background: "var(--err-bg)",
-                border: "1px solid var(--err-border)",
-                color: "var(--err-fg)",
-                borderRadius: "var(--radius-sm)",
-                fontSize: 12.5,
-                lineHeight: 1.45,
-              }}
-            >
-              {errorMessage}
-            </div>
-          )}
-
-          <p
-            style={{
-              margin: 0,
-              paddingTop: 10,
-              borderTop: "1px solid var(--border-subtle)",
-              fontSize: 11.5,
-              color: "var(--text-muted)",
-              lineHeight: 1.5,
-            }}
-          >
-            <strong>Lưu ý nội bộ:</strong> Kết quả chỉ hiển thị sau khi hoàn tất đối soát nguồn hiệu
-            lực (không phát trực tiếp từng chữ). Kiểm tra thẩm quyền trước khi thực thi.
-          </p>
-        </aside>
-
-        {/* Right Pane: Loading Stepper + Skeleton, EmptyState, or 3-Layer Answer + EffortBar */}
-        <section className={styles.rightPane} aria-label="Kết quả tra cứu chính sách">
+        <VStack gap={4} as="section" aria-label="Kết quả tra cứu chính sách">
           {loading ? (
-            <>
-              <div
-                className={styles.stepper}
+            <VStack gap={4}>
+              <Card
+                padding={4}
                 aria-live="polite"
                 aria-label="Tiến trình kiểm định đồng bộ"
                 data-testid="verification-stepper"
               >
-                <div className={styles.panelHeader}>
-                  <span style={{ fontSize: 13, fontWeight: 700, color: "var(--brand-primary)" }}>
-                    Đang kiểm định câu trả lời từ kho chính sách hiệu lực...
-                  </span>
-                  <span className="ckpa-chip mono" style={{ fontSize: 11.5 }}>
-                    Bước {loadingStep + 1}/{VERIFICATION_STEPS.length}
-                  </span>
-                </div>
-                <ol className={styles.stepperList}>
-                  {VERIFICATION_STEPS.map((label, idx) => {
-                    const isDone = idx < loadingStep;
-                    const isActive = idx === loadingStep;
-                    const itemClass = [
-                      styles.stepItem,
-                      isDone ? styles.stepDone : "",
-                      isActive ? styles.stepActive : "",
-                    ]
-                      .filter(Boolean)
-                      .join(" ");
-                    return (
-                      <li
-                        key={label}
-                        className={itemClass}
-                        aria-current={isActive ? "step" : undefined}
-                      >
-                        <span className={styles.stepDot} aria-hidden="true" />
-                        <span>{label}</span>
-                      </li>
-                    );
-                  })}
-                </ol>
-              </div>
+                <VStack gap={3}>
+                  <HStack justify="between" align="center" wrap="wrap" gap={2}>
+                    <Text weight="semibold">
+                      Đang kiểm định câu trả lời từ kho chính sách hiệu lực...
+                    </Text>
+                    <Token
+                      label={`Bước ${loadingStep + 1}/${VERIFICATION_STEPS.length}`}
+                      size="sm"
+                    />
+                  </HStack>
+                  <Stepper
+                    activeStep={loadingStep}
+                    orientation="vertical"
+                    density="compact"
+                    label="Tiến trình kiểm định đồng bộ"
+                  >
+                    {VERIFICATION_STEPS.map((stepLabel, idx) => (
+                      <Step
+                        key={stepLabel}
+                        step={idx}
+                        label={stepLabel}
+                        status={idx < loadingStep ? "success" : idx === loadingStep ? "accent" : undefined}
+                      />
+                    ))}
+                  </Stepper>
+                </VStack>
+              </Card>
               <SkeletonCard lines={4} label="Đang tải tóm tắt hướng dẫn" />
               <SkeletonCard lines={3} label="Đang tải thông số trọng yếu và trích dẫn" />
-            </>
+            </VStack>
           ) : !answer ? (
             errorMessage ? (
-              <section
+              <Card
+                variant="red"
+                padding={4}
                 role="alert"
                 data-testid="chat-fail-closed-panel"
-                className="ckpa-card"
-                style={{
-                  display: "grid",
-                  gap: 12,
-                  background: "var(--err-bg)",
-                  borderColor: "var(--err-border)",
-                  color: "var(--err-fg)",
-                }}
               >
-                <div style={{ display: "grid", gap: 4 }}>
-                  <h2 style={{ margin: 0, fontSize: 16, fontWeight: 700 }}>
-                    Không thể hiển thị kết quả tra cứu (Chế độ an toàn fail-closed)
-                  </h2>
-                  <p style={{ margin: 0, fontSize: 13.5, lineHeight: 1.5 }}>{errorMessage}</p>
-                  <p style={{ margin: 0, fontSize: 12.5, lineHeight: 1.5 }}>
-                    Kết quả trước đó (nếu có) đã được gỡ khỏi màn hình để tránh áp dụng thông tin
-                    chưa xác minh. Bạn có thể tra cứu trực tiếp văn bản nguồn, dùng bộ CSV dự phòng
-                    hoặc tạo phiếu chuyển xử lý nội bộ.
-                  </p>
-                </div>
-                <div style={{ display: "flex", flexWrap: "wrap", gap: 8 }}>
-                  <Link href="/evidence" className="ckpa-btn ckpa-btn-secondary ckpa-btn-sm">
-                    Mở Kho nguồn
-                  </Link>
-                  <Link href="/referrals" className="ckpa-btn ckpa-btn-primary ckpa-btn-sm">
-                    Tạo phiếu Chuyển xử lý
-                  </Link>
-                </div>
-              </section>
+                <VStack gap={3}>
+                  <VStack gap={1}>
+                    <Heading level={2}>
+                      Không thể hiển thị kết quả tra cứu (Chế độ an toàn fail-closed)
+                    </Heading>
+                    <Text as="p">{errorMessage}</Text>
+                    <Text as="p" type="supporting" color="secondary">
+                      Kết quả trước đó (nếu có) đã được gỡ khỏi màn hình để tránh áp dụng thông tin
+                      chưa xác minh. Bạn có thể tra cứu trực tiếp văn bản nguồn, dùng bộ CSV dự
+                      phòng hoặc tạo phiếu chuyển xử lý nội bộ.
+                    </Text>
+                  </VStack>
+                  <HStack wrap="wrap" gap={2}>
+                    <Button label="Mở Kho nguồn" variant="secondary" size="sm" href="/evidence" />
+                    <Button
+                      label="Tạo phiếu Chuyển xử lý"
+                      variant="primary"
+                      size="sm"
+                      href="/referrals"
+                    />
+                  </HStack>
+                </VStack>
+              </Card>
             ) : (
-              <EmptyState
-                icon="search"
-                title="Sẵn sàng tra cứu chính sách nội bộ"
-                description="Nhập câu hỏi nghiệp vụ ở khung bên trái hoặc chọn một tình huống mẫu để nhận hướng dẫn kèm thông số chuẩn hóa và trích dẫn nguyên văn."
-                actionLabel="Nhập câu hỏi ngay"
-                onAction={() => textareaRef.current?.focus()}
-              />
+              <Card padding={6}>
+                <EmptyState
+                  icon="search"
+                  title="Sẵn sàng tra cứu chính sách nội bộ"
+                  description="Nhập câu hỏi nghiệp vụ ở khung bên trái hoặc chọn một tình huống mẫu để nhận hướng dẫn kèm thông số chuẩn hóa và trích dẫn nguyên văn."
+                  actionLabel="Nhập câu hỏi ngay"
+                  onAction={() => textareaRef.current?.focus()}
+                />
+              </Card>
             )
           ) : (
-            <>
+            <VStack gap={4}>
               <AnswerPackageRenderer
                 pkg={answer}
                 onKNW01Flag={handleKNW01Flag}
@@ -922,15 +854,17 @@ export default function ChatWorkspacePage() {
               />
 
               {isIndependentEvaluator ? (
-                <section
-                  className={styles.effortSaved}
+                <Card
+                  variant="muted"
+                  padding={3}
                   aria-label="Phân tách nhiệm vụ đánh giá độc lập"
                   data-testid="effort-bar-sod-notice"
                 >
-                  <span style={{ fontSize: 12.5, color: "var(--text-secondary)" }}>
-                    Tài khoản Đánh giá độc lập (SoD): chỉ xem kết quả tra cứu, không ghi nhận nhật ký nỗ lực ca.
-                  </span>
-                </section>
+                  <Text type="supporting" color="secondary">
+                    Tài khoản Đánh giá độc lập (SoD): chỉ xem kết quả tra cứu, không ghi nhận nhật
+                    ký nỗ lực ca.
+                  </Text>
+                </Card>
               ) : (
                 <EffortBar
                   taskId={answer.task_id || effortTaskId || ""}
@@ -944,10 +878,10 @@ export default function ChatWorkspacePage() {
                   onResetCase={handleNewCase}
                 />
               )}
-            </>
+            </VStack>
           )}
-        </section>
-      </div>
+        </VStack>
+      </Grid>
 
       <EvidenceDrawer
         passageId={drawerPassageId}
@@ -955,14 +889,6 @@ export default function ChatWorkspacePage() {
         allowHistorical={answer?.is_historical}
         onClose={handleCloseEvidence}
       />
-    </div>
+    </VStack>
   );
 }
-
-const LABEL_STYLE: CSSProperties = {
-  display: "grid",
-  gap: 4,
-  fontSize: 12.5,
-  fontWeight: 600,
-  color: "var(--text-secondary)",
-};
