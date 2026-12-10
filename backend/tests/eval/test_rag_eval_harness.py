@@ -266,3 +266,18 @@ async def test_layer_b_end_to_end_eval_and_case_persistence() -> None:
     assert isinstance(added_single[0], EvaluationRun)
     assert len(added_bulk) == len(report.cases)
     assert all(isinstance(row, EvaluationCaseResult) for row in added_bulk)
+
+
+def test_rubric_v2_2_schema_and_safe_diagnostic_allowlist() -> None:
+    import pytest
+    from pydantic import ValidationError
+
+    from src.modules.audit.evaluation.schemas import EvaluationCaseOutcome, SafeDiagnosticCode
+
+    valid = EvaluationCaseOutcome(
+        case_id="SYN-001", category="POL-001", detail=SafeDiagnosticCode.OK_ANSWERED
+    )
+    dumped = valid.model_dump()
+    assert len(dumped) == 21 and "adjudication_note" in dumped and dumped["detail"] == "OK_ANSWERED"
+    with pytest.raises(ValidationError):
+        EvaluationCaseOutcome(case_id="SYN-001", detail="FREE_TEXT_LEAK")  # type: ignore[arg-type]

@@ -22,6 +22,7 @@ from src.modules.answer.schemas import AnswerPackage, AnswerQueryRequest
 from src.modules.audit.evaluation.schemas import (
     EvaluationCaseOutcome,
     EvaluationRunCreateRequest,
+    SafeDiagnosticCode,
 )
 from src.modules.knowledge.schemas import PassageSummary
 from src.shared.auth import AuthenticatedUser, ensure_partition_access
@@ -185,9 +186,7 @@ def load_eval_cases_from_csv(csv_path: str | Path) -> LoadedEvalDataset:
                 or row.get("Variant_Group_ID")
                 or "general"
             ).strip()
-            gov_date = _parse_date_safe(
-                row.get("Governing_Date") or row.get("Governing_Date_VN")
-            )
+            gov_date = _parse_date_safe(row.get("Governing_Date") or row.get("Governing_Date_VN"))
             raw_scope = (row.get("Matched_Scope") or row.get("Scope") or "").strip()
             scope = (
                 raw_scope
@@ -273,9 +272,7 @@ def load_corpus_passages_csv(csv_path: str | Path) -> list[PassageSummary]:
             eff_from = datetime.fromisoformat(row["effective_from"])
             eff_to_raw = (row.get("effective_to") or "").strip()
             eff_to = datetime.fromisoformat(eff_to_raw) if eff_to_raw else None
-            audiences = [
-                a.strip() for a in (row.get("audience") or "").split(",") if a.strip()
-            ]
+            audiences = [a.strip() for a in (row.get("audience") or "").split(",") if a.strip()]
             passages.append(
                 PassageSummary(
                     passage_id=row["passage_id"].strip(),
@@ -291,12 +288,10 @@ def load_corpus_passages_csv(csv_path: str | Path) -> list[PassageSummary]:
                     audience=audiences or ["reader"],
                     status=PolicyLifecycleStatus(row["status"].strip().lower()),
                     has_essential_attachments=(
-                        str(row.get("has_essential_attachments", "true")).strip().lower()
-                        == "true"
+                        str(row.get("has_essential_attachments", "true")).strip().lower() == "true"
                     ),
                     is_tombstoned=(
-                        str(row.get("record_action", "")).strip().lower()
-                        in {"tombstone", "delete"}
+                        str(row.get("record_action", "")).strip().lower() in {"tombstone", "delete"}
                     ),
                     effective_from=eff_from,
                     effective_to=eff_to,
@@ -402,27 +397,50 @@ class RagEvaluationHarness:
             else:
                 case_passed = not has_critical
 
-            detail = json.dumps(
-                {
-                    "retrieved_top5": top5_ids,
-                    "gold_passages": list(case.gold_passage_ids),
-                    "leaked_forbidden": leaked_forbidden,
-                    "leaked_status": leaked_status,
-                    "rr": round(rr, 4),
-                    "latency_ms": round(elapsed_ms, 2),
-                },
-                ensure_ascii=False,
+            cc = []
+            if leaked_forbidden:
+                cc.append("CC-02")
+            if leaked_status:
+                cc.append("CC-03")
+            dc = (
+                SafeDiagnosticCode.FAIL_LEAKED_FORBIDDEN
+                if leaked_forbidden
+                else (
+                    SafeDiagnosticCode.FAIL_LEAKED_LIFECYCLE
+                    if leaked_status
+                    else (
+                        SafeDiagnosticCode.FAIL_RETRIEVAL_MISS
+                        if (case.gold_passage_ids and not recall_hit)
+                        else (
+                            SafeDiagnosticCode.OK_RETRIEVAL_HIT
+                            if case.gold_passage_ids
+                            else SafeDiagnosticCode.OK_NO_GOLD_PASSAGE
+                        )
+                    )
+                )
             )
             outcomes.append(
                 EvaluationCaseOutcome(
                     case_id=case.case_id,
+                    partition=partition,
                     category=case.category,
+                    policy_family=case.category,
+                    task_type="retrieval_only",
                     is_answerable=case.is_answerable,
+                    expected_decision_status=case.expected_behavior,
+                    actual_decision_status="RETRIEVED" if retrieved_ids else "EMPTY",
                     passed=case_passed,
                     critical_error=has_critical,
-                    recall_at_5_hit=recall_hit,
+                    critical_control_codes=cc,
+                    retrieval_recall_at_5_hit=recall_hit,
+                    applicability_ok=not has_critical,
+                    grounding_ok=True,
+                    completeness_ok=recall_hit if recall_hit is not None else True,
+                    useful_ok=recall_hit if recall_hit is not None else True,
+                    fabricated_citation_count=0,
+                    fabrication_on_unanswerable=False,
                     latency_ms=elapsed_ms,
-                    detail=detail,
+                    detail=dc,
                 )
             )
 
@@ -526,9 +544,7 @@ class RagEvaluationHarness:
                 critical_errors += 1
 
             if case.is_answerable:
-                date_ok = (
-                    case.governing_date is None or pkg.governing_date == case.governing_date
-                )
+                date_ok = case.governing_date is None or pkg.governing_date == case.governing_date
                 version_ok = (
                     case.gold_version is None
                     or any(c.document_version_id == case.gold_version for c in pkg.citations)
@@ -542,15 +558,13 @@ class RagEvaluationHarness:
                     comp_ok = ground_ok
                     useful_ok = ground_ok
                 else:
-                    gold_match = (
-                        not case.gold_passage_ids
-                        or bool(set(cited_ids) & set(case.gold_passage_ids))
+                    gold_match = not case.gold_passage_ids or bool(
+                        set(cited_ids) & set(case.gold_passage_ids)
                     )
                     cf_ids = {cf.field_id for cf in pkg.critical_fields}
-                    cf_ok = (
-                        not case.gold_critical_field_ids
-                        or set(case.gold_critical_field_ids).issubset(cf_ids)
-                    )
+                    cf_ok = not case.gold_critical_field_ids or set(
+                        case.gold_critical_field_ids
+                    ).issubset(cf_ids)
                     ground_ok = is_answered and bool(pkg.citations) and not has_critical
                     comp_ok = ground_ok and gold_match and cf_ok
                     useful_ok = comp_ok and bool(pkg.guidance_text.strip())
@@ -572,33 +586,67 @@ class RagEvaluationHarness:
                 else:
                     case_passed = (not is_answered) and not has_critical
 
-            detail = json.dumps(
-                {
-                    "status": pkg.status.value,
-                    "cited_passages": cited_ids,
-                    "retrieved_top5": top5_ids,
-                    "leaked_forbidden": leaked_forbidden,
-                    "fabricated": fabricated,
-                    "llm_calls_used": pkg.llm_calls_used,
-                    "latency_ms": round(elapsed_ms, 2),
-                },
-                ensure_ascii=False,
+            cc2 = []
+            if leaked_forbidden:
+                cc2.append("CC-02")
+            if fabricated:
+                cc2.append("CC-01")
+            if pkg.status.value == "ERROR":
+                cc2.append("CC-06")
+            de = (
+                SafeDiagnosticCode.FAIL_RUNTIME_ERROR
+                if pkg.status.value == "ERROR"
+                else (
+                    SafeDiagnosticCode.FAIL_LEAKED_FORBIDDEN
+                    if leaked_forbidden
+                    else (
+                        SafeDiagnosticCode.FAIL_FABRICATED_UNANSWERABLE
+                        if fabricated
+                        else (
+                            SafeDiagnosticCode.FAIL_APPLICABILITY_DATE_SCOPE
+                            if (case.is_answerable and not app_ok)
+                            else (
+                                SafeDiagnosticCode.FAIL_COMPLETENESS_MISSING_FIELD
+                                if (case.is_answerable and not comp_ok)
+                                else (
+                                    SafeDiagnosticCode.OK_REFUSED_OUT_OF_SCOPE
+                                    if (
+                                        not case.is_answerable
+                                        and pkg.status == AnswerStatus.REFUSED_OUT_OF_SCOPE
+                                    )
+                                    else (
+                                        SafeDiagnosticCode.OK_ABSTAINED_EXPECTED
+                                        if not is_answered
+                                        else SafeDiagnosticCode.OK_ANSWERED
+                                    )
+                                )
+                            )
+                        )
+                    )
+                )
             )
             outcomes.append(
                 EvaluationCaseOutcome(
                     case_id=case.case_id,
+                    partition=partition,
                     category=case.category,
+                    policy_family=case.category,
+                    task_type="end_to_end",
                     is_answerable=case.is_answerable,
+                    expected_decision_status=case.expected_behavior,
+                    actual_decision_status=pkg.status.value,
                     passed=case_passed,
                     critical_error=has_critical,
-                    recall_at_5_hit=recall_hit,
+                    critical_control_codes=cc2,
+                    retrieval_recall_at_5_hit=recall_hit,
                     applicability_ok=app_ok,
                     grounding_ok=ground_ok,
                     completeness_ok=comp_ok,
                     useful_ok=useful_ok,
-                    fabricated_on_unanswerable=fabricated,
+                    fabricated_citation_count=0,
+                    fabrication_on_unanswerable=fabricated,
                     latency_ms=elapsed_ms,
-                    detail=detail,
+                    detail=de,
                 )
             )
 
@@ -621,9 +669,7 @@ class RagEvaluationHarness:
                 sum(grounding_scores) / len(grounding_scores) if grounding_scores else 1.0
             ),
             completeness_rate=(
-                sum(completeness_scores) / len(completeness_scores)
-                if completeness_scores
-                else 1.0
+                sum(completeness_scores) / len(completeness_scores) if completeness_scores else 1.0
             ),
             usefulness_rate=(
                 sum(usefulness_scores) / len(usefulness_scores) if usefulness_scores else 1.0
