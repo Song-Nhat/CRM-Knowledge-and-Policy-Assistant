@@ -1,8 +1,16 @@
 /**
  * Shared Vietnamese formatting, lifecycle metadata, scope labels, PII guard, and internal summary builder.
  */
-import type { StatusTone } from "../components/ui/StatusBadge";
-import type { AnswerPackage, PolicyLifecycleStatus } from "../types/answer";
+import type { AnswerPackage, PolicyLifecycleStatus, StatusTone } from "../types/answer";
+
+export type IsoDateString = `${number}${number}${number}${number}-${number}${number}-${number}${number}`;
+
+/** Validate and narrow a YYYY-MM-DD date string for Astryx DateInput. */
+export function toIsoDateString(value?: string | null): IsoDateString | undefined {
+  if (!value) return undefined;
+  const trimmed = value.trim();
+  return /^\d{4}-\d{2}-\d{2}$/.test(trimmed) ? (trimmed as IsoDateString) : undefined;
+}
 
 const VN_TIMEZONE = "Asia/Ho_Chi_Minh";
 

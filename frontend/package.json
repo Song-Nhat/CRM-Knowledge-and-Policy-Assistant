@@ -8,20 +8,25 @@
     "start": "next start",
     "lint": "next lint",
     "test": "node tests/unit/run-unit-tests.mjs",
-    "test:e2e": "playwright test"
+    "test:e2e": "playwright test",
+    "astryx": "node node_modules/@astryxdesign/cli/clients/cli/bin/astryx.mjs"
   },
   "dependencies": {
-    "next": "14.2.3",
-    "react": "^18",
-    "react-dom": "^18",
+    "@astryxdesign/core": "0.7.22",
+    "@astryxdesign/theme-neutral": "0.7.22",
+    "@stylexjs/stylex": "^0.19.0",
+    "next": "^15.3.0",
+    "react": "^19.0.0",
+    "react-dom": "^19.0.0",
     "typescript": "^5"
   },
   "devDependencies": {
+    "@astryxdesign/cli": "0.7.22",
     "@playwright/test": "^1.65.1",
     "@types/node": "^20",
-    "@types/react": "^18",
-    "@types/react-dom": "^18",
-    "eslint": "^8",
-    "eslint-config-next": "14.2.3"
+    "@types/react": "^19.0.0",
+    "@types/react-dom": "^19.0.0",
+    "eslint": "^8.57.0",
+    "eslint-config-next": "^15.3.0"
   }
 }

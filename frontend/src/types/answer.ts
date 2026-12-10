@@ -9,6 +9,8 @@
 // Enums & Literals (aligned with backend/src/shared/enums.py)
 // ---------------------------------------------------------------------------
 
+export type StatusTone = "ok" | "warn" | "err" | "crit" | "neutral";
+
 export type AnswerStatus =
   | "answered"
   | "answered_with_conditions"
