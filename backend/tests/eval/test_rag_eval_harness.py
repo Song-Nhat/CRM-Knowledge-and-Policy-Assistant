@@ -266,3 +266,237 @@ async def test_layer_b_end_to_end_eval_and_case_persistence() -> None:
     assert isinstance(added_single[0], EvaluationRun)
     assert len(added_bulk) == len(report.cases)
     assert all(isinstance(row, EvaluationCaseResult) for row in added_bulk)
+
+
+def test_rubric_v2_2_schema_and_safe_diagnostic_allowlist() -> None:
+    import pytest
+    from pydantic import ValidationError
+
+    from src.modules.audit.evaluation.schemas import EvaluationCaseOutcome, SafeDiagnosticCode
+
+    valid = EvaluationCaseOutcome(
+        case_id="SYN-001", category="POL-001", detail=SafeDiagnosticCode.OK_ANSWERED
+    )
+    dumped = valid.model_dump()
+    assert len(dumped) == 21 and "adjudication_note" in dumped and dumped["detail"] == "OK_ANSWERED"
+    with pytest.raises(ValidationError):
+        EvaluationCaseOutcome(case_id="SYN-001", detail="FREE_TEXT_LEAK")  # type: ignore[arg-type]
+
+
+@pytest.mark.asyncio
+async def test_list_run_cases_parses_legacy_free_text_detail_safely() -> None:
+    """Historical non-enum detail strings degrade to None instead of raising 500."""
+    from src.modules.audit.evaluation.schemas import SafeDiagnosticCode
+
+    fake_run = SimpleNamespace(id="RUN-LEGACY", partition=EvalPartition.DEV_60.value)
+    fake_rows = [
+        SimpleNamespace(
+            id=1,
+            run_id="RUN-LEGACY",
+            case_id="CASE-1",
+            partition=EvalPartition.DEV_60.value,
+            category="POL-001",
+            is_answerable=True,
+            passed=True,
+            critical_error=False,
+            detail="OK_ANSWERED",
+        ),
+        SimpleNamespace(
+            id=2,
+            run_id="RUN-LEGACY",
+            case_id="CASE-2",
+            partition=EvalPartition.DEV_60.value,
+            category="POL-001",
+            is_answerable=True,
+            passed=False,
+            critical_error=False,
+            detail='{"legacy_free_text": "prompt fragment"}',
+        ),
+    ]
+
+    class _ScalarResult:
+        def __init__(self, item: object = None, items: list[object] | None = None) -> None:
+            self._item = item
+            self._items = items or []
+
+        def scalar_one_or_none(self) -> object:
+            return self._item
+
+        def scalars(self) -> object:
+            items = self._items
+            return SimpleNamespace(all=lambda: items)
+
+    class _FakeDb:
+        def __init__(self) -> None:
+            self._calls = 0
+
+        async def execute(self, _stmt: object) -> _ScalarResult:
+            self._calls += 1
+            return (
+                _ScalarResult(item=fake_run)
+                if self._calls == 1
+                else _ScalarResult(items=fake_rows)
+            )
+
+    svc = EvaluationService()
+    cases = await svc.list_run_cases(
+        _FakeDb(),  # type: ignore[arg-type]
+        _admin_user(),
+        "RUN-LEGACY",
+    )
+    assert len(cases) == 2
+    assert cases[0].detail == SafeDiagnosticCode.OK_ANSWERED
+    assert cases[1].detail is None
+
+
+@pytest.mark.asyncio
+async def test_end_to_end_runtime_error_fabricated_citation_and_unexpected_hold() -> None:
+    """Verify CC-06 runtime error isolation, fabricated_citation_count & FAIL_UNEXPECTED_HOLD."""
+    from datetime import date
+
+    from src.modules.audit.evaluation.harness import EvalCaseSpec, LoadedEvalDataset
+    from src.modules.audit.evaluation.schemas import SafeDiagnosticCode
+
+    corpus = {p.passage_id: p for p in load_corpus_passages_csv(G1_CORPUS_CSV)}
+    gold_passage = next(iter(corpus.values()))
+
+    dataset = LoadedEvalDataset(
+        cases=(
+            EvalCaseSpec(
+                case_id="CASE-ERR",
+                category="POL-001",
+                question="Câu hỏi gây lỗi runtime?",
+                governing_date=gold_passage.effective_from.date(),
+                scope="all",
+                gold_passage_ids=(gold_passage.passage_id,),
+                expected_behavior="ANSWER",
+                is_answerable=True,
+            ),
+            EvalCaseSpec(
+                case_id="CASE-FAB",
+                category="POL-001",
+                question="Câu hỏi trích dẫn bịa?",
+                governing_date=gold_passage.effective_from.date(),
+                scope="all",
+                gold_passage_ids=(gold_passage.passage_id,),
+                expected_behavior="ANSWER",
+                is_answerable=True,
+            ),
+            EvalCaseSpec(
+                case_id="CASE-HOLD",
+                category="POL-001",
+                question="Câu hỏi bị hold ngoài ý muốn?",
+                governing_date=gold_passage.effective_from.date(),
+                scope="all",
+                gold_passage_ids=(gold_passage.passage_id,),
+                expected_behavior="ANSWER",
+                is_answerable=True,
+            ),
+        ),
+        total_rows_loaded=3,
+        skipped_locked_cases=0,
+    )
+
+    async def _retrieve(_u: AuthenticatedUser, _spec: HybridQuerySpec):
+        return [gold_passage]
+
+    async def _answer(user: AuthenticatedUser, req: AnswerQueryRequest) -> AnswerPackage:
+        _ = user
+        if "lỗi runtime" in req.question:
+            raise RuntimeError("SECRET_PROMPT_LEAK_TEXT")
+        if "bịa" in req.question:
+            return AnswerPackage(
+                answer_id="ANS-FAB",
+                task_id="TASK-FAB",
+                status=AnswerStatus.ANSWERED,
+                original_question=req.question,
+                governing_date=req.governing_date or date(2026, 1, 1),
+                scope=req.scope,
+                guidance_text="Trích dẫn giả.",
+                verbatim_quotes=["fake"],
+                citations=[
+                    AnswerCitation(
+                        document_id="DOC-FAKE",
+                        document_version_id="DOC-FAKE:V1",
+                        passage_id="PAS-NOT-RETRIEVED",
+                        title="Fake",
+                        page_number=1,
+                        clause_ref="Đ1",
+                        quoted_text="fake",
+                        evidence_url="/fake",
+                    )
+                ],
+                internal_use_warning="Nội bộ.",
+            )
+        return AnswerPackage(
+            answer_id="ANS-HOLD",
+            task_id="TASK-HOLD",
+            status=AnswerStatus.HOLD,
+            original_question=req.question,
+            governing_date=req.governing_date or date(2026, 1, 1),
+            scope=req.scope,
+            guidance_text="HOLD ngoài dự kiến.",
+            internal_use_warning="Nội bộ.",
+            hold_reason="UNEXPECTED_HOLD",
+        )
+
+    report = await RagEvaluationHarness().run_end_to_end(
+        evaluator=_admin_user(),
+        partition=EvalPartition.DEV_60,
+        dataset=dataset,
+        retrieval_fn=_retrieve,
+        answer_fn=_answer,
+    )
+    by_id = {c.case_id: c for c in report.cases}
+    err_case = by_id["CASE-ERR"]
+    assert err_case.critical_error is True
+    assert "CC-06" in err_case.critical_control_codes
+    assert err_case.detail == SafeDiagnosticCode.FAIL_RUNTIME_ERROR
+    assert "SECRET_PROMPT_LEAK_TEXT" not in str(err_case.model_dump())
+
+    fab_case = by_id["CASE-FAB"]
+    assert fab_case.fabricated_citation_count == 1
+    assert fab_case.critical_error is True
+    assert "CC-01" in fab_case.critical_control_codes
+    assert fab_case.detail == SafeDiagnosticCode.FAIL_FABRICATED_CITATION
+
+    hold_case = by_id["CASE-HOLD"]
+    assert hold_case.passed is False
+    assert hold_case.detail == SafeDiagnosticCode.FAIL_UNEXPECTED_HOLD
+
+
+@pytest.mark.asyncio
+async def test_eval_cli_blocks_sealed_without_flag_and_marks_retrieval_scope(
+    tmp_path: Path,
+) -> None:
+    """Offline CLI blocks sealed_100 without --allow-sealed and outputs retrieval scope."""
+    import argparse
+    import json
+
+    from src.modules.audit.evaluation.cli import _run_cli
+
+    blocked_args = argparse.Namespace(
+        partition=EvalPartition.SEALED_100.value,
+        dataset=str(DEV60_CSV),
+        corpus=str(G1_CORPUS_CSV),
+        output_dir=str(tmp_path),
+        allow_sealed=False,
+    )
+    with pytest.raises(PermissionError, match="CHINESE_WALL_BLOCKED"):
+        await _run_cli(blocked_args)
+
+    dev_args = argparse.Namespace(
+        partition=EvalPartition.DEV_60.value,
+        dataset=str(SYNTHETIC_FIXTURE),
+        corpus=str(G1_CORPUS_CSV),
+        output_dir=str(tmp_path),
+        allow_sealed=False,
+    )
+    agg = await _run_cli(dev_args)
+    assert agg["evaluation_scope"] == "retrieval_only"
+    assert agg["e2e_thresholds_evaluated"] is False
+    agg_file = tmp_path / "dev_60_aggregate_sanitized.json"
+    assert agg_file.exists()
+    written = json.loads(agg_file.read_text(encoding="utf-8"))
+    assert written["evaluation_scope"] == "retrieval_only"
+    assert written["e2e_thresholds_evaluated"] is False

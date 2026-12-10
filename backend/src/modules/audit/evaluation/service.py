@@ -12,9 +12,20 @@ from src.modules.audit.evaluation.schemas import (
     EvaluationCaseResultResponse,
     EvaluationRunCreateRequest,
     EvaluationRunResponse,
+    SafeDiagnosticCode,
 )
 from src.shared.auth import AuthenticatedUser, ensure_partition_access
 from src.shared.enums import EvalPartition, ReleaseGate
+
+
+def _parse_safe_diagnostic_code(raw: str | None) -> SafeDiagnosticCode | None:
+    """Safely parse persisted detail without failing on historical free-text rows."""
+    if not raw:
+        return None
+    try:
+        return SafeDiagnosticCode(raw)
+    except ValueError:
+        return None
 
 
 class EvaluationService:
@@ -84,7 +95,7 @@ class EvaluationService:
                         is_answerable=case.is_answerable,
                         passed=case.passed,
                         critical_error=case.critical_error,
-                        detail=case.detail,
+                        detail=case.detail.value if case.detail else None,
                     )
                     for case in cases
                 ]
@@ -126,12 +137,16 @@ class EvaluationService:
         """List runs for a single partition without mixing real_200 and challenges_80."""
         ensure_partition_access(user, partition)
         rows = (
-            await db.execute(
-                select(EvaluationRun)
-                .where(EvaluationRun.partition == partition.value)
-                .order_by(EvaluationRun.created_at.desc())
+            (
+                await db.execute(
+                    select(EvaluationRun)
+                    .where(EvaluationRun.partition == partition.value)
+                    .order_by(EvaluationRun.created_at.desc())
+                )
             )
-        ).scalars().all()
+            .scalars()
+            .all()
+        )
         return [
             EvaluationRunResponse(
                 id=r.id,
@@ -166,12 +181,16 @@ class EvaluationService:
         partition = EvalPartition(run.partition)
         ensure_partition_access(user, partition)
         rows = (
-            await db.execute(
-                select(EvaluationCaseResult)
-                .where(EvaluationCaseResult.run_id == run_id)
-                .order_by(EvaluationCaseResult.id.asc())
+            (
+                await db.execute(
+                    select(EvaluationCaseResult)
+                    .where(EvaluationCaseResult.run_id == run_id)
+                    .order_by(EvaluationCaseResult.id.asc())
+                )
             )
-        ).scalars().all()
+            .scalars()
+            .all()
+        )
         return [
             EvaluationCaseResultResponse(
                 id=row.id,
@@ -182,7 +201,7 @@ class EvaluationService:
                 is_answerable=row.is_answerable,
                 passed=row.passed,
                 critical_error=row.critical_error,
-                detail=row.detail,
+                detail=_parse_safe_diagnostic_code(row.detail),
             )
             for row in rows
         ]
