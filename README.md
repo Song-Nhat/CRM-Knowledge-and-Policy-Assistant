@@ -162,11 +162,6 @@ python -m pytest -q
 cd ../frontend
 npm run lint
 npm run build
-
-# Postman v3 API verification (Git-native suite under postman/)
-postman collection lint postman/collections/ckpa-api --fail-severity warning
-postman environment lint postman/environments --fail-severity warning
-postman collection run postman/collections/ckpa-api -e postman/environments/local-dev.environment.yaml
 ```
 
 ---

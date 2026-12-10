@@ -155,7 +155,6 @@ flowchart TD
 | | `OPS 06` Availability | **Đề xuất `>= 99.5%`** (`08:00–17:00` VN) | Probe đồng thời DB/Redis (`/health`, `/ready`), `uptime-probe` bắt đủ lỗi mạng `asyncpg` fail-closed `503`, `GET /api/v1/audit/cost-meter` trả `total_estimated_cost_vnd` & `GET /api/v1/audit/logs` trả `metadata`. |
 | | `OPS 07` Backup & Restore | **`RTO <= 4 giờ hỗ trợ (covered hours)` / `RPO <= 24h` / `35` ngày (đề xuất)** | Bắt buộc **Replay deletion, withdrawal & RBAC** trước khi mở truy cập. |
 | | `OPS 08` Cap Exhaustion & Exit | `0%` cắt cụt im lặng; `100%` đọc mở | Chạm trần `1000 pkg / 2000 calls` (`UsageCostMeter`) báo lỗi/hold rõ ràng; Export đọc được trên trình đọc trung lập. |
-| **API Contract (Postman v3)** | `postman/collections/ckpa-api/` | **0 lỗi lint; 100% pass trên live stack** | Chạy `postman collection lint` + `postman environment lint` + `postman collection run postman/collections/ckpa-api -e postman/environments/local-dev.environment.yaml` kiểm chứng hợp đồng 36 request (Health/Ready, IAM/RBAC, Hybrid Search, Answer/Follow-Up/OOS/PII, Curation Export, Referral, Evaluation/Chinese Wall 403, Cost Meter & Audit Logs). |
 
 ---
 
