@@ -594,7 +594,7 @@ async def test_benchmark_ops02_live_http_token_exchange_and_fail_closed() -> Non
     )
     assert ok_summary.total_requests == 10
     assert ok_summary.error_count == 0
-    assert issued_logins == [f"sso:songnhat:g1:{uid}" for uid in P4_CONCURRENT_USER_IDS]
+    assert issued_logins == [f"sso:songnhat:{uid}" for uid in P4_CONCURRENT_USER_IDS]
     assert set(logged_out_tokens) == {f"tok-{i}" for i in range(1, 6)}
 
     ok_args = argparse.Namespace(

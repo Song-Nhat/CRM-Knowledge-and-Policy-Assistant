@@ -7,7 +7,7 @@ No CRM writeback. No external message dispatch. No auto-approval.
 from datetime import datetime
 from typing import Any
 
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 from src.shared.enums import PolicyFamily, ReferralStatus
 
@@ -23,6 +23,11 @@ class ReferralCreateRequest(BaseModel):
     question_summary: str = Field(..., min_length=5, max_length=2000)
     minimal_context: dict[str, Any] = Field(default_factory=dict)
     hold_reason: str | None = Field(default=None, max_length=64)
+
+    @field_validator("task_id", "target_owner", "question_summary", mode="before")
+    @classmethod
+    def _strip_required_text(cls, value: object) -> object:
+        return value.strip() if isinstance(value, str) else value
 
 
 class ReferralUpdateRequest(BaseModel):

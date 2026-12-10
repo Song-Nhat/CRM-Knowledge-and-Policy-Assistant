@@ -64,14 +64,18 @@ playwright-report/
 !prompts/*.txt
 SongNhat_RFP_Mapping
 
-.agents
 _restricted_out_of_repo/
 *.tsbuildinfo
 
 docs/work-packages/
 
-# Local orchestration state
+# Local AI, Spec-Kit & Postman tooling (machine-custom, not committed)
+.agents/
 .orchestrator/
+.specify/
+/specs/
+postman/
+.postman/
 
 # Celery Beat & local runtime state
 celerybeat-schedule*

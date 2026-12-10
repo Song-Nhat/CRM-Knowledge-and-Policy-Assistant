@@ -18,6 +18,7 @@ from src.db import Base, get_db
 from src.main import app
 from src.modules.answer.models import AnswerCitationRecord, AnswerPackageRecord
 from src.modules.audit.models import AuditLog, UsageCostMeter
+from src.modules.knowledge.ingestion.models import ImportBatch
 from src.modules.policy.admin.router import service as admin_router_service
 from src.shared.auth import AuthenticatedUser, create_access_token
 from src.shared.enums import UserRole
@@ -71,6 +72,7 @@ async def test_ckpa98_p4_emergency_disable_persists_redis_and_audit_under_5s() -
             UsageCostMeter.__table__,
             AnswerPackageRecord.__table__,
             AnswerCitationRecord.__table__,
+            ImportBatch.__table__,
         ],
     )
     fake_redis = _FakeRedisKV()
@@ -154,6 +156,7 @@ def test_ckpa98_p4_live_answer_endpoint_switches_to_manual_fallback_under_5s() -
             UsageCostMeter.__table__,
             AnswerPackageRecord.__table__,
             AnswerCitationRecord.__table__,
+            ImportBatch.__table__,
         ],
     )
     fake_redis = _FakeRedisKV()

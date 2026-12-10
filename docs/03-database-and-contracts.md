@@ -1,6 +1,6 @@
 # 03 — Cơ sở Dữ liệu & Hợp đồng Dữ liệu / API
 
-> Tài liệu đặc tả lược đồ cơ sở dữ liệu PostgreSQL 16 (**`25` bảng ORM** trên `9` module lưu trữ, **`8` Alembic migrations** tới `20261208_01`), hiện trạng đánh chỉ mục (`54` B-Tree + `2` GIN trigram + `1` HNSW `vector_cosine_ops`), hợp đồng `2` tệp CSV UTF-8, danh mục `13` nhóm API `/api/v1/*` (`46` endpoints + `2` probes `/health`, `/ready`), header telemetry `X-CKPA-*`, bảng mã lỗi Fail-Closed, cấu trúc JSON `AnswerPackage` `7` phần và hợp đồng `7` Ports trong `shared/contracts.py` cho mốc `v0.3.6-g2-rc` / `fix/issue-78` + `001-architecture-hardening`.
+> Tài liệu đặc tả lược đồ cơ sở dữ liệu PostgreSQL 16 (**`25` bảng ORM** trên `9` module lưu trữ, **`8` Alembic migrations** tới `20261208_01`), hiện trạng đánh chỉ mục (`54` B-Tree + `2` GIN trigram + `1` HNSW `vector_cosine_ops`), hợp đồng `2` tệp CSV UTF-8, danh mục `13` nhóm API `/api/v1/*` (`46` endpoints + `2` probes `/health`, `/ready`), header telemetry `X-CKPA-*`, bảng mã lỗi Fail-Closed, cấu trúc JSON `AnswerPackage` `7` phần và hợp đồng `7` Ports trong `shared/contracts.py` cho mốc `v0.3.6-g2-rc` / `fix/issue-78` (sau đợt hardening kiến trúc).
 
 ---
 
@@ -441,20 +441,23 @@ Khớp 100% `CRITICAL_FIELDS_CSV_COLUMNS` trong [backend/src/modules/knowledge/i
 | **12. `selection`** | `POST /api/v1/selection/run`, `GET /api/v1/selection/health` | Authenticated (`allow_future_preview`: `policy_owner`, `steward`, `administrator`); Public (`/health`) | Phân giải `governing_date` (UTC+7), khớp `6` chiều `scope` (`DAT 04`), tra cứu `critical_fields` và quyết định `HOLD` xác định (0% LLM). |
 | **13. `admin`** | `POST /api/v1/admin/policies/{policy_version_id}/transition`, `POST /api/v1/admin/policies/{policy_version_id}/withdraw`, `POST /api/v1/admin/emergency-disable`, `GET /api/v1/admin/emergency-disable`, `GET /api/v1/admin/ops-summary`, `GET /api/v1/admin/uptime-probe`, `GET /api/v1/admin/change-impacts`, `GET /api/v1/admin/manual-csv-fallback` | `transition`/`withdraw`/`POST emergency-disable`: `policy_owner`, `administrator`; `ops-summary`/`uptime-probe`/`change-impacts`: `steward`, `policy_owner`, `administrator`; `GET emergency-disable` & `manual-csv-fallback`: Authenticated | Chuyển trạng thái vòng đời, rút chính sách tức thời (`<= 300s`), tắt khẩn cấp trên Redis shared state, đo uptime `OPS 06`, xem Change Impact & tải CSV dự phòng đã lọc RBAC. |
 
-### 4.2 Bảng Mã lỗi Fail-Closed (`backend/src/main.py` & `shared/auth.py`)
+### 4.2 Bảng Mã lỗi Fail-Closed Thống nhất (`backend/src/main.py`, `shared/exceptions.py` & `shared/auth.py`)
 
-Mọi domain exception được ánh xạ thống nhất qua `_EXCEPTION_STATUS_MAP` thành JSON `{"error_code": "...", "detail": "..."}`:
+Mọi lỗi `4xx`/`5xx` (domain `CKPAError`, `RequestValidationError`, `StarletteHTTPException`, `PermissionError`, `IntegrityError`, `DataError`, mất kết nối CSDL và lỗi nội bộ `500`) đều được trả thống nhất theo `StandardErrorEnvelope` JSON `{"error_code": "...", "detail": ..., "request_id": "..."}` kèm đầy đủ header `SEC 06` (`X-Request-ID`, `Cache-Control: no-store`, v.v.) và ghi `error_code` tương ứng vào log `http_request`:
 
 | HTTP Status | `error_code` / Exception | Điều kiện kích hoạt Fail-Closed |
 |---|---|---|
-| `401 Unauthorized` | OAuth2 Bearer thiếu/không hợp lệ | Chưa gửi header `Authorization: Bearer ...` hoặc token hết hạn. |
-| `403 Forbidden` | `ACCESS_DENIED` (`AccessDenied`) | Thiếu vai trò `require_roles`, không khớp `audience`, truy cập `superseded` khi không bật historical mode, hoặc vi phạm **Chinese Wall `sealed_100`**. |
-| `404 Not Found` | `POLICY_NOT_FOUND` (`PolicyNotFound`) | Không tìm thấy `document_id`, `passage_id`, `policy_version_id` hoặc `referral_id`. |
-| `409 Conflict` | `POLICY_WITHDRAWN`, `STALE_ANSWER_BLOCKED`, `SOURCE_CONFLICT` | Nguồn bị `withdrawn` / `tombstoned` (kể cả rút giữa chừng *Worked Case 9*), câu trả lời đã `stale`, chuyển trạng thái vòng đời trái phép hoặc kích hoạt `scheduled` trước giờ VN. |
-| `422 Unprocessable Content` | `INSUFFICIENT_EVIDENCE`, `CITATION_INVALID`, `CRITICAL_FIELD_MISSING` | Thiếu nguồn xác thực, sai lệch trích dẫn nguyên văn (`quoted_text`), hoặc thiếu tham số trường trọng yếu bắt buộc. |
-| `429 Too Many Requests` | `QUOTA_EXCEEDED` (`QuotaExceeded`) | Vượt trần tháng `1.000` `AnswerPackage` hoặc `2.000` LLM calls (Common Bid Basis). |
-| `501 Not Implemented` | Guard fail-closed khi cấu hình Auth lỗi | Xác thực OIDC/JWT đã triển khai từ `G1`; `501` được giữ lại làm chốt fail-closed nếu nhà cung cấp Auth/cấu hình chưa sẵn sàng. |
-| `503 Service Unavailable` | `AUTHORITY_UNAVAILABLE` (`AuthorityUnavailable`) | Không kiểm tra được trạng thái thẩm quyền trên PostgreSQL — chặn trả lời & chuyển tra cứu thủ công. |
+| `401 Unauthorized` | `UNAUTHORIZED` (`HTTPException`) | Chưa gửi header `Authorization: Bearer ...` hoặc token hết hạn/đã thu hồi (giữ nguyên header `WWW-Authenticate` nếu có). |
+| `403 Forbidden` | `ACCESS_DENIED` (`AccessDenied`), `O1_OPTION_DISABLED_IN_BASE_SCOPE` (`O1OptionDisabledError`), `FUTURE_PREVIEW_FORBIDDEN`, `FORBIDDEN` (`PermissionError`) | Thiếu vai trò `require_roles`, không khớp `audience`, truy cập `superseded` khi không bật historical mode, bật tùy chọn `O1` ở Base Scope, xem trước `scheduled` trái phép, hoặc vi phạm **Chinese Wall `sealed_100`**. |
+| `404 Not Found` | `POLICY_NOT_FOUND` (`PolicyNotFound`), `NOT_FOUND` | Không tìm thấy `document_id`, `passage_id`, `policy_version_id`, `eval_run_id`, `referral_id` hoặc tuyến đường không tồn tại. |
+| `405 Method Not Allowed` | `METHOD_NOT_ALLOWED` | Phương thức HTTP không được tuyến đường hỗ trợ. |
+| `409 Conflict` | `POLICY_WITHDRAWN`, `STALE_ANSWER_BLOCKED`, `SOURCE_CONFLICT`, `DATA_CONFLICT` (`IntegrityError`), `IDEMPOTENCY_CONFLICT` (`IdempotencyKeyConflict`), `STALE_BATCH_REJECTED` (`StaleBatchRejected`) | Nguồn bị `withdrawn`/`tombstoned` (*Worked Case 9*), câu trả lời đã `stale`, vi phạm ràng buộc duy nhất/khóa ngoại CSDL (không bao giờ trả nhầm `503`), trùng khóa idempotency khác nội dung, lô CSV cũ hơn snapshot hiện hành, hoặc chuyển vòng đời trái phép. |
+| `413 Content Too Large` | `PAYLOAD_TOO_LARGE` | Tệp CSV/manifest tải lên vượt trần `10 MB`. |
+| `422 Unprocessable Content` | `VALIDATION_ERROR` (`RequestValidationError`), `INVALID_INPUT` (`InvalidInputError`/`DataError`), `INSUFFICIENT_EVIDENCE`, `CITATION_INVALID`, `CRITICAL_FIELD_MISSING`, `CORPUS_CEILING_EXCEEDED` (`CorpusCeilingExceeded`) | Lỗi schema/kiểu dữ liệu đầu vào (đã lọc bỏ `input` thô để tránh rò PII; từ chối chuỗi chỉ chứa khoảng trắng, ngưỡng không hữu hạn `NaN`/`Infinity` hoặc khoảng `between` đảo ngược `low > high`, `month_key` ngoài `01`–`12`, `date_from > date_to`, `critical_control_errors > total_cases`), thiếu nguồn xác thực, sai lệch trích dẫn nguyên văn (`quoted_text`), thiếu trường trọng yếu bắt buộc, hoặc vượt trần kho tri thức Base Scope (`<= 500` đoạn / `50` tài liệu). |
+| `429 Too Many Requests` | `QUOTA_EXCEEDED` (`QuotaExceeded`), `TOO_MANY_REQUESTS` | Vượt trần tháng `1.000` `AnswerPackage` / `2.000` LLM calls (Common Bid Basis) hoặc chạm trần phiên đồng thời (`5`). |
+| `500 Internal Server Error` | `CONFIGURATION_ERROR` (`ConfigurationError`), `INTERNAL_SERVER_ERROR` | Thiếu cấu hình máy chủ bắt buộc hoặc ngoại lệ bất ngờ — luôn trả thông điệp an toàn, tuyệt đối không lộ traceback hay đường dẫn nội bộ. |
+| `501 Not Implemented` | `NOT_IMPLEMENTED` | Chốt fail-closed khi nhà cung cấp Auth hoặc bộ nhập `O1` chưa bật/chưa cấu hình. |
+| `503 Service Unavailable` | `AUTHORITY_UNAVAILABLE` (`AuthorityUnavailable`, lỗi kết nối DB thật sự, `/ready` & `/health` khi dependency suy giảm), `EXTERNAL_SERVICE_UNAVAILABLE` (`ExternalServiceError`), `SERVICE_UNAVAILABLE` | Không kiểm tra được trạng thái thẩm quyền trên PostgreSQL/Redis, lỗi thanh lọc cache thu hồi (`POST /admin/policies/{id}/withdraw` fail-closed có giới hạn thời gian), hoặc dịch vụ phụ thuộc tạm ngưng — chặn trả lời & chuyển tra cứu thủ công. |
 
 ---
 
@@ -535,7 +538,7 @@ Khớp hoàn toàn giữa [backend/src/modules/answer/schemas.py](../backend/src
 }
 ```
 
-### 5.2 Hợp đồng [backend/src/shared/contracts.py](../backend/src/shared/contracts.py) — Baseline `v0.3.6-g2-rc` + `001-architecture-hardening`
+### 5.2 Hợp đồng [backend/src/shared/contracts.py](../backend/src/shared/contracts.py) — Baseline `v0.3.6-g2-rc` (Hardened)
 Tệp [backend/src/shared/contracts.py](../backend/src/shared/contracts.py) chuẩn hóa `5` value objects (`@dataclass(frozen=True, slots=True)`) và `7` `@runtime_checkable` `Protocol` ports làm ranh giới giao tiếp chuẩn giữa `5` tầng trong kiến trúc `6 Bounded Contexts + 1 ai_gateway`:
 
 - **Value Objects chuẩn:** `QuotaStatus`, `PolicyGateDecision`, `HybridQuerySpec`, `LLMGenerationRequest`, `LLMGenerationResult`.

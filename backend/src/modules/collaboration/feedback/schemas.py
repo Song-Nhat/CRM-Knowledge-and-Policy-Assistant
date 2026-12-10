@@ -3,7 +3,7 @@
 from datetime import datetime
 from typing import Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 from src.shared.enums import FeedbackReason
 
@@ -16,6 +16,11 @@ class FeedbackCreateRequest(BaseModel):
     reason: FeedbackReason
     unanswered_topic: str | None = Field(default=None, max_length=255)
     comment: str = Field(..., min_length=3, max_length=2000)
+
+    @field_validator("task_id", "comment", mode="before")
+    @classmethod
+    def _strip_required_text(cls, value: object) -> object:
+        return value.strip() if isinstance(value, str) else value
 
 
 class FeedbackCandidateResponse(BaseModel):

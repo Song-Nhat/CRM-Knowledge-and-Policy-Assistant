@@ -1,31 +1,52 @@
 "use client";
 
-export type StatusTone = "ok" | "warn" | "err" | "crit" | "neutral";
+import { Badge } from "@astryxdesign/core/Badge";
+import { Icon } from "@astryxdesign/core/Icon";
+import type { StatusTone } from "../../types/answer";
+
+export type { StatusTone };
 
 export interface StatusBadgeProps {
   tone: StatusTone;
   label: string;
   dot?: boolean;
-  className?: string;
   title?: string;
   "data-testid"?: string;
 }
 
-/** Semantic high-contrast status badge with optional indicator dot. */
+const TONE_TO_VARIANT = {
+  ok: "success",
+  warn: "warning",
+  err: "error",
+  crit: "info",
+  neutral: "neutral",
+} as const;
+
+const TONE_TO_ICON = {
+  ok: "success",
+  warn: "warning",
+  err: "error",
+  crit: "info",
+  neutral: null,
+} as const;
+
+/** Semantic status badge built on Astryx Badge. */
 export function StatusBadge({
   tone,
   label,
   dot = true,
-  className,
   title,
   "data-testid": testId,
 }: StatusBadgeProps) {
-  const classes = ["ckpa-badge", `ckpa-badge-${tone}`, className].filter(Boolean).join(" ");
+  const iconName = dot ? TONE_TO_ICON[tone] : null;
   return (
-    <span className={classes} title={title} data-testid={testId}>
-      {dot && <span className="ckpa-badge-dot" aria-hidden="true" />}
-      <span>{label}</span>
-    </span>
+    <Badge
+      variant={TONE_TO_VARIANT[tone]}
+      label={label}
+      icon={iconName ? <Icon icon={iconName} size="xsm" /> : undefined}
+      aria-description={title}
+      data-testid={testId}
+    />
   );
 }
 

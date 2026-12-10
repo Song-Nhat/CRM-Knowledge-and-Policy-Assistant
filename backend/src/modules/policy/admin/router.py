@@ -13,6 +13,7 @@ from src.modules.policy.admin.schemas import (
     LifecycleTransitionRequest,
     LifecycleTransitionResponse,
     UptimeProbeResponse,
+    VectorReindexResponse,
 )
 from src.modules.policy.admin.service import AdminService
 from src.shared.auth import AuthenticatedUser, get_current_user, require_roles
@@ -77,13 +78,26 @@ async def get_emergency_disable_status(
 
 @router.get("/ops-summary", response_model=AdminOpsSummaryResponse)
 async def get_admin_ops_summary(
+    db: AsyncSession = Depends(get_db),
     current_user: AuthenticatedUser = Depends(
         require_roles(UserRole.STEWARD, UserRole.POLICY_OWNER, UserRole.ADMINISTRATOR)
     ),
 ) -> AdminOpsSummaryResponse:
-    """Inspect active RFP/SRS Base Scope limits and runtime flags."""
+    """Inspect active RFP/SRS Base Scope limits, runtime flags, and vector coverage."""
     _ = current_user
-    return service.get_ops_summary()
+    return await service.get_ops_summary_async(db)
+
+
+@router.post("/reindex-embeddings", response_model=VectorReindexResponse, status_code=202)
+async def reindex_passage_embeddings(
+    force: bool = Query(default=False),
+    db: AsyncSession = Depends(get_db),
+    current_user: AuthenticatedUser = Depends(
+        require_roles(UserRole.STEWARD, UserRole.ADMINISTRATOR)
+    ),
+) -> VectorReindexResponse:
+    """Dispatch Celery pgvector embedding indexing for active unindexed (or all) passages."""
+    return await service.reindex_embeddings_async(db, current_user, force=force)
 
 
 @router.get("/uptime-probe", response_model=UptimeProbeResponse)

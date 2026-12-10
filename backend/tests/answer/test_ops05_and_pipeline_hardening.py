@@ -25,6 +25,7 @@ from src.modules.answer.schemas import AnswerCitation, AnswerPackage, AnswerQuer
 from src.modules.answer.service import AnswerOrchestratorService
 from src.modules.answer.validation.service import ValidationService, _normalize_numeric_text
 from src.modules.audit.models import AuditLog, UsageCostMeter
+from src.modules.knowledge.ingestion.models import ImportBatch
 from src.modules.knowledge.retrieval.cache import PermissionScopedRetrievalCache
 from src.modules.knowledge.retrieval.service import RetrievalService
 from src.modules.knowledge.schemas import PassageSummary
@@ -808,6 +809,7 @@ def test_answer_router_emits_telemetry_headers_preserving_json_schema() -> None:
             UsageCostMeter.__table__,
             AnswerPackageRecord.__table__,
             AnswerCitationRecord.__table__,
+            ImportBatch.__table__,
         ],
     )
     token = create_access_token(_user("u-router-hdr"))

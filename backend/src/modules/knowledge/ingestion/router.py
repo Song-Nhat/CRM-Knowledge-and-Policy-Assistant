@@ -11,14 +11,10 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from src.config import settings
 from src.db import get_db
 from src.modules.knowledge.ingestion.schemas import CsvValidationReport, QuarantineItemResponse
-from src.modules.knowledge.ingestion.service import (
-    CorpusCeilingExceeded,
-    IdempotencyKeyConflict,
-    IngestionService,
-    StaleBatchRejected,
-)
+from src.modules.knowledge.ingestion.service import IngestionService
 from src.shared.auth import AuthenticatedUser, require_roles
 from src.shared.enums import BatchType, UserRole
+from src.shared.exceptions import O1OptionDisabledError
 
 logger = logging.getLogger(__name__)
 
@@ -120,27 +116,20 @@ async def import_csv_batch(
     ),
 ) -> CsvValidationReport:
     """Validate and durably stage accepted rows and quarantine issues for one CSV batch."""
-    try:
-        raw_bytes = await _read_bounded_upload(file)
-        manifest_bytes = await _read_bounded_upload(manifest_file)
-        return await service.import_csv_bytes(
-            db,
-            raw_bytes,
-            source_type=source_type,
-            batch_type=batch_type,
-            expected_rows=expected_rows,
-            manifest_bytes=manifest_bytes,
-            idempotency_key=idempotency_key,
-            submitted_by=current_user.user_id,
-            batch_timestamp=batch_timestamp,
-            enforce_corpus_ceiling=True,
-        )
-    except IdempotencyKeyConflict as exc:
-        raise HTTPException(status_code=409, detail=str(exc)) from exc
-    except StaleBatchRejected as exc:
-        raise HTTPException(status_code=409, detail=str(exc)) from exc
-    except CorpusCeilingExceeded as exc:
-        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    raw_bytes = await _read_bounded_upload(file)
+    manifest_bytes = await _read_bounded_upload(manifest_file)
+    return await service.import_csv_bytes(
+        db,
+        raw_bytes,
+        source_type=source_type,
+        batch_type=batch_type,
+        expected_rows=expected_rows,
+        manifest_bytes=manifest_bytes,
+        idempotency_key=idempotency_key,
+        submitted_by=current_user.user_id,
+        batch_timestamp=batch_timestamp,
+        enforce_corpus_ceiling=True,
+    )
 
 
 @router.post("/o1/context/import")
@@ -152,10 +141,7 @@ async def import_o1_context(
     """Fail closed unless the optional O1 feature has been purchased and enabled."""
     _ = current_user
     if not settings.ENABLE_O1_CONTEXT_IMPORT:
-        raise HTTPException(
-            status_code=403,
-            detail="O1_OPTION_DISABLED_IN_BASE_SCOPE",
-        )
+        raise O1OptionDisabledError("O1_OPTION_DISABLED_IN_BASE_SCOPE")
     raise HTTPException(
         status_code=501,
         detail="O1_CONTEXT_IMPORTER_NOT_IMPLEMENTED",

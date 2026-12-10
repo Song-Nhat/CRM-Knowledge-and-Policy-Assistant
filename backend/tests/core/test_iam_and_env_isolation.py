@@ -627,3 +627,21 @@ async def test_ckpa114_production_fails_closed_503_when_redis_unavailable(
     with pytest.raises(HTTPException) as exc_revoke:
         verify_access_token(token)
     assert exc_revoke.value.status_code == 503
+
+
+def test_dev_role_sso_accounts_cover_all_system_roles(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Every UserRole has a dev SSO account using the sso:songnhat:<role> prefix."""
+    assert SSO_ASSERTION_PREFIX == "sso:songnhat:"
+
+    def _no_redis() -> Any:
+        raise OSError("redis disabled in unit test")
+
+    monkeypatch.setattr("src.modules.identity.service.get_iam_redis_client", _no_redis)
+    monkeypatch.setattr("src.shared.auth.get_iam_redis_client", _no_redis)
+
+    for role in UserRole:
+        identity_service.reset_sessions()
+        token_resp = identity_service.exchange_token(f"sso:songnhat:{role.value}")
+        claims = verify_access_token(token_resp.access_token)
+        assert claims.user_id == role.value
+        assert claims.roles == frozenset({role})

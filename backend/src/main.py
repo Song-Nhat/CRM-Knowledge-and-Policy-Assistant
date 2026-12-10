@@ -10,15 +10,26 @@ import logging
 import re
 import time
 import uuid
-from collections.abc import AsyncIterator, Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from contextlib import asynccontextmanager
+from typing import Any
 
 import redis
 from fastapi import APIRouter, FastAPI, Request, Response, status
+from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from sqlalchemy import text
-from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.exc import (
+    DataError,
+    DBAPIError,
+    DisconnectionError,
+    IntegrityError,
+    InterfaceError,
+    OperationalError,
+)
+from sqlalchemy.exc import TimeoutError as SATimeoutError
+from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from src.config import settings
 from src.db import AsyncSessionLocal
@@ -40,13 +51,22 @@ from src.shared.exceptions import (
     AccessDenied,
     AuthorityUnavailable,
     CitationValidationFailed,
+    CKPAError,
+    ConfigurationError,
+    CorpusCeilingExceeded,
     CriticalFieldMissing,
+    DataConflictError,
+    ExternalServiceError,
+    IdempotencyKeyConflict,
     InsufficientEvidence,
+    InvalidInputError,
+    O1OptionDisabledError,
     PolicyNotFound,
     PolicyWithdrawn,
     QuotaExceeded,
     SourceConflict,
     StaleAnswerBlocked,
+    StaleBatchRejected,
 )
 
 
@@ -68,6 +88,22 @@ async def lifespan(_application: FastAPI) -> AsyncIterator[None]:
 
 _HARDENED_ENVS = frozenset({"staging", "production"})
 _REQUEST_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
+_CANONICAL_ERROR_CODE_RE = re.compile(r"^[A-Z][A-Z0-9_]{2,63}$")
+_DETAIL_CODE_PREFIX_RE = re.compile(r"^([A-Z][A-Z0-9]*_[A-Z0-9_]{1,61})(?::|\s|$)")
+_HTTP_STATUS_ERROR_CODES: dict[int, str] = {
+    status.HTTP_400_BAD_REQUEST: "BAD_REQUEST",
+    status.HTTP_401_UNAUTHORIZED: "UNAUTHORIZED",
+    status.HTTP_403_FORBIDDEN: "FORBIDDEN",
+    status.HTTP_404_NOT_FOUND: "NOT_FOUND",
+    status.HTTP_405_METHOD_NOT_ALLOWED: "METHOD_NOT_ALLOWED",
+    status.HTTP_409_CONFLICT: "CONFLICT",
+    status.HTTP_413_CONTENT_TOO_LARGE: "PAYLOAD_TOO_LARGE",
+    status.HTTP_422_UNPROCESSABLE_CONTENT: "VALIDATION_ERROR",
+    status.HTTP_429_TOO_MANY_REQUESTS: "TOO_MANY_REQUESTS",
+    status.HTTP_500_INTERNAL_SERVER_ERROR: "INTERNAL_SERVER_ERROR",
+    status.HTTP_501_NOT_IMPLEMENTED: "NOT_IMPLEMENTED",
+    status.HTTP_503_SERVICE_UNAVAILABLE: "SERVICE_UNAVAILABLE",
+}
 _NETWORK_ERRNOS: frozenset[int] = frozenset(
     code
     for code in (
@@ -84,8 +120,20 @@ logger = logging.getLogger("ckpa.http")
 
 
 def _is_authority_connectivity_error(exc: BaseException) -> bool:
-    """Detect DB/network connectivity errors including dual-stack asyncio OSError."""
-    if isinstance(exc, (SQLAlchemyError, ConnectionError, TimeoutError)):
+    """Detect genuine DB/network connectivity outages (never IntegrityError/DataError)."""
+    if isinstance(exc, IntegrityError | DataError):
+        return False
+    if isinstance(
+        exc,
+        OperationalError
+        | InterfaceError
+        | DisconnectionError
+        | SATimeoutError
+        | ConnectionError
+        | TimeoutError,
+    ):
+        return True
+    if isinstance(exc, DBAPIError) and getattr(exc, "connection_invalidated", False):
         return True
     if isinstance(exc, OSError):
         if exc.errno in _NETWORK_ERRNOS or getattr(exc, "winerror", None) == 1225:
@@ -93,6 +141,54 @@ def _is_authority_connectivity_error(exc: BaseException) -> bool:
         msg = str(exc).lower()
         return "multiple exceptions" in msg or "connection refused" in msg
     return False
+
+
+def _extract_error_code(detail: object, fallback_code: str) -> str:
+    """Extract an explicit canonical error_code from detail or fall back to status map."""
+    if isinstance(detail, dict):
+        raw_code = detail.get("error_code")
+        if isinstance(raw_code, str) and _CANONICAL_ERROR_CODE_RE.match(raw_code.strip()):
+            return raw_code.strip()
+    if isinstance(detail, str):
+        match = _DETAIL_CODE_PREFIX_RE.match(detail.strip())
+        if match:
+            return match.group(1)
+    return fallback_code
+
+
+def _sanitize_validation_errors(errors: Sequence[Any]) -> list[dict[str, Any]]:
+    """Return PII-safe validation error entries preserving loc, msg, and type."""
+    sanitized: list[dict[str, Any]] = []
+    for item in errors:
+        if isinstance(item, dict):
+            loc = item.get("loc", ())
+            sanitized.append(
+                {
+                    "loc": list(loc) if isinstance(loc, list | tuple) else [str(loc)],
+                    "msg": str(item.get("msg", "Invalid value")),
+                    "type": str(item.get("type", "value_error")),
+                }
+            )
+        else:
+            sanitized.append({"loc": [], "msg": str(item), "type": "value_error"})
+    return sanitized
+
+
+def _build_error_response(
+    request: Request,
+    *,
+    status_code: int,
+    error_code: str,
+    detail: Any,
+    headers: dict[str, str] | None = None,
+) -> JSONResponse:
+    """Construct a uniform StandardErrorEnvelope and record error_code on request state."""
+    request.state.error_code = error_code
+    request_id = getattr(request.state, "request_id", "")
+    body: dict[str, Any] = {"error_code": error_code, "detail": detail}
+    if request_id:
+        body["request_id"] = request_id
+    return JSONResponse(status_code=status_code, content=body, headers=headers)
 
 
 def _resolve_request_id(raw: str | None) -> str:
@@ -132,38 +228,124 @@ def _build_app_docs_urls(env: str) -> dict[str, str | None]:
     return {"docs_url": "/docs", "redoc_url": "/redoc", "openapi_url": "/openapi.json"}
 
 
-_EXCEPTION_STATUS_MAP: tuple[tuple[type[Exception], int, str], ...] = (
+_EXCEPTION_STATUS_MAP: tuple[tuple[type[CKPAError], int, str], ...] = (
     (PolicyNotFound, status.HTTP_404_NOT_FOUND, "POLICY_NOT_FOUND"),
+    (O1OptionDisabledError, status.HTTP_403_FORBIDDEN, "O1_OPTION_DISABLED_IN_BASE_SCOPE"),
     (AccessDenied, status.HTTP_403_FORBIDDEN, "ACCESS_DENIED"),
     (PolicyWithdrawn, status.HTTP_409_CONFLICT, "POLICY_WITHDRAWN"),
     (StaleAnswerBlocked, status.HTTP_409_CONFLICT, "STALE_ANSWER_BLOCKED"),
     (SourceConflict, status.HTTP_409_CONFLICT, "SOURCE_CONFLICT"),
+    (DataConflictError, status.HTTP_409_CONFLICT, "DATA_CONFLICT"),
+    (IdempotencyKeyConflict, status.HTTP_409_CONFLICT, "IDEMPOTENCY_CONFLICT"),
+    (StaleBatchRejected, status.HTTP_409_CONFLICT, "STALE_BATCH_REJECTED"),
     (InsufficientEvidence, status.HTTP_422_UNPROCESSABLE_CONTENT, "INSUFFICIENT_EVIDENCE"),
     (CitationValidationFailed, status.HTTP_422_UNPROCESSABLE_CONTENT, "CITATION_INVALID"),
     (CriticalFieldMissing, status.HTTP_422_UNPROCESSABLE_CONTENT, "CRITICAL_FIELD_MISSING"),
+    (CorpusCeilingExceeded, status.HTTP_422_UNPROCESSABLE_CONTENT, "CORPUS_CEILING_EXCEEDED"),
+    (InvalidInputError, status.HTTP_422_UNPROCESSABLE_CONTENT, "INVALID_INPUT"),
     (QuotaExceeded, status.HTTP_429_TOO_MANY_REQUESTS, "QUOTA_EXCEEDED"),
     (AuthorityUnavailable, status.HTTP_503_SERVICE_UNAVAILABLE, "AUTHORITY_UNAVAILABLE"),
+    (ExternalServiceError, status.HTTP_503_SERVICE_UNAVAILABLE, "EXTERNAL_SERVICE_UNAVAILABLE"),
+    (ConfigurationError, status.HTTP_500_INTERNAL_SERVER_ERROR, "CONFIGURATION_ERROR"),
 )
 
 
 def _register_exception_handlers(application: FastAPI) -> None:
-    for exc_cls, http_status, code in _EXCEPTION_STATUS_MAP:
+    async def _ckpa_error_handler(request: Request, exc: Exception) -> JSONResponse:
+        assert isinstance(exc, CKPAError)
+        request_id = getattr(request.state, "request_id", "")
+        if isinstance(exc, ConfigurationError) or exc.http_status >= 500:
+            if exc.http_status == status.HTTP_500_INTERNAL_SERVER_ERROR:
+                logger.error(
+                    "http_configuration_error request_id=%s method=%s path=%s error_code=%s",
+                    request_id,
+                    request.method,
+                    request.url.path,
+                    exc.error_code,
+                )
+                return _build_error_response(
+                    request,
+                    status_code=exc.http_status,
+                    error_code=exc.error_code,
+                    detail="Service configuration error; contact administrator.",
+                )
+        return _build_error_response(
+            request,
+            status_code=exc.http_status,
+            error_code=exc.error_code,
+            detail=exc.detail,
+        )
 
-        async def _handler(
-            request: Request,
-            exc: Exception,
-            *,
-            _status: int = http_status,
-            _code: str = code,
-        ) -> JSONResponse:
-            request.state.error_code = _code
-            request_id = getattr(request.state, "request_id", "")
-            body: dict[str, str] = {"error_code": _code, "detail": str(exc)}
-            if request_id:
-                body["request_id"] = request_id
-            return JSONResponse(status_code=_status, content=body)
+    async def _validation_error_handler(request: Request, exc: Exception) -> JSONResponse:
+        assert isinstance(exc, RequestValidationError)
+        return _build_error_response(
+            request,
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            error_code="VALIDATION_ERROR",
+            detail=_sanitize_validation_errors(exc.errors()),
+        )
 
-        application.add_exception_handler(exc_cls, _handler)
+    async def _http_exception_handler(request: Request, exc: Exception) -> JSONResponse:
+        assert isinstance(exc, StarletteHTTPException)
+        fallback_code = _HTTP_STATUS_ERROR_CODES.get(exc.status_code, f"HTTP_{exc.status_code}")
+        code = _extract_error_code(exc.detail, fallback_code)
+        headers = dict(exc.headers) if exc.headers else None
+        return _build_error_response(
+            request,
+            status_code=exc.status_code,
+            error_code=code,
+            detail=exc.detail,
+            headers=headers,
+        )
+
+    async def _permission_error_handler(request: Request, exc: Exception) -> JSONResponse:
+        detail = str(exc) or "Access denied."
+        code = _extract_error_code(detail, "ACCESS_DENIED")
+        return _build_error_response(
+            request,
+            status_code=status.HTTP_403_FORBIDDEN,
+            error_code=code,
+            detail=detail,
+        )
+
+    async def _integrity_error_handler(request: Request, exc: Exception) -> JSONResponse:
+        request_id = getattr(request.state, "request_id", "")
+        logger.warning(
+            "http_data_conflict request_id=%s method=%s path=%s error_type=%s",
+            request_id,
+            request.method,
+            request.url.path,
+            type(exc).__name__,
+        )
+        return _build_error_response(
+            request,
+            status_code=status.HTTP_409_CONFLICT,
+            error_code="DATA_CONFLICT",
+            detail="Data conflict: the request violates a uniqueness or referential constraint.",
+        )
+
+    async def _data_error_handler(request: Request, exc: Exception) -> JSONResponse:
+        request_id = getattr(request.state, "request_id", "")
+        logger.warning(
+            "http_invalid_data request_id=%s method=%s path=%s error_type=%s",
+            request_id,
+            request.method,
+            request.url.path,
+            type(exc).__name__,
+        )
+        return _build_error_response(
+            request,
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            error_code="INVALID_INPUT",
+            detail="Invalid input data format or value range.",
+        )
+
+    application.add_exception_handler(CKPAError, _ckpa_error_handler)
+    application.add_exception_handler(RequestValidationError, _validation_error_handler)
+    application.add_exception_handler(StarletteHTTPException, _http_exception_handler)
+    application.add_exception_handler(PermissionError, _permission_error_handler)
+    application.add_exception_handler(IntegrityError, _integrity_error_handler)
+    application.add_exception_handler(DataError, _data_error_handler)
 
 
 API = "/api/v1"
@@ -250,7 +432,44 @@ def create_app(app_env: str | None = None) -> FastAPI:
         try:
             response = await call_next(request)
         except Exception as exc:
-            if _is_authority_connectivity_error(exc):
+            if isinstance(exc, IntegrityError):
+                error_code = "DATA_CONFLICT"
+                logger.warning(
+                    "http_data_conflict request_id=%s method=%s path=%s error_type=%s",
+                    request_id,
+                    request.method,
+                    request.url.path,
+                    type(exc).__name__,
+                )
+                response = JSONResponse(
+                    status_code=status.HTTP_409_CONFLICT,
+                    content={
+                        "error_code": error_code,
+                        "detail": (
+                            "Data conflict: the request violates a uniqueness or "
+                            "referential constraint."
+                        ),
+                        "request_id": request_id,
+                    },
+                )
+            elif isinstance(exc, DataError):
+                error_code = "INVALID_INPUT"
+                logger.warning(
+                    "http_invalid_data request_id=%s method=%s path=%s error_type=%s",
+                    request_id,
+                    request.method,
+                    request.url.path,
+                    type(exc).__name__,
+                )
+                response = JSONResponse(
+                    status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                    content={
+                        "error_code": error_code,
+                        "detail": "Invalid input data format or value range.",
+                        "request_id": request_id,
+                    },
+                )
+            elif _is_authority_connectivity_error(exc):
                 error_code = "AUTHORITY_UNAVAILABLE"
                 logger.warning(
                     "http_authority_unavailable request_id=%s method=%s path=%s error_type=%s",
@@ -317,7 +536,7 @@ def create_app(app_env: str | None = None) -> FastAPI:
         application.include_router(_router, prefix=_prefix, tags=[_tag])
 
     @application.get("/health", tags=["Health"])
-    async def health() -> JSONResponse:
+    async def health(request: Request) -> JSONResponse:
         """Liveness and dependency-status telemetry endpoint."""
         dependencies = await _probe_runtime_dependencies()
         all_ok = all(val == "ok" for val in dependencies.values())
@@ -331,22 +550,35 @@ def create_app(app_env: str | None = None) -> FastAPI:
             "mounted_modules": len(_MOUNTED_ROUTERS),
             "dependencies": dependencies,
         }
+        if not healthy:
+            unavailable = ", ".join(k for k, v in dependencies.items() if v != "ok") or "unknown"
+            request.state.error_code = "AUTHORITY_UNAVAILABLE"
+            payload["error_code"] = "AUTHORITY_UNAVAILABLE"
+            payload["detail"] = f"Runtime dependencies unavailable: {unavailable}."
+            payload["request_id"] = getattr(request.state, "request_id", "")
         return JSONResponse(
             status_code=status.HTTP_200_OK if healthy else status.HTTP_503_SERVICE_UNAVAILABLE,
             content=payload,
         )
 
     @application.get("/ready", tags=["Health"])
-    async def ready() -> JSONResponse:
+    async def ready(request: Request) -> JSONResponse:
         """Readiness probe verifying live database (SELECT 1) and Redis (PING)."""
         dependencies = await _probe_runtime_dependencies()
         all_ok = all(val == "ok" for val in dependencies.values())
+        content: dict[str, object] = {
+            "status": "ready" if all_ok else "degraded",
+            "dependencies": dependencies,
+        }
+        if not all_ok:
+            unavailable = ", ".join(k for k, v in dependencies.items() if v != "ok") or "unknown"
+            request.state.error_code = "AUTHORITY_UNAVAILABLE"
+            content["error_code"] = "AUTHORITY_UNAVAILABLE"
+            content["detail"] = f"Runtime dependencies unavailable: {unavailable}."
+            content["request_id"] = getattr(request.state, "request_id", "")
         return JSONResponse(
             status_code=status.HTTP_200_OK if all_ok else status.HTTP_503_SERVICE_UNAVAILABLE,
-            content={
-                "status": "ready" if all_ok else "degraded",
-                "dependencies": dependencies,
-            },
+            content=content,
         )
 
     return application

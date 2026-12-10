@@ -2,7 +2,7 @@
 
 from datetime import date
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from src.modules.policy.schemas import CriticalFieldItem
 from src.modules.policy.selection.o1_context import CustomerContextO1
@@ -42,6 +42,11 @@ class AnswerQueryRequest(BaseModel):
     )
     allow_future_preview: bool = False
     o1_context: CustomerContextO1 | None = None
+
+    @field_validator("question", mode="before")
+    @classmethod
+    def _strip_question(cls, value: object) -> object:
+        return value.strip() if isinstance(value, str) else value
 
 
 class AnswerPackage(BaseModel):

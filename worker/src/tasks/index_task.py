@@ -9,6 +9,7 @@ import re
 import struct
 import time
 import unicodedata
+import urllib.error
 import urllib.request
 from collections.abc import Callable
 from datetime import datetime
@@ -25,6 +26,31 @@ from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import create_async_engine
 
 from src.celery_app import app
+
+try:
+    from src.tasks._error_handling import (
+        DEFAULT_MAX_RETRIES,
+        WorkerPermanentError,
+        WorkerTransientError,
+        handle_task_exception,
+    )
+except ModuleNotFoundError:
+    # Loaded standalone by file path (backend tests) where `src` is the backend package.
+    import importlib.util
+    import sys
+    from pathlib import Path
+
+    _eh_spec = importlib.util.spec_from_file_location(
+        "worker_tasks_error_handling", Path(__file__).with_name("_error_handling.py")
+    )
+    assert _eh_spec is not None and _eh_spec.loader is not None
+    _eh_mod = importlib.util.module_from_spec(_eh_spec)
+    sys.modules[_eh_spec.name] = _eh_mod
+    _eh_spec.loader.exec_module(_eh_mod)
+    DEFAULT_MAX_RETRIES = _eh_mod.DEFAULT_MAX_RETRIES
+    WorkerPermanentError = _eh_mod.WorkerPermanentError
+    WorkerTransientError = _eh_mod.WorkerTransientError
+    handle_task_exception = _eh_mod.handle_task_exception
 
 VN_TZ = ZoneInfo("Asia/Ho_Chi_Minh")
 logger = structlog.get_logger(__name__)
@@ -172,8 +198,27 @@ def _generate_embeddings(
             },
             method="POST",
         )
-        with urllib.request.urlopen(request, timeout=60) as response:
-            body = json.loads(response.read().decode("utf-8"))
+        try:
+            with urllib.request.urlopen(request, timeout=60) as response:
+                body = json.loads(response.read().decode("utf-8"))
+        except urllib.error.HTTPError as exc:
+            if exc.code in {408, 429} or exc.code >= 500:
+                raise WorkerTransientError(
+                    f"Embedding provider transient HTTP {exc.code} for model {model}.",
+                    status_code=exc.code,
+                ) from exc
+            raise WorkerPermanentError(
+                f"Embedding provider rejected request with HTTP {exc.code} for model {model}.",
+                status_code=exc.code,
+            ) from exc
+        except (urllib.error.URLError, TimeoutError) as exc:
+            raise WorkerTransientError(
+                f"Embedding provider network/timeout error for model {model}: {type(exc).__name__}."
+            ) from exc
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise ValueError(
+                f"Embedding provider returned malformed JSON for model {model}."
+            ) from exc
         raw_data = body.get("data") if isinstance(body, dict) else None
         if not isinstance(raw_data, list) or len(raw_data) != len(batch):
             raise ValueError(f"Embedding provider returned an invalid batch for model {model}.")
@@ -317,13 +362,15 @@ def _embed_passages_with_fallback(
     try:
         vectors, model_name = _generate_embeddings(passage_texts, dim=dim)
         return list(vectors), model_name, 0
+    except WorkerPermanentError:
+        raise
     except Exception as exc:
         if len(passage_texts) == 1:
             raise
         logger.warning(
             "embedding_api_batch_fallback_to_individual",
             batch_size=len(passage_texts),
-            error=str(exc),
+            error_type=type(exc).__name__,
         )
         results = []
         resolved_model = _resolve_target_embedding_model(dim=dim)
@@ -582,22 +629,49 @@ async def _index_passages_async(
     }
 
 
-@app.task(name="src.tasks.index_task.index_passages")
-def index_passages(document_version_id: str) -> dict[str, object]:
+@app.task(
+    bind=True,
+    max_retries=DEFAULT_MAX_RETRIES,
+    name="src.tasks.index_task.index_passages",
+)
+def index_passages(self: Task, document_version_id: str) -> dict[str, object]:
     """Recompute pgvector embeddings for curated passages belonging to a document version."""
     database_url = os.getenv(
         "DATABASE_URL", "postgresql+asyncpg://ckpa:ckpa_pass@localhost:5432/ckpa_db"
     )
-    return asyncio.run(_index_passages_async(document_version_id, database_url))
+    try:
+        return asyncio.run(_index_passages_async(document_version_id, database_url))
+    except Exception as exc:
+        handle_task_exception(
+            self,
+            exc,
+            logger=logger,
+            event="index_passages",
+            context={"document_version_id": document_version_id},
+        )
+        raise  # pragma: no cover - unreachable, keeps mypy return check satisfied
 
 
-@app.task(name="src.tasks.index_task.activate_scheduled_policies")
-def activate_scheduled_policies() -> dict[str, object]:
+@app.task(
+    bind=True,
+    max_retries=DEFAULT_MAX_RETRIES,
+    name="src.tasks.index_task.activate_scheduled_policies",
+)
+def activate_scheduled_policies(self: Task) -> dict[str, object]:
     """Promote due scheduled policies and record change impact in one DB transaction."""
     database_url = os.getenv(
         "DATABASE_URL", "postgresql+asyncpg://ckpa:ckpa_pass@localhost:5432/ckpa_db"
     )
-    return asyncio.run(_activate_scheduled_policies(database_url))
+    try:
+        return asyncio.run(_activate_scheduled_policies(database_url))
+    except Exception as exc:
+        handle_task_exception(
+            self,
+            exc,
+            logger=logger,
+            event="activate_scheduled_policies",
+        )
+        raise  # pragma: no cover - unreachable, keeps mypy return check satisfied
 
 
 async def _activate_scheduled_policies(database_url: str) -> dict[str, object]:
@@ -1004,7 +1078,8 @@ def probe_ops06_uptime() -> dict[str, object]:
             with engine.connect() as conn:
                 conn.execute(text("SELECT 1"))
             db_ok = True
-        except SQLAlchemyError:
+        except (SQLAlchemyError, OSError, TimeoutError) as exc:
+            logger.warning("ops06_uptime_db_probe_failed", error_type=type(exc).__name__)
             db_ok = False
         finally:
             engine.dispose()
@@ -1030,7 +1105,8 @@ def probe_ops06_uptime() -> dict[str, object]:
                 healthy_probes = int(client.hget(day_key, "healthy") or 0)
         finally:
             client.close()
-    except redis.RedisError:
+    except (redis.RedisError, OSError, TimeoutError) as exc:
+        logger.warning("ops06_uptime_redis_probe_failed", error_type=type(exc).__name__)
         redis_ok = False
         healthy = False
 

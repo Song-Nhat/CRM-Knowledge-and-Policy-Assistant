@@ -14,8 +14,10 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import os
 import re
+import time
 import weakref
 from datetime import date, datetime
 from typing import Any
@@ -37,6 +39,8 @@ DEFAULT_OPENAI_BASE_URL = "https://api.openai.com/v1"
 MAX_INPUT_TOKENS_CEILING = 6000
 MAX_OUTPUT_TOKENS_CEILING = 900
 MAX_TIMEOUT_SECONDS_CEILING = 20
+
+logger = logging.getLogger(__name__)
 
 def _to_vn_date(dt: datetime | date) -> date:
     if isinstance(dt, datetime):
@@ -72,6 +76,7 @@ class OpenAICompatibleGateway:
         max_input_tokens: int | None = None,
         max_output_tokens: int | None = None,
         timeout_seconds: int | None = None,
+        reasoning_effort: str | None = None,
         client: httpx.AsyncClient | None = None,
         circuit_breaker: CircuitBreaker | None = None,
         max_transient_retries: int = 0,
@@ -87,6 +92,12 @@ class OpenAICompatibleGateway:
         self._base_url = resolved_base_url.rstrip("/")
         self._api_key = (settings.LLM_API_KEY if api_key is None else api_key).strip()
         self._model = (settings.LLM_MODEL if model is None else model).strip()
+        resolved_effort = (
+            getattr(settings, "LLM_REASONING_EFFORT", "")
+            if reasoning_effort is None
+            else reasoning_effort
+        )
+        self._reasoning_effort = str(resolved_effort or "").strip().lower()
         self._allow_training = (
             settings.LLM_ALLOW_TRAINING if allow_training is None else allow_training
         )
@@ -268,6 +279,8 @@ class OpenAICompatibleGateway:
                 {"role": "user", "content": bounded_envelope},
             ],
         }
+        if self._reasoning_effort:
+            payload["reasoning_effort"] = self._reasoning_effort
         return payload, effective_timeout, tuple(dropped_ids), estimated_tokens
 
     @staticmethod
@@ -385,16 +398,35 @@ class OpenAICompatibleGateway:
             )
 
         first = choices[0] if isinstance(choices[0], dict) else {}
+        finish_reason = str(first.get("finish_reason") or "").strip().lower()
         raw_message = first.get("message")
         message: dict[str, Any] = raw_message if isinstance(raw_message, dict) else {}
         raw_content = message.get("content")
         if not isinstance(raw_content, str) or not raw_content.strip():
+            logger.warning(
+                "llm_gateway_empty_content model=%s finish_reason=%s "
+                "prompt_tokens=%d completion_tokens=%d",
+                model_name,
+                finish_reason or "unknown",
+                input_tokens,
+                output_tokens,
+            )
+            if finish_reason == "length":
+                hold_detail = (
+                    f"LLM_INVALID_OUTPUT: output_budget_exceeded finish_reason=length "
+                    f"(model={model_name}, completion_tokens={output_tokens})."
+                )
+            else:
+                hold_detail = (
+                    f"LLM_INVALID_OUTPUT: empty message content from provider "
+                    f"(finish_reason={finish_reason or 'unknown'}, model={model_name})."
+                )
             return LLMGenerationResult(
                 guidance_text="",
-                hold_reason="LLM_INVALID_OUTPUT: empty message content from provider.",
+                hold_reason=hold_detail,
                 input_tokens=input_tokens,
                 output_tokens=output_tokens,
-                llm_calls_used=1,
+                llm_calls_used=llm_calls_used,
                 model_name=model_name,
             )
 
@@ -557,6 +589,7 @@ class OpenAICompatibleGateway:
         data: Any = None
         for attempt in range(1, max_attempts + 1):
             calls_used += 1
+            attempt_started = time.perf_counter()
             try:
                 client = (
                     self._client
@@ -574,6 +607,13 @@ class OpenAICompatibleGateway:
                 self._circuit_breaker.record_success()
                 break
             except httpx.TimeoutException as exc:
+                latency_ms = (time.perf_counter() - attempt_started) * 1000.0
+                logger.warning(
+                    "llm_gateway_timeout model=%s attempt=%d latency_ms=%.1f",
+                    self._model,
+                    attempt,
+                    latency_ms,
+                )
                 self._circuit_breaker.record_failure()
                 if (
                     attempt < max_attempts
@@ -594,15 +634,69 @@ class OpenAICompatibleGateway:
                     estimated_input_tokens=est_tokens,
                 )
             except (httpx.HTTPError, ValueError) as exc:
+                latency_ms = (time.perf_counter() - attempt_started) * 1000.0
+                status_code: int | None = None
+                err_code = ""
+                if isinstance(exc, httpx.HTTPStatusError):
+                    status_code = exc.response.status_code
+                    try:
+                        err_body = exc.response.json()
+                        if isinstance(err_body, dict):
+                            err_obj = err_body.get("error")
+                            if isinstance(err_obj, dict):
+                                err_code = str(
+                                    err_obj.get("code") or err_obj.get("type") or ""
+                                ).strip()[:64]
+                            elif err_body.get("code") or err_body.get("type"):
+                                err_code = str(
+                                    err_body.get("code") or err_body.get("type") or ""
+                                ).strip()[:64]
+                    except Exception:
+                        err_code = ""
+
                 transient = is_transient_http_error(exc)
+                logger.warning(
+                    "llm_gateway_http_error model=%s status=%s code=%s "
+                    "transient=%s attempt=%d latency_ms=%.1f",
+                    self._model,
+                    status_code if status_code is not None else type(exc).__name__,
+                    err_code or "none",
+                    transient,
+                    attempt,
+                    latency_ms,
+                )
                 if transient:
                     self._circuit_breaker.record_failure()
                     if attempt < max_attempts and self._circuit_breaker.allow_request():
                         await asyncio.sleep(0.05)
                         continue
+
+                if status_code == 429:
+                    diagnostic = (
+                        f"LLM_GATEWAY_ERROR: rate_limited HTTP 429 "
+                        f"({err_code or 'rate_limit_exceeded'}, model={self._model})."
+                    )
+                elif status_code in {401, 403}:
+                    diagnostic = (
+                        f"LLM_GATEWAY_ERROR: auth_error HTTP {status_code} "
+                        f"({err_code or 'unauthorized'})."
+                    )
+                elif status_code is not None and 400 <= status_code < 500:
+                    diagnostic = (
+                        f"LLM_GATEWAY_ERROR: invalid_request HTTP {status_code} "
+                        f"({err_code or type(exc).__name__})."
+                    )
+                elif status_code is not None and status_code >= 500:
+                    diagnostic = (
+                        f"LLM_GATEWAY_ERROR: upstream_unavailable HTTP {status_code} "
+                        f"({err_code or type(exc).__name__})."
+                    )
+                else:
+                    diagnostic = f"LLM_GATEWAY_ERROR: {type(exc).__name__}."
+
                 return LLMGenerationResult(
                     guidance_text="",
-                    hold_reason=f"LLM_GATEWAY_ERROR: {type(exc).__name__}.",
+                    hold_reason=diagnostic,
                     llm_calls_used=calls_used,
                     model_name=self._model,
                     dropped_passage_ids=dropped_ids,

@@ -48,7 +48,12 @@ from src.shared.enums import (
     RecordAction,
     UserRole,
 )
-from src.shared.exceptions import SourceConflict
+from src.shared.exceptions import (
+    CorpusCeilingExceeded,
+    IdempotencyKeyConflict,
+    SourceConflict,
+    StaleBatchRejected,
+)
 from src.shared.text_utils import normalize_text_nfc
 
 logger = logging.getLogger(__name__)
@@ -172,18 +177,6 @@ class _ValidatedBatch:
     report: CsvValidationReport
     accepted_rows: tuple[tuple[int, dict[str, str | None]], ...] = ()
     quarantined_rows: tuple[tuple[int, dict[str, str | None], QuarantineIssue], ...] = ()
-
-
-class IdempotencyKeyConflict(Exception):
-    """Raised when an import idempotency key is reused for different content."""
-
-
-class StaleBatchRejected(Exception):
-    """Raised when an incoming batch is older than the authoritative state."""
-
-
-class CorpusCeilingExceeded(Exception):
-    """Raised when an import would exceed the Base Scope corpus ceiling."""
 
 
 class IngestionService:

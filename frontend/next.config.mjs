@@ -3,6 +3,9 @@ const backendInternalUrl = process.env.BACKEND_INTERNAL_URL?.replace(/\/$/, "");
 
 const nextConfig = {
   poweredByHeader: false,
+  experimental: {
+    optimizePackageImports: ["@astryxdesign/core"],
+  },
   async headers() {
     return [
       {

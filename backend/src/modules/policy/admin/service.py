@@ -5,6 +5,7 @@ import csv
 import io
 import json
 import logging
+import os
 import threading
 import time
 from datetime import UTC, datetime
@@ -39,6 +40,7 @@ from src.modules.policy.admin.schemas import (
     InstantWithdrawalResponse,
     LifecycleTransitionResponse,
     UptimeProbeResponse,
+    VectorReindexResponse,
 )
 from src.modules.policy.models import CriticalField, PolicyLifecycleEvent, PolicyVersion
 from src.shared.auth import AuthenticatedUser
@@ -487,7 +489,7 @@ class AdminService:
             f"doc_cache_keys:{document_version_id}",
             f"search_index_keys:{document_version_id}",
         ]
-        client = redis.from_url(settings.REDIS_URL, socket_connect_timeout=2, socket_timeout=2)
+        client = redis.from_url(settings.REDIS_URL, socket_connect_timeout=0.5, socket_timeout=0.5)
         try:
             now_vn = datetime.now(ZoneInfo(settings.APP_TIMEZONE)).isoformat()
             client.set(f"ckpa:withdrawn:pv:{policy_version_id}", now_vn)
@@ -537,12 +539,26 @@ class AdminService:
                 broker=settings.CELERY_BROKER_URL,
                 backend=settings.CELERY_RESULT_BACKEND,
             )
-            async_result = await asyncio.to_thread(
-                purge_app.send_task,
-                "src.tasks.index_task.withdraw_and_purge_cache",
-                args=(policy_version_id, document_version_id),
+            purge_app.conf.broker_connection_retry = False
+            purge_app.conf.broker_connection_max_retries = 0
+            purge_app.conf.broker_transport_options = {
+                "socket_connect_timeout": 0.5,
+                "socket_timeout": 0.5,
+                "max_retries": 0,
+            }
+            async_result = await asyncio.wait_for(
+                asyncio.to_thread(
+                    purge_app.send_task,
+                    "src.tasks.index_task.withdraw_and_purge_cache",
+                    args=(policy_version_id, document_version_id),
+                    retry=False,
+                ),
+                timeout=1.5,
             )
-            task_payload = await asyncio.to_thread(async_result.get, timeout=5.0)
+            task_payload = await asyncio.wait_for(
+                asyncio.to_thread(async_result.get, timeout=3.0),
+                timeout=3.5,
+            )
             if isinstance(task_payload, dict):
                 raw_elapsed = task_payload.get("elapsed_seconds")
                 return {
@@ -554,11 +570,12 @@ class AdminService:
                     "source": "celery_worker",
                 }
             return {"source": "celery_queued_no_worker_reply"}
-        except (KombuError, CeleryError, TimeoutError) as exc:
+        except (KombuError, CeleryError, TimeoutError, OSError) as exc:
             logging.getLogger(__name__).warning(
-                "withdrawal_cache_purge_celery_failed_attempting_direct_redis",
-                exc_info=exc,
-                extra={"policy_version_id": policy_version_id},
+                "withdrawal_cache_purge_celery_failed_attempting_direct_redis "
+                "policy_version_id=%s error_type=%s",
+                policy_version_id,
+                type(exc).__name__,
             )
             try:
                 return await asyncio.to_thread(
@@ -566,7 +583,7 @@ class AdminService:
                     policy_version_id,
                     document_version_id,
                 )
-            except redis.RedisError as redis_exc:
+            except (redis.RedisError, OSError, TimeoutError) as redis_exc:
                 self._emergency_disabled = True
                 self._emergency_disable_reason = (
                     "OPS 05 fail-closed: both Celery broker and direct Redis purge failed."
@@ -671,7 +688,7 @@ class AdminService:
             client, should_close = self._get_emergency_redis_client()
             try:
                 client.set(settings.EMERGENCY_DISABLE_CACHE_KEY, payload_json)
-            except redis.RedisError:
+            except (redis.RedisError, OSError, TimeoutError):
                 if not should_close:
                     self._reset_emergency_redis_client()
                 raise
@@ -679,11 +696,11 @@ class AdminService:
                 if should_close:
                     client.close()
 
-        redis_error: redis.RedisError | None = None
+        redis_error: Exception | None = None
         try:
             await asyncio.to_thread(_write_emergency_disable_redis)
             redis_persisted = True
-        except redis.RedisError as exc:
+        except (redis.RedisError, OSError, TimeoutError) as exc:
             if not disabled:
                 raise AuthorityUnavailable(
                     "OPS 05 fail-closed: cannot clear emergency disable while Redis is unavailable."
@@ -744,7 +761,7 @@ class AdminService:
             client, should_close = self._get_emergency_redis_client()
             try:
                 return client.get(settings.EMERGENCY_DISABLE_CACHE_KEY)
-            except redis.RedisError:
+            except (redis.RedisError, OSError, TimeoutError):
                 if not should_close:
                     self._reset_emergency_redis_client()
                 raise
@@ -785,7 +802,7 @@ class AdminService:
                         "referral_endpoint": "/api/v1/referral",
                         "source": "redis_raw",
                     }
-        except redis.RedisError:
+        except (redis.RedisError, OSError, TimeoutError):
             if settings.APP_ENV.strip().lower() in {"production", "staging"}:
                 return {
                     "disabled": True,
@@ -816,6 +833,22 @@ class AdminService:
         state = await self.get_emergency_disable_state()
         return bool(state["disabled"])
 
+    @staticmethod
+    def is_embedding_provider_configured() -> bool:
+        """Return True when embedding credentials or non-prod local provider are configured."""
+        if (
+            (settings.EMBEDDING_API_KEY or "").strip()
+            or os.getenv("EMBEDDING_API_KEY", "").strip()
+            or os.getenv("OPENAI_API_KEY", "").strip()
+            or (settings.LLM_API_KEY or "").strip()
+        ):
+            return True
+        provider = os.getenv("EMBEDDING_PROVIDER", "").strip().lower()
+        return (
+            provider == "local"
+            and settings.APP_ENV.strip().lower() not in {"staging", "production"}
+        )
+
     def get_ops_summary(self) -> AdminOpsSummaryResponse:
         """Expose active RFP/SRS boundaries and Base Scope pilot telemetry limits."""
         return AdminOpsSummaryResponse(
@@ -828,6 +861,131 @@ class AdminService:
             corpus_max_documents=settings.CORPUS_MAX_DOCUMENTS,
             corpus_max_passages=settings.CORPUS_MAX_PASSAGES,
             corpus_max_critical_fields=settings.CORPUS_MAX_CRITICAL_FIELDS,
+            embedding_provider_configured=self.is_embedding_provider_configured(),
+        )
+
+    async def get_ops_summary_async(
+        self, db: AsyncSession | None = None
+    ) -> AdminOpsSummaryResponse:
+        """Expose Base Scope telemetry plus live active vs indexed passage counts."""
+        base = self.get_ops_summary()
+        if db is None:
+            return base
+        try:
+            active_count = int(
+                (
+                    await db.execute(
+                        select(func.count(Passage.id)).where(
+                            Passage.is_tombstoned.is_(False),
+                            Passage.status != PolicyLifecycleStatus.WITHDRAWN.value,
+                        )
+                    )
+                ).scalar_one()
+                or 0
+            )
+            indexed_count = int(
+                (
+                    await db.execute(
+                        select(func.count(func.distinct(PassageEmbedding.passage_id)))
+                        .join(Passage, Passage.id == PassageEmbedding.passage_id)
+                        .where(
+                            Passage.is_tombstoned.is_(False),
+                            Passage.status != PolicyLifecycleStatus.WITHDRAWN.value,
+                        )
+                    )
+                ).scalar_one()
+                or 0
+            )
+            return base.model_copy(
+                update={
+                    "active_passages_count": active_count,
+                    "indexed_passages_count": indexed_count,
+                }
+            )
+        except (SQLAlchemyError, OSError, TimeoutError, ValueError):
+            return base
+
+    async def reindex_embeddings_async(
+        self,
+        db: AsyncSession,
+        user: AuthenticatedUser,
+        *,
+        force: bool = False,
+        dispatcher: Any = None,
+    ) -> VectorReindexResponse:
+        """Enqueue worker index_passages for active unindexed (or all) DocumentVersions."""
+        configured = self.is_embedding_provider_configured()
+        if not configured:
+            raise AuthorityUnavailable(
+                "EMBEDDING_PROVIDER_UNCONFIGURED: Chưa cấu hình EMBEDDING_API_KEY / LLM_API_KEY "
+                "hoặc provider cho worker lập chỉ mục pgvector.",
+                error_code="EMBEDDING_PROVIDER_UNCONFIGURED",
+            )
+
+        active_base = (
+            select(Passage.id, Passage.document_version_id)
+            .where(
+                Passage.is_tombstoned.is_(False),
+                Passage.status != PolicyLifecycleStatus.WITHDRAWN.value,
+            )
+        )
+        indexed_ids_subq = select(PassageEmbedding.passage_id)
+        unindexed_rows = (
+            await db.execute(active_base.where(~Passage.id.in_(indexed_ids_subq)))
+        ).all()
+        unindexed_before = len(unindexed_rows)
+
+        if force:
+            target_rows = (await db.execute(active_base)).all()
+        else:
+            target_rows = unindexed_rows
+
+        dv_ids = list(dict.fromkeys(str(row[1]) for row in target_rows if row[1]))
+        dispatched = 0
+        if dv_ids:
+            if dispatcher is not None:
+                dispatched = int(dispatcher(dv_ids))
+            else:
+                client = Celery(
+                    "ckpa_backend_dispatch",
+                    broker=settings.CELERY_BROKER_URL,
+                    backend=settings.CELERY_RESULT_BACKEND,
+                )
+                for dv_id in dv_ids:
+                    try:
+                        client.send_task("src.tasks.index_task.index_passages", args=[dv_id])
+                        dispatched += 1
+                    except (CeleryError, KombuError, OSError) as exc:
+                        logging.getLogger(__name__).warning(
+                            "admin_reindex_dispatch_failed dv_id=%s error=%s", dv_id, exc
+                        )
+
+        db.add(
+            AuditLog(
+                actor_id=user.user_id,
+                actor_role=",".join(sorted(r.value for r in user.roles)),
+                action="knowledge.reindex_embeddings_dispatched",
+                resource_type="passage_embeddings",
+                resource_id="corpus_reindex",
+                outcome="dispatched",
+                detail=(
+                    f"Dispatched {dispatched} document versions (force={force}, "
+                    f"unindexed_before={unindexed_before})."
+                ),
+                metadata_json={
+                    "dispatched_versions": dispatched,
+                    "unindexed_passages_before": unindexed_before,
+                    "force": force,
+                },
+            )
+        )
+        await db.commit()
+
+        return VectorReindexResponse(
+            dispatched_versions=dispatched,
+            unindexed_passages_before=unindexed_before,
+            embedding_provider_configured=True,
+            message=f"Đã gửi {dispatched} phiên bản tài liệu vào hàng đợi lập chỉ mục pgvector.",
         )
 
     async def run_ops06_uptime_probe(
@@ -879,14 +1037,14 @@ class AdminService:
                             t_probes = int(raw_total or 0)
                             h_probes = int(raw_healthy or 0)
                         counts_ok = True
-                    except redis.RedisError as exc:
+                    except (redis.RedisError, OSError, TimeoutError) as exc:
                         r_ok = False
                         h_ok = False
                         logging.getLogger(__name__).warning(
-                            "ops06_uptime_redis_counter_unavailable_using_database",
-                            exc_info=exc,
+                            "ops06_uptime_redis_counter_unavailable_using_database error_type=%s",
+                            type(exc).__name__,
                         )
-            except redis.RedisError:
+            except (redis.RedisError, OSError, TimeoutError):
                 r_ok = False
                 h_ok = False
             finally:

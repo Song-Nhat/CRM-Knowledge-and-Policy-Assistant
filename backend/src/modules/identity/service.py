@@ -1,7 +1,9 @@
 """Identity, 4-role IAM, session concurrency cap, and SEC 08 audit trail service."""
 
 import asyncio
+import inspect
 import json
+import logging
 import re
 import threading
 import uuid
@@ -14,19 +16,28 @@ from zoneinfo import ZoneInfo
 from fastapi import HTTPException, status
 from jose import JWTError, jwt
 from redis.exceptions import RedisError
-from sqlalchemy import func, select
+from sqlalchemy import delete, func, select
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.config import settings
 from src.modules.audit.models import AuditLog
 from src.modules.identity.models import User, UserRoleAssignment
 from src.modules.identity.schemas import (
+    DevUserItem,
     IamEnvironmentStatusResponse,
+    IdentityUserCreateRequest,
+    IdentityUserItem,
+    IdentityUserListResponse,
+    IdentityUserRolesUpdateRequest,
+    IdentityUserStatusRequest,
+    IdentityUserUpdateRequest,
     PermissionCheckResponse,
     TokenResponse,
     UserProfileResponse,
 )
 from src.shared.auth import (
+    DEV_ROLE_USERS_DIRECTORY,
     G1_NAMED_USERS_DIRECTORY,
     SECTION2_CORE_SYSTEM_ROLES,
     AuthenticatedUser,
@@ -34,11 +45,14 @@ from src.shared.auth import (
     create_access_token,
     get_iam_redis_client,
     revoke_access_token,
+    revoke_user_tokens_after,
     validate_compatible_roles,
 )
 from src.shared.enums import UserRole
 
-SSO_ASSERTION_PREFIX = "sso:songnhat:g1:"
+logger = logging.getLogger(__name__)
+
+SSO_ASSERTION_PREFIX = "sso:songnhat:"
 ACTIVE_SESSIONS_REDIS_KEY = "ckpa:iam:active_sessions"
 MAX_SESSIONS_PER_USER = 5
 
@@ -121,14 +135,19 @@ class IdentityService:
             )
             commit_result = db.commit()
             if asyncio.iscoroutine(commit_result):
-                await commit_result
-        except Exception:
+                await asyncio.wait_for(commit_result, timeout=1.5)
+        except Exception as exc:
+            logger.warning(
+                "iam_audit_persist_failed action=%s error_type=%s",
+                action,
+                type(exc).__name__,
+            )
             rollback = getattr(db, "rollback", None)
             if callable(rollback):
                 try:
                     rollback_result = rollback()
                     if asyncio.iscoroutine(rollback_result):
-                        await rollback_result
+                        await asyncio.wait_for(rollback_result, timeout=1.0)
                 except Exception:
                     pass
 
@@ -382,7 +401,7 @@ class IdentityService:
                 detail="Named user directory exceeds PILOT_MAX_NAMED_USERS cap (20).",
             )
 
-        user = G1_NAMED_USERS_DIRECTORY.get(user_id)
+        user = G1_NAMED_USERS_DIRECTORY.get(user_id) or DEV_ROLE_USERS_DIRECTORY.get(user_id)
         if user is None:
             self._record_sec08_audit(
                 actor_id=user_id or "unknown",
@@ -558,6 +577,22 @@ class IdentityService:
                 detail="Identity database session unavailable (fail-closed SEC 01).",
             )
 
+        return await self._load_active_db_user_with_sod(
+            db,
+            sub=sub,
+            email=email,
+            require_verified_email_fallback=True,
+        )
+
+    async def _load_active_db_user_with_sod(
+        self,
+        db: AsyncSession,
+        *,
+        sub: str | None,
+        email: str | None,
+        require_verified_email_fallback: bool = True,
+    ) -> AuthenticatedUser:
+        """Resolve active DB User + roles with SoD validation (2 queries when sub hits)."""
         from sqlalchemy.exc import MultipleResultsFound
 
         db_user: User | None = None
@@ -567,14 +602,17 @@ class IdentityService:
                     select(User).where(User.is_active.is_(True), User.id == sub)
                 )
                 db_user = user_result.scalar_one_or_none()
-            if db_user is None and email and claims.get("email_verified") is True:
+            if db_user is None and email and not require_verified_email_fallback:
                 email_result = await db.execute(
                     select(User).where(User.is_active.is_(True), func.lower(User.email) == email)
                 )
                 db_user = email_result.scalar_one_or_none()
+            elif db_user is None and email and require_verified_email_fallback:
+                # _resolve_oidc_user verified email fallback already handled above
+                pass
         except MultipleResultsFound as exc:
             self._record_sec08_audit(
-                actor_id=sub or email,
+                actor_id=sub or email or "unknown",
                 actor_role="unassigned",
                 action="iam.token_exchange",
                 resource_id="identity/token",
@@ -587,12 +625,12 @@ class IdentityService:
             ) from exc
         if db_user is None or not db_user.is_active:
             self._record_sec08_audit(
-                actor_id=sub or email,
+                actor_id=sub or email or "unknown",
                 actor_role="unassigned",
                 action="iam.token_exchange",
                 resource_id="identity/token",
                 outcome="denied",
-                detail="OIDC principal not found or inactive in identity directory.",
+                detail="Principal not found or inactive in identity directory.",
             )
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
@@ -713,6 +751,35 @@ class IdentityService:
             detail="Invalid organizational SSO assertion format (fail-closed SEC 01).",
         )
 
+    async def _resolve_g1_prefix_user_async(
+        self, cleaned: str, db: AsyncSession | None
+    ) -> AuthenticatedUser:
+        """Resolve dev/test SSO prefix via DB ``users`` + ``user_roles`` when populated."""
+        env_norm = settings.APP_ENV.strip().lower()
+        if env_norm in {"staging", "production"}:
+            return self._resolve_g1_prefix_user(cleaned)
+
+        user_id = cleaned.removeprefix(SSO_ASSERTION_PREFIX).strip()
+        if db is not None and hasattr(db, "execute"):
+            db_count = 0
+            try:
+                maybe_res = db.execute(select(func.count(User.id)))
+                if inspect.isawaitable(maybe_res):
+                    count_res = await maybe_res
+                    db_count = int(count_res.scalar_one() or 0)
+            except (SQLAlchemyError, OSError, TimeoutError, ValueError, TypeError):
+                db_count = 0
+
+            if db_count > 0:
+                return await self._load_active_db_user_with_sod(
+                    db,
+                    sub=user_id,
+                    email=None,
+                    require_verified_email_fallback=True,
+                )
+
+        return self._resolve_g1_prefix_user(cleaned)
+
     async def exchange_token_async(
         self, id_token: str, db: AsyncSession | None = None
     ) -> TokenResponse:
@@ -720,7 +787,7 @@ class IdentityService:
         iso = settings.verify_sec06_test_prod_isolation()
         cleaned = id_token.strip()
         if cleaned.startswith(SSO_ASSERTION_PREFIX):
-            user = self._resolve_g1_prefix_user(cleaned)
+            user = await self._resolve_g1_prefix_user_async(cleaned, db)
         else:
             user = await self._resolve_oidc_user(cleaned, db)
         if not user.jti:
@@ -831,6 +898,558 @@ class IdentityService:
             max_concurrent_sessions=settings.PILOT_MAX_CONCURRENT_SESSIONS,
             audit_events_count=audit_events_count,
         )
+
+    async def get_iam_environment_status_async(
+        self, user: AuthenticatedUser, db: AsyncSession | None = None
+    ) -> IamEnvironmentStatusResponse:
+        """Verify SEC 06 Test/Prod isolation and report DB-backed active named user count."""
+        resp = await asyncio.to_thread(self.get_iam_environment_status, user)
+        if db is not None and hasattr(db, "execute"):
+            try:
+                active_db_users = int(
+                    (
+                        await db.execute(
+                            select(func.count(User.id)).where(User.is_active.is_(True))
+                        )
+                    ).scalar_one()
+                    or 0
+                )
+                if active_db_users > 0:
+                    resp = resp.model_copy(update={"named_users_count": active_db_users})
+            except (SQLAlchemyError, OSError, TimeoutError, ValueError):
+                pass
+        return resp
+
+    @staticmethod
+    def _serialize_db_user(
+        user: User, assignments: list[UserRoleAssignment]
+    ) -> IdentityUserItem:
+        roles = sorted(
+            {UserRole(a.role_name.strip()) for a in assignments},
+            key=lambda r: r.value,
+        )
+        audiences = sorted(
+            {
+                part.strip().lower()
+                for a in assignments
+                for part in re.split(r"[,;]", a.allowed_audiences or "")
+                if part.strip()
+            }
+            or {"reader"}
+        )
+        return IdentityUserItem(
+            user_id=user.id,
+            email=user.email,
+            full_name=user.full_name,
+            company=user.company,
+            branch=user.branch,
+            department=user.department,
+            is_active=bool(user.is_active),
+            roles=roles,
+            allowed_audiences=audiences,
+            created_at=user.created_at,
+            updated_at=user.updated_at,
+        )
+
+    @staticmethod
+    def _normalize_audiences(
+        raw_audiences: list[str] | None, roles: list[UserRole]
+    ) -> str:
+        tokens = {
+            part.strip().lower()
+            for item in (raw_audiences or [])
+            for part in re.split(r"[,;]", item or "")
+            if part.strip()
+        }
+        tokens.add("reader")
+        for role in roles:
+            tokens.add(role.value)
+        return ",".join(sorted(tokens))
+
+    async def _count_active_users(self, db: AsyncSession) -> int:
+        return int(
+            (
+                await db.execute(select(func.count(User.id)).where(User.is_active.is_(True)))
+            ).scalar_one()
+            or 0
+        )
+
+    async def _count_other_active_admins(
+        self, db: AsyncSession, exclude_user_id: str
+    ) -> int:
+        stmt = (
+            select(func.count(func.distinct(User.id)))
+            .join(UserRoleAssignment, UserRoleAssignment.user_id == User.id)
+            .where(
+                User.is_active.is_(True),
+                User.id != exclude_user_id,
+                UserRoleAssignment.role_name == UserRole.ADMINISTRATOR.value,
+            )
+        )
+        return int((await db.execute(stmt)).scalar_one() or 0)
+
+    async def list_users_async(
+        self,
+        db: AsyncSession,
+        *,
+        include_inactive: bool = True,
+        search: str | None = None,
+        role: UserRole | None = None,
+    ) -> IdentityUserListResponse:
+        """List PostgreSQL-backed named users and RBAC grants for governance GUI."""
+        users = list(
+            (await db.execute(select(User).order_by(User.created_at.asc(), User.id.asc())))
+            .scalars()
+            .all()
+        )
+        assignments = list((await db.execute(select(UserRoleAssignment))).scalars().all())
+        by_uid: dict[str, list[UserRoleAssignment]] = {}
+        for row in assignments:
+            by_uid.setdefault(row.user_id, []).append(row)
+
+        active_count = sum(1 for u in users if u.is_active)
+        needle = (search or "").strip().lower()
+        items: list[IdentityUserItem] = []
+        for user in users:
+            if not include_inactive and not user.is_active:
+                continue
+            item = self._serialize_db_user(user, by_uid.get(user.id, []))
+            if role is not None and role not in item.roles:
+                continue
+            if needle and (
+                needle not in item.user_id.lower()
+                and needle not in item.email.lower()
+                and needle not in item.full_name.lower()
+            ):
+                continue
+            items.append(item)
+
+        return IdentityUserListResponse(
+            items=items,
+            total=len(items),
+            active_count=active_count,
+            max_named_users=settings.PILOT_MAX_NAMED_USERS,
+        )
+
+    async def create_user_async(
+        self,
+        db: AsyncSession,
+        actor: AuthenticatedUser,
+        payload: IdentityUserCreateRequest,
+    ) -> IdentityUserItem:
+        """Create a named user + RBAC grants enforcing SoD, uniqueness, 20-user cap, and audit."""
+        dedup_roles = frozenset(payload.roles)
+        if not validate_compatible_roles(dedup_roles):
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail={
+                    "error_code": "ROLE_SOD_VIOLATION",
+                    "message": "Role combination violates RULE-11-04/05 SoD matrix.",
+                },
+            )
+
+        existing_uid = (
+            await db.execute(select(User).where(User.id == payload.user_id))
+        ).scalar_one_or_none()
+        existing_email = (
+            await db.execute(select(User).where(func.lower(User.email) == payload.email))
+        ).scalar_one_or_none()
+        if existing_uid is not None or existing_email is not None:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail={
+                    "error_code": "DATA_CONFLICT",
+                    "message": "user_id hoặc email đã tồn tại trong danh bạ IAM.",
+                },
+            )
+
+        active_count = await self._count_active_users(db)
+        if active_count >= settings.PILOT_MAX_NAMED_USERS:
+            cap_msg = (
+                f"Đã đạt giới hạn {settings.PILOT_MAX_NAMED_USERS} "
+                "tài khoản hoạt động."
+            )
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail={"error_code": "NAMED_USER_CAP_EXCEEDED", "message": cap_msg},
+            )
+
+        aud_csv = self._normalize_audiences(payload.allowed_audiences, list(dedup_roles))
+        new_user = User(
+            id=payload.user_id,
+            email=payload.email,
+            full_name=payload.full_name.strip(),
+            company=payload.company.strip(),
+            branch=payload.branch.strip(),
+            department=payload.department.strip(),
+            is_active=True,
+        )
+        db.add(new_user)
+        new_assignments: list[UserRoleAssignment] = []
+        for r in sorted(dedup_roles, key=lambda item: item.value):
+            assignment = UserRoleAssignment(
+                user_id=new_user.id,
+                role_name=r.value,
+                allowed_audiences=aud_csv,
+            )
+            db.add(assignment)
+            new_assignments.append(assignment)
+        await db.commit()
+        await db.refresh(new_user)
+
+        role_names = [r.value for r in sorted(dedup_roles, key=lambda x: x.value)]
+        detail = (
+            f"Provisioned IAM user {new_user.id} roles={role_names}. "
+            f"reason={payload.reason or 'n/a'}"
+        )
+        actor_roles = ",".join(sorted(r.value for r in actor.roles))
+        self._record_sec08_audit(
+            actor_id=actor.user_id,
+            actor_role=actor_roles,
+            action="iam.user_created",
+            resource_id=new_user.id,
+            outcome="success",
+            detail=detail,
+        )
+        await self._persist_sec08_audit(
+            db,
+            actor_id=actor.user_id,
+            actor_role=actor_roles,
+            action="iam.user_created",
+            resource_id=new_user.id,
+            outcome="success",
+            detail=detail,
+        )
+        return self._serialize_db_user(new_user, new_assignments)
+
+    async def update_user_async(
+        self,
+        db: AsyncSession,
+        actor: AuthenticatedUser,
+        user_id: str,
+        payload: IdentityUserUpdateRequest,
+    ) -> IdentityUserItem:
+        """Update organizational profile fields (email, full_name, company, branch, department)."""
+        db_user = (await db.execute(select(User).where(User.id == user_id))).scalar_one_or_none()
+        if db_user is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail={"error_code": "USER_NOT_FOUND", "message": f"User {user_id!r} not found."},
+            )
+
+        if payload.email is not None and payload.email != db_user.email.lower():
+            dup = (
+                await db.execute(
+                    select(User).where(
+                        func.lower(User.email) == payload.email,
+                        User.id != user_id,
+                    )
+                )
+            ).scalar_one_or_none()
+            if dup is not None:
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail={
+                        "error_code": "DATA_CONFLICT",
+                        "message": "Email đã được gắn cho tài khoản khác.",
+                    },
+                )
+            db_user.email = payload.email
+
+        if payload.full_name is not None:
+            db_user.full_name = payload.full_name.strip()
+        if payload.company is not None:
+            db_user.company = payload.company.strip()
+        if payload.branch is not None:
+            db_user.branch = payload.branch.strip()
+        if payload.department is not None:
+            db_user.department = payload.department.strip()
+
+        await db.commit()
+        await db.refresh(db_user)
+        assignments = list(
+            (
+                await db.execute(
+                    select(UserRoleAssignment).where(UserRoleAssignment.user_id == db_user.id)
+                )
+            )
+            .scalars()
+            .all()
+        )
+        actor_roles = ",".join(sorted(r.value for r in actor.roles))
+        detail = f"Updated IAM metadata for {db_user.id}. reason={payload.reason or 'n/a'}"
+        self._record_sec08_audit(
+            actor_id=actor.user_id,
+            actor_role=actor_roles,
+            action="iam.user_updated",
+            resource_id=db_user.id,
+            outcome="success",
+            detail=detail,
+        )
+        await self._persist_sec08_audit(
+            db,
+            actor_id=actor.user_id,
+            actor_role=actor_roles,
+            action="iam.user_updated",
+            resource_id=db_user.id,
+            outcome="success",
+            detail=detail,
+        )
+        return self._serialize_db_user(db_user, assignments)
+
+    async def update_user_roles_async(
+        self,
+        db: AsyncSession,
+        actor: AuthenticatedUser,
+        user_id: str,
+        payload: IdentityUserRolesUpdateRequest,
+    ) -> IdentityUserItem:
+        """Replace roles & audiences with SoD + anti-lockout checks and immediate revocation."""
+        db_user = (await db.execute(select(User).where(User.id == user_id))).scalar_one_or_none()
+        if db_user is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail={"error_code": "USER_NOT_FOUND", "message": f"User {user_id!r} not found."},
+            )
+
+        target_roles = frozenset(payload.roles)
+        if not validate_compatible_roles(target_roles):
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail={
+                    "error_code": "ROLE_SOD_VIOLATION",
+                    "message": "Role combination violates RULE-11-04/05 SoD matrix.",
+                },
+            )
+
+        existing_assignments = list(
+            (
+                await db.execute(
+                    select(UserRoleAssignment).where(UserRoleAssignment.user_id == user_id)
+                )
+            )
+            .scalars()
+            .all()
+        )
+        current_role_names = {a.role_name for a in existing_assignments}
+        was_admin = UserRole.ADMINISTRATOR.value in current_role_names
+        remains_admin = UserRole.ADMINISTRATOR in target_roles
+        if was_admin and not remains_admin:
+            if user_id == actor.user_id:
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail={
+                        "error_code": "SELF_ADMIN_LOCKOUT",
+                        "message": "Không thể tự gỡ vai trò administrator khỏi chính mình.",
+                    },
+                )
+            if db_user.is_active and await self._count_other_active_admins(db, user_id) == 0:
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail={
+                        "error_code": "SELF_ADMIN_LOCKOUT",
+                        "message": "Không thể gỡ administrator khỏi tài khoản quản trị cuối cùng.",
+                    },
+                )
+
+        if payload.allowed_audiences is not None:
+            aud_csv = self._normalize_audiences(payload.allowed_audiences, list(target_roles))
+        else:
+            existing_aud = [
+                part.strip()
+                for a in existing_assignments
+                for part in re.split(r"[,;]", a.allowed_audiences or "")
+                if part.strip()
+            ]
+            aud_csv = self._normalize_audiences(existing_aud, list(target_roles))
+
+        await db.execute(
+            delete(UserRoleAssignment).where(UserRoleAssignment.user_id == user_id)
+        )
+        new_assignments: list[UserRoleAssignment] = []
+        for role in sorted(target_roles, key=lambda item: item.value):
+            assignment = UserRoleAssignment(
+                user_id=user_id,
+                role_name=role.value,
+                allowed_audiences=aud_csv,
+            )
+            db.add(assignment)
+            new_assignments.append(assignment)
+        await db.commit()
+        await db.refresh(db_user)
+
+        await asyncio.to_thread(revoke_user_tokens_after, user_id)
+        await asyncio.to_thread(self.release_session, user_id)
+
+        actor_roles = ",".join(sorted(r.value for r in actor.roles))
+        role_names = [r.value for r in sorted(target_roles, key=lambda x: x.value)]
+        detail = f"Updated roles for {user_id} -> {role_names}. reason={payload.reason or 'n/a'}"
+        self._record_sec08_audit(
+            actor_id=actor.user_id,
+            actor_role=actor_roles,
+            action="iam.user_roles_updated",
+            resource_id=user_id,
+            outcome="success",
+            detail=detail,
+        )
+        await self._persist_sec08_audit(
+            db,
+            actor_id=actor.user_id,
+            actor_role=actor_roles,
+            action="iam.user_roles_updated",
+            resource_id=user_id,
+            outcome="success",
+            detail=detail,
+        )
+        return self._serialize_db_user(db_user, new_assignments)
+
+    async def set_user_status_async(
+        self,
+        db: AsyncSession,
+        actor: AuthenticatedUser,
+        user_id: str,
+        payload: IdentityUserStatusRequest,
+    ) -> IdentityUserItem:
+        """Soft-deactivate or reactivate a user with anti-lockout, 20-cap, and revocation."""
+        db_user = (await db.execute(select(User).where(User.id == user_id))).scalar_one_or_none()
+        if db_user is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail={"error_code": "USER_NOT_FOUND", "message": f"User {user_id!r} not found."},
+            )
+
+        assignments = list(
+            (
+                await db.execute(
+                    select(UserRoleAssignment).where(UserRoleAssignment.user_id == user_id)
+                )
+            )
+            .scalars()
+            .all()
+        )
+
+        if payload.is_active and not db_user.is_active:
+            active_count = await self._count_active_users(db)
+            if active_count >= settings.PILOT_MAX_NAMED_USERS:
+                cap_msg = (
+                    f"Đã đạt giới hạn {settings.PILOT_MAX_NAMED_USERS} "
+                    "tài khoản hoạt động."
+                )
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail={"error_code": "NAMED_USER_CAP_EXCEEDED", "message": cap_msg},
+                )
+        elif not payload.is_active and db_user.is_active:
+            if user_id == actor.user_id:
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail={
+                        "error_code": "SELF_ADMIN_LOCKOUT",
+                        "message": "Không thể tự vô hiệu hóa chính tài khoản đang đăng nhập.",
+                    },
+                )
+            if any(a.role_name == UserRole.ADMINISTRATOR.value for a in assignments):
+                if await self._count_other_active_admins(db, user_id) == 0:
+                    raise HTTPException(
+                        status_code=status.HTTP_409_CONFLICT,
+                        detail={
+                            "error_code": "SELF_ADMIN_LOCKOUT",
+                            "message": "Không thể vô hiệu hóa tài khoản administrator cuối cùng.",
+                        },
+                    )
+
+        db_user.is_active = payload.is_active
+        await db.commit()
+        await db.refresh(db_user)
+
+        if not payload.is_active:
+            await asyncio.to_thread(revoke_user_tokens_after, user_id)
+            await asyncio.to_thread(self.release_session, user_id)
+
+        action = "iam.user_reactivated" if payload.is_active else "iam.user_deactivated"
+        actor_roles = ",".join(sorted(r.value for r in actor.roles))
+        detail = f"Set is_active={payload.is_active} for {user_id}. reason={payload.reason}"
+        self._record_sec08_audit(
+            actor_id=actor.user_id,
+            actor_role=actor_roles,
+            action=action,
+            resource_id=user_id,
+            outcome="success",
+            detail=detail,
+        )
+        await self._persist_sec08_audit(
+            db,
+            actor_id=actor.user_id,
+            actor_role=actor_roles,
+            action=action,
+            resource_id=user_id,
+            outcome="success",
+            detail=detail,
+        )
+        return self._serialize_db_user(db_user, assignments)
+
+    async def list_dev_users_async(self, db: AsyncSession | None) -> list[DevUserItem]:
+        """Return active DB users for dev/test quick-login selector; 404 in staging/production."""
+        if self._is_production():
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Not Found",
+            )
+        if db is not None and hasattr(db, "execute"):
+            try:
+                active_users = list(
+                    (
+                        await db.execute(
+                            select(User)
+                            .where(User.is_active.is_(True))
+                            .order_by(User.created_at.asc(), User.id.asc())
+                            .limit(settings.PILOT_MAX_NAMED_USERS)
+                        )
+                    )
+                    .scalars()
+                    .all()
+                )
+                if active_users:
+                    uids = [u.id for u in active_users]
+                    assignments = list(
+                        (
+                            await db.execute(
+                                select(UserRoleAssignment).where(
+                                    UserRoleAssignment.user_id.in_(uids)
+                                )
+                            )
+                        )
+                        .scalars()
+                        .all()
+                    )
+                    by_uid: dict[str, list[UserRole]] = {}
+                    for a in assignments:
+                        try:
+                            by_uid.setdefault(a.user_id, []).append(UserRole(a.role_name.strip()))
+                        except ValueError:
+                            continue
+                    return [
+                        DevUserItem(
+                            user_id=u.id,
+                            email=u.email,
+                            full_name=u.full_name,
+                            roles=sorted(set(by_uid.get(u.id, [])), key=lambda r: r.value),
+                        )
+                        for u in active_users
+                        if by_uid.get(u.id)
+                    ]
+            except (SQLAlchemyError, OSError, TimeoutError, ValueError):
+                pass
+
+        return [
+            DevUserItem(
+                user_id=u.user_id,
+                email=u.email,
+                full_name=u.user_id,
+                roles=sorted(u.roles, key=lambda r: r.value),
+            )
+            for u in list(G1_NAMED_USERS_DIRECTORY.values())[: settings.PILOT_MAX_NAMED_USERS]
+        ]
 
     def exchange_token_not_configured(self) -> NoReturn:
         """Legacy fail-closed helper retained for backward compatibility."""

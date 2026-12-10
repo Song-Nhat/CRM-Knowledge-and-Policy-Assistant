@@ -47,7 +47,7 @@ from src.shared.enums import (
     CriticalFieldType,
     PolicyLifecycleStatus,
 )
-from src.shared.scope import normalize_scope_value
+from src.shared.scope import normalize_scope_value, scopes_overlap_6dim
 from src.shared.vn_glossary import (
     VIETNAMESE_CRM_SYNONYMS,
     VIETNAMESE_TECHNICAL_TERMS,
@@ -126,6 +126,8 @@ def _single_dim_matches(
     if request_val is None:
         return True
     norm_request = _normalize_dim_token(request_val)
+    if norm_request in _WILDCARD_VALUES:
+        return True
     if norm_policy == norm_request:
         return True
     if dim_key and norm_policy is not None and norm_request is not None:
@@ -408,6 +410,8 @@ class SelectionService:
         if isinstance(raw, bool):
             raise ValueError(f"Boolean is not a valid numeric value: {raw}")
         if isinstance(raw, Decimal):
+            if not raw.is_finite():
+                raise ValueError(f"Non-finite decimal is not a valid numeric value: {raw}")
             return raw
         if isinstance(raw, int):
             return Decimal(raw)
@@ -507,8 +511,14 @@ class SelectionService:
             return any(actual_dec == self._parse_decimal(item) for item in items)
 
         if resolved_op == ComparisonOperator.BETWEEN:
+            if ";" not in target:
+                raise ValueError("BETWEEN threshold_value must use 'low;high' format.")
             low_s, high_s = [part.strip() for part in target.split(";", maxsplit=1)]
-            return self._parse_decimal(low_s) <= actual_dec <= self._parse_decimal(high_s)
+            low = self._parse_decimal(low_s)
+            high = self._parse_decimal(high_s)
+            if low > high:
+                raise ValueError("BETWEEN threshold_value requires low <= high.")
+            return low <= actual_dec <= high
 
         bound = self._parse_decimal(target)
         comparators = {
@@ -574,17 +584,27 @@ class SelectionService:
                 c for c in matched_candidates
                 if c.authority_tier != AuthorityTier.STAFF_NOTE
             ]
-            tiers = {c.authority_tier for c in non_note}
-            contract_vs_policy = (
-                AuthorityTier.CUSTOMER_CONTRACT in tiers
-                and AuthorityTier.POLICY in tiers
+            contracts = [c for c in non_note if c.authority_tier == AuthorityTier.CUSTOMER_CONTRACT]
+            policies = [c for c in non_note if c.authority_tier == AuthorityTier.POLICY]
+            contract_vs_policy = any(
+                scopes_overlap_6dim(ct.scope, pol.scope)
+                for ct in contracts
+                for pol in policies
             )
             by_policy_tier: dict[tuple[str, AuthorityTier], list[ApplicabilityCandidate]] = {}
             for c in non_note:
                 by_policy_tier.setdefault(
                     (c.policy_id or "__default__", c.authority_tier), []
                 ).append(c)
-            multiple_versions = any(len(group) > 1 for group in by_policy_tier.values())
+            multiple_versions = any(
+                len(group) > 1
+                and any(
+                    scopes_overlap_6dim(group[i].scope, group[j].scope)
+                    for i in range(len(group))
+                    for j in range(i + 1, len(group))
+                )
+                for group in by_policy_tier.values()
+            )
             has_conflict = contract_vs_policy or multiple_versions
         else:
             has_conflict = gate_decision.has_conflict
