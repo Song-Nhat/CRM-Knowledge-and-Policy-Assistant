@@ -22,8 +22,10 @@ import {
   formatApiError,
   getStoredAccessToken,
   getStoredUserProfile,
+  listDevUsers,
   subscribeAuthChange,
 } from "../../lib/api";
+import type { DevUserItem } from "../../types/answer";
 
 const SHOW_DEV_LOGIN =
   process.env.NODE_ENV !== "production" || process.env.NEXT_PUBLIC_ENABLE_DEV_LOGIN === "true";
@@ -87,6 +89,7 @@ function LoginPageContent() {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [signedInEmail, setSignedInEmail] = useState<string | null>(null);
+  const [dbDevUsers, setDbDevUsers] = useState<DevUserItem[]>([]);
 
   const isSessionExpired = searchParams.get("reason") === "expired";
 
@@ -100,6 +103,23 @@ function LoginPageContent() {
     };
     syncAuth();
     return subscribeAuthChange(syncAuth);
+  }, []);
+
+  useEffect(() => {
+    if (!SHOW_DEV_LOGIN) return;
+    let cancelled = false;
+    void listDevUsers()
+      .then((items) => {
+        if (!cancelled && Array.isArray(items) && items.length > 0) {
+          setDbDevUsers(items);
+        }
+      })
+      .catch(() => {
+        // Fallback to static dev buttons when dev-users is unavailable
+      });
+    return () => {
+      cancelled = true;
+    };
   }, []);
 
   async function doLogin(tokenValue: string) {
@@ -235,10 +255,19 @@ function LoginPageContent() {
             <Divider />
 
             <Text type="label" weight="semibold" color="secondary">
-              Chọn nhanh theo 10 Thành viên dự án (P1–P5 &amp; S1–S5)
+              {dbDevUsers.length > 0
+                ? `Tài khoản DB đang hoạt động (${dbDevUsers.length})`
+                : "Chọn nhanh theo 10 Thành viên dự án (P1–P5 & S1–S5)"}
             </Text>
             <HStack wrap="wrap" gap={2}>
-              {TEAM_DEV_ACCOUNTS.map((acc) => (
+              {(dbDevUsers.length > 0
+                ? dbDevUsers.map((acc) => ({
+                    id: acc.user_id,
+                    label: `${acc.full_name} (${acc.roles.join(", ")})`,
+                    role: acc.roles.join(","),
+                  }))
+                : TEAM_DEV_ACCOUNTS
+              ).map((acc) => (
                 <Button
                   key={acc.id}
                   label={acc.label}

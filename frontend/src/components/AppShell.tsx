@@ -33,6 +33,7 @@ const NAV_ITEMS = [
   { href: "/evidence", label: "Kho nguồn", key: "evidence", icon: "info" as const },
   { href: "/referrals", label: "Chuyển xử lý", key: "referrals", icon: "clock" as const },
   { href: "/admin", label: "Quản trị", key: "admin", icon: "wrench" as const },
+  { href: "/admin/users", label: "Tài khoản & Quyền", key: "users", icon: "settings" as const },
 ];
 
 const ADMIN_NAV_ROLES = new Set([
@@ -43,6 +44,8 @@ const ADMIN_NAV_ROLES = new Set([
   "independent_evaluator",
 ]);
 
+const USER_GOV_NAV_ROLES = new Set(["administrator", "privacy_security_owner"]);
+
 const ROUTE_TITLES: Record<string, string> = {
   "/": "Tổng quan",
   "/login": "Đăng nhập hệ thống",
@@ -50,6 +53,7 @@ const ROUTE_TITLES: Record<string, string> = {
   "/evidence": "Kho nguồn & Phiên bản",
   "/referrals": "Chuyển xử lý & Phản hồi",
   "/admin": "Quản trị & Thu hồi",
+  "/admin/users": "Tài khoản & Phân quyền RBAC",
 };
 
 export default function AppShell({ children }: { children: ReactNode }) {
@@ -66,9 +70,12 @@ export default function AppShell({ children }: { children: ReactNode }) {
 
   const title = ROUTE_TITLES[pathname] ?? "SongNhat CKPA";
   const canAccessAdmin = Boolean(profile?.roles?.some((role) => ADMIN_NAV_ROLES.has(role)));
-  const visibleNavItems = canAccessAdmin
-    ? NAV_ITEMS
-    : NAV_ITEMS.filter((item) => item.key !== "admin");
+  const canAccessUsers = Boolean(profile?.roles?.some((role) => USER_GOV_NAV_ROLES.has(role)));
+  const visibleNavItems = NAV_ITEMS.filter((item) => {
+    if (item.key === "admin") return canAccessAdmin;
+    if (item.key === "users") return canAccessUsers;
+    return true;
+  });
 
   useEffect(() => {
     const syncAuth = () => {

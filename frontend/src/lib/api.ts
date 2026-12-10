@@ -9,9 +9,16 @@ import type {
   CostMeterSummary,
   CsvValidationReport,
   CustomerContextO1,
+  DevUserItem,
   DocumentLineageResponse,
   EmergencyDisableState,
   FeedbackCandidateItem,
+  IdentityUserCreateRequest,
+  IdentityUserItem,
+  IdentityUserListResponse,
+  IdentityUserRolesUpdateRequest,
+  IdentityUserStatusRequest,
+  IdentityUserUpdateRequest,
   KNW01FlagRequest,
   LifecycleTransitionResponse,
   OpenExportBundle,
@@ -26,8 +33,11 @@ import type {
   QuarantineItem,
   ReferralItem,
   RetrievalSearchRequest,
+  ScopeOptionsResponse,
   SnapshotAgeResponse,
+  SystemUserRole,
   UnansweredTopicCount,
+  VectorReindexResponse,
 } from "../types/answer";
 
 const API_BASE =
@@ -951,4 +961,88 @@ export async function downloadPilotEffortCsv(
     throw new ApiError(response.status, `API ${response.status}: ${text}`, meta);
   }
   return await response.blob();
+}
+
+/** Dev/test-only active DB user accounts for quick login (404 in staging/production). */
+export async function listDevUsers(): Promise<DevUserItem[]> {
+  return requestJson<DevUserItem[]>("/identity/dev-users");
+}
+
+export interface ListIdentityUsersParams {
+  include_inactive?: boolean;
+  search?: string;
+  role?: SystemUserRole | "";
+}
+
+/** List DB-backed named users and RBAC grants (administrator / privacy_security_owner). */
+export async function listIdentityUsers(
+  params?: ListIdentityUsersParams
+): Promise<IdentityUserListResponse> {
+  const qs = new URLSearchParams();
+  if (typeof params?.include_inactive === "boolean") {
+    qs.set("include_inactive", String(params.include_inactive));
+  }
+  if (params?.search?.trim()) {
+    qs.set("search", params.search.trim());
+  }
+  if (params?.role) {
+    qs.set("role", params.role);
+  }
+  const suffix = qs.toString();
+  return requestJson<IdentityUserListResponse>(`/identity/users${suffix ? `?${suffix}` : ""}`);
+}
+
+/** Create a new named user + RBAC roles in PostgreSQL (administrator only). */
+export async function createIdentityUser(
+  payload: IdentityUserCreateRequest
+): Promise<IdentityUserItem> {
+  return requestJson<IdentityUserItem>("/identity/users", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+/** Update organizational profile metadata for an existing user (administrator only). */
+export async function updateIdentityUser(
+  userId: string,
+  payload: IdentityUserUpdateRequest
+): Promise<IdentityUserItem> {
+  return requestJson<IdentityUserItem>(`/identity/users/${encodeURIComponent(userId)}`, {
+    method: "PATCH",
+    body: JSON.stringify(payload),
+  });
+}
+
+/** Replace RBAC roles & audiences and revoke active tokens immediately (administrator only). */
+export async function updateIdentityUserRoles(
+  userId: string,
+  payload: IdentityUserRolesUpdateRequest
+): Promise<IdentityUserItem> {
+  return requestJson<IdentityUserItem>(`/identity/users/${encodeURIComponent(userId)}/roles`, {
+    method: "PUT",
+    body: JSON.stringify(payload),
+  });
+}
+
+/** Soft-deactivate or reactivate a named user without deleting audit logs (administrator only). */
+export async function setIdentityUserStatus(
+  userId: string,
+  payload: IdentityUserStatusRequest
+): Promise<IdentityUserItem> {
+  return requestJson<IdentityUserItem>(`/identity/users/${encodeURIComponent(userId)}/status`, {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+/** Canonical 6-dimension scope options synced from active G1 corpus. */
+export async function getSelectionScopeOptions(): Promise<ScopeOptionsResponse> {
+  return requestJson<ScopeOptionsResponse>("/selection/scope-options");
+}
+
+/** Trigger manual pgvector embedding re-index for active passages lacking vectors. */
+export async function reindexEmbeddings(): Promise<VectorReindexResponse> {
+  return requestJson<VectorReindexResponse>("/admin/reindex-embeddings", {
+    method: "POST",
+  });
 }

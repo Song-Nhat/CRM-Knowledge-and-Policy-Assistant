@@ -255,6 +255,9 @@ export interface AdminOpsSummary {
   corpus_max_documents: number;
   corpus_max_passages: number;
   corpus_max_critical_fields: number;
+  active_passages_count?: number;
+  indexed_passages_count?: number;
+  embedding_provider_configured?: boolean;
 }
 
 export interface ReferralItem {
@@ -443,4 +446,100 @@ export interface PilotEffortListResponse {
   timezone: string;
   summary: PilotEffortSummary;
   items: PilotEffortLogItem[];
+}
+
+// ---------------------------------------------------------------------------
+// DB-Backed IAM Directory & RBAC Governance (synced 1:1 with identity/schemas.py)
+// ---------------------------------------------------------------------------
+
+export type SystemUserRole =
+  | "reader"
+  | "policy_owner"
+  | "steward"
+  | "referral_handler"
+  | "administrator"
+  | "privacy_security_owner"
+  | "independent_evaluator";
+
+export interface IdentityUserItem {
+  user_id: string;
+  email: string;
+  full_name: string;
+  company: string;
+  branch: string;
+  department: string;
+  is_active: boolean;
+  roles: SystemUserRole[];
+  allowed_audiences: string[];
+  created_at?: string | null;
+  updated_at?: string | null;
+}
+
+export interface IdentityUserListResponse {
+  items: IdentityUserItem[];
+  total: number;
+  active_count: number;
+  max_named_users: number;
+}
+
+export interface IdentityUserCreateRequest {
+  user_id: string;
+  email: string;
+  full_name: string;
+  company: string;
+  branch: string;
+  department: string;
+  roles: SystemUserRole[];
+  allowed_audiences: string[];
+  reason?: string | null;
+}
+
+export interface IdentityUserUpdateRequest {
+  email?: string | null;
+  full_name?: string | null;
+  company?: string | null;
+  branch?: string | null;
+  department?: string | null;
+  reason?: string | null;
+}
+
+export interface IdentityUserRolesUpdateRequest {
+  roles: SystemUserRole[];
+  allowed_audiences?: string[] | null;
+  reason?: string | null;
+}
+
+export interface IdentityUserStatusRequest {
+  is_active: boolean;
+  reason: string;
+}
+
+export interface DevUserItem {
+  user_id: string;
+  email: string;
+  full_name: string;
+  roles: SystemUserRole[];
+}
+
+export interface ScopeOptionItem {
+  value: string;
+  label_vi: string;
+}
+
+export interface ScopeDimensionOptions {
+  key: "company" | "branch" | "role" | "customer_category" | "product" | "transaction_scope";
+  label_vi: string;
+  options: ScopeOptionItem[];
+}
+
+export interface ScopeOptionsResponse {
+  dimensions: ScopeDimensionOptions[];
+  source: string;
+}
+
+export interface VectorReindexResponse {
+  dispatched_versions: number;
+  unindexed_passages_before: number;
+  embedding_provider_configured: boolean;
+  message: string;
 }
