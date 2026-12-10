@@ -32,8 +32,10 @@ def upgrade() -> None:
         if bind.dialect.name == "postgresql":
             bind.execute(
                 sa.text(
-                    "INSERT INTO users (id, email, full_name, company, branch, department, is_active, created_at, updated_at) "
-                    "VALUES (:id, :email, :full_name, :company, :branch, :department, true, now(), now()) "
+                    "INSERT INTO users (id, email, full_name, company, branch, "
+                    "department, is_active, created_at, updated_at) "
+                    "VALUES (:id, :email, :full_name, :company, :branch, "
+                    ":department, true, now(), now()) "
                     "ON CONFLICT (id) DO NOTHING"
                 ),
                 {
@@ -48,7 +50,8 @@ def upgrade() -> None:
             for role_name in spec["roles"]:
                 bind.execute(
                     sa.text(
-                        "INSERT INTO user_roles (user_id, role_name, allowed_audiences, created_at, updated_at) "
+                        "INSERT INTO user_roles (user_id, role_name, allowed_audiences, "
+                        "created_at, updated_at) "
                         "VALUES (:user_id, :role_name, :allowed_audiences, now(), now()) "
                         "ON CONFLICT ON CONSTRAINT uq_user_role DO NOTHING"
                     ),
@@ -61,8 +64,10 @@ def upgrade() -> None:
         else:
             bind.execute(
                 sa.text(
-                    "INSERT INTO users (id, email, full_name, company, branch, department, is_active, created_at, updated_at) "
-                    "VALUES (:id, :email, :full_name, :company, :branch, :department, 1, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)"
+                    "INSERT INTO users (id, email, full_name, company, branch, "
+                    "department, is_active, created_at, updated_at) "
+                    "VALUES (:id, :email, :full_name, :company, :branch, "
+                    ":department, 1, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)"
                 ),
                 {
                     "id": spec["user_id"],
@@ -76,8 +81,10 @@ def upgrade() -> None:
             for role_name in spec["roles"]:
                 bind.execute(
                     sa.text(
-                        "INSERT INTO user_roles (user_id, role_name, allowed_audiences, created_at, updated_at) "
-                        "VALUES (:user_id, :role_name, :allowed_audiences, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)"
+                        "INSERT INTO user_roles (user_id, role_name, allowed_audiences, "
+                        "created_at, updated_at) "
+                        "VALUES (:user_id, :role_name, :allowed_audiences, "
+                        "CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)"
                     ),
                     {
                         "user_id": spec["user_id"],
