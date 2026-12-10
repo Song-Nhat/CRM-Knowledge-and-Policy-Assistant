@@ -1,5 +1,17 @@
 "use client";
 
+import { Badge } from "@astryxdesign/core/Badge";
+import { Button } from "@astryxdesign/core/Button";
+import { Card } from "@astryxdesign/core/Card";
+import { Center } from "@astryxdesign/core/Center";
+import { Code } from "@astryxdesign/core/Code";
+import { Heading } from "@astryxdesign/core/Heading";
+import { HStack } from "@astryxdesign/core/HStack";
+import { Text } from "@astryxdesign/core/Text";
+import { Theme } from "@astryxdesign/core/theme";
+import { VStack } from "@astryxdesign/core/VStack";
+import { defaultThemeSlug, themes } from "../astryx-themes";
+
 interface GlobalErrorProps {
   error: Error & { digest?: string };
   reset: () => void;
@@ -8,110 +20,31 @@ interface GlobalErrorProps {
 export default function GlobalError({ error, reset }: GlobalErrorProps) {
   return (
     <html lang="vi">
-      <body
-        style={{
-          margin: 0,
-          padding: "32px 16px",
-          backgroundColor: "#F8FAFC",
-          color: "#0F172A",
-          fontFamily: "system-ui, -apple-system, BlinkMacSystemFont, sans-serif",
-          lineHeight: 1.55,
-        }}
-      >
-        <main
-          role="alert"
-          style={{
-            maxWidth: "620px",
-            margin: "48px auto",
-            padding: "24px",
-            backgroundColor: "#FFFFFF",
-            border: "1px solid #FECACA",
-            borderRadius: "14px",
-            boxShadow: "0 2px 6px rgba(15, 23, 42, 0.07)",
-          }}
-        >
-          <div
-            style={{
-              display: "inline-block",
-              padding: "4px 10px",
-              borderRadius: "9999px",
-              backgroundColor: "#FEF2F2",
-              color: "#B91C1C",
-              fontSize: "12px",
-              fontWeight: 600,
-              marginBottom: "12px",
-            }}
-          >
-            SongNhat CKPA · Chế độ an toàn (Fail-Closed)
-          </div>
-          <h1 style={{ margin: "0 0 8px", fontSize: "20px", fontWeight: 700 }}>
-            Ứng dụng gặp sự cố không mong muốn
-          </h1>
-          <p style={{ margin: "0 0 16px", color: "#334155", fontSize: "14px" }}>
-            Vui lòng tải lại ứng dụng. Nếu sự cố tiếp diễn, hãy dùng Kho nguồn hoặc liên hệ Quản
-            trị viên kèm mã sự cố bên dưới.
-          </p>
-          {error?.digest ? (
-            <p
-              style={{
-                margin: "0 0 16px",
-                padding: "8px 12px",
-                borderRadius: "6px",
-                backgroundColor: "#F1F5F9",
-                color: "#475569",
-                fontSize: "12px",
-                fontFamily: "ui-monospace, SFMono-Regular, Menlo, monospace",
-              }}
-            >
-              Mã sự cố: {error.digest}
-            </p>
-          ) : null}
-          <div style={{ display: "flex", flexWrap: "wrap", gap: "10px" }}>
-            <button
-              type="button"
-              onClick={() => reset()}
-              style={{
-                padding: "8px 16px",
-                borderRadius: "6px",
-                border: "none",
-                backgroundColor: "#1E3A5F",
-                color: "#FFFFFF",
-                fontWeight: 600,
-                cursor: "pointer",
-              }}
-            >
-              Tải lại ứng dụng
-            </button>
-            <a
-              href="/evidence"
-              style={{
-                padding: "8px 16px",
-                borderRadius: "6px",
-                border: "1px solid #CBD5E1",
-                backgroundColor: "#FFFFFF",
-                color: "#0F172A",
-                fontWeight: 500,
-                textDecoration: "none",
-              }}
-            >
-              Mở Kho nguồn
-            </a>
-            <a
-              href="/"
-              style={{
-                padding: "8px 16px",
-                borderRadius: "6px",
-                border: "1px solid #CBD5E1",
-                backgroundColor: "#FFFFFF",
-                color: "#0F172A",
-                fontWeight: 500,
-                textDecoration: "none",
-              }}
-            >
-              Về trang chính
-            </a>
-          </div>
-        </main>
+      <body>
+        <Theme theme={themes[defaultThemeSlug]}>
+          <Center minHeight="100dvh" padding={6}>
+            <Card maxWidth={620} width="100%" padding={6} role="alert">
+              <VStack gap={4}>
+                <HStack>
+                  <Badge variant="error" label="SongNhat CKPA · Chế độ an toàn (Fail-Closed)" />
+                </HStack>
+                <VStack gap={2}>
+                  <Heading level={1}>Ứng dụng gặp sự cố không mong muốn</Heading>
+                  <Text as="p" color="secondary">
+                    Vui lòng tải lại ứng dụng. Nếu sự cố tiếp diễn, hãy dùng Kho nguồn hoặc liên hệ
+                    Quản trị viên kèm mã sự cố bên dưới.
+                  </Text>
+                </VStack>
+                {error?.digest ? <Code>Mã sự cố: {error.digest}</Code> : null}
+                <HStack gap={2} wrap="wrap">
+                  <Button label="Tải lại ứng dụng" variant="primary" onClick={() => reset()} />
+                  <Button label="Mở Kho nguồn" variant="secondary" href="/evidence" />
+                  <Button label="Về trang chính" variant="secondary" href="/" />
+                </HStack>
+              </VStack>
+            </Card>
+          </Center>
+        </Theme>
       </body>
     </html>
   );
