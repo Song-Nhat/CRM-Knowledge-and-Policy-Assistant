@@ -5,6 +5,7 @@ import csv
 import io
 import json
 import logging
+import os
 import threading
 import time
 from datetime import UTC, datetime
@@ -39,6 +40,7 @@ from src.modules.policy.admin.schemas import (
     InstantWithdrawalResponse,
     LifecycleTransitionResponse,
     UptimeProbeResponse,
+    VectorReindexResponse,
 )
 from src.modules.policy.models import CriticalField, PolicyLifecycleEvent, PolicyVersion
 from src.shared.auth import AuthenticatedUser
@@ -831,6 +833,22 @@ class AdminService:
         state = await self.get_emergency_disable_state()
         return bool(state["disabled"])
 
+    @staticmethod
+    def is_embedding_provider_configured() -> bool:
+        """Return True when embedding credentials or non-prod local provider are configured."""
+        if (
+            (settings.EMBEDDING_API_KEY or "").strip()
+            or os.getenv("EMBEDDING_API_KEY", "").strip()
+            or os.getenv("OPENAI_API_KEY", "").strip()
+            or (settings.LLM_API_KEY or "").strip()
+        ):
+            return True
+        provider = os.getenv("EMBEDDING_PROVIDER", "").strip().lower()
+        return (
+            provider == "local"
+            and settings.APP_ENV.strip().lower() not in {"staging", "production"}
+        )
+
     def get_ops_summary(self) -> AdminOpsSummaryResponse:
         """Expose active RFP/SRS boundaries and Base Scope pilot telemetry limits."""
         return AdminOpsSummaryResponse(
@@ -843,6 +861,131 @@ class AdminService:
             corpus_max_documents=settings.CORPUS_MAX_DOCUMENTS,
             corpus_max_passages=settings.CORPUS_MAX_PASSAGES,
             corpus_max_critical_fields=settings.CORPUS_MAX_CRITICAL_FIELDS,
+            embedding_provider_configured=self.is_embedding_provider_configured(),
+        )
+
+    async def get_ops_summary_async(
+        self, db: AsyncSession | None = None
+    ) -> AdminOpsSummaryResponse:
+        """Expose Base Scope telemetry plus live active vs indexed passage counts."""
+        base = self.get_ops_summary()
+        if db is None:
+            return base
+        try:
+            active_count = int(
+                (
+                    await db.execute(
+                        select(func.count(Passage.id)).where(
+                            Passage.is_tombstoned.is_(False),
+                            Passage.status != PolicyLifecycleStatus.WITHDRAWN.value,
+                        )
+                    )
+                ).scalar_one()
+                or 0
+            )
+            indexed_count = int(
+                (
+                    await db.execute(
+                        select(func.count(func.distinct(PassageEmbedding.passage_id)))
+                        .join(Passage, Passage.id == PassageEmbedding.passage_id)
+                        .where(
+                            Passage.is_tombstoned.is_(False),
+                            Passage.status != PolicyLifecycleStatus.WITHDRAWN.value,
+                        )
+                    )
+                ).scalar_one()
+                or 0
+            )
+            return base.model_copy(
+                update={
+                    "active_passages_count": active_count,
+                    "indexed_passages_count": indexed_count,
+                }
+            )
+        except (SQLAlchemyError, OSError, TimeoutError, ValueError):
+            return base
+
+    async def reindex_embeddings_async(
+        self,
+        db: AsyncSession,
+        user: AuthenticatedUser,
+        *,
+        force: bool = False,
+        dispatcher: Any = None,
+    ) -> VectorReindexResponse:
+        """Enqueue worker index_passages for active unindexed (or all) DocumentVersions."""
+        configured = self.is_embedding_provider_configured()
+        if not configured:
+            raise AuthorityUnavailable(
+                "EMBEDDING_PROVIDER_UNCONFIGURED: Chưa cấu hình EMBEDDING_API_KEY / LLM_API_KEY "
+                "hoặc provider cho worker lập chỉ mục pgvector.",
+                error_code="EMBEDDING_PROVIDER_UNCONFIGURED",
+            )
+
+        active_base = (
+            select(Passage.id, Passage.document_version_id)
+            .where(
+                Passage.is_tombstoned.is_(False),
+                Passage.status != PolicyLifecycleStatus.WITHDRAWN.value,
+            )
+        )
+        indexed_ids_subq = select(PassageEmbedding.passage_id)
+        unindexed_rows = (
+            await db.execute(active_base.where(~Passage.id.in_(indexed_ids_subq)))
+        ).all()
+        unindexed_before = len(unindexed_rows)
+
+        if force:
+            target_rows = (await db.execute(active_base)).all()
+        else:
+            target_rows = unindexed_rows
+
+        dv_ids = list(dict.fromkeys(str(row[1]) for row in target_rows if row[1]))
+        dispatched = 0
+        if dv_ids:
+            if dispatcher is not None:
+                dispatched = int(dispatcher(dv_ids))
+            else:
+                client = Celery(
+                    "ckpa_backend_dispatch",
+                    broker=settings.CELERY_BROKER_URL,
+                    backend=settings.CELERY_RESULT_BACKEND,
+                )
+                for dv_id in dv_ids:
+                    try:
+                        client.send_task("src.tasks.index_task.index_passages", args=[dv_id])
+                        dispatched += 1
+                    except (CeleryError, KombuError, OSError) as exc:
+                        logging.getLogger(__name__).warning(
+                            "admin_reindex_dispatch_failed dv_id=%s error=%s", dv_id, exc
+                        )
+
+        db.add(
+            AuditLog(
+                actor_id=user.user_id,
+                actor_role=",".join(sorted(r.value for r in user.roles)),
+                action="knowledge.reindex_embeddings_dispatched",
+                resource_type="passage_embeddings",
+                resource_id="corpus_reindex",
+                outcome="dispatched",
+                detail=(
+                    f"Dispatched {dispatched} document versions (force={force}, "
+                    f"unindexed_before={unindexed_before})."
+                ),
+                metadata_json={
+                    "dispatched_versions": dispatched,
+                    "unindexed_passages_before": unindexed_before,
+                    "force": force,
+                },
+            )
+        )
+        await db.commit()
+
+        return VectorReindexResponse(
+            dispatched_versions=dispatched,
+            unindexed_passages_before=unindexed_before,
+            embedding_provider_configured=True,
+            message=f"Đã gửi {dispatched} phiên bản tài liệu vào hàng đợi lập chỉ mục pgvector.",
         )
 
     async def run_ops06_uptime_probe(

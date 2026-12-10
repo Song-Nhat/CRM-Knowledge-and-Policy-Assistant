@@ -6,14 +6,26 @@ from datetime import date
 
 from fastapi import APIRouter, Depends, status
 from pydantic import BaseModel, Field
+from sqlalchemy import select
+from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.ext.asyncio import AsyncSession
 
+from src.db import get_db
+from src.modules.knowledge.models import Passage
+from src.modules.policy.models import PolicyVersion
 from src.modules.policy.schemas import ApplicabilityCandidate, CriticalFieldItem
 from src.modules.policy.selection.schemas import ScopeDimensions, SelectionResult
 from src.modules.policy.selection.service import SelectionService
 from src.shared.auth import AuthenticatedUser, get_current_user
 from src.shared.contracts import PolicyGateDecision
-from src.shared.enums import UserRole
+from src.shared.enums import PolicyLifecycleStatus, UserRole
 from src.shared.exceptions import AccessDenied
+from src.shared.scope import (
+    DEFAULT_SCOPE_DIMENSIONS,
+    SCOPE_DIMENSION_LABELS_VI,
+    format_scope_option,
+    parse_scope_6dim,
+)
 
 router = APIRouter(tags=["Selection"])
 
@@ -79,6 +91,92 @@ def _synthesise_gate(
         requested_date=requested_date,
         allow_future_preview=allow_future_preview,
     )
+
+
+@router.get(
+    "/scope-options",
+    summary="List canonical 6-dimension scope options synced with active corpus",
+    status_code=status.HTTP_200_OK,
+)
+async def get_scope_options(
+    db: AsyncSession = Depends(get_db),
+    current_user: AuthenticatedUser = Depends(get_current_user),
+) -> dict[str, object]:
+    """Return 6-dim scope options collected from active Passages & PolicyVersions with VN labels."""
+    _ = current_user
+    collected: dict[str, set[str]] = {
+        "company": set(),
+        "branch": set(),
+        "role": set(),
+        "customer_group": set(),
+        "product": set(),
+        "transaction_scope": set(),
+    }
+    source = "fallback"
+
+    try:
+        p_scopes = (
+            await db.execute(
+                select(Passage.scope).where(
+                    Passage.is_tombstoned.is_(False),
+                    Passage.status != PolicyLifecycleStatus.WITHDRAWN.value,
+                )
+            )
+        ).scalars().all()
+        pv_scopes = (
+            await db.execute(
+                select(PolicyVersion.scope).where(
+                    PolicyVersion.status != PolicyLifecycleStatus.WITHDRAWN.value,
+                )
+            )
+        ).scalars().all()
+        all_raw_scopes = [*p_scopes, *pv_scopes]
+        for raw_scope in all_raw_scopes:
+            if not raw_scope:
+                continue
+            parsed = parse_scope_6dim(raw_scope)
+            for key, vals in parsed.items():
+                if key in collected:
+                    collected[key].update(vals)
+        if any(collected.values()):
+            source = "corpus_db"
+    except (SQLAlchemyError, OSError, TimeoutError, ValueError):
+        source = "fallback"
+
+    dimensions_out: list[dict[str, object]] = []
+    for dim_key, default_vals in DEFAULT_SCOPE_DIMENSIONS:
+        internal_key = "customer_group" if dim_key == "customer_category" else dim_key
+        raw_vals = set(collected.get(internal_key, set()))
+        options: list[dict[str, str]] = []
+        seen_values: set[str] = set()
+
+        def _append_opt(raw_v: str, *, _dim: str = dim_key) -> None:
+            wire_val, label_vi = format_scope_option(_dim, raw_v)
+            if wire_val not in seen_values:
+                seen_values.add(wire_val)
+                options.append({"value": wire_val, "label_vi": label_vi})
+
+        if dim_key == "company":
+            _append_opt("SN")
+            _append_opt("all")
+        else:
+            _append_opt("all")
+
+        for val in sorted(raw_vals):
+            _append_opt(val)
+        if not raw_vals:
+            for val in default_vals:
+                _append_opt(val)
+
+        dimensions_out.append(
+            {
+                "key": dim_key,
+                "label_vi": SCOPE_DIMENSION_LABELS_VI.get(dim_key, dim_key),
+                "options": options,
+            }
+        )
+
+    return {"dimensions": dimensions_out, "source": source}
 
 
 @router.post(
