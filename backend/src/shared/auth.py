@@ -2,6 +2,7 @@
 
 import asyncio
 import re
+import time
 import uuid
 from collections.abc import Callable, Coroutine
 from dataclasses import dataclass, field
@@ -20,7 +21,9 @@ from src.shared.exceptions import AccessDenied
 
 oauth2_scheme = OAuth2PasswordBearer(tokenUrl="/api/v1/identity/token")
 REVOKED_JTI_KEY_PREFIX = "ckpa:iam:revoked_jti:"
+USER_REVOKED_AFTER_KEY_PREFIX = "ckpa:iam:user_revoked_after:"
 _REVOKED_JTIS: dict[str, int] = {}
+_USER_REVOKED_AFTER: dict[str, tuple[int, int]] = {}
 
 # Four core software system roles defined in RFP Section 2 (p.4) / SYS-01..SYS-04
 SECTION2_CORE_SYSTEM_ROLES: frozenset[UserRole] = frozenset(
@@ -127,12 +130,103 @@ def is_token_revoked(jti: str) -> bool:
     return jti in _REVOKED_JTIS
 
 
+def _prune_revoked_users(now_ts: int) -> None:
+    expired = [uid for uid, (_rev_us, exp_ts) in _USER_REVOKED_AFTER.items() if exp_ts <= now_ts]
+    for uid in expired:
+        del _USER_REVOKED_AFTER[uid]
+
+
+def _normalize_epoch_us(raw_ts: int) -> int:
+    """Normalize seconds/ms/us timestamps into microseconds."""
+    if raw_ts < 10_000_000_000:  # seconds
+        return raw_ts * 1_000_000
+    if raw_ts < 10_000_000_000_000:  # milliseconds
+        return raw_ts * 1_000
+    return raw_ts
+
+
+def revoke_user_tokens_after(user_id: str, revoked_at_epoch: int | None = None) -> int:
+    """Invalidate all tokens issued for ``user_id`` at or before ``revoked_at_epoch``."""
+    clean_uid = user_id.strip()
+    if not clean_uid:
+        return 0
+    now_ts = int(datetime.now(UTC).timestamp())
+    revoked_us = (
+        _normalize_epoch_us(int(revoked_at_epoch))
+        if revoked_at_epoch is not None
+        else time.time_ns() // 1_000
+    )
+    ttl = max(60, settings.JWT_ACCESS_TOKEN_EXPIRE_MINUTES * 60)
+    try:
+        client = get_iam_redis_client()
+        client.set(f"{USER_REVOKED_AFTER_KEY_PREFIX}{clean_uid}", str(revoked_us), ex=ttl)
+        return revoked_us
+    except (RedisError, OSError, ValueError) as exc:
+        if _is_production_env():
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="IAM revocation store (Redis) unavailable (fail-closed SEC 01).",
+            ) from exc
+    _prune_revoked_users(now_ts)
+    _USER_REVOKED_AFTER[clean_uid] = (revoked_us, now_ts + ttl)
+    return revoked_us
+
+
+def is_user_token_revoked(
+    user_id: str,
+    issued_at_epoch: int | None,
+    *,
+    issued_at_us: int | None = None,
+) -> bool:
+    """Check whether a user's token was issued at/before their per-user revocation cutoff."""
+    clean_uid = user_id.strip()
+    if not clean_uid:
+        return False
+    raw_cutoff: str | None = None
+    try:
+        client = get_iam_redis_client()
+        redis_key = f"{USER_REVOKED_AFTER_KEY_PREFIX}{clean_uid}"
+        if hasattr(client, "get"):
+            val = client.get(redis_key)
+            raw_cutoff = str(val) if val is not None else None
+        elif hasattr(client, "kv") and isinstance(client.kv, dict):
+            val = client.kv.get(redis_key)
+            raw_cutoff = str(val) if val is not None else None
+    except (RedisError, OSError, ValueError) as exc:
+        if _is_production_env():
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="IAM revocation store (Redis) unavailable (fail-closed SEC 01).",
+            ) from exc
+        now_ts = int(datetime.now(UTC).timestamp())
+        _prune_revoked_users(now_ts)
+        entry = _USER_REVOKED_AFTER.get(clean_uid)
+        raw_cutoff = str(entry[0]) if entry is not None else None
+
+    if raw_cutoff is None:
+        return False
+    try:
+        cutoff_us = _normalize_epoch_us(int(raw_cutoff))
+    except ValueError:
+        return True
+    token_us = (
+        int(issued_at_us)
+        if issued_at_us is not None
+        else (_normalize_epoch_us(int(issued_at_epoch)) if issued_at_epoch is not None else None)
+    )
+    if token_us is None:
+        return True
+    return token_us <= cutoff_us
+
+
 def reset_revoked_tokens() -> None:
     """Clear revoked JWT state in memory and Redis for deterministic testing."""
     _REVOKED_JTIS.clear()
+    _USER_REVOKED_AFTER.clear()
     try:
         client = get_iam_redis_client()
         keys = list(client.scan_iter(match=f"{REVOKED_JTI_KEY_PREFIX}*"))
+        keys.extend(client.scan_iter(match=f"{USER_REVOKED_AFTER_KEY_PREFIX}*"))
         if keys:
             client.delete(*keys)
     except (RedisError, OSError, ValueError):
@@ -238,8 +332,8 @@ def _build_g1_named_users_directory() -> dict[str, AuthenticatedUser]:
         AuthenticatedUser(
             user_id="p3-rec-steward-01",
             email="steward.rec01@songnhat.vn",
-            roles=frozenset({UserRole.STEWARD}),
-            allowed_audiences=frozenset({"reader", "steward"}),
+            roles=frozenset({UserRole.STEWARD, UserRole.REFERRAL_HANDLER}),
+            allowed_audiences=frozenset({"reader", "steward", "referral_handler"}),
         ),
         AuthenticatedUser(
             user_id="p3-rec-steward-02",
@@ -312,7 +406,7 @@ def _build_dev_role_users_directory() -> dict[str, AuthenticatedUser]:
     }
 
 
-# shortcut: dev/test-only lookup kept separate from the 20-user pilot directory cap; remove when real OIDC replaces static SSO prefix.
+# shortcut: dev/test-only lookup kept separate from 20-user cap; remove when real OIDC is universal
 DEV_ROLE_USERS_DIRECTORY: dict[str, AuthenticatedUser] = _build_dev_role_users_directory()
 
 
@@ -343,6 +437,7 @@ def create_access_token(
         "env": target_env,
         "jti": user.jti or uuid.uuid4().hex,
         "iat": int(now.timestamp()),
+        "iat_us": time.time_ns() // 1_000,
         "exp": int((now + timedelta(minutes=ttl_minutes)).timestamp()),
     }
     return str(
@@ -410,6 +505,15 @@ def verify_access_token(token: str) -> AuthenticatedUser:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Bearer token has been revoked (SEC 01).",
+        )
+    raw_iat = payload.get("iat")
+    iat = int(raw_iat) if isinstance(raw_iat, int | float) else None
+    raw_iat_us = payload.get("iat_us")
+    iat_us = int(raw_iat_us) if isinstance(raw_iat_us, int | float) else None
+    if is_user_token_revoked(user_id, iat, issued_at_us=iat_us):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="User session invalidated due to role or status change (SEC 01).",
         )
 
     raw_aud = payload.get("allowed_audiences")
