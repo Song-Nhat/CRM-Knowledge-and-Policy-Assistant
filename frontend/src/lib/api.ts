@@ -113,11 +113,145 @@ export function subscribeAuthChange(listener: () => void): () => void {
   return () => window.removeEventListener(AUTH_EVENT_NAME, listener);
 }
 
+export const DEFAULT_REQUEST_TIMEOUT_MS = 45_000;
+export const UPLOAD_REQUEST_TIMEOUT_MS = 60_000;
+
+export interface ApiErrorOptions {
+  errorCode?: string | null;
+  requestId?: string | null;
+  isNetworkError?: boolean;
+  isTimeout?: boolean;
+  isAborted?: boolean;
+}
+
 export class ApiError extends Error {
   status: number;
-  constructor(status: number, message: string) {
+  errorCode: string | null;
+  requestId: string | null;
+  isNetworkError: boolean;
+  isTimeout: boolean;
+  isAborted: boolean;
+
+  constructor(status: number, message: string, options?: ApiErrorOptions) {
     super(message);
+    this.name = "ApiError";
     this.status = status;
+    this.errorCode = options?.errorCode ?? null;
+    this.requestId = options?.requestId ?? null;
+    this.isNetworkError = Boolean(options?.isNetworkError);
+    this.isTimeout = Boolean(options?.isTimeout);
+    this.isAborted = Boolean(options?.isAborted);
+  }
+}
+
+function withSupportRef(message: string, requestId: string | null): string {
+  return requestId ? `${message} (Mã tra cứu: ${requestId})` : message;
+}
+
+function extractErrorMeta(
+  rawText: string,
+  response: Response
+): { errorCode: string | null; requestId: string | null } {
+  const headerReqId = response.headers?.get?.("X-Request-ID")?.trim() || null;
+  let errorCode: string | null = null;
+  let requestId: string | null = headerReqId;
+  if (rawText.trim()) {
+    try {
+      const parsed = JSON.parse(rawText) as {
+        error_code?: unknown;
+        request_id?: unknown;
+        detail?: unknown;
+      };
+      if (typeof parsed.error_code === "string" && parsed.error_code.trim()) {
+        errorCode = parsed.error_code.trim();
+      }
+      if (typeof parsed.request_id === "string" && parsed.request_id.trim()) {
+        requestId = parsed.request_id.trim();
+      }
+      if (!errorCode && parsed.detail && typeof parsed.detail === "object" && !Array.isArray(parsed.detail)) {
+        const nested = parsed.detail as Record<string, unknown>;
+        if (typeof nested.error_code === "string" && nested.error_code.trim()) {
+          errorCode = nested.error_code.trim();
+        }
+      }
+    } catch {
+      // Non-JSON error body (e.g., proxy 502/504 HTML): rely on header metadata only
+    }
+  }
+  return { errorCode, requestId };
+}
+
+/** Execute fetch with bounded timeout while preserving caller AbortError semantics. */
+export async function fetchWithTimeout(
+  url: string,
+  init?: RequestInit,
+  timeoutMs = DEFAULT_REQUEST_TIMEOUT_MS
+): Promise<Response> {
+  const callerSignal = init?.signal ?? undefined;
+  const controller = new AbortController();
+  let timedOut = false;
+
+  const onCallerAbort = () => {
+    controller.abort(callerSignal?.reason);
+  };
+  if (callerSignal) {
+    if (callerSignal.aborted) {
+      controller.abort(callerSignal.reason);
+    } else {
+      callerSignal.addEventListener("abort", onCallerAbort, { once: true });
+    }
+  }
+
+  const timer =
+    timeoutMs > 0
+      ? setTimeout(() => {
+          timedOut = true;
+          controller.abort();
+        }, timeoutMs)
+      : null;
+
+  try {
+    return await fetch(url, { ...init, signal: controller.signal });
+  } catch (err) {
+    if (timedOut) {
+      throw new ApiError(0, "Request timeout", {
+        errorCode: "REQUEST_TIMEOUT",
+        isTimeout: true,
+      });
+    }
+    if (callerSignal?.aborted || (err instanceof Error && err.name === "AbortError")) {
+      throw err;
+    }
+    throw new ApiError(0, "Network error", {
+      errorCode: "NETWORK_ERROR",
+      isNetworkError: true,
+    });
+  } finally {
+    if (timer !== null) {
+      clearTimeout(timer);
+    }
+    if (callerSignal) {
+      callerSignal.removeEventListener("abort", onCallerAbort);
+    }
+  }
+}
+
+async function parseJsonResponse<T>(response: Response): Promise<T> {
+  const requestId = response.headers?.get?.("X-Request-ID")?.trim() || null;
+  const raw = await response.text();
+  if (!raw.trim()) {
+    throw new ApiError(response.status, "Empty JSON response", {
+      errorCode: "INVALID_RESPONSE",
+      requestId,
+    });
+  }
+  try {
+    return JSON.parse(raw) as T;
+  } catch {
+    throw new ApiError(response.status, "Invalid JSON response", {
+      errorCode: "INVALID_RESPONSE",
+      requestId,
+    });
   }
 }
 
@@ -127,20 +261,28 @@ export function formatApiError(
   fallback = "Đã có lỗi xảy ra. Vui lòng thử lại."
 ): string {
   if (err instanceof ApiError) {
+    if (err.isAborted) {
+      return "Yêu cầu đã được hủy.";
+    }
     const rawBody = err.message.replace(/^API \d+:\s*/, "").trim();
     let parsedDetail: string | null = null;
-    let errorCode: string | null = null;
+    let errorCode: string | null = err.errorCode;
+    let requestId: string | null = err.requestId;
     if (rawBody) {
       try {
         const parsed = JSON.parse(rawBody) as {
           detail?: unknown;
           error_code?: unknown;
+          request_id?: unknown;
           message?: unknown;
           reason?: unknown;
           error?: unknown;
         };
-        if (typeof parsed.error_code === "string" && parsed.error_code.trim()) {
+        if (!errorCode && typeof parsed.error_code === "string" && parsed.error_code.trim()) {
           errorCode = parsed.error_code.trim();
+        }
+        if (!requestId && typeof parsed.request_id === "string" && parsed.request_id.trim()) {
+          requestId = parsed.request_id.trim();
         }
         const detail = parsed.detail !== undefined ? parsed.detail : parsed;
         if (typeof detail === "string" && detail.trim()) {
@@ -183,6 +325,19 @@ export function formatApiError(
     const detailLower = (parsedDetail ?? "").toLowerCase();
     const codeUpper = (errorCode ?? "").toUpperCase();
 
+    if (err.isTimeout || codeUpper === "REQUEST_TIMEOUT") {
+      return "Yêu cầu quá thời gian chờ phản hồi từ máy chủ. Vui lòng thử lại hoặc tra cứu thủ công tại Kho nguồn.";
+    }
+    if (err.isNetworkError || codeUpper === "NETWORK_ERROR") {
+      return "Không thể kết nối tới máy chủ hệ thống. Vui lòng kiểm tra kết nối mạng hoặc dùng Kho nguồn / Chuyển xử lý.";
+    }
+    if (codeUpper === "INVALID_RESPONSE") {
+      return withSupportRef(
+        "Máy chủ trả về phản hồi không hợp lệ. Vui lòng thử lại sau.",
+        requestId
+      );
+    }
+
     if (err.status === 401) {
       if (parsedDetail) {
         return `Xác thực không thành công: ${parsedDetail}`;
@@ -203,6 +358,14 @@ export function formatApiError(
         ? `Không đủ quyền thực hiện thao tác: ${parsedDetail}`
         : "Bạn không có quyền thực hiện thao tác này.";
     }
+    if (err.status === 404 || codeUpper === "POLICY_NOT_FOUND" || codeUpper === "NOT_FOUND") {
+      return parsedDetail
+        ? `Không tìm thấy dữ liệu yêu cầu: ${parsedDetail}`
+        : "Không tìm thấy tài liệu hoặc bản ghi yêu cầu.";
+    }
+    if (err.status === 413 || codeUpper === "PAYLOAD_TOO_LARGE") {
+      return "Tệp tải lên vượt quá dung lượng tối đa cho phép (10 MB).";
+    }
     if (err.status === 429) {
       const isQuota =
         codeUpper === "QUOTA_EXCEEDED" ||
@@ -217,6 +380,9 @@ export function formatApiError(
         : "Hệ thống đang đạt giới hạn phiên đồng thời. Vui lòng đăng xuất bớt phiên khác hoặc thử lại sau.";
     }
     if (err.status === 409) {
+      if (codeUpper === "STALE_ANSWER_BLOCKED") {
+        return "Câu trả lời đã lỗi thời do chính sách thay đổi hoặc bị thu hồi. Vui lòng tạo lại câu trả lời.";
+      }
       const isWithdrawn =
         codeUpper === "POLICY_WITHDRAWN" ||
         /withdrawn|tombston|thu hồi/i.test(parsedDetail ?? "");
@@ -228,36 +394,98 @@ export function formatApiError(
           ? `Tài liệu đã bị thu hồi: ${parsedDetail}`
           : "Tài liệu đã bị thu hồi và không còn hiệu lực. Vui lòng kiểm tra lại nguồn hiện hành.";
       }
+      if (codeUpper === "IDEMPOTENCY_CONFLICT") {
+        return parsedDetail
+          ? `Xung đột dữ liệu nhập (khóa trùng lặp): ${parsedDetail}`
+          : "Xung đột dữ liệu nhập: khóa định danh (idempotency key) đã được sử dụng cho nội dung khác.";
+      }
+      if (codeUpper === "STALE_BATCH_REJECTED") {
+        return parsedDetail
+          ? `Xung đột dữ liệu nhập (lô cũ hơn bản hiện hành): ${parsedDetail}`
+          : "Xung đột dữ liệu: lô CSV cũ hơn dữ liệu đang áp dụng.";
+      }
       return parsedDetail
         ? `Xung đột dữ liệu hoặc trạng thái: ${parsedDetail}`
         : "Xảy ra xung đột dữ liệu hoặc trạng thái tài liệu. Vui lòng kiểm tra lại.";
     }
-    if (err.status === 503) {
-      return parsedDetail
+    if (err.status === 422) {
+      if (codeUpper === "CORPUS_CEILING_EXCEEDED") {
+        return parsedDetail
+          ? `Vượt giới hạn kho tri thức Phạm vi chuẩn: ${parsedDetail}`
+          : "Vượt giới hạn kho tri thức Phạm vi chuẩn (tối đa 500 đoạn / 50 tài liệu).";
+      }
+      if (codeUpper === "INSUFFICIENT_EVIDENCE") {
+        return "Không đủ nguồn chính sách đã duyệt để trả lời chắc chắn. Vui lòng tra cứu tại Kho nguồn hoặc tạo phiếu Chuyển xử lý.";
+      }
+      if (codeUpper === "CITATION_INVALID") {
+        return "Trích dẫn nguồn không vượt qua bước xác thực cuối. Vui lòng kiểm tra trực tiếp tại Kho nguồn.";
+      }
+      if (codeUpper === "CRITICAL_FIELD_MISSING") {
+        return "Thiếu tham số trường trọng yếu bắt buộc để xác định quy định áp dụng.";
+      }
+      if (codeUpper === "VALIDATION_ERROR" || codeUpper === "INVALID_INPUT") {
+        return parsedDetail
+          ? `Dữ liệu đầu vào không hợp lệ: ${parsedDetail}`
+          : "Dữ liệu đầu vào không hợp lệ. Vui lòng kiểm tra lại các trường bắt buộc.";
+      }
+    }
+    if (
+      err.status === 503 ||
+      codeUpper === "AUTHORITY_UNAVAILABLE" ||
+      codeUpper === "EXTERNAL_SERVICE_UNAVAILABLE"
+    ) {
+      const msg = parsedDetail
         ? `Dịch vụ tạm ngưng (fail-closed): ${parsedDetail}. Vui lòng dùng Kho nguồn hoặc Chuyển xử lý.`
         : "Hệ thống tạm ngưng hoặc đang khóa khẩn cấp (fail-closed). Vui lòng tra cứu tại Kho nguồn hoặc tạo phiếu Chuyển xử lý.";
+      return withSupportRef(msg, requestId);
+    }
+    if (
+      err.status >= 500 ||
+      codeUpper === "INTERNAL_SERVER_ERROR" ||
+      codeUpper === "CONFIGURATION_ERROR"
+    ) {
+      return withSupportRef(
+        "Hệ thống gặp sự cố xử lý tạm thời. Vui lòng thử lại hoặc dùng Kho nguồn / Chuyển xử lý.",
+        requestId
+      );
     }
     if (parsedDetail) {
       return parsedDetail;
     }
     return fallback;
   }
-  if (err instanceof Error && err.message) {
-    return err.message;
+  if (err instanceof Error) {
+    if (err.name === "AbortError") {
+      return "Yêu cầu đã được hủy.";
+    }
+    if (/failed to fetch|networkerror|load failed/i.test(err.message)) {
+      return "Không thể kết nối tới máy chủ hệ thống. Vui lòng kiểm tra kết nối mạng hoặc dùng Kho nguồn / Chuyển xử lý.";
+    }
+    if (err.message) {
+      return err.message;
+    }
   }
   return fallback;
 }
 
-async function requestJson<T>(path: string, init?: RequestInit): Promise<T> {
+async function requestJson<T>(
+  path: string,
+  init?: RequestInit,
+  timeoutMs = DEFAULT_REQUEST_TIMEOUT_MS
+): Promise<T> {
   const token = path === "/identity/token" ? null : getStoredAccessToken();
-  const response = await fetch(`${API_BASE}/api/v1${path}`, {
-    ...init,
-    headers: {
-      "Content-Type": "application/json",
-      ...(token ? { Authorization: `Bearer ${token}` } : {}),
-      ...(init?.headers ?? {}),
+  const response = await fetchWithTimeout(
+    `${API_BASE}/api/v1${path}`,
+    {
+      ...init,
+      headers: {
+        "Content-Type": "application/json",
+        ...(token ? { Authorization: `Bearer ${token}` } : {}),
+        ...(init?.headers ?? {}),
+      },
     },
-  });
+    timeoutMs
+  );
 
   if (response.status === 401 && path !== "/identity/token" && path !== "/identity/logout") {
     if (!token || token === getStoredAccessToken()) {
@@ -266,9 +494,10 @@ async function requestJson<T>(path: string, init?: RequestInit): Promise<T> {
   }
   if (!response.ok) {
     const text = await response.text();
-    throw new ApiError(response.status, `API ${response.status}: ${text}`);
+    const meta = extractErrorMeta(text, response);
+    throw new ApiError(response.status, `API ${response.status}: ${text}`, meta);
   }
-  return (await response.json()) as T;
+  return await parseJsonResponse<T>(response);
 }
 
 /** Best-effort backend revocation without mutating local storage (avoids clearing a newer token on 401). */
@@ -641,19 +870,24 @@ export async function importCsvBatch(params: {
   form.append("manifest_file", params.manifestFile);
 
   const token = getStoredAccessToken();
-  const response = await fetch(`${API_BASE}/api/v1/ingestion/csv/import?${qs.toString()}`, {
-    method: "POST",
-    headers: token ? { Authorization: `Bearer ${token}` } : undefined,
-    body: form,
-  });
+  const response = await fetchWithTimeout(
+    `${API_BASE}/api/v1/ingestion/csv/import?${qs.toString()}`,
+    {
+      method: "POST",
+      headers: token ? { Authorization: `Bearer ${token}` } : undefined,
+      body: form,
+    },
+    UPLOAD_REQUEST_TIMEOUT_MS
+  );
   if (response.status === 401 && (!token || token === getStoredAccessToken())) {
     clearStoredAuth("expired");
   }
   if (!response.ok) {
     const text = await response.text();
-    throw new ApiError(response.status, `API ${response.status}: ${text}`);
+    const meta = extractErrorMeta(text, response);
+    throw new ApiError(response.status, `API ${response.status}: ${text}`, meta);
   }
-  return (await response.json()) as CsvValidationReport;
+  return await parseJsonResponse<CsvValidationReport>(response);
 }
 
 export interface PilotEffortFilterParams {
@@ -700,16 +934,21 @@ export async function downloadPilotEffortCsv(
 ): Promise<Blob> {
   const qs = buildEffortQueryString(params);
   const token = getStoredAccessToken();
-  const response = await fetch(`${API_BASE}/api/v1/audit/effort-logs/export.csv${qs}`, {
-    method: "GET",
-    headers: token ? { Authorization: `Bearer ${token}` } : undefined,
-  });
+  const response = await fetchWithTimeout(
+    `${API_BASE}/api/v1/audit/effort-logs/export.csv${qs}`,
+    {
+      method: "GET",
+      headers: token ? { Authorization: `Bearer ${token}` } : undefined,
+    },
+    UPLOAD_REQUEST_TIMEOUT_MS
+  );
   if (response.status === 401 && (!token || token === getStoredAccessToken())) {
     clearStoredAuth("expired");
   }
   if (!response.ok) {
     const text = await response.text();
-    throw new ApiError(response.status, `API ${response.status}: ${text}`);
+    const meta = extractErrorMeta(text, response);
+    throw new ApiError(response.status, `API ${response.status}: ${text}`, meta);
   }
   return await response.blob();
 }
