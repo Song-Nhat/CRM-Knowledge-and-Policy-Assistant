@@ -1,16 +1,14 @@
-# Kiến trúc Frontend Web App (Next.js App Router + Vanilla CSS Design System)
+# Kiến trúc Frontend Web App (Next.js 15 App Router + React 19 + Astryx v0.7.22)
 
-> **Trạng thái:** Kiến trúc Đã Triển Khai (Implemented Web-App Architecture — Base Scope `M` + Gate G3 Pilot Effort)
-> **Phạm vi áp dụng:** Ứng dụng Web nội bộ **SongNhat CRM Knowledge & Policy Assistant (CKPA)** (`frontend/`), phục vụ nhân viên tra cứu (`reader`), chủ sở hữu chính sách (`policy_owner`), điều phối tri thức (`steward`) và quản trị (`administrator`) trong Base Scope (`M`).
+> **Trạng thái:** Kiến trúc Đã Triển Khai (Implemented Web-App Architecture — Base Scope `M` + Gate G3 Pilot Effort + Astryx Design System)
+> **Phạm vi áp dụng:** Ứng dụng Web nội bộ **SongNhat CRM Knowledge & Policy Assistant (CKPA)** (`frontend/`), phục vụ nhân viên tra cứu (`reader`), chủ sở hữu chính sách (`policy_owner`), điều phối tri thức (`steward`), xử lý chuyển tuyến (`referral_handler`), quản trị (`administrator`), quyền riêng tư & bảo mật (`privacy_security_owner`) và đánh giá độc lập (`independent_evaluator`) trong Base Scope (`M`).
 > **Tài liệu liên quan:** [02-architecture.md](./02-architecture.md), [03-database-and-contracts.md](./03-database-and-contracts.md), [frontend/package.json](../frontend/package.json).
 
 ---
 
 ## 1. Mục tiêu & Ràng buộc Bắt buộc (`INV-01..06`)
 
-Kiến trúc Web App ưu tiên **tối giản phụ thuộc** (Next.js 14 App Router + React 18 + TypeScript + Vanilla CSS Design Tokens & CSS Modules, không kéo theo Tailwind CSS hay TanStack Query), **bảo toàn tuyệt đối bất biến nghiệp vụ**, và **vận hành mượt trên Desktop lẫn Mobile Browser**.
-
-Mọi thành phần trên Web App bắt buộc bảo toàn `6` bất biến từ [02-architecture.md](./02-architecture.md):
+Kiến trúc Web App sử dụng **Next.js 15 App Router + React 19 + TypeScript 5 + Design System Astryx (`@astryxdesign/core@0.7.22` + `@astryxdesign/theme-neutral@0.7.22`)**, không dùng Tailwind CSS, TanStack Query hay legacy `src/styles/*`, bảo toàn tuyệt đối `0 dangerouslySetInnerHTML` và `6` bất biến nghiệp vụ trên Desktop lẫn Mobile Browser:
 
 | Bất biến | Yêu cầu thiết kế trên Web App |
 |---|---|
@@ -25,14 +23,14 @@ Mọi thành phần trên Web App bắt buộc bảo toàn `6` bất biến từ
 
 ## 2. Kiến trúc Phân tầng & Cấu trúc Thư mục Đã Triển Khai
 
-Ứng dụng Web (`frontend/src/`) được tổ chức gọn theo 4 nhóm rõ ràng, dùng hoàn toàn Native `fetch` + React hooks + CSS Modules:
+Ứng dụng Web (`frontend/src/`) được tổ chức gọn theo 4 nhóm rõ ràng, dùng hoàn toàn Native `fetch` + React 19 hooks + `@astryxdesign/core`:
 
 ```mermaid
 flowchart TB
     subgraph Browser ["Trình duyệt Nội bộ (Desktop 1280/1440 & Mobile 390)"]
-        subgraph App ["1. Next.js App Router (src/app/)"]
-            LAYOUT["layout.tsx: Be Vietnam Pro + IBM Plex Mono,\nToastProvider, AppShell, tokens.css + globals.css"]
-            PAGES["Routes: /login, /, /chat, /evidence, /referrals, /admin"]
+        subgraph App ["1. Next.js 15 App Router (src/app/)"]
+            LAYOUT["layout.tsx: Be Vietnam Pro + IBM Plex Mono,\nAstryxProviders + theme-neutral + globals.css,\nToastProvider, AppShell"]
+            PAGES["Routes: /login, /, /chat, /evidence, /referrals, /admin, /admin/users"]
         end
 
         subgraph Comps ["2. Components & Shared Deep UI Modules (src/components/)"]
@@ -44,7 +42,7 @@ flowchart TB
             HOOKS["src/hooks/useEffortTimer.ts\n(idle -> lookup -> verify -> logged, giữ task_id)"]
             LIB["src/lib/api.ts (Native Fetch + Bearer sessionStorage + formatApiError)\nsrc/lib/format.ts (NFC, ngày VN, MM:SS, PII guard, buildInternalCopyText)"]
             TYPES["src/types/answer.ts (1:1 với Pydantic schemas)"]
-            STYLES["src/styles/: tokens.css, Workspace.module.css,\nAdmin.module.css, Drawer.module.css"]
+            THEME["src/astryx-themes.ts + globals.css (@astryxdesign/theme-neutral tokens)"]
         end
     end
 
@@ -53,7 +51,7 @@ flowchart TB
     end
 
     LAYOUT --> PAGES --> DOMAIN --> UI
-    PAGES & DOMAIN --> HOOKS & LIB & STYLES
+    PAGES & DOMAIN --> HOOKS & LIB & THEME
     LIB --> TYPES
     LIB -->|HTTPS + Bearer JWT| BE
 ```
@@ -62,36 +60,35 @@ flowchart TB
 
 ```text
 frontend/src/
+├── astryx-themes.ts              # Khởi tạo Astryx Neutral theme provider tokens
 ├── app/
-│   ├── layout.tsx                # Root Layout: next/font (Be_Vietnam_Pro, IBM_Plex_Mono), ToastProvider, AppShell
-│   ├── globals.css               # Base layout, shell, cards, buttons, tables, chips, modal/toast primitives
-│   ├── login/page.tsx            # (/login) Đổi SSO/OIDC assertion lấy JWT & hồ sơ người dùng
+│   ├── layout.tsx                # Root Layout: next/font (Be_Vietnam_Pro, IBM_Plex_Mono), AstryxProviders, ToastProvider, AppShell
+│   ├── globals.css               # Astryx CSS reset + token overrides (không chứa legacy ckpa-* / CSS Modules)
+│   ├── error.tsx / global-error.tsx / not-found.tsx  # Ranh giới khôi phục Fail-Closed tiếng Việt
+│   ├── login/page.tsx            # (/login) Đổi SSO/OIDC assertion, tải /identity/dev-users trong dev/test
 │   ├── page.tsx                  # (/) Trang chủ 4 khu vực làm việc theo RBAC & lưu ý dự phòng CSV
-│   ├── chat/page.tsx             # (/chat) 3-layer Workspace: Composer + AnswerPackage + EvidenceDrawer + EffortBar
-│   ├── evidence/page.tsx         # (/evidence) Kho nguồn lọc 7 trạng thái vòng đời, nguyên văn & lineage (supersedes)
-│   ├── referrals/page.tsx        # (/referrals) Hàng đợi phiếu chuyển xử lý & tab phản hồi / chủ đề chưa trả lời
-│   └── admin/page.tsx            # (/admin) 4-tab quản trị vận hành, định mức, tạm khóa & nhật ký nỗ lực Pilot
+│   ├── chat/page.tsx             # (/chat) 3-layer Workspace + /selection/scope-options + EffortBar
+│   ├── evidence/page.tsx         # (/evidence) Kho nguồn lọc 7 trạng thái vòng đời, nguyên văn & lineage
+│   ├── referrals/page.tsx        # (/referrals) Hàng đợi phiếu chuyển xử lý & tab phản hồi
+│   ├── admin/page.tsx            # (/admin) 4-tab vận hành, định mức, tạm khóa, vector coverage & Effort
+│   └── admin/users/page.tsx      # (/admin/users) Quản trị danh bạ IAM DB, SoD & thu hồi token tức thời
 ├── components/
+│   ├── AstryxProviders.tsx       # Root Astryx Theme + ToastViewport wrapper
 │   ├── AppShell.tsx              # Sidebar RBAC, Topbar, mobile nav drawer, banner tài liệu dự phòng CSV
 │   ├── AnswerPackageRenderer.tsx # Render đủ 7 phần AnswerPackage, bảng critical_fields xác định, sao chép nội bộ, KNW 01
 │   ├── EvidenceDrawer.tsx        # Slide-over xem nhanh chứng cứ gốc, highlight <mark> an toàn, focus trap & Esc
 │   ├── EffortBar.tsx             # Thanh ghi nhận 1-click Gate G3 (Giải quyết được / Referral / Tra tay) + PII guard
 │   └── ui/
-│       ├── ToastProvider.tsx     # Global toast (aria-live="polite", không chiếm role="status" của banner trang)
-│       ├── ConfirmDialog.tsx     # Modal xác nhận 2 bước (focus trap, Esc, khôi phục focus, checkbox/lý do bắt buộc)
-│       ├── Skeleton.tsx          # SkeletonCard / loading placeholders nhất quán
+│       ├── ToastProvider.tsx     # Global toast gắn Astryx useToast
+│       ├── ConfirmDialog.tsx     # Modal xác nhận 2 bước trên Astryx Dialog/DialogHeader
+│       ├── Skeleton.tsx          # SkeletonCard / loading placeholders
 │       ├── EmptyState.tsx        # Trạng thái trống có ngữ cảnh và CTA phục hồi
-│       └── StatusBadge.tsx       # Nhãn trạng thái ngữ nghĩa (ok / warn / err / crit / neutral)
+│       └── StatusBadge.tsx       # Nhãn trạng thái ngữ nghĩa trên Astryx Badge
 ├── hooks/
 │   └── useEffortTimer.ts         # Đồng hồ đo lookup_seconds & verify_seconds gắn vòng đời task_id
 ├── lib/
 │   ├── api.ts                    # Typed Fetch client cho /api/v1/*, sessionStorage auth, chuẩn hóa lỗi TV (formatApiError)
 │   └── format.ts                 # normalizeVi, formatVnDate/DateTime, formatDurationMmSs, LIFECYCLE_STATUS_META, SCOPE_LABELS_VI, detectSuspectedPii, buildInternalCopyText
-├── styles/
-│   ├── tokens.css                # Design Tokens Light Corporate Navy & Slate (WCAG AA >= 4.5:1), spacing, z-index
-│   ├── Workspace.module.css      # Scoped styles cho không gian /chat & EffortBar
-│   ├── Admin.module.css          # Scoped styles cho 4-tab /admin, KPI grid, progress bar, danger zone
-│   └── Drawer.module.css         # Scoped styles cho slide-over EvidenceDrawer & <mark> highlight
 └── types/
     └── answer.ts                 # TypeScript contracts đồng bộ 1:1 với Backend Pydantic schemas
 ```
@@ -100,11 +97,10 @@ frontend/src/
 
 ## 3. Thiết kế Kỹ thuật Trọng tâm
 
-### 3.1 Hệ thống Styling Vanilla CSS + Design Tokens + CSS Modules
-- **Không phụ thuộc CSS framework nặng**: loại bỏ Tailwind CSS và TanStack Query để giữ bundle nhỏ, thời gian build nhanh và kiểm soát hoàn toàn độ tương phản WCAG AA.
-- **Design Tokens (`src/styles/tokens.css`)**: định nghĩa bảng màu *Light Corporate Navy & Slate* (`--brand-primary`, `--brand-accent`, semantic tones `--ok-*`, `--warn-*`, `--err-*`, `--crit-*`, `--neutral-*`), thang spacing `4px`, bo góc, bóng đổ, z-index (`--z-sticky`, `--z-drawer`, `--z-modal`, `--z-toast`) và kích thước shell.
+### 3.1 Hệ thống Styling Astryx Design System (`@astryxdesign/core` + `theme-neutral`)
+- **Zero legacy CSS & zero StyleX compiler runtime**: Toàn bộ UI sử dụng Astryx components (`Layout`, `Card`, `Grid`, `HStack`, `VStack`, `Table`, `Dialog`, `Selector`, `TextInput`, `CheckboxList`, `Banner`, `Button`, `Token`) và CSS design tokens `var(--color-*)`, `var(--spacing-*)`, `var(--radius-*)` từ `@astryxdesign/theme-neutral@0.7.22`. Tuyệt đối không dùng `stylex.create()`, `xstyle`, `className=` tùy biến, màu hex cứng hay `<main>` lồng nhau bên trong `AppShell`.
 - **Typography tiếng Việt (`src/app/layout.tsx`)**: nạp `Be_Vietnam_Pro` (`--font-sans`) và `IBM_Plex_Mono` (`--font-mono`) qua `next/font/google` với subset `vietnamese`, kết hợp `normalizeVi()` (Unicode NFC) để tránh lệch dấu tiếng Việt khi tìm kiếm hoặc highlight.
-- **CSS Modules theo miền**: `Workspace.module.css` (`/chat` & `EffortBar`), `Admin.module.css` (`/admin`), `Drawer.module.css` (`EvidenceDrawer`), kết hợp các class nền dùng chung (`ckpa-card`, `ckpa-btn`, `ckpa-chip`, `ckpa-table`, `ckpa-modal`) trong `src/app/globals.css`.
+- **Độ sạch & A11y tự động**: Xác minh bằng `npx astryx doctor` và `npx astryx doctor --built .next` bên cạnh Playwright E2E.
 
 ### 3.2 Shared Deep UI Modules
 - **`src/lib/format.ts`**: tập trung toàn bộ logic chuẩn hóa hiển thị tiếng Việt (`normalizeVi`, `formatVnDate` `dd/MM/yyyy`, `formatVnDateTime` `dd/MM/yyyy HH:mm (VN)` neo múi giờ `Asia/Ho_Chi_Minh`, `formatDurationMmSs`), từ điển 9 trạng thái vòng đời (`LIFECYCLE_STATUS_META`), nhãn 6 chiều phạm vi (`SCOPE_LABELS_VI` / `formatScopeValueVi`), bộ lọc PII phía client (`detectSuspectedPii` khớp 1:1 với `backend/src/shared/pii_guard.py`: SĐT di động & máy bàn `024`/`028`, email, CCCD/CMND đúng `9` hoặc `12` số — không chặn nhầm số tiền VND `10–11` chữ số), và hàm `buildInternalCopyText(pkg)` tạo bản tóm tắt nội bộ giữ nguyên cả đơn vị & tiền tệ kèm cảnh báo không gửi khách hàng.
@@ -131,7 +127,8 @@ frontend/src/
 | `/chat` | **Workspace 3 lớp**: (1) Composer câu hỏi (`>= 2` ký tự) có chọn 6 chiều phạm vi (giữ nguyên giá trị tùy biến khi đổi qua lại chế độ nhập mã), ngày chi phối, tùy chọn `Xem trước sắp hiệu lực` chỉ hiển thị với `administrator`/`steward`/`policy_owner`, chip câu hỏi mẫu, cảnh báo PII client-side (`SEC 02`), phím tắt `Ctrl+Enter`/gửi và Progress Stepper (`INV-03`); (2) `AnswerPackageRenderer` hiển thị đủ 7 phần, bảng `critical_fields` xác định (`INV-04`), nút **Sao chép tham khảo nội bộ** (ẩn khi `STALE`), gắn cờ `KNW 01` có cảnh báo PII & chuyển xử lý đầy đủ `owner_role`/`hold_reason`/`minimal_context`; (3) Slide-over `EvidenceDrawer` tự kiểm tra `60s`/`focus`/`visibilitychange`, highlight `<mark>` an toàn (`INV-05`) kèm `Esc` đóng; và thanh `EffortBar` 4 kết quả (Gate G3). | Desktop: bố cục 2 cột + slide-over drawer. Mobile (`390x844`): xếp dọc 1 cột, tab chuyển 3 lớp chuẩn ARIA (`aria-controls`, `role="tabpanel"`, roving `tabIndex`), bảng cuộn ngang cục bộ (`overflow-x: auto`), không tràn ngang trang. |
 | `/evidence` | Bộ lọc **7 trạng thái vòng đời** (lọc theo quyền `administrator`/`policy_owner`/`steward`), bộ chọn **Ngày tra cứu lịch sử (`governing_date`)** cho `Đã thay thế`/`Tất cả` (`DAT 04`), đồng bộ `passage_id` qua `useSearchParams` (bọc `<Suspense>`), tái xác thực `60s`/`focus`/`visibilitychange` cho cả đoạn đang xem lẫn `searchResults`, ngày giờ chuẩn VN (`dd/MM/yyyy`), bảng lịch sử phiên bản `supersedes` và nút nhảy nhanh tới phiên bản thay thế. | Thanh tìm kiếm, chọn ngày lịch sử & chip lọc tự xuống dòng, lưới chi tiết 2 cột gộp thành 1 cột trên màn hình nhỏ. |
 | `/referrals` | Hàng đợi ưu tiên xử lý `LocalReferral` theo vòng đời (`Đã chuyển -> Đã phản hồi -> Đã đóng`) hiển thị đầy đủ dấu vết `responded_by`/`owner_responded_at`/`closed_by`/`closed_at`, cảnh báo PII client-side cho toàn bộ biểu mẫu tạo/phản hồi/đóng/feedback, cập nhật nhanh `PATCH /api/v1/referral/{id}` (Backend đồng thời redaction PII), kiểm soát thứ tự request (`requestSeqRef`) và chặn gọi API thừa (`403`) ở tab **Hàng đợi phản hồi** với vai trò thường (`reader`/`referral_handler`). | Thẻ phiếu chuyển xử lý co giãn mượt trên cả Desktop và Mobile. |
-| `/admin` | Bảng điều khiển **4 tab** có điều hướng bàn phím (`ArrowLeft`/`ArrowRight`/`Home`/`End`): (1) **Độ mới dữ liệu & Vận hành** (Snapshot Age, Ops Summary, nạp 2-CSV `full_snapshot` + Manifest & Quarantine, chuyển vòng đời 7 trạng thái có `ConfirmDialog` 2 bước khi đích là `withdrawn`, báo cáo tác động thay đổi, Thu hồi khẩn cấp qua `ConfirmDialog` 2 bước có hiển thị lỗi trong modal); (2) **Định mức & Chi phí** (Cost Meter có `role="progressbar"` + Open Handover Export); (3) **Tạm khóa khẩn cấp** (`steward` xem chỉ đọc `updated_at_vn`/`actor_id`, `policy_owner`/`administrator` bật/tắt qua `ConfirmDialog` 2 bước); (4) **Nhật ký nỗ lực Pilot** (KPI Gate G3, lọc theo ngày/kết quả/`pilot_arm` & xuất CSV UTF-8). | Tab bar tự bọc/cuộn, KPI grid `auto-fit`, bảng quản trị nằm trong khung `.ckpa-table-wrap` tránh tràn trang. |
+| `/admin` | Bảng điều khiển **4 tab** có điều hướng bàn phím (`ArrowLeft`/`ArrowRight`/`Home`/`End`): (1) **Độ mới dữ liệu & Vận hành** (Snapshot Age, Ops Summary, độ phủ pgvector + đồng bộ vector `POST /admin/reindex-embeddings`, nạp 2-CSV + Manifest & Quarantine, chuyển vòng đời 7 trạng thái có `ConfirmDialog` 2 bước khi đích là `withdrawn`, báo cáo tác động thay đổi, Thu hồi khẩn cấp); (2) **Định mức & Chi phí** (Cost Meter có `role="progressbar"` + Open Handover Export); (3) **Tạm khóa khẩn cấp** (`steward` xem chỉ đọc `updated_at_vn`/`actor_id`, `policy_owner`/`administrator` bật/tắt qua `ConfirmDialog` 2 bước); (4) **Nhật ký nỗ lực Pilot** (KPI Gate G3, lọc theo ngày/kết quả/`pilot_arm` & xuất CSV UTF-8). | Tab bar tự bọc/cuộn, KPI grid co giãn linh hoạt, bảng quản trị dùng `ScrollableArea` của Astryx tránh tràn trang. |
+| `/admin/users` | Quản trị danh bạ tài khoản IAM trong PostgreSQL (`administrator` toàn quyền, `privacy_security_owner` chỉ đọc): KPI định mức `active_count / 20`, tạo/cập nhật metadata không mật khẩu (`SEC 01`), phân quyền RBAC kèm kiểm tra xung đột `RULE-11-04/05`, vô hiệu hóa/kích hoạt lại qua `ConfirmDialog` 2 bước + thu hồi JWT tức thời qua Redis (`INV-06`). | Bảng danh bạ dùng `ScrollableArea`, hộp thoại `Dialog` co giãn chuẩn mobile/desktop. |
 
 ---
 
