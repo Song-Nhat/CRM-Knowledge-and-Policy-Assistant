@@ -1,6 +1,7 @@
 """Post-generation citation, permission, and authoritative withdrawal guard (KNW 04)."""
 
 import re
+import unicodedata
 from decimal import Decimal, InvalidOperation
 from typing import TYPE_CHECKING
 
@@ -62,6 +63,13 @@ _THOUSANDS_GROUP_RE = re.compile(r"(?<![\d.,_])[1-9]\d{0,2}(?:([.,_])\d{3}(?:\1\
 _DECIMAL_COMMA_RE = re.compile(r"(?<=\d),(?=\d{1,2}(?!\d))")
 _LEADING_ZERO_DECIMAL_COMMA_RE = re.compile(r"(?<![\d.,])0,(?=\d+)")
 _CLAUSE_CODE_RE = re.compile(r"[A-Z]{2,}-\d+-[A-Z0-9]+", re.IGNORECASE)
+
+
+def _normalize_verbatim_text(text: str) -> str:
+    """Normalize NFC, typographic quotes, and whitespace runs for strict verbatim matching."""
+    normalized = unicodedata.normalize("NFC", text or "")
+    normalized = normalized.translate(str.maketrans("“”‘’", "\"\"''"))
+    return re.sub(r"\s+", " ", normalized).strip()
 
 
 def _format_scaled_decimal(value: Decimal) -> str:
@@ -202,11 +210,11 @@ class ValidationService:
                 stale = True
                 reasons.append(f"Superseded source without historical mode: {c.passage_id}")
                 continue
-            quote = c.quoted_text.strip()
+            quote = _normalize_verbatim_text(c.quoted_text)
             if not quote:
                 reasons.append(f"Missing verbatim quoted_text for passage {c.passage_id}")
                 continue
-            if quote not in passage.content:
+            if quote not in _normalize_verbatim_text(passage.content):
                 reasons.append(f"Verbatim quote mismatch for passage {c.passage_id}")
 
         if stale:
@@ -402,11 +410,12 @@ class ValidationService:
             for c in package.citations
             if c.passage_id in authoritative_passages
         ]
+        normalized_passages = [_normalize_verbatim_text(p.content) for p in cited_passages]
         for raw_quote in package.verbatim_quotes:
-            quote = raw_quote.strip()
+            quote = _normalize_verbatim_text(raw_quote)
             if not quote:
                 continue
-            if not any(quote in passage.content for passage in cited_passages):
+            if not any(quote in norm_content for norm_content in normalized_passages):
                 return self._fail_closed_package(
                     package,
                     status=AnswerStatus.HOLD,

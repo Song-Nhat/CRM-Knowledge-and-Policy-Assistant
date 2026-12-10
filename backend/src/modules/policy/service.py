@@ -9,7 +9,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.config import settings
-from src.modules.knowledge.models import Document, DocumentVersion
+from src.modules.knowledge.models import Document, DocumentVersion, Passage
 from src.modules.policy.models import AuthorityEntry, CriticalField, PolicyVersion
 from src.modules.policy.schemas import (
     ApplicabilityCandidate,
@@ -28,7 +28,7 @@ from src.shared.enums import (
     UserRole,
 )
 from src.shared.exceptions import AccessDenied, PolicyNotFound, PolicyWithdrawn
-from src.shared.scope import scope_matches_filter
+from src.shared.scope import parse_scope_6dim, scope_matches_filter, scopes_overlap_6dim
 
 _PRIVILEGED_POLICY_ROLES: frozenset[UserRole] = frozenset(
     {
@@ -53,6 +53,22 @@ class PolicyService:
         if not scope_filter:
             return True
         return scope_matches_filter(candidate_scope, scope_filter)
+
+    @staticmethod
+    def _merge_passage_scopes(raw_scopes: list[str]) -> str:
+        """Merge visible passage 6D scopes for one DocumentVersion without self-conflict."""
+        if not raw_scopes:
+            return "all"
+        dim_keys = ("company", "branch", "role", "customer_group", "product", "transaction_scope")
+        parsed = [parse_scope_6dim(raw) for raw in raw_scopes]
+        parts: list[str] = []
+        for key in dim_keys:
+            if any(key not in p or not p[key] for p in parsed):
+                parts.append(f"{key}:all")
+            else:
+                merged_vals = sorted({val for p in parsed for val in p[key]})
+                parts.append(f"{key}:{'|'.join(merged_vals)}")
+        return ";".join(parts)
 
     def resolve_governing_date_vn(
         self, requested_date: date | None
@@ -90,16 +106,27 @@ class PolicyService:
                 if self._candidate_matches_scope_filter(c.scope, scope_filter):
                     eligible.append(c)
 
-        tiers = {c.authority_tier for c in eligible if c.authority_tier != AuthorityTier.STAFF_NOTE}
         non_note = [c for c in eligible if c.authority_tier != AuthorityTier.STAFF_NOTE]
         by_policy_tier: dict[tuple[str, AuthorityTier], list[ApplicabilityCandidate]] = {}
         for c in non_note:
             by_policy_tier.setdefault(
                 (c.policy_id or "__default__", c.authority_tier), []
             ).append(c)
-        multiple_same_scope = any(len(group) > 1 for group in by_policy_tier.values())
-        contract_vs_policy = (
-            AuthorityTier.CUSTOMER_CONTRACT in tiers and AuthorityTier.POLICY in tiers
+        multiple_same_scope = any(
+            len(group) > 1
+            and any(
+                scopes_overlap_6dim(group[i].scope, group[j].scope)
+                for i in range(len(group))
+                for j in range(i + 1, len(group))
+            )
+            for group in by_policy_tier.values()
+        )
+        contracts = [c for c in non_note if c.authority_tier == AuthorityTier.CUSTOMER_CONTRACT]
+        policies = [c for c in non_note if c.authority_tier == AuthorityTier.POLICY]
+        contract_vs_policy = any(
+            scopes_overlap_6dim(ct.scope, pol.scope)
+            for ct in contracts
+            for pol in policies
         )
         has_conflict = contract_vs_policy or multiple_same_scope
         hold_reason = (
@@ -386,10 +413,13 @@ class PolicyService:
             await db.execute(
                 select(PolicyVersion).where(
                     PolicyVersion.document_version_id.in_(document_version_ids),
-                    PolicyVersion.status != PolicyLifecycleStatus.WITHDRAWN.value,
                 )
             )
         ).scalars().all()
+        # Any PolicyVersion (including WITHDRAWN) takes precedence over DocumentVersion synthesis.
+        covered_doc_version_ids: set[str] = {
+            pv.document_version_id for pv in matched_versions if pv.document_version_id
+        }
 
         all_policy_version_rows: list[tuple[PolicyVersion, AuthorityTier]] = []
         if matched_versions:
@@ -456,6 +486,84 @@ class PolicyService:
                     scope=pv.scope,
                 )
             )
+
+        # Fallback: synthesize ApplicabilityCandidate from DocumentVersion + Document + visible
+        # Passages for passage-only documents lacking PolicyVersion rows (e.g. DOC-004..009).
+        missing_dv_ids = [
+            dv_id
+            for dv_id in dict.fromkeys(document_version_ids)
+            if dv_id not in covered_doc_version_ids
+        ]
+        if missing_dv_ids:
+            dv_rows = (
+                await db.execute(
+                    select(DocumentVersion, Document, Passage)
+                    .join(Document, DocumentVersion.document_id == Document.id)
+                    .join(Passage, Passage.document_version_id == DocumentVersion.id)
+                    .where(
+                        DocumentVersion.id.in_(missing_dv_ids),
+                        DocumentVersion.status != PolicyLifecycleStatus.WITHDRAWN.value,
+                        Passage.status != PolicyLifecycleStatus.WITHDRAWN.value,
+                        Passage.is_tombstoned.is_(False),
+                    )
+                )
+            ).all()
+
+            grouped: dict[str, tuple[DocumentVersion, Document, list[str]]] = {}
+            for dv_row in dv_rows:
+                if not (
+                    isinstance(dv_row, tuple) or (hasattr(dv_row, "__len__") and len(dv_row) == 3)
+                ):
+                    continue
+                dv_item: DocumentVersion = dv_row[0]
+                doc_item: Document = dv_row[1]
+                passage_item: Passage = dv_row[2]
+                raw_aud = (passage_item.audience or "").split(",")
+                audiences = [a.strip() for a in raw_aud if a.strip()]
+                if not check_policy_audience(user, audiences):
+                    continue
+                if is_reader_only and (
+                    dv_item.status not in allowed_reader_statuses
+                    or passage_item.status not in allowed_reader_statuses
+                ):
+                    continue
+                grouped_entry = grouped.get(dv_item.id)
+                if grouped_entry is None:
+                    grouped[dv_item.id] = (dv_item, doc_item, [passage_item.scope or "all"])
+                else:
+                    grouped_entry[2].append(passage_item.scope or "all")
+
+            for dv_item, doc_item, raw_scopes in grouped.values():
+                try:
+                    dv_status = PolicyLifecycleStatus(dv_item.status)
+                except ValueError:
+                    continue
+                try:
+                    dv_tier = (
+                        doc_item.authority_tier
+                        if isinstance(doc_item.authority_tier, AuthorityTier)
+                        else AuthorityTier(doc_item.authority_tier)
+                    )
+                except (ValueError, TypeError):
+                    dv_tier = AuthorityTier.POLICY
+
+                merged_scope = self._merge_passage_scopes(raw_scopes)
+                synth_policy_id = f"{doc_item.policy_family}::{doc_item.id}"
+                cand_key = (dv_item.id, synth_policy_id)
+                if cand_key in seen_candidate_keys:
+                    continue
+                seen_candidate_keys.add(cand_key)
+                candidates.append(
+                    ApplicabilityCandidate(
+                        version_id=dv_item.id,
+                        policy_id=synth_policy_id,
+                        authority_tier=dv_tier,
+                        status=dv_status,
+                        effective_from=dv_item.effective_from,
+                        effective_to=dv_item.effective_to,
+                        scope=merged_scope,
+                    )
+                )
 
         visible_pv_ids = list(dict.fromkeys(pv.id for pv, _ in visible_pvs))
         critical_fields: list[CriticalFieldItem] = []

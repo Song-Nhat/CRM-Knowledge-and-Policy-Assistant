@@ -14,6 +14,119 @@ _TRANSACTION_SCOPE_ALIASES: dict[str, str] = {
 }
 _HIERARCHICAL_PARENTS: frozenset[str] = frozenset({"b2b", "b2c"})
 
+SCOPE_DIMENSION_LABELS_VI: dict[str, str] = {
+    "company": "Công ty",
+    "branch": "Chi nhánh",
+    "role": "Vai trò",
+    "customer_category": "Nhóm KH",
+    "product": "Sản phẩm",
+    "transaction_scope": "Phạm vi GD",
+}
+
+SCOPE_VALUE_CANONICAL_DISPLAY: dict[tuple[str, str], tuple[str, str]] = {
+    ("company", "sn"): ("SN", "SongNhat"),
+    ("branch", "hcm"): ("HCM", "TP. HCM"),
+    ("branch", "hn"): ("HN", "Hà Nội"),
+    ("branch", "dn"): ("DN", "Đà Nẵng"),
+}
+
+SCOPE_LABELS_VI: dict[str, str] = {
+    "all": "Tất cả",
+    "sn": "SongNhat",
+    "hcm": "TP. HCM",
+    "hn": "Hà Nội",
+    "dn": "Đà Nẵng",
+    "sales": "Kinh doanh",
+    "technical_sales": "Kinh doanh Kỹ thuật",
+    "inside_sales": "Kinh doanh Nội bộ",
+    "service_engineer": "Kỹ sư Dịch vụ",
+    "cskh": "Chăm sóc KH / Bảo hành",
+    "crm": "Quản trị CRM",
+    "manager": "Quản lý",
+    "b2b": "B2B",
+    "b2b_key_account": "B2B Key Account",
+    "b2c": "B2C",
+    "vip": "VIP",
+    "oem": "OEM",
+    "distributor": "Nhà phân phối",
+    "end_user": "Khách hàng cuối",
+    "industrial": "Thiết bị công nghiệp",
+    "motor_3phase": "Động cơ 3 pha",
+    "mv_inverter": "Biến tần trung thế",
+    "servo": "Hệ thống Servo",
+    "plc": "Bộ điều khiển PLC",
+    "hmi": "Màn hình HMI",
+    "automation_panel": "Tủ điện Tự động hóa",
+    "software": "Phần mềm",
+    "hardware": "Phần cứng",
+    "service": "Dịch vụ",
+    "all_commercial": "Thương mại chung",
+    "standard_quotation": "Báo giá tiêu chuẩn",
+    "standard_discount": "Chiết khấu tiêu chuẩn",
+    "contract_conflict": "Xung đột hợp đồng",
+    "warranty": "Bảo hành",
+    "warranty_claim": "Yêu cầu bảo hành",
+    "contact_update": "Cập nhật liên hệ CRM",
+    "data_export": "Xuất dữ liệu",
+}
+
+DEFAULT_SCOPE_DIMENSIONS: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("company", ("SN", "all")),
+    ("branch", ("all", "HCM", "HN", "DN")),
+    (
+        "role",
+        (
+            "all",
+            "sales",
+            "cskh",
+            "crm",
+            "technical_sales",
+            "inside_sales",
+            "service_engineer",
+            "manager",
+        ),
+    ),
+    (
+        "customer_category",
+        ("all", "b2b", "b2b_key_account", "b2c", "oem", "distributor", "end_user"),
+    ),
+    (
+        "product",
+        (
+            "all",
+            "industrial",
+            "motor_3phase",
+            "mv_inverter",
+            "servo",
+            "plc",
+            "hmi",
+            "automation_panel",
+        ),
+    ),
+    (
+        "transaction_scope",
+        (
+            "all",
+            "all_commercial",
+            "standard_quotation",
+            "standard_discount",
+            "warranty_claim",
+            "contact_update",
+        ),
+    ),
+)
+
+
+def format_scope_option(dim_key: str, raw_val: str) -> tuple[str, str]:
+    """Return (canonical_wire_value, vietnamese_label) for a normalized 6D scope option."""
+    clean = raw_val.strip()
+    lowered = clean.lower()
+    if (dim_key, lowered) in SCOPE_VALUE_CANONICAL_DISPLAY:
+        return SCOPE_VALUE_CANONICAL_DISPLAY[(dim_key, lowered)]
+    if lowered == "all":
+        return "all", SCOPE_LABELS_VI["all"]
+    return clean, SCOPE_LABELS_VI.get(lowered, clean)
+
 
 def normalize_scope_value(key: str, value: str) -> str:
     """Normalize a single scope dimension value using canonical company/role aliases."""
@@ -88,6 +201,34 @@ def scope_matches_filter(candidate_scope: str, scope_filter: str) -> bool:
             cv in _HIERARCHICAL_PARENTS and rv.startswith(f"{cv}_")
             for cv in cand_vals
             for rv in req_vals
+        ):
+            continue
+        return False
+    return True
+
+
+def scopes_overlap_6dim(scope_a: str, scope_b: str) -> bool:
+    """Return True when two policy/contract 6D scopes can simultaneously match a transaction."""
+    clean_a = (scope_a or "").strip().lower()
+    clean_b = (scope_b or "").strip().lower()
+    if clean_a in SCOPE_WILDCARDS or clean_b in SCOPE_WILDCARDS:
+        return True
+
+    dims_a = parse_scope_6dim(scope_a)
+    dims_b = parse_scope_6dim(scope_b)
+    if not dims_a or not dims_b:
+        return True
+
+    for key in set(dims_a.keys()) & set(dims_b.keys()):
+        vals_a = dims_a[key]
+        vals_b = dims_b[key]
+        if vals_a & vals_b:
+            continue
+        if key == "customer_group" and any(
+            (va in _HIERARCHICAL_PARENTS and vb.startswith(f"{va}_"))
+            or (vb in _HIERARCHICAL_PARENTS and va.startswith(f"{vb}_"))
+            for va in vals_a
+            for vb in vals_b
         ):
             continue
         return False
