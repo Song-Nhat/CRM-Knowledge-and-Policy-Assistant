@@ -53,7 +53,15 @@ async def check_threshold(
         satisfied = service.evaluate_numeric_threshold(
             payload.operator, payload.actual_value, payload.threshold_value
         )
-    except (ValueError, InvalidOperation) as exc:
+    except InvalidOperation as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail=(
+                f"Malformed numeric threshold_value for operator {payload.operator.value}: "
+                "must be a valid finite decimal number."
+            ),
+        ) from exc
+    except ValueError as exc:
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             detail=f"Malformed threshold_value for operator {payload.operator.value}: {exc}",

@@ -7,9 +7,12 @@ from datetime import datetime
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
+import structlog
+
 from src.celery_app import app
 
 VN_TZ = ZoneInfo("Asia/Ho_Chi_Minh")
+logger = structlog.get_logger(__name__)
 _DEFAULT_DEV_DATASET = Path("data/eval/60_dev_tasks_nonleaking_clean_pii.csv")
 _DEFAULT_G1_CORPUS = Path("data/g1/full/Policy_Corpus_G1_Full.csv")
 
@@ -112,13 +115,24 @@ def run_evaluation(
     allow_sealed: bool = False,
 ) -> dict[str, object]:
     """Execute independent batch evaluation for dev_60, val_40, sealed_100, or challenges_80."""
-    return asyncio.run(
-        _run_evaluation_async(
-            run_id,
-            partition,
-            dataset_path=dataset_path,
-            corpus_path=corpus_path,
-            mode=mode,
-            allow_sealed=allow_sealed,
+    try:
+        return asyncio.run(
+            _run_evaluation_async(
+                run_id,
+                partition,
+                dataset_path=dataset_path,
+                corpus_path=corpus_path,
+                mode=mode,
+                allow_sealed=allow_sealed,
+            )
         )
-    )
+    except Exception as exc:
+        logger.error(
+            "run_evaluation_failed",
+            classification="permanent",
+            error_type=type(exc).__name__,
+            run_id=run_id,
+            partition=partition,
+            mode=mode,
+        )
+        raise

@@ -553,7 +553,7 @@ async def _run_http_readiness_checks(
             if active_token is None:
                 tok_resp = await client.post(
                     f"{root_url}/api/v1/identity/token",
-                    json={"id_token": f"sso:songnhat:g1:{ADMIN_USER_ID}"},
+                    json={"id_token": f"sso:songnhat:{ADMIN_USER_ID}"},
                     timeout=15.0,
                 )
                 tok_resp.raise_for_status()

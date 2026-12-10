@@ -16,6 +16,7 @@ from src.modules.audit.evaluation.schemas import (
 )
 from src.shared.auth import AuthenticatedUser, ensure_partition_access
 from src.shared.enums import EvalPartition, ReleaseGate
+from src.shared.exceptions import PolicyNotFound
 
 
 def _parse_safe_diagnostic_code(raw: str | None) -> SafeDiagnosticCode | None:
@@ -177,7 +178,7 @@ class EvaluationService:
             await db.execute(select(EvaluationRun).where(EvaluationRun.id == run_id))
         ).scalar_one_or_none()
         if run is None:
-            return []
+            raise PolicyNotFound(f"Evaluation run {run_id} was not found.")
         partition = EvalPartition(run.partition)
         ensure_partition_access(user, partition)
         rows = (

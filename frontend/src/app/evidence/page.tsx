@@ -1,15 +1,40 @@
 "use client";
 
 /**
- * Evidence Viewer — Tra cứu trích đoạn nguồn, lọc vòng đời 7 trạng thái,
- * hiển thị nguyên văn, metadata chuẩn hóa và lịch sử phiên bản.
+ * Evidence Viewer (/evidence) — Tra cứu trích đoạn nguồn, lọc vòng đời 7 trạng thái,
+ * hiển thị nguyên văn, metadata chuẩn hóa và lịch sử phiên bản (Astryx).
+ * Preserves INV-02 fail-closed and INV-06 60s/focus active-view withdrawal containment.
  */
 
-import Link from "next/link";
 import { useSearchParams } from "next/navigation";
-import { Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
-import type { FormEvent } from "react";
+import { Suspense, useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 
+import { Banner } from "@astryxdesign/core/Banner";
+import { Blockquote } from "@astryxdesign/core/Blockquote";
+import { Button } from "@astryxdesign/core/Button";
+import { Card } from "@astryxdesign/core/Card";
+import { ClickableCard } from "@astryxdesign/core/ClickableCard";
+import { Code } from "@astryxdesign/core/Code";
+import { DateInput } from "@astryxdesign/core/DateInput";
+import { Grid } from "@astryxdesign/core/Grid";
+import { Heading } from "@astryxdesign/core/Heading";
+import { HStack } from "@astryxdesign/core/HStack";
+import { Icon } from "@astryxdesign/core/Icon";
+import { MetadataList, MetadataListItem } from "@astryxdesign/core/MetadataList";
+import { ScrollableArea } from "@astryxdesign/core/ScrollableArea";
+import {
+  Table,
+  TableBody,
+  TableCell,
+  TableHeader,
+  TableHeaderCell,
+  TableRow,
+} from "@astryxdesign/core/Table";
+import { Text } from "@astryxdesign/core/Text";
+import { TextInput } from "@astryxdesign/core/TextInput";
+import { ToggleButton } from "@astryxdesign/core/ToggleButton";
+import { Token } from "@astryxdesign/core/Token";
+import { VStack } from "@astryxdesign/core/VStack";
 import { EmptyState } from "../../components/ui/EmptyState";
 import { SkeletonCard } from "../../components/ui/Skeleton";
 import { StatusBadge } from "../../components/ui/StatusBadge";
@@ -30,6 +55,7 @@ import {
   formatVnDateTime,
   LIFECYCLE_STATUS_META,
   normalizeVi,
+  toIsoDateString,
 } from "../../lib/format";
 import type {
   AuthorityTier,
@@ -188,9 +214,7 @@ function EvidenceViewerContent() {
     return subscribeAuthChange(syncProfile);
   }, []);
 
-  const isPrivileged = Boolean(
-    profile?.roles.some((role) => PRIVILEGED_ROLES.has(role))
-  );
+  const isPrivileged = Boolean(profile?.roles.some((role) => PRIVILEGED_ROLES.has(role)));
 
   const visibleFilterChips = useMemo(
     () =>
@@ -530,7 +554,7 @@ function EvidenceViewerContent() {
     };
   }, [hasVisibleActiveSearchResults, isPrivileged, sanitizeSearchResults]);
 
-  function handleSearch(event: FormEvent<HTMLFormElement>) {
+  function handleSearch(event: FormEvent<HTMLElement>) {
     event.preventDefault();
     void runSearch(searchQuery, statusFilter);
   }
@@ -659,34 +683,16 @@ function EvidenceViewerContent() {
   );
 
   return (
-    <div style={{ display: "grid", gap: 16 }}>
-      <header
-        style={{
-          display: "flex",
-          justifyContent: "space-between",
-          alignItems: "flex-start",
-          flexWrap: "wrap",
-          gap: 12,
-        }}
-      >
-        <div style={{ display: "grid", gap: 4 }}>
-          <h1
-            style={{
-              margin: 0,
-              fontSize: 20,
-              fontWeight: 700,
-              color: "var(--brand-primary)",
-              letterSpacing: "-0.015em",
-            }}
-          >
-            Kho nguồn chính sách
-          </h1>
-          <p style={{ margin: 0, fontSize: 13, color: "var(--text-muted)" }}>
+    <VStack gap={4}>
+      <HStack as="header" justify="between" align="start" wrap="wrap" gap={3}>
+        <VStack gap={1}>
+          <Heading level={1}>Kho nguồn chính sách</Heading>
+          <Text as="p" type="supporting" color="secondary">
             Tra cứu nguyên văn điều khoản gốc, kiểm tra trạng thái hiệu lực và lịch sử phiên bản.
-          </p>
-        </div>
+          </Text>
+        </VStack>
 
-        <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+        <HStack align="center" wrap="wrap" gap={2}>
           {snapshotAge?.snapshot_age_hours != null && (
             <StatusBadge
               tone={snapshotAge.is_stale ? "err" : "ok"}
@@ -702,648 +708,495 @@ function EvidenceViewerContent() {
               }
             />
           )}
-          <Link href="/chat" className="ckpa-btn ckpa-btn-secondary ckpa-btn-sm">
-            Quay lại Tra cứu
-          </Link>
-        </div>
-      </header>
+          <Button label="Quay lại Tra cứu" variant="secondary" size="sm" href="/chat" />
+        </HStack>
+      </HStack>
 
-      <div
+      <Banner
+        status="warning"
+        collapsible={false}
         role="note"
-        className="ckpa-card"
-        style={{
-          background: "var(--warn-bg)",
-          borderColor: "var(--warn-border)",
-          color: "var(--warn-fg)",
-          padding: "10px 14px",
-          fontSize: 12.5,
-          display: "flex",
-          justifyContent: "space-between",
-          alignItems: "center",
-          flexWrap: "wrap",
-          gap: 8,
-        }}
-      >
-        <span>
-          Quyền xem và hiệu lực tài liệu được kiểm tra lại mỗi 60 giây hoặc khi bạn quay lại cửa sổ
-          này.
-        </span>
-        {snapshotAge?.last_successful_import_at && (
-          <span className="mono" style={{ fontSize: 12 }}>
-            Đồng bộ: {formatVnDateTime(snapshotAge.last_successful_import_at)}
-          </span>
-        )}
-      </div>
+        title="Quyền xem và hiệu lực tài liệu được kiểm tra lại mỗi 60 giây hoặc khi bạn quay lại cửa sổ này."
+        endContent={
+          snapshotAge?.last_successful_import_at ? (
+            <Code color="secondary">
+              Đồng bộ: {formatVnDateTime(snapshotAge.last_successful_import_at)}
+            </Code>
+          ) : undefined
+        }
+      />
 
-      {/* Thanh tìm kiếm luôn hiển thị ở đầu trang kể cả khi đang mở chi tiết trích đoạn */}
-      <section className="ckpa-card" style={{ display: "grid", gap: 14, padding: 18 }}>
-        <form
-          onSubmit={handleSearch}
-          style={{ display: "flex", gap: 10, flexWrap: "wrap", alignItems: "center" }}
-        >
-          <input
-            type="text"
-            className="ckpa-input"
-            aria-label="Từ khóa tìm trích đoạn"
-            placeholder="Nhập từ khóa chính sách, điều khoản hoặc quy trình (ví dụ: chiết khấu B2B, bảo hành)..."
-            value={searchQuery}
-            onChange={(event) => setSearchQuery(event.target.value)}
-            style={{ flex: "1 1 280px" }}
-          />
-          <button
-            type="submit"
-            disabled={searching || !searchQuery.trim()}
-            className="ckpa-btn ckpa-btn-primary"
-          >
-            {searching ? "Đang tìm..." : "Tìm trích đoạn"}
-          </button>
-          {passageId && (
-            <button
-              type="button"
-              onClick={handleClosePassageDetail}
-              className="ckpa-btn ckpa-btn-secondary"
+      <Card padding={4}>
+        <VStack gap={4}>
+          <HStack as="form" onSubmit={handleSearch} gap={2} wrap="wrap" align="end">
+            <TextInput
+              type="search"
+              label="Từ khóa tìm trích đoạn"
+              isLabelHidden
+              placeholder="Nhập từ khóa chính sách, điều khoản hoặc quy trình (ví dụ: chiết khấu B2B, bảo hành)..."
+              value={searchQuery}
+              onChange={(val) => setSearchQuery(val)}
+              containerStyle={{ flex: "1 1 auto" }}
+              hasClear
+            />
+            <Button
+              type="submit"
+              label={searching ? "Đang tìm..." : "Tìm trích đoạn"}
+              variant="primary"
+              isLoading={searching}
+              isDisabled={searching || !searchQuery.trim()}
+            />
+            {passageId && (
+              <Button
+                label="Đóng chi tiết"
+                variant="secondary"
+                onClick={handleClosePassageDetail}
+              />
+            )}
+          </HStack>
+
+          <VStack gap={2}>
+            <HStack
+              data-testid="evidence-status-filters"
+              role="group"
+              aria-label="Lọc theo trạng thái vòng đời tài liệu"
+              wrap="wrap"
+              gap={2}
+              align="center"
             >
-              Đóng chi tiết
-            </button>
-          )}
-        </form>
-
-        <div style={{ display: "grid", gap: 8 }}>
-          <div
-            data-testid="evidence-status-filters"
-            role="group"
-            aria-label="Lọc theo trạng thái vòng đời tài liệu"
-            style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}
-          >
-            {visibleFilterChips.map((chip) => {
-              const active = statusFilter === chip.key;
-              return (
-                <button
+              {visibleFilterChips.map((chip) => (
+                <ToggleButton
                   key={chip.key}
-                  type="button"
-                  aria-pressed={active}
-                  onClick={() => handleFilterSelect(chip.key)}
-                  className="ckpa-chip"
-                  style={{
-                    padding: "6px 12px",
-                    fontWeight: active ? 600 : 500,
-                    backgroundColor: active ? "var(--crit-bg)" : "var(--bg-subtle)",
-                    color: active ? "var(--crit-fg)" : "var(--text-secondary)",
-                    borderColor: active ? "var(--brand-accent)" : "var(--border-subtle)",
-                  }}
-                >
-                  {chip.label}
-                </button>
-              );
-            })}
-          </div>
-
-          {(statusFilter === "superseded" || statusFilter === "all") && (
-            <div
-              data-testid="evidence-historical-date-row"
-              style={{
-                display: "flex",
-                alignItems: "center",
-                gap: 10,
-                flexWrap: "wrap",
-                paddingTop: 4,
-              }}
-            >
-              <label
-                style={{
-                  display: "inline-flex",
-                  alignItems: "center",
-                  gap: 8,
-                  fontSize: 12.5,
-                  fontWeight: 600,
-                  color: "var(--text-secondary)",
-                }}
-              >
-                <span>Ngày tra cứu lịch sử</span>
-                <input
-                  type="date"
-                  aria-label="Ngày tra cứu lịch sử"
-                  data-testid="evidence-historical-date"
-                  className="ckpa-input"
-                  value={governingDate}
-                  onChange={(event) => setGoverningDate(event.target.value)}
-                  style={{ width: "auto", padding: "5px 10px", fontSize: 12.5 }}
+                  label={chip.label}
+                  size="sm"
+                  isPressed={statusFilter === chip.key}
+                  onPressedChange={() => handleFilterSelect(chip.key)}
                 />
-              </label>
-              {governingDate && (
-                <button
-                  type="button"
-                  className="ckpa-btn ckpa-btn-ghost ckpa-btn-sm"
-                  onClick={() => {
-                    setGoverningDate("");
-                    if (searchQuery.trim()) {
-                      void runSearch(searchQuery, statusFilter, "");
-                    }
-                  }}
-                >
-                  Xóa ngày lịch sử
-                </button>
-              )}
-              <span style={{ fontSize: 12, color: "var(--text-muted)" }}>
-                {statusFilter === "superseded" && !governingDate && !isPrivileged
-                  ? "Chọn ngày giao dịch trong quá khứ để tra cứu phiên bản Đã thay thế."
-                  : "Để trống để tra cứu theo ngày hiện tại (giờ VN)."}
-              </span>
-            </div>
-          )}
+              ))}
+            </HStack>
 
-          {!isPrivileged && (
-            <p style={{ margin: 0, fontSize: 12, color: "var(--text-muted)" }}>
-              Bản nháp, chờ duyệt và tài liệu chưa phát hành chỉ hiển thị với chủ sở hữu chính sách
-              hoặc quản trị tri thức.
-            </p>
-          )}
-        </div>
-
-        {searching && (
-          <div style={{ display: "grid", gap: 10 }}>
-            <SkeletonCard lines={2} label="Đang tìm kiếm trích đoạn tài liệu" />
-            <SkeletonCard lines={2} label="Đang tải danh sách kết quả" />
-          </div>
-        )}
-
-        {hasSearched && !searching && searchResults.length === 0 && !error && (
-          <EmptyState
-            icon="search"
-            title={`Không có trích đoạn khớp với "${normalizeVi(searchQuery.trim())}"`}
-            description={
-              statusFilter !== "all"
-                ? "Thử chuyển bộ lọc sang Tất cả hoặc dùng từ khóa rộng hơn."
-                : "Thử rút gọn từ khóa hoặc tìm theo tên điều khoản chính sách."
-            }
-            actionLabel={statusFilter !== "all" ? "Tìm trong Tất cả trạng thái" : "Xóa từ khóa"}
-            onAction={() => {
-              if (statusFilter !== "all") {
-                handleFilterSelect("all");
-              } else {
-                setSearchQuery("");
-                setHasSearched(false);
-                setSearchResults([]);
-              }
-            }}
-          />
-        )}
-
-        {!searching && searchResults.length > 0 && (
-          <div style={{ display: "grid", gap: 10 }}>
-            <div
-              style={{
-                display: "flex",
-                justifyContent: "space-between",
-                alignItems: "center",
-                gap: 8,
-                fontSize: 12.5,
-                color: "var(--text-muted)",
-              }}
-            >
-              <span>Tìm thấy {searchResults.length} trích đoạn phù hợp</span>
-              {passageId && <span>Chọn một trích đoạn khác để đổi nội dung đang xem bên dưới</span>}
-            </div>
-            <div style={{ display: "grid", gap: 8 }}>
-              {searchResults.map((item) => {
-                const isSelected = passageId === item.passage_id;
-                return (
-                  <button
-                    key={item.passage_id}
-                    type="button"
-                    onClick={() => handleSelectPassage(item)}
-                    className="ckpa-card ckpa-card-interactive"
-                    style={{
-                      textAlign: "left",
-                      background: isSelected ? "var(--brand-accent-soft)" : "var(--bg-canvas)",
-                      borderColor: isSelected ? "var(--brand-accent)" : "var(--border-subtle)",
-                      display: "grid",
-                      gap: 6,
-                      padding: "12px 14px",
+            {(statusFilter === "superseded" || statusFilter === "all") && (
+              <HStack
+                data-testid="evidence-historical-date-row"
+                align="end"
+                wrap="wrap"
+                gap={3}
+                paddingBlockStart={1}
+              >
+                <VStack data-testid="evidence-historical-date-wrap">
+                  <DateInput
+                    label="Ngày tra cứu lịch sử"
+                    size="sm"
+                    value={toIsoDateString(governingDate)}
+                    onChange={(val) => setGoverningDate(val ?? "")}
+                    format="system_date"
+                    placeholder="YYYY-MM-DD"
+                    hasClear
+                    data-testid="evidence-historical-date"
+                  />
+                </VStack>
+                {governingDate && (
+                  <Button
+                    label="Xóa ngày lịch sử"
+                    variant="ghost"
+                    size="sm"
+                    onClick={() => {
+                      setGoverningDate("");
+                      if (searchQuery.trim()) {
+                        void runSearch(searchQuery, statusFilter, "");
+                      }
                     }}
-                  >
-                    <div
-                      style={{
-                        display: "flex",
-                        justifyContent: "space-between",
-                        alignItems: "center",
-                        gap: 8,
-                        flexWrap: "wrap",
-                      }}
-                    >
-                      <span
-                        style={{
-                          fontWeight: 600,
-                          fontSize: 14,
-                          color: "var(--text-primary)",
-                        }}
-                      >
-                        {normalizeVi(item.title)}
-                      </span>
-                      <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
-                        {isSelected && (
-                          <span
-                            className="ckpa-chip"
-                            style={{
-                              padding: "2px 8px",
-                              fontSize: 11.5,
-                              backgroundColor: "var(--bg-surface)",
-                              color: "var(--crit-fg)",
-                              borderColor: "var(--crit-border)",
-                            }}
-                          >
-                            Đang xem
-                          </span>
-                        )}
-                        <LifecycleBadge status={item.status} />
-                      </div>
-                    </div>
-                    <div style={{ fontSize: 12, color: "var(--text-muted)" }}>
-                      {normalizeVi(item.clause_ref)} (tr. {item.page_number}) · Hiệu lực từ{" "}
-                      {formatVnDate(item.effective_from)}
-                      {item.effective_to ? ` đến ${formatVnDate(item.effective_to)}` : ""}
-                    </div>
-                    {item.status === "withdrawn" ||
+                  />
+                )}
+                <Text type="supporting" color="secondary">
+                  {statusFilter === "superseded" && !governingDate && !isPrivileged
+                    ? "Chọn ngày giao dịch trong quá khứ để tra cứu phiên bản Đã thay thế."
+                    : "Để trống để tra cứu theo ngày hiện tại (giờ VN)."}
+                </Text>
+              </HStack>
+            )}
+
+            {!isPrivileged && (
+              <Text as="p" type="supporting" color="secondary">
+                Bản nháp, chờ duyệt và tài liệu chưa phát hành chỉ hiển thị với chủ sở hữu chính
+                sách hoặc quản trị tri thức.
+              </Text>
+            )}
+          </VStack>
+
+          {searching && (
+            <VStack gap={2}>
+              <SkeletonCard lines={2} label="Đang tìm kiếm trích đoạn tài liệu" />
+              <SkeletonCard lines={2} label="Đang tải danh sách kết quả" />
+            </VStack>
+          )}
+
+          {hasSearched && !searching && searchResults.length === 0 && !error && (
+            <EmptyState
+              icon="search"
+              title={`Không có trích đoạn khớp với "${normalizeVi(searchQuery.trim())}"`}
+              description={
+                statusFilter !== "all"
+                  ? "Thử chuyển bộ lọc sang Tất cả hoặc dùng từ khóa rộng hơn."
+                  : "Thử rút gọn từ khóa hoặc tìm theo tên điều khoản chính sách."
+              }
+              actionLabel={statusFilter !== "all" ? "Tìm trong Tất cả trạng thái" : "Xóa từ khóa"}
+              onAction={() => {
+                if (statusFilter !== "all") {
+                  handleFilterSelect("all");
+                } else {
+                  setSearchQuery("");
+                  setHasSearched(false);
+                  setSearchResults([]);
+                }
+              }}
+            />
+          )}
+
+          {!searching && searchResults.length > 0 && (
+            <VStack gap={3}>
+              <HStack justify="between" align="center" wrap="wrap" gap={2}>
+                <Text type="supporting" color="secondary">
+                  Tìm thấy {searchResults.length} trích đoạn phù hợp
+                </Text>
+                {passageId && (
+                  <Text type="supporting" color="secondary">
+                    Chọn một trích đoạn khác để đổi nội dung đang xem bên dưới
+                  </Text>
+                )}
+              </HStack>
+
+              <VStack gap={2}>
+                {searchResults.map((item) => {
+                  const isSelected = passageId === item.passage_id;
+                  const isRestricted =
+                    item.status === "withdrawn" ||
                     item.status === "quarantined" ||
-                    item.is_tombstoned ? (
-                      <div
-                        data-testid={`search-result-restricted-${item.passage_id}`}
-                        style={{
-                          fontSize: 12.5,
-                          color: "var(--err-fg)",
-                          lineHeight: 1.45,
-                          fontStyle: "italic",
-                        }}
-                      >
-                        {item.status === "quarantined"
-                          ? "Nội dung đang bị cách ly để kiểm tra — không hiển thị trích đoạn."
-                          : "Nội dung đã bị thu hồi hoặc vô hiệu hóa — không hiển thị trích đoạn."}
-                      </div>
-                    ) : (
-                      <div
-                        style={{
-                          fontSize: 13,
-                          color: "var(--text-secondary)",
-                          lineHeight: 1.5,
-                          display: "-webkit-box",
-                          WebkitLineClamp: 2,
-                          WebkitBoxOrient: "vertical",
-                          overflow: "hidden",
-                        }}
-                      >
-                        {normalizeVi(item.content)}
-                      </div>
-                    )}
-                  </button>
-                );
-              })}
-            </div>
-          </div>
-        )}
-      </section>
+                    item.is_tombstoned;
+                  return (
+                    <ClickableCard
+                      key={item.passage_id}
+                      data-testid={`search-result-card-${item.passage_id}`}
+                      label={`${normalizeVi(item.title)} — ${normalizeVi(item.clause_ref)}`}
+                      onClick={() => handleSelectPassage(item)}
+                      variant={isSelected ? "blue" : "muted"}
+                      padding={3}
+                    >
+                      <VStack gap={1.5}>
+                        <HStack justify="between" align="center" wrap="wrap" gap={2}>
+                          <Text weight="semibold">{normalizeVi(item.title)}</Text>
+                          <HStack align="center" gap={1.5}>
+                            {isSelected && <Token label="Đang xem" size="sm" color="blue" />}
+                            <LifecycleBadge status={item.status} />
+                          </HStack>
+                        </HStack>
+
+                        <Text type="supporting" color="secondary">
+                          {normalizeVi(item.clause_ref)} (tr. {item.page_number}) · Hiệu lực từ{" "}
+                          {formatVnDate(item.effective_from)}
+                          {item.effective_to ? ` đến ${formatVnDate(item.effective_to)}` : ""}
+                        </Text>
+
+                        {isRestricted ? (
+                          <Banner
+                            status="error"
+                            collapsible={false}
+                            data-testid={`search-result-restricted-${item.passage_id}`}
+                            title={
+                              item.status === "quarantined"
+                                ? "Nội dung đang bị cách ly để kiểm tra — không hiển thị trích đoạn."
+                                : "Nội dung đã bị thu hồi hoặc vô hiệu hóa — không hiển thị trích đoạn."
+                            }
+                          />
+                        ) : (
+                          <Text as="p" type="supporting" color="secondary" maxLines={2}>
+                            {normalizeVi(item.content)}
+                          </Text>
+                        )}
+                      </VStack>
+                    </ClickableCard>
+                  );
+                })}
+              </VStack>
+            </VStack>
+          )}
+        </VStack>
+      </Card>
 
       {error && (
-        <div
+        <Banner
+          status="error"
+          collapsible={false}
           role="alert"
-          className="ckpa-card"
-          style={{
-            backgroundColor: "var(--err-bg)",
-            borderColor: "var(--err-border)",
-            color: "var(--err-fg)",
-            padding: "12px 16px",
-            fontSize: 13,
-          }}
-        >
-          <strong>Không thể xác minh tài liệu:</strong> {error}
-        </div>
-      )}
-
-      {!passageId && !hasSearched && !searching && !error && (
-        <EmptyState
-          icon="document"
-          title="Chưa chọn trích đoạn tài liệu"
-          description="Nhập từ khóa vào ô tìm kiếm phía trên hoặc mở trực tiếp một trích dẫn từ trang Tra cứu."
+          title="Không thể xác minh tài liệu"
+          description={error}
         />
       )}
 
+      {!passageId && !hasSearched && !searching && !error && (
+        <Card padding={6}>
+          <EmptyState
+            icon="document"
+            title="Chưa chọn trích đoạn tài liệu"
+            description="Nhập từ khóa vào ô tìm kiếm phía trên hoặc mở trực tiếp một trích dẫn từ trang Tra cứu."
+          />
+        </Card>
+      )}
+
       {passageId && loading && (
-        <div className="ckpa-evidence-grid">
+        <Grid columns={{ minWidth: 300, max: 2 }} gap={4}>
           <SkeletonCard lines={4} label="Đang tải nội dung trích đoạn" />
           <SkeletonCard lines={4} label="Đang tải thông tin tài liệu nguồn" />
-        </div>
+        </Grid>
       )}
 
       {passage && !loading && (
-        <>
+        <VStack gap={4}>
           {isWithdrawnOrStale && (
-            <div
+            <Card
+              variant="red"
+              padding={4}
               role="alert"
               data-testid="evidence-withdrawn-banner"
-              className="ckpa-card"
-              style={{
-                backgroundColor: "var(--err-bg)",
-                borderColor: "var(--err-border)",
-                color: "var(--err-fg)",
-                display: "flex",
-                justifyContent: "space-between",
-                alignItems: "center",
-                flexWrap: "wrap",
-                gap: 12,
-                padding: "14px 16px",
-              }}
             >
-              <div style={{ display: "flex", alignItems: "flex-start", gap: 10, flex: "1 1 320px" }}>
-                <svg
-                  width="18"
-                  height="18"
-                  viewBox="0 0 24 24"
-                  fill="none"
-                  stroke="currentColor"
-                  strokeWidth="2.2"
-                  strokeLinecap="round"
-                  strokeLinejoin="round"
-                  aria-hidden="true"
-                  style={{ flexShrink: 0, marginTop: 2 }}
-                >
-                  <path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3Z" />
-                  <line x1="12" y1="9" x2="12" y2="13" />
-                  <line x1="12" y1="17" x2="12.01" y2="17" />
-                </svg>
-                <div style={{ display: "grid", gap: 2 }}>
-                  <strong style={{ fontSize: 13.5 }}>
-                    {passage.status === "withdrawn" || passage.is_tombstoned
-                      ? "Tài liệu này đã bị thu hồi"
-                      : "Phiên bản này đã được thay thế"}
-                  </strong>
-                  <span style={{ fontSize: 13 }}>
-                    Không dùng nội dung này cho giao dịch hiện tại.
-                    {activeSupersedingVersion
-                      ? ` Phiên bản mới hơn hiện có: ${activeSupersedingVersion.document_version_id}.`
-                      : ""}
-                  </span>
-                  {(passage.status === "withdrawn" || passage.is_tombstoned) && (
-                    <span style={{ fontSize: 12.5 }}>
-                      {normalizeVi(passage.title)} · {normalizeVi(passage.clause_ref)} (tr.{" "}
-                      {passage.page_number}) · Hiệu lực: {formatVnDate(passage.effective_from)}
-                      {passage.effective_to ? ` → ${formatVnDate(passage.effective_to)}` : ""}
-                    </span>
-                  )}
-                </div>
-              </div>
+              <HStack justify="between" align="center" wrap="wrap" gap={3}>
+                <HStack align="start" gap={3}>
+                  <Icon icon="warning" color="error" size="md" />
+                  <VStack gap={1}>
+                    <Heading level={3}>
+                      {passage.status === "withdrawn" || passage.is_tombstoned
+                        ? "Tài liệu này đã bị thu hồi"
+                        : "Phiên bản này đã được thay thế"}
+                    </Heading>
+                    <Text as="p">
+                      Không dùng nội dung này cho giao dịch hiện tại.
+                      {activeSupersedingVersion
+                        ? ` Phiên bản mới hơn hiện có: ${activeSupersedingVersion.document_version_id}.`
+                        : ""}
+                    </Text>
+                    {(passage.status === "withdrawn" || passage.is_tombstoned) && (
+                      <Text as="p" type="supporting" color="secondary">
+                        {normalizeVi(passage.title)} · {normalizeVi(passage.clause_ref)} (tr.{" "}
+                        {passage.page_number}) · Hiệu lực: {formatVnDate(passage.effective_from)}
+                        {passage.effective_to ? ` → ${formatVnDate(passage.effective_to)}` : ""}
+                      </Text>
+                    )}
+                  </VStack>
+                </HStack>
 
-              {activeSupersedingVersion && (
-                <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-                  <button
-                    type="button"
-                    className="ckpa-btn ckpa-btn-danger ckpa-btn-sm"
-                    disabled={jumpingVersionId === activeSupersedingVersion.document_version_id}
-                    onClick={() => void handleJumpToVersion(activeSupersedingVersion)}
-                  >
-                    {jumpingVersionId === activeSupersedingVersion.document_version_id
-                      ? "Đang mở..."
-                      : activeSupersedingVersion.status === "effective"
-                        ? `Mở bản đang hiệu lực (${activeSupersedingVersion.document_version_id})`
-                        : `Xem bản thay thế (${activeSupersedingVersion.document_version_id})`}
-                  </button>
-                  <a href="#lineage-table" className="ckpa-btn ckpa-btn-secondary ckpa-btn-sm">
-                    Xem lịch sử
-                  </a>
-                </div>
-              )}
-            </div>
+                {activeSupersedingVersion && (
+                  <HStack align="center" wrap="wrap" gap={2}>
+                    <Button
+                      label={
+                        jumpingVersionId === activeSupersedingVersion.document_version_id
+                          ? "Đang mở..."
+                          : activeSupersedingVersion.status === "effective"
+                            ? `Mở bản đang hiệu lực (${activeSupersedingVersion.document_version_id})`
+                            : `Xem bản thay thế (${activeSupersedingVersion.document_version_id})`
+                      }
+                      variant="destructive"
+                      size="sm"
+                      isLoading={jumpingVersionId === activeSupersedingVersion.document_version_id}
+                      isDisabled={jumpingVersionId === activeSupersedingVersion.document_version_id}
+                      onClick={() => void handleJumpToVersion(activeSupersedingVersion)}
+                    />
+                    <Button
+                      label="Xem lịch sử"
+                      variant="secondary"
+                      size="sm"
+                      href="#lineage-table"
+                    />
+                  </HStack>
+                )}
+              </HStack>
+            </Card>
           )}
 
           {!isWithdrawnOrStale && isUnpublishedState && (
-            <div
+            <Banner
+              status="info"
+              collapsible={false}
               role="note"
-              className="ckpa-card"
-              style={{
-                backgroundColor: "var(--crit-bg)",
-                borderColor: "var(--crit-border)",
-                color: "var(--crit-fg)",
-                padding: "12px 16px",
-                fontSize: 13,
-              }}
-            >
-              {passage.status === "scheduled"
-                ? `Phiên bản này đã lên lịch và chỉ bắt đầu có hiệu lực từ ngày ${formatVnDate(passage.effective_from)}. Chưa áp dụng cho giao dịch hôm nay.`
-                : "Trích đoạn này đang ở trạng thái nội bộ chưa phát hành (bản nháp, chờ duyệt hoặc cách ly). Chỉ dùng để rà soát quản trị."}
-            </div>
+              title="Trạng thái nội bộ chưa phát hành"
+              description={
+                passage.status === "scheduled"
+                  ? `Phiên bản này đã lên lịch và chỉ bắt đầu có hiệu lực từ ngày ${formatVnDate(passage.effective_from)}. Chưa áp dụng cho giao dịch hôm nay.`
+                  : "Trích đoạn này đang ở trạng thái nội bộ chưa phát hành (bản nháp, chờ duyệt hoặc cách ly). Chỉ dùng để rà soát quản trị."
+              }
+            />
           )}
 
-          <div className="ckpa-evidence-grid">
-            <section className="ckpa-card" style={{ display: "grid", gap: 12 }}>
-              <div
-                style={{
-                  display: "flex",
-                  justifyContent: "space-between",
-                  alignItems: "flex-start",
-                  gap: 10,
-                  flexWrap: "wrap",
-                }}
-              >
-                <h2 style={{ margin: 0, fontSize: 16, fontWeight: 600 }}>
-                  {normalizeVi(passage.title)}
-                </h2>
-                <LifecycleBadge status={passage.status} />
-              </div>
+          <Grid columns={{ minWidth: 300, max: 2 }} gap={4} align="start">
+            <Card padding={4}>
+              <VStack gap={3}>
+                <HStack justify="between" align="start" wrap="wrap" gap={2}>
+                  <Heading level={2}>{normalizeVi(passage.title)}</Heading>
+                  <LifecycleBadge status={passage.status} />
+                </HStack>
 
-              {withdrawnFailClosed || passage.status === "withdrawn" || passage.is_tombstoned ? (
-                <div
-                  style={{
-                    padding: "12px 14px",
-                    borderLeft: "3px solid var(--err-border)",
-                    backgroundColor: "var(--err-bg)",
-                    color: "var(--err-fg)",
-                    borderRadius: "0 8px 8px 0",
-                    lineHeight: 1.65,
-                    fontSize: 13.5,
-                  }}
-                >
-                  Nội dung nguyên văn không được hiển thị do phiên bản tài liệu này đã bị thu hồi
-                  (fail-closed). Vui lòng đối chiếu metadata nguồn bên cạnh hoặc mở phiên bản đang
-                  hiệu lực trong Lịch sử phiên bản bên dưới.
-                </div>
-              ) : (
-                <blockquote
-                  style={{
-                    margin: 0,
-                    padding: "12px 14px",
-                    borderLeft: "3px solid var(--brand-accent)",
-                    backgroundColor: "var(--brand-accent-soft)",
-                    borderRadius: "0 8px 8px 0",
-                    whiteSpace: "pre-wrap",
-                    lineHeight: 1.7,
-                    fontSize: 13.5,
-                    color: "var(--text-primary)",
-                  }}
-                >
-                  {normalizeVi(passage.content)}
-                </blockquote>
-              )}
-            </section>
+                {withdrawnFailClosed ||
+                passage.status === "withdrawn" ||
+                passage.is_tombstoned ? (
+                  <Banner
+                    status="error"
+                    collapsible={false}
+                    title="Nội dung đã bị chặn (fail-closed)"
+                    description="Nội dung nguyên văn không được hiển thị do phiên bản tài liệu này đã bị thu hồi (fail-closed). Vui lòng đối chiếu metadata nguồn bên cạnh hoặc mở phiên bản đang hiệu lực trong Lịch sử phiên bản bên dưới."
+                  />
+                ) : (
+                  <Blockquote>
+                    <Text as="p" style={{ whiteSpace: "pre-wrap" }}>
+                      {normalizeVi(passage.content)}
+                    </Text>
+                  </Blockquote>
+                )}
+              </VStack>
+            </Card>
 
-            <section className="ckpa-card" style={{ display: "grid", gap: 10 }}>
-              <h3
-                style={{
-                  margin: 0,
-                  fontSize: 13.5,
-                  fontWeight: 600,
-                  color: "var(--text-secondary)",
-                }}
-              >
-                Thông tin tài liệu nguồn
-              </h3>
-              <dl
-                style={{
-                  display: "grid",
-                  gridTemplateColumns: "auto 1fr",
-                  gap: "6px 12px",
-                  margin: 0,
-                  fontSize: 12.5,
-                }}
-              >
-                <dt style={{ color: "var(--text-muted)" }}>Mã trích đoạn</dt>
-                <dd style={{ margin: 0 }}>
-                  <code>{passage.passage_id}</code>
-                </dd>
-                <dt style={{ color: "var(--text-muted)" }}>Tài liệu</dt>
-                <dd style={{ margin: 0 }}>
-                  <code>{passage.document_id}</code> · <code>{passage.document_version_id}</code>
-                </dd>
-                <dt style={{ color: "var(--text-muted)" }}>Điều khoản</dt>
-                <dd style={{ margin: 0 }}>
-                  {normalizeVi(passage.clause_ref)} (tr. {passage.page_number})
-                </dd>
-                <dt style={{ color: "var(--text-muted)" }}>Hiệu lực</dt>
-                <dd style={{ margin: 0 }}>
-                  {formatVnDate(passage.effective_from)} →{" "}
-                  {passage.effective_to ? formatVnDate(passage.effective_to) : "Không giới hạn"}
-                </dd>
-                <dt style={{ color: "var(--text-muted)" }}>Đối tượng áp dụng</dt>
-                <dd style={{ margin: 0 }}>{passage.audience.join(", ") || "—"}</dd>
-                <dt style={{ color: "var(--text-muted)" }}>Phụ lục</dt>
-                <dd style={{ margin: 0 }}>
-                  {passage.has_essential_attachments ? "Đầy đủ" : "Thiếu phụ lục"}
-                </dd>
-                <dt style={{ color: "var(--text-muted)" }}>Nguồn gốc</dt>
-                <dd style={{ margin: 0, wordBreak: "break-all" }}>
-                  <code>{passage.source_ref}</code>
-                </dd>
-                {lineage && (
-                  <>
-                    <dt style={{ color: "var(--text-muted)" }}>Đơn vị phụ trách</dt>
-                    <dd style={{ margin: 0 }}>
-                      {normalizeVi(lineage.owner)} ·{" "}
-                      {AUTHORITY_TIER_LABELS[lineage.authority_tier] ?? lineage.authority_tier} (
-                      {POLICY_FAMILY_LABELS[lineage.policy_family] ?? lineage.policy_family})
-                    </dd>
-                  </>
-                )}
-                {snapshotAge?.snapshot_age_hours != null && (
-                  <>
-                    <dt style={{ color: "var(--text-muted)" }}>Độ tuổi dữ liệu</dt>
-                    <dd
-                      style={{
-                        margin: 0,
-                        color: snapshotAge.is_stale ? "var(--err-fg)" : "var(--ok-fg)",
-                        fontWeight: 500,
-                      }}
-                    >
-                      {snapshotAge.snapshot_age_hours} giờ
-                      {snapshotAge.is_stale ? " (Cần cập nhật)" : ""}
-                    </dd>
-                  </>
-                )}
-              </dl>
-            </section>
-          </div>
+            <Card padding={4}>
+              <VStack gap={3}>
+                <Heading level={3}>Thông tin tài liệu nguồn</Heading>
+                <MetadataList columns={1}>
+                  <MetadataListItem label="Mã trích đoạn">
+                    <Code>{passage.passage_id}</Code>
+                  </MetadataListItem>
+                  <MetadataListItem label="Tài liệu">
+                    <HStack wrap="wrap" gap={1} align="center">
+                      <Code>{passage.document_id}</Code>
+                      <Text color="secondary">·</Text>
+                      <Code>{passage.document_version_id}</Code>
+                    </HStack>
+                  </MetadataListItem>
+                  <MetadataListItem label="Điều khoản">
+                    <Text>
+                      {normalizeVi(passage.clause_ref)} (tr. {passage.page_number})
+                    </Text>
+                  </MetadataListItem>
+                  <MetadataListItem label="Hiệu lực">
+                    <Text>
+                      {formatVnDate(passage.effective_from)} →{" "}
+                      {passage.effective_to
+                        ? formatVnDate(passage.effective_to)
+                        : "Không giới hạn"}
+                    </Text>
+                  </MetadataListItem>
+                  <MetadataListItem label="Đối tượng áp dụng">
+                    <Text>{passage.audience.join(", ") || "—"}</Text>
+                  </MetadataListItem>
+                  <MetadataListItem label="Phụ lục">
+                    <Text>
+                      {passage.has_essential_attachments ? "Đầy đủ" : "Thiếu phụ lục"}
+                    </Text>
+                  </MetadataListItem>
+                  <MetadataListItem label="Nguồn gốc">
+                    <Text type="code" wordBreak="break-all">
+                      {passage.source_ref}
+                    </Text>
+                  </MetadataListItem>
+                  {lineage && (
+                    <MetadataListItem label="Đơn vị phụ trách">
+                      <Text>
+                        {normalizeVi(lineage.owner)} ·{" "}
+                        {AUTHORITY_TIER_LABELS[lineage.authority_tier] ?? lineage.authority_tier} (
+                        {POLICY_FAMILY_LABELS[lineage.policy_family] ?? lineage.policy_family})
+                      </Text>
+                    </MetadataListItem>
+                  )}
+                  {snapshotAge?.snapshot_age_hours != null && (
+                    <MetadataListItem label="Độ tuổi dữ liệu">
+                      <StatusBadge
+                        tone={snapshotAge.is_stale ? "err" : "ok"}
+                        label={`${snapshotAge.snapshot_age_hours} giờ${snapshotAge.is_stale ? " (Cần cập nhật)" : ""}`}
+                        dot={false}
+                      />
+                    </MetadataListItem>
+                  )}
+                </MetadataList>
+              </VStack>
+            </Card>
+          </Grid>
 
           {lineage && lineage.versions.length > 0 && (
-            <section
-              id="lineage-table"
-              className="ckpa-card"
-              style={{ display: "grid", gap: 10 }}
-            >
-              <h3 style={{ margin: 0, fontSize: 14, fontWeight: 600 }}>Lịch sử phiên bản</h3>
-              <div className="ckpa-table-wrap">
-                <table className="ckpa-table">
-                  <thead>
-                    <tr>
-                      <th scope="col">Phiên bản</th>
-                      <th scope="col">Trạng thái</th>
-                      <th scope="col">Hiệu lực từ</th>
-                      <th scope="col">Đến ngày</th>
-                      <th scope="col">Thời điểm ghi nhận</th>
-                      <th scope="col">Thay thế cho</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {lineage.versions.map((entry) => {
-                      const isCurrent = entry.document_version_id === passage.document_version_id;
-                      const isRecommendedActive =
-                        isWithdrawnOrStale &&
-                        activeSupersedingVersion?.document_version_id ===
-                          entry.document_version_id;
-                      return (
-                        <tr
-                          key={entry.document_version_id}
-                          style={{
-                            backgroundColor: isCurrent ? "var(--ok-bg)" : undefined,
-                          }}
-                        >
-                          <td>
-                            <div
-                              style={{
-                                display: "flex",
-                                alignItems: "center",
-                                gap: 6,
-                                flexWrap: "wrap",
-                              }}
-                            >
-                              <code>{entry.document_version_id}</code>
-                              {isCurrent && (
-                                <span
-                                  className="ckpa-chip"
-                                  style={{ padding: "1px 6px", fontSize: 11 }}
-                                >
-                                  đang xem
-                                </span>
+            <Card id="lineage-table" padding={4}>
+              <VStack gap={3}>
+                <Heading level={3}>Lịch sử phiên bản</Heading>
+                <ScrollableArea axis="inline" label="Lịch sử phiên bản tài liệu">
+                  <Table density="compact" dividers="rows" hasHover>
+                    <TableHeader>
+                      <TableRow>
+                        <TableHeaderCell>Phiên bản</TableHeaderCell>
+                        <TableHeaderCell>Trạng thái</TableHeaderCell>
+                        <TableHeaderCell>Hiệu lực từ</TableHeaderCell>
+                        <TableHeaderCell>Đến ngày</TableHeaderCell>
+                        <TableHeaderCell>Thời điểm ghi nhận</TableHeaderCell>
+                        <TableHeaderCell>Thay thế cho</TableHeaderCell>
+                      </TableRow>
+                    </TableHeader>
+                    <TableBody>
+                      {lineage.versions.map((entry) => {
+                        const isCurrent =
+                          entry.document_version_id === passage.document_version_id;
+                        const isRecommendedActive =
+                          isWithdrawnOrStale &&
+                          activeSupersedingVersion?.document_version_id ===
+                            entry.document_version_id;
+                        return (
+                          <TableRow key={entry.document_version_id}>
+                            <TableCell>
+                              <HStack align="center" wrap="wrap" gap={1.5}>
+                                <Code>{entry.document_version_id}</Code>
+                                {isCurrent && <Token label="đang xem" size="sm" color="green" />}
+                                {isRecommendedActive && (
+                                  <Button
+                                    label={
+                                      jumpingVersionId === entry.document_version_id
+                                        ? "Đang mở..."
+                                        : "Mở bản này"
+                                    }
+                                    variant="secondary"
+                                    size="sm"
+                                    isLoading={jumpingVersionId === entry.document_version_id}
+                                    isDisabled={jumpingVersionId === entry.document_version_id}
+                                    onClick={() => void handleJumpToVersion(entry)}
+                                  />
+                                )}
+                              </HStack>
+                            </TableCell>
+                            <TableCell>
+                              <LifecycleBadge status={entry.status} />
+                            </TableCell>
+                            <TableCell>
+                              <Code color="secondary">{formatVnDate(entry.effective_from)}</Code>
+                            </TableCell>
+                            <TableCell>
+                              <Code color="secondary">
+                                {entry.effective_to ? formatVnDate(entry.effective_to) : "—"}
+                              </Code>
+                            </TableCell>
+                            <TableCell>
+                              <Code color="secondary">
+                                {formatVnDateTime(entry.recorded_at)}
+                              </Code>
+                            </TableCell>
+                            <TableCell>
+                              {entry.supersedes ? (
+                                <Code color="secondary">{entry.supersedes}</Code>
+                              ) : (
+                                <Text color="secondary">—</Text>
                               )}
-                              {isRecommendedActive && (
-                                <button
-                                  type="button"
-                                  className="ckpa-btn ckpa-btn-secondary ckpa-btn-sm"
-                                  disabled={jumpingVersionId === entry.document_version_id}
-                                  onClick={() => void handleJumpToVersion(entry)}
-                                >
-                                  {jumpingVersionId === entry.document_version_id
-                                    ? "Đang mở..."
-                                    : "Mở bản này"}
-                                </button>
-                              )}
-                            </div>
-                          </td>
-                          <td>
-                            <LifecycleBadge status={entry.status} />
-                          </td>
-                          <td className="mono">{formatVnDate(entry.effective_from)}</td>
-                          <td className="mono">
-                            {entry.effective_to ? formatVnDate(entry.effective_to) : "—"}
-                          </td>
-                          <td className="mono">{formatVnDateTime(entry.recorded_at)}</td>
-                          <td>{entry.supersedes ? <code>{entry.supersedes}</code> : "—"}</td>
-                        </tr>
-                      );
-                    })}
-                  </tbody>
-                </table>
-              </div>
-            </section>
+                            </TableCell>
+                          </TableRow>
+                        );
+                      })}
+                    </TableBody>
+                  </Table>
+                </ScrollableArea>
+              </VStack>
+            </Card>
           )}
-        </>
+        </VStack>
       )}
-    </div>
+    </VStack>
   );
 }
 

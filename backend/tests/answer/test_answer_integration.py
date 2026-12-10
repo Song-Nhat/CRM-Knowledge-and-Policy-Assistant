@@ -18,6 +18,7 @@ from src.modules.answer.models import AnswerCitationRecord, AnswerPackageRecord
 from src.modules.answer.schemas import AnswerCitation
 from src.modules.audit.models import AuditLog, UsageCostMeter
 from src.modules.knowledge.change_impact import ChangeImpactService
+from src.modules.knowledge.ingestion.models import ImportBatch
 from src.modules.knowledge.ingestion.service import IngestionService
 from src.modules.knowledge.models import ChangeImpactReport, Document, DocumentVersion, Passage
 from src.modules.policy.models import CriticalField, Policy, PolicyVersion
@@ -156,6 +157,7 @@ async def test_post_answer_persists_record_and_withdraw_marks_it_stale() -> None
             AnswerPackageRecord.__table__,
             AnswerCitationRecord.__table__,
             ChangeImpactReport.__table__,
+            ImportBatch.__table__,
         ],
     )
     now = datetime(2026, 11, 6, 2, 0, tzinfo=UTC)

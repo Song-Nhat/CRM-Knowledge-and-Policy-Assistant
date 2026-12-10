@@ -62,6 +62,18 @@ class AdminOpsSummaryResponse(BaseModel):
     corpus_max_documents: int
     corpus_max_passages: int
     corpus_max_critical_fields: int
+    active_passages_count: int = 0
+    indexed_passages_count: int = 0
+    embedding_provider_configured: bool = False
+
+
+class VectorReindexResponse(BaseModel):
+    """Dispatched vector indexing batch telemetry for DRIFT-04 visibility."""
+
+    dispatched_versions: int
+    unindexed_passages_before: int
+    embedding_provider_configured: bool
+    message: str
 
 
 class UptimeProbeResponse(BaseModel):

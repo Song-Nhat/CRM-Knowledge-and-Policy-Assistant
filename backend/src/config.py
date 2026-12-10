@@ -24,6 +24,7 @@ class Settings(BaseSettings):
     LLM_API_KEY: str = ""
     LLM_MODEL: str = "gpt-4o"
     LLM_BASE_URL: str = ""
+    LLM_REASONING_EFFORT: str = ""
     LLM_MAX_INPUT_TOKENS: int = 6000
     LLM_MAX_OUTPUT_TOKENS: int = 900
     LLM_MAX_CALLS_PER_MONTH: int = 2000

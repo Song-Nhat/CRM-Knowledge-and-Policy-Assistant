@@ -2,6 +2,7 @@
 
 import html
 import inspect
+import logging
 import re
 import time
 import uuid
@@ -56,7 +57,7 @@ from src.shared.contracts import (
     ValidationGatePort,
 )
 from src.shared.enums import AnswerStatus, PolicyLifecycleStatus, UserRole
-from src.shared.exceptions import AccessDenied
+from src.shared.exceptions import AccessDenied, ConfigurationError, O1OptionDisabledError
 from src.shared.injection_guard import (
     UntrustedSource,
     any_injection_detected,
@@ -89,6 +90,7 @@ _OUT_OF_SCOPE_MARKERS: tuple[tuple[str, str], ...] = (
     ("sửa chữa thiết bị", "Hướng dẫn sửa chữa/an toàn thiết bị nằm ngoài phạm vi (ANS 07)."),
 )
 
+logger = logging.getLogger(__name__)
 _BACKEND_ROOT = Path(__file__).resolve().parents[3]
 _REPO_ROOT = Path(__file__).resolve().parents[4]
 
@@ -408,7 +410,7 @@ class AnswerOrchestratorService:
         for candidate in candidates:
             if candidate.is_file():
                 return registry.get_snapshot(candidate, validate_contract=True)
-        raise FileNotFoundError(f"Answer system prompt file not found: {raw_path}")
+        raise ConfigurationError(f"Answer system prompt file not found: {raw_path}")
 
     def load_system_prompt(self, prompt_path: str | Path | None = None) -> str:
         """Load the authoritative Vietnamese system prompt with atomic mtime-safe caching."""
@@ -483,7 +485,7 @@ class AnswerOrchestratorService:
     ) -> tuple[bool, CustomerContextO1 | None, str]:
         """Enforce Option O1 Base Scope lock and enrich 6-dim scope when O1 is enabled."""
         if request.o1_context is not None and not settings.ENABLE_O1_CONTEXT_IMPORT:
-            raise AccessDenied("O1_OPTION_DISABLED_IN_BASE_SCOPE")
+            raise O1OptionDisabledError("O1_OPTION_DISABLED_IN_BASE_SCOPE")
 
         if not settings.ENABLE_O1_CONTEXT_IMPORT:
             return False, None, request.scope
@@ -725,7 +727,8 @@ class AnswerOrchestratorService:
         if request.allow_future_preview and not (user.roles & _FUTURE_PREVIEW_ALLOWED_ROLES):
             raise AccessDenied(
                 "FUTURE_PREVIEW_FORBIDDEN: Chỉ Policy Owner, Steward hoặc Administrator "
-                "mới được xem trước chính sách chưa hiệu lực (SEC 01)."
+                "mới được xem trước chính sách chưa hiệu lực (SEC 01).",
+                error_code="FUTURE_PREVIEW_FORBIDDEN",
             )
         prior_question_for_followup: str | None = None
         if request.task_id and db is not None:
@@ -914,7 +917,11 @@ class AnswerOrchestratorService:
             pre_query_embedding: Sequence[float] | None = None
             try:
                 pre_query_embedding = await self._query_embedder(llm_question)
-            except Exception:
+            except Exception as exc:
+                logger.warning(
+                    "query_embedding_fallback stage=pre_retrieval error_type=%s",
+                    type(exc).__name__,
+                )
                 pre_query_embedding = None
             pre_retrieved_passages = await _invoke_retrieval_search(
                 self._retrieval_port,
@@ -1048,7 +1055,11 @@ class AnswerOrchestratorService:
             query_embedding: Sequence[float] | None = None
             try:
                 query_embedding = await self._query_embedder(llm_question)
-            except Exception:
+            except Exception as exc:
+                logger.warning(
+                    "query_embedding_fallback stage=retrieval error_type=%s",
+                    type(exc).__name__,
+                )
                 query_embedding = None
             passages = await _invoke_retrieval_search(
                 self._retrieval_port,

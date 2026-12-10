@@ -483,7 +483,7 @@ async def _run_live_http_round(
                 for uid in P4_CONCURRENT_USER_IDS[:concurrency]:
                     tok_resp = await client.post(
                         "/api/v1/identity/token",
-                        json={"id_token": f"sso:songnhat:g1:{uid}"},
+                        json={"id_token": f"sso:songnhat:{uid}"},
                     )
                     tok_resp.raise_for_status()
                     token = str(tok_resp.json()["access_token"])

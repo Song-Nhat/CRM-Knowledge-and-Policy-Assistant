@@ -771,6 +771,11 @@ class AuditService:
         outcome: PilotEffortOutcome | None = None,
         pilot_arm: PilotArm | None = None,
     ) -> list[PilotEffortLog]:
+        if date_from is not None and date_to is not None and date_from > date_to:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail="date_from must be less than or equal to date_to.",
+            )
         stmt = select(PilotEffortLog)
         if not (user.roles & EFFORT_LOG_PRIVILEGED_ROLES):
             stmt = stmt.where(PilotEffortLog.actor_id == user.user_id)

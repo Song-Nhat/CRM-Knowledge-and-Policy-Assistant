@@ -49,6 +49,10 @@ class TimestampMixin:
 
 
 async def get_db():
-    """Yield an async SQLAlchemy session per request."""
+    """Yield an async SQLAlchemy session per request, rolling back on unhandled errors."""
     async with AsyncSessionLocal() as session:
-        yield session
+        try:
+            yield session
+        except Exception:
+            await session.rollback()
+            raise

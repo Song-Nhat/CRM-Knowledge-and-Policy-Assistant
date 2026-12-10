@@ -769,8 +769,11 @@ class RetrievalService:
                     for rank, (pid, dist) in enumerate(pg_rows, start=1)
                     if dist is not None and (1.0 - float(dist)) > 0.0
                 }
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.warning(
+                    "retrieval_auxiliary_rank_fallback mode=pgvector error_type=%s",
+                    type(exc).__name__,
+                )
 
         try:
             emb_stmt = select(
@@ -797,7 +800,11 @@ class RetrievalService:
                     vec_scores.append((sim, str(pid)))
             vec_scores.sort(key=lambda item: (-item[0], item[1]))
             return {pid: rank for rank, (_, pid) in enumerate(vec_scores, start=1)}
-        except Exception:
+        except Exception as exc:
+            logger.warning(
+                "retrieval_auxiliary_rank_fallback mode=cosine_fallback error_type=%s",
+                type(exc).__name__,
+            )
             return {}
 
     async def _compute_pg_trgm_ranks(
@@ -830,7 +837,11 @@ class RetrievalService:
                 for rank, (pid, sim) in enumerate(rows, start=1)
                 if sim is not None and float(sim) > 0.0
             }
-        except Exception:
+        except Exception as exc:
+            logger.warning(
+                "retrieval_auxiliary_rank_fallback mode=pg_trgm error_type=%s",
+                type(exc).__name__,
+            )
             return {}
 
     def _fuse_and_sort_ranked(

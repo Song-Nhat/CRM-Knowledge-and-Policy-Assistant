@@ -1,8 +1,16 @@
 /**
  * Shared Vietnamese formatting, lifecycle metadata, scope labels, PII guard, and internal summary builder.
  */
-import type { StatusTone } from "../components/ui/StatusBadge";
-import type { AnswerPackage, PolicyLifecycleStatus } from "../types/answer";
+import type { AnswerPackage, PolicyLifecycleStatus, StatusTone } from "../types/answer";
+
+export type IsoDateString = `${number}${number}${number}${number}-${number}${number}-${number}${number}`;
+
+/** Validate and narrow a YYYY-MM-DD date string for Astryx DateInput. */
+export function toIsoDateString(value?: string | null): IsoDateString | undefined {
+  if (!value) return undefined;
+  const trimmed = value.trim();
+  return /^\d{4}-\d{2}-\d{2}$/.test(trimmed) ? (trimmed as IsoDateString) : undefined;
+}
 
 const VN_TIMEZONE = "Asia/Ho_Chi_Minh";
 
@@ -107,25 +115,48 @@ export const SCOPE_VALUE_LABELS_VI: Record<string, string> = {
   all: "Tất cả",
   unspecified: "Chưa chỉ định",
   SN: "SongNhat",
+  sn: "SongNhat",
   HCM: "TP. HCM",
+  hcm: "TP. HCM",
   HN: "Hà Nội",
+  hn: "Hà Nội",
   DN: "Đà Nẵng",
+  dn: "Đà Nẵng",
   sales: "Kinh doanh",
+  technical_sales: "Kinh doanh Kỹ thuật",
+  inside_sales: "Kinh doanh Nội bộ",
+  service_engineer: "Kỹ sư Dịch vụ",
   crm: "Quản trị CRM",
   cskh: "Chăm sóc KH / Bảo hành",
   cs: "Chăm sóc KH",
   warranty: "Bảo hành",
+  warranty_claim: "Yêu cầu bảo hành",
   manager: "Quản lý",
   B2B: "B2B",
+  b2b: "B2B",
+  b2b_key_account: "B2B Key Account",
   B2C: "B2C",
+  b2c: "B2C",
   VIP: "VIP",
+  vip: "VIP",
+  oem: "OEM",
+  distributor: "Nhà phân phối",
+  end_user: "Khách hàng cuối",
   industrial: "Thiết bị công nghiệp",
+  motor_3phase: "Động cơ 3 pha",
+  mv_inverter: "Biến tần trung thế",
+  servo: "Hệ thống Servo",
+  plc: "Bộ điều khiển PLC",
+  hmi: "Màn hình HMI",
+  automation_panel: "Tủ điện Tự động hóa",
   software: "Phần mềm",
   hardware: "Phần cứng",
   service: "Dịch vụ",
   all_commercial: "Thương mại chung",
   standard_quotation: "Báo giá tiêu chuẩn",
   standard_discount: "Chiết khấu tiêu chuẩn",
+  contract_conflict: "Xung đột hợp đồng",
+  contact_update: "Cập nhật liên hệ CRM",
   quote: "Báo giá",
   discount: "Chiết khấu",
   data_export: "Xuất dữ liệu",
@@ -140,7 +171,7 @@ export const SCOPE_LABELS_VI: Record<string, string> = {
 /** Resolve a human-readable Vietnamese label for a scope key or value. */
 export function formatScopeValueVi(value: string): string {
   const trimmed = value.trim();
-  return SCOPE_LABELS_VI[trimmed] ?? trimmed;
+  return SCOPE_LABELS_VI[trimmed] ?? SCOPE_LABELS_VI[trimmed.toLowerCase()] ?? trimmed;
 }
 
 // Aligned with backend/src/shared/pii_guard.py (VN mobile, landlines 024/028, email, 9/12-digit IDs).

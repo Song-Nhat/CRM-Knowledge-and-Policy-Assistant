@@ -1,27 +1,68 @@
 "use client";
 
-import Link from "next/link";
 import { useRouter, useSearchParams } from "next/navigation";
 import { Suspense, useEffect, useState, type FormEvent } from "react";
 
+import { Banner } from "@astryxdesign/core/Banner";
+import { Button } from "@astryxdesign/core/Button";
+import { Card } from "@astryxdesign/core/Card";
+import { Center } from "@astryxdesign/core/Center";
+import { Divider } from "@astryxdesign/core/Divider";
+import { Heading } from "@astryxdesign/core/Heading";
+import { HStack } from "@astryxdesign/core/HStack";
+import { Icon } from "@astryxdesign/core/Icon";
+import { Link } from "@astryxdesign/core/Link";
+import { Spinner } from "@astryxdesign/core/Spinner";
+import { Text } from "@astryxdesign/core/Text";
+import { TextInput } from "@astryxdesign/core/TextInput";
+import { VStack } from "@astryxdesign/core/VStack";
 import { StatusBadge } from "../../components/ui/StatusBadge";
 import {
   exchangeToken,
   formatApiError,
   getStoredAccessToken,
   getStoredUserProfile,
+  listDevUsers,
   subscribeAuthChange,
 } from "../../lib/api";
+import type { DevUserItem } from "../../types/answer";
 
 const SHOW_DEV_LOGIN =
   process.env.NODE_ENV !== "production" || process.env.NEXT_PUBLIC_ENABLE_DEV_LOGIN === "true";
 
-const G1_DEV_ACCOUNTS = [
-  { id: "p4-tra-my", label: "Trà My (Nhân viên tra cứu)", role: "reader" },
-  { id: "p2-huu-tai", label: "Hữu Tài (Chủ sở hữu chính sách)", role: "policy_owner" },
-  { id: "p3-chi-kha", label: "Chí Kha (Quản lý tri thức)", role: "steward" },
-  { id: "s5-ngoc-duy", label: "Ngọc Duy (Quản trị viên)", role: "administrator" },
-  { id: "p5-anh-khoa", label: "Anh Khoa (Quản trị & Bảo mật)", role: "administrator" },
+const ROLE_DEV_ACCOUNTS = [
+  { id: "reader", label: "reader (Nhân viên tra cứu)", role: "reader" },
+  { id: "policy_owner", label: "policy_owner (Chủ sở hữu chính sách)", role: "policy_owner" },
+  { id: "steward", label: "steward (Quản lý tri thức)", role: "steward" },
+  { id: "referral_handler", label: "referral_handler (Xử lý chuyển tuyến)", role: "referral_handler" },
+  { id: "administrator", label: "administrator (Quản trị viên)", role: "administrator" },
+  {
+    id: "privacy_security_owner",
+    label: "privacy_security_owner (Quyền riêng tư & Bảo mật)",
+    role: "privacy_security_owner",
+  },
+  {
+    id: "independent_evaluator",
+    label: "independent_evaluator (Kiểm định độc lập)",
+    role: "independent_evaluator",
+  },
+];
+
+const TEAM_DEV_ACCOUNTS = [
+  { id: "p1-my-van", label: "P1 · Mỹ Vân (Nhà tài trợ)", role: "reader,policy_owner" },
+  { id: "p2-huu-tai", label: "P2 · Hữu Tài (Chủ sở hữu chính sách)", role: "policy_owner" },
+  { id: "p3-chi-kha", label: "P3 · Chí Kha (Quản lý tri thức)", role: "steward" },
+  { id: "p4-tra-my", label: "P4 · Trà My (Nhân viên tra cứu)", role: "reader" },
+  {
+    id: "p5-anh-khoa",
+    label: "P5 · Anh Khoa (Quản trị & Bảo mật)",
+    role: "administrator,privacy_security_owner",
+  },
+  { id: "s1-hoang-tien", label: "S1 · Hoàng Tiến (Trưởng nhóm NCC)", role: "reader" },
+  { id: "s2-quoc-hung", label: "S2 · Quốc Hưng (Kỹ sư tích hợp)", role: "steward" },
+  { id: "s3-yen-nhi", label: "S3 · Yến Nhi (Kỹ sư ứng dụng)", role: "reader" },
+  { id: "s4-quy-hai", label: "S4 · Quý Hải (Kiểm định độc lập)", role: "independent_evaluator" },
+  { id: "s5-ngoc-duy", label: "S5 · Ngọc Duy (Vận hành & Quản trị)", role: "administrator" },
 ];
 
 function resolveNextPath(nextParam?: string | null): string {
@@ -48,6 +89,7 @@ function LoginPageContent() {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [signedInEmail, setSignedInEmail] = useState<string | null>(null);
+  const [dbDevUsers, setDbDevUsers] = useState<DevUserItem[]>([]);
 
   const isSessionExpired = searchParams.get("reason") === "expired";
 
@@ -61,6 +103,23 @@ function LoginPageContent() {
     };
     syncAuth();
     return subscribeAuthChange(syncAuth);
+  }, []);
+
+  useEffect(() => {
+    if (!SHOW_DEV_LOGIN) return;
+    let cancelled = false;
+    void listDevUsers()
+      .then((items) => {
+        if (!cancelled && Array.isArray(items) && items.length > 0) {
+          setDbDevUsers(items);
+        }
+      })
+      .catch(() => {
+        // Fallback to static dev buttons when dev-users is unavailable
+      });
+    return () => {
+      cancelled = true;
+    };
   }, []);
 
   async function doLogin(tokenValue: string) {
@@ -87,175 +146,162 @@ function LoginPageContent() {
   }
 
   return (
-    <div style={{ maxWidth: 480, margin: "16px auto", display: "grid", gap: 16 }}>
-      <div className="ckpa-card" style={{ padding: 24, display: "grid", gap: 16 }}>
-        <div style={{ display: "grid", gap: 8 }}>
-          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
-            <span
-              className="ckpa-brand-mark"
-              aria-hidden="true"
-              style={{ width: 34, height: 34, borderRadius: 8 }}
-            >
-              <svg
-                width="16"
-                height="16"
-                viewBox="0 0 24 24"
-                fill="none"
-                stroke="currentColor"
-                strokeWidth="2.4"
-              >
-                <path d="M12 2L2 7l10 5 10-5-10-5z" />
-                <path d="M2 17l10 5 10-5" />
-              </svg>
-            </span>
-            <StatusBadge tone="crit" label="Hệ thống nội bộ" dot={false} />
-          </div>
+    <VStack width="100%" maxWidth={520} gap={4}>
+      <Card padding={6} width="100%" elevation="low">
+        <VStack gap={4}>
+          <VStack gap={2}>
+            <HStack justify="between" align="center" gap={2}>
+              <Icon icon="info" color="accent" size="lg" />
+              <StatusBadge tone="crit" label="Hệ thống nội bộ" dot={false} />
+            </HStack>
 
-          <h1
-            style={{
-              margin: 0,
-              fontSize: 20,
-              fontWeight: 700,
-              color: "var(--brand-primary)",
-              letterSpacing: "-0.01em",
-            }}
-          >
-            Đăng nhập SongNhat CKPA
-          </h1>
-          <p style={{ margin: 0, fontSize: 13.5, color: "var(--text-secondary)", lineHeight: 1.55 }}>
-            Dùng mã xác thực nội bộ để tra cứu chính sách và quy trình CRM. Hệ thống áp dụng giới
-            hạn phiên hoạt động đồng thời trên toàn hệ thống theo cấu hình Pilot nội bộ.
-          </p>
-        </div>
+            <Heading level={1}>Đăng nhập SongNhat CKPA</Heading>
+            <Text as="p" color="secondary">
+              Dùng mã xác thực nội bộ để tra cứu chính sách và quy trình CRM. Hệ thống áp dụng giới
+              hạn phiên hoạt động đồng thời trên toàn hệ thống theo cấu hình Pilot nội bộ.
+            </Text>
+          </VStack>
 
-        {isSessionExpired && !signedInEmail && (
-          <div
-            role="alert"
-            data-testid="session-expired-banner"
-            style={{
-              background: "var(--warn-bg)",
-              border: "1px solid var(--warn-border)",
-              color: "var(--warn-fg)",
-              padding: "10px 12px",
-              borderRadius: "var(--radius-sm)",
-              fontSize: 13,
-              lineHeight: 1.5,
-            }}
-          >
-            Phiên đăng nhập trước đã hết hạn hoặc bị thu hồi. Vui lòng đăng nhập lại để tiếp tục.
-          </div>
-        )}
+          {isSessionExpired && !signedInEmail && (
+            <Banner
+              status="warning"
+              collapsible={false}
+              role="alert"
+              data-testid="session-expired-banner"
+              title="Phiên đăng nhập trước đã hết hạn hoặc bị thu hồi"
+              description="Vui lòng đăng nhập lại để tiếp tục."
+            />
+          )}
 
-        {signedInEmail && (
-          <div
-            style={{
-              background: "var(--ok-bg)",
-              border: "1px solid var(--ok-border)",
-              color: "var(--ok-fg)",
-              padding: "10px 12px",
-              borderRadius: "var(--radius-sm)",
-              fontSize: 13,
-              lineHeight: 1.5,
-            }}
-          >
-            Bạn đang đăng nhập với tài khoản <strong>{signedInEmail}</strong>. Mở ngay{" "}
-            <Link
-              href="/chat"
-              style={{ textDecoration: "underline", fontWeight: 600, color: "var(--ok-fg)" }}
-            >
-              Tra cứu chính sách
-            </Link>{" "}
-            hoặc đổi sang tài khoản khác bên dưới.
-          </div>
-        )}
+          {signedInEmail && (
+            <Banner
+              status="success"
+              collapsible={false}
+              title={`Đang đăng nhập: ${signedInEmail}`}
+              description={
+                <Text color="inherit">
+                  Mở ngay{" "}
+                  <Link href="/chat" hasUnderline color="inherit">
+                    Tra cứu chính sách
+                  </Link>{" "}
+                  hoặc đổi sang tài khoản khác bên dưới.
+                </Text>
+              }
+            />
+          )}
 
-        <form onSubmit={handleSubmit} style={{ display: "grid", gap: 14 }}>
-          <label
-            style={{
-              display: "grid",
-              gap: 6,
-              fontSize: 13,
-              fontWeight: 600,
-              color: "var(--text-primary)",
-            }}
-          >
-            <span>Mã xác thực SSO / OIDC</span>
-            <input
+          <VStack as="form" gap={4} onSubmit={handleSubmit}>
+            <TextInput
               type="password"
-              className="ckpa-input"
+              label="Mã xác thực SSO / OIDC"
               value={idToken}
-              onChange={(e) => setIdToken(e.target.value)}
+              onChange={(val) => setIdToken(val.slice(0, 4096))}
               placeholder={
                 SHOW_DEV_LOGIN
                   ? "Nhập mã SSO hoặc chọn tài khoản thử nghiệm bên dưới"
                   : "Nhập mã xác thực SSO / OIDC do hệ thống cấp"
               }
-              maxLength={4096}
               autoComplete="off"
-              disabled={loading}
+              isDisabled={loading}
+              status={error ? { type: "error", message: error } : undefined}
             />
-          </label>
 
-          {error && (
-            <div
-              role="alert"
-              style={{
-                background: "var(--err-bg)",
-                border: "1px solid var(--err-border)",
-                color: "var(--err-fg)",
-                padding: "10px 12px",
-                borderRadius: "var(--radius-sm)",
-                fontSize: 13,
-                wordBreak: "break-word",
-              }}
-            >
-              {error}
-            </div>
-          )}
+            {error && (
+              <Banner
+                status="error"
+                collapsible={false}
+                role="alert"
+                title="Xác thực không thành công"
+                description={error}
+              />
+            )}
 
-          <button
-            type="submit"
-            disabled={loading || idToken.trim().length < 16}
-            className="ckpa-btn ckpa-btn-primary"
-            style={{ width: "100%", minHeight: 40 }}
-          >
-            {loading ? "Đang xác thực..." : "Đăng nhập"}
-          </button>
-        </form>
-      </div>
+            <Button
+              type="submit"
+              label={loading ? "Đang xác thực..." : "Đăng nhập"}
+              variant="primary"
+              width="100%"
+              isLoading={loading}
+              isDisabled={loading || idToken.trim().length < 16}
+            />
+          </VStack>
+        </VStack>
+      </Card>
 
       {SHOW_DEV_LOGIN && (
-        <div className="ckpa-card" style={{ display: "grid", gap: 10 }}>
-          <div style={{ fontSize: 12.5, fontWeight: 600, color: "var(--text-secondary)" }}>
-            Chọn nhanh tài khoản (môi trường thử nghiệm nội bộ)
-          </div>
-          <div style={{ display: "flex", flexWrap: "wrap", gap: 8 }}>
-            {G1_DEV_ACCOUNTS.map((acc) => (
-              <button
-                key={acc.id}
-                type="button"
-                disabled={loading}
-                onClick={() => {
-                  const assertion = `sso:songnhat:g1:${acc.id}`;
-                  setIdToken(assertion);
-                  void doLogin(assertion);
-                }}
-                className="ckpa-chip"
-                style={{ borderColor: "var(--border-subtle)" }}
-              >
-                {acc.label}
-              </button>
-            ))}
-          </div>
-        </div>
+        <Card padding={4} width="100%">
+          <VStack gap={3}>
+            <Text type="label" weight="semibold" color="secondary">
+              Chọn nhanh theo Vai trò hệ thống (7 vai trò)
+            </Text>
+            <HStack wrap="wrap" gap={2}>
+              {ROLE_DEV_ACCOUNTS.map((acc) => (
+                <Button
+                  key={acc.id}
+                  label={acc.label}
+                  variant="secondary"
+                  size="sm"
+                  isDisabled={loading}
+                  tooltip={`sso:songnhat:${acc.id} (${acc.role})`}
+                  onClick={() => {
+                    const assertion = `sso:songnhat:${acc.id}`;
+                    setIdToken(assertion);
+                    void doLogin(assertion);
+                  }}
+                />
+              ))}
+            </HStack>
+
+            <Divider />
+
+            <Text type="label" weight="semibold" color="secondary">
+              {dbDevUsers.length > 0
+                ? `Tài khoản DB đang hoạt động (${dbDevUsers.length})`
+                : "Chọn nhanh theo 10 Thành viên dự án (P1–P5 & S1–S5)"}
+            </Text>
+            <HStack wrap="wrap" gap={2}>
+              {(dbDevUsers.length > 0
+                ? dbDevUsers.map((acc) => ({
+                    id: acc.user_id,
+                    label: `${acc.full_name} (${acc.roles.join(", ")})`,
+                    role: acc.roles.join(","),
+                  }))
+                : TEAM_DEV_ACCOUNTS
+              ).map((acc) => (
+                <Button
+                  key={acc.id}
+                  label={acc.label}
+                  variant="secondary"
+                  size="sm"
+                  isDisabled={loading}
+                  tooltip={`sso:songnhat:${acc.id} (${acc.role})`}
+                  onClick={() => {
+                    const assertion = `sso:songnhat:${acc.id}`;
+                    setIdToken(assertion);
+                    void doLogin(assertion);
+                  }}
+                />
+              ))}
+            </HStack>
+          </VStack>
+        </Card>
       )}
-    </div>
+    </VStack>
   );
 }
 
 export default function LoginPage() {
   return (
-    <Suspense fallback={<div style={{ padding: 24, fontSize: 13.5 }}>Đang tải trang đăng nhập...</div>}>
+    <Suspense
+      fallback={
+        <Center padding={6}>
+          <HStack gap={2} align="center">
+            <Spinner label="Đang tải trang đăng nhập..." />
+            <Text color="secondary">Đang tải trang đăng nhập...</Text>
+          </HStack>
+        </Center>
+      }
+    >
       <LoginPageContent />
     </Suspense>
   );
