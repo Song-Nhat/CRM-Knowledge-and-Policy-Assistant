@@ -1,6 +1,7 @@
 """Identity, 4-role IAM, session concurrency cap, and SEC 08 audit trail service."""
 
 import asyncio
+import inspect
 import json
 import logging
 import re
@@ -762,9 +763,11 @@ class IdentityService:
         if db is not None and hasattr(db, "execute"):
             db_count = 0
             try:
-                count_res = await db.execute(select(func.count(User.id)))
-                db_count = int(count_res.scalar_one() or 0)
-            except (SQLAlchemyError, OSError, TimeoutError, ValueError):
+                maybe_res = db.execute(select(func.count(User.id)))
+                if inspect.isawaitable(maybe_res):
+                    count_res = await maybe_res
+                    db_count = int(count_res.scalar_one() or 0)
+            except (SQLAlchemyError, OSError, TimeoutError, ValueError, TypeError):
                 db_count = 0
 
             if db_count > 0:

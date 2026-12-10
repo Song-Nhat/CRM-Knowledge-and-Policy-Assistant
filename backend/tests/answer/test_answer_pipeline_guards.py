@@ -471,10 +471,11 @@ def test_policy_service_scope_filter_eliminates_false_conflict_for_distinct_scop
         ),
     ]
 
-    # Without scope_filter -> both match -> conflict HOLD
+    # Without scope_filter -> distinct 6D scopes (b2b vs oem) do not falsely conflict
     unfiltered = svc.evaluate_policy_gate(candidates, requested_date=date(2026, 12, 6))
-    assert unfiltered.has_conflict is True
-    assert unfiltered.can_proceed is False
+    assert unfiltered.has_conflict is False
+    assert unfiltered.can_proceed is True
+    assert set(unfiltered.applicable_version_ids) == {"PV-003", "PV-003-OEM"}
 
     # With specific scope_filter -> only PV-003 matches -> proceeds cleanly
     filtered = svc.evaluate_policy_gate(
@@ -485,6 +486,22 @@ def test_policy_service_scope_filter_eliminates_false_conflict_for_distinct_scop
     assert filtered.has_conflict is False
     assert filtered.can_proceed is True
     assert filtered.applicable_version_ids == ("PV-003",)
+
+    # Overlapping 6D scopes (e.g. customer_group:all vs customer_group:b2b) still HOLD
+    overlapping = [
+        candidates[0],
+        ApplicabilityCandidate(
+            version_id="PV-003-ALL",
+            authority_tier=AuthorityTier.POLICY,
+            status=PolicyLifecycleStatus.EFFECTIVE,
+            effective_from=datetime(2026, 1, 1, tzinfo=UTC),
+            effective_to=None,
+            scope="company:SN;branch:all;role:sales;customer_group:all;product:industrial",
+        ),
+    ]
+    overlap_decision = svc.evaluate_policy_gate(overlapping, requested_date=date(2026, 12, 6))
+    assert overlap_decision.has_conflict is True
+    assert overlap_decision.can_proceed is False
 
 
 # ---------------------------------------------------------------------------
