@@ -290,6 +290,32 @@ def _build_g1_named_users_directory() -> dict[str, AuthenticatedUser]:
 G1_NAMED_USERS_DIRECTORY: dict[str, AuthenticatedUser] = _build_g1_named_users_directory()
 
 
+def _build_dev_role_users_directory() -> dict[str, AuthenticatedUser]:
+    """Build dev/test SSO accounts mapped 1-to-1 to each system UserRole."""
+    role_specs: list[tuple[UserRole, frozenset[str]]] = [
+        (UserRole.READER, frozenset({"reader", "sales", "cs", "warranty"})),
+        (UserRole.POLICY_OWNER, frozenset({"reader", "policy_owner"})),
+        (UserRole.STEWARD, frozenset({"reader", "steward"})),
+        (UserRole.REFERRAL_HANDLER, frozenset({"reader", "referral_handler"})),
+        (UserRole.ADMINISTRATOR, frozenset({"reader", "administrator"})),
+        (UserRole.PRIVACY_SECURITY_OWNER, frozenset({"reader", "privacy_security_owner"})),
+        (UserRole.INDEPENDENT_EVALUATOR, frozenset({"reader", "independent_evaluator"})),
+    ]
+    return {
+        role.value: AuthenticatedUser(
+            user_id=role.value,
+            email=f"{role.value}@songnhat.vn",
+            roles=frozenset({role}),
+            allowed_audiences=audiences,
+        )
+        for role, audiences in role_specs
+    }
+
+
+# shortcut: dev/test-only lookup kept separate from the 20-user pilot directory cap; remove when real OIDC replaces static SSO prefix.
+DEV_ROLE_USERS_DIRECTORY: dict[str, AuthenticatedUser] = _build_dev_role_users_directory()
+
+
 def create_access_token(
     user: AuthenticatedUser,
     *,

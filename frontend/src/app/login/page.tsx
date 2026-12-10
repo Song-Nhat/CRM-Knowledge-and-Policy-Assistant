@@ -16,12 +16,27 @@ import {
 const SHOW_DEV_LOGIN =
   process.env.NODE_ENV !== "production" || process.env.NEXT_PUBLIC_ENABLE_DEV_LOGIN === "true";
 
-const G1_DEV_ACCOUNTS = [
-  { id: "p4-tra-my", label: "Trà My (Nhân viên tra cứu)", role: "reader" },
-  { id: "p2-huu-tai", label: "Hữu Tài (Chủ sở hữu chính sách)", role: "policy_owner" },
-  { id: "p3-chi-kha", label: "Chí Kha (Quản lý tri thức)", role: "steward" },
-  { id: "s5-ngoc-duy", label: "Ngọc Duy (Quản trị viên)", role: "administrator" },
-  { id: "p5-anh-khoa", label: "Anh Khoa (Quản trị & Bảo mật)", role: "administrator" },
+const ROLE_DEV_ACCOUNTS = [
+  { id: "reader", label: "reader (Nhân viên tra cứu)", role: "reader" },
+  { id: "policy_owner", label: "policy_owner (Chủ sở hữu chính sách)", role: "policy_owner" },
+  { id: "steward", label: "steward (Quản lý tri thức)", role: "steward" },
+  { id: "referral_handler", label: "referral_handler (Xử lý chuyển tuyến)", role: "referral_handler" },
+  { id: "administrator", label: "administrator (Quản trị viên)", role: "administrator" },
+  { id: "privacy_security_owner", label: "privacy_security_owner (Quyền riêng tư & Bảo mật)", role: "privacy_security_owner" },
+  { id: "independent_evaluator", label: "independent_evaluator (Kiểm định độc lập)", role: "independent_evaluator" },
+];
+
+const TEAM_DEV_ACCOUNTS = [
+  { id: "p1-my-van", label: "P1 · Mỹ Vân (Nhà tài trợ)", role: "reader,policy_owner" },
+  { id: "p2-huu-tai", label: "P2 · Hữu Tài (Chủ sở hữu chính sách)", role: "policy_owner" },
+  { id: "p3-chi-kha", label: "P3 · Chí Kha (Quản lý tri thức)", role: "steward" },
+  { id: "p4-tra-my", label: "P4 · Trà My (Nhân viên tra cứu)", role: "reader" },
+  { id: "p5-anh-khoa", label: "P5 · Anh Khoa (Quản trị & Bảo mật)", role: "administrator,privacy_security_owner" },
+  { id: "s1-hoang-tien", label: "S1 · Hoàng Tiến (Trưởng nhóm NCC)", role: "reader" },
+  { id: "s2-quoc-hung", label: "S2 · Quốc Hưng (Kỹ sư tích hợp)", role: "steward" },
+  { id: "s3-yen-nhi", label: "S3 · Yến Nhi (Kỹ sư ứng dụng)", role: "reader" },
+  { id: "s4-quy-hai", label: "S4 · Quý Hải (Kiểm định độc lập)", role: "independent_evaluator" },
+  { id: "s5-ngoc-duy", label: "S5 · Ngọc Duy (Vận hành & Quản trị)", role: "administrator" },
 ];
 
 function resolveNextPath(nextParam?: string | null): string {
@@ -225,18 +240,42 @@ function LoginPageContent() {
       </div>
 
       {SHOW_DEV_LOGIN && (
-        <div className="ckpa-card" style={{ display: "grid", gap: 10 }}>
+        <div className="ckpa-card" style={{ display: "grid", gap: 12 }}>
           <div style={{ fontSize: 12.5, fontWeight: 600, color: "var(--text-secondary)" }}>
-            Chọn nhanh tài khoản (môi trường thử nghiệm nội bộ)
+            Chọn nhanh theo Vai trò hệ thống (7 vai trò)
           </div>
           <div style={{ display: "flex", flexWrap: "wrap", gap: 8 }}>
-            {G1_DEV_ACCOUNTS.map((acc) => (
+            {ROLE_DEV_ACCOUNTS.map((acc) => (
               <button
                 key={acc.id}
                 type="button"
                 disabled={loading}
+                title={`sso:songnhat:${acc.id} (${acc.role})`}
                 onClick={() => {
-                  const assertion = `sso:songnhat:g1:${acc.id}`;
+                  const assertion = `sso:songnhat:${acc.id}`;
+                  setIdToken(assertion);
+                  void doLogin(assertion);
+                }}
+                className="ckpa-chip"
+                style={{ borderColor: "var(--border-subtle)" }}
+              >
+                {acc.label}
+              </button>
+            ))}
+          </div>
+
+          <div style={{ fontSize: 12.5, fontWeight: 600, color: "var(--text-secondary)" }}>
+            Chọn nhanh theo 10 Thành viên dự án (P1–P5 &amp; S1–S5)
+          </div>
+          <div style={{ display: "flex", flexWrap: "wrap", gap: 8 }}>
+            {TEAM_DEV_ACCOUNTS.map((acc) => (
+              <button
+                key={acc.id}
+                type="button"
+                disabled={loading}
+                title={`sso:songnhat:${acc.id} (${acc.role})`}
+                onClick={() => {
+                  const assertion = `sso:songnhat:${acc.id}`;
                   setIdToken(assertion);
                   void doLogin(assertion);
                 }}

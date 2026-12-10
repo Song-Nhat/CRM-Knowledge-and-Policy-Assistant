@@ -506,7 +506,7 @@ async def _run_pipeline_benchmark(cases: list[WorkloadCase]) -> tuple[
     )
 
     tokens = [
-        identity_svc.exchange_token(f"sso:songnhat:g1:{uid}").access_token
+        identity_svc.exchange_token(f"sso:songnhat:{uid}").access_token
         for uid in P4_CONCURRENT_USER_IDS
     ]
     users = [G1_NAMED_USERS_DIRECTORY[uid] for uid in P4_CONCURRENT_USER_IDS]
@@ -741,7 +741,7 @@ async def _run_http_benchmark(
             for uid in P4_CONCURRENT_USER_IDS:
                 tok_resp = await client.post(
                     f"{root_url}/api/v1/identity/token",
-                    json={"id_token": f"sso:songnhat:g1:{uid}"},
+                    json={"id_token": f"sso:songnhat:{uid}"},
                     timeout=15.0,
                 )
                 tok_resp.raise_for_status()

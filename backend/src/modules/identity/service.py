@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import logging
 import re
 import threading
 import uuid
@@ -27,6 +28,7 @@ from src.modules.identity.schemas import (
     UserProfileResponse,
 )
 from src.shared.auth import (
+    DEV_ROLE_USERS_DIRECTORY,
     G1_NAMED_USERS_DIRECTORY,
     SECTION2_CORE_SYSTEM_ROLES,
     AuthenticatedUser,
@@ -38,7 +40,9 @@ from src.shared.auth import (
 )
 from src.shared.enums import UserRole
 
-SSO_ASSERTION_PREFIX = "sso:songnhat:g1:"
+logger = logging.getLogger(__name__)
+
+SSO_ASSERTION_PREFIX = "sso:songnhat:"
 ACTIVE_SESSIONS_REDIS_KEY = "ckpa:iam:active_sessions"
 MAX_SESSIONS_PER_USER = 5
 
@@ -121,14 +125,19 @@ class IdentityService:
             )
             commit_result = db.commit()
             if asyncio.iscoroutine(commit_result):
-                await commit_result
-        except Exception:
+                await asyncio.wait_for(commit_result, timeout=1.5)
+        except Exception as exc:
+            logger.warning(
+                "iam_audit_persist_failed action=%s error_type=%s",
+                action,
+                type(exc).__name__,
+            )
             rollback = getattr(db, "rollback", None)
             if callable(rollback):
                 try:
                     rollback_result = rollback()
                     if asyncio.iscoroutine(rollback_result):
-                        await rollback_result
+                        await asyncio.wait_for(rollback_result, timeout=1.0)
                 except Exception:
                     pass
 
@@ -382,7 +391,7 @@ class IdentityService:
                 detail="Named user directory exceeds PILOT_MAX_NAMED_USERS cap (20).",
             )
 
-        user = G1_NAMED_USERS_DIRECTORY.get(user_id)
+        user = G1_NAMED_USERS_DIRECTORY.get(user_id) or DEV_ROLE_USERS_DIRECTORY.get(user_id)
         if user is None:
             self._record_sec08_audit(
                 actor_id=user_id or "unknown",
