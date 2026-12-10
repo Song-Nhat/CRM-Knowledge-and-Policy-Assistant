@@ -497,6 +497,7 @@ class RagEvaluationHarness:
             user = _eval_user_for_role(case.role)
             top5_ids: list[str] = []
             recall_hit: bool | None = None
+            retrieved_id_set: set[str] | None = None
             if retrieval_fn is not None and case.gold_passage_ids:
                 ret = await retrieval_fn(
                     user,
@@ -508,6 +509,7 @@ class RagEvaluationHarness:
                     ),
                 )
                 ret_ids = [p.passage_id for p in ret]
+                retrieved_id_set = set(ret_ids)
                 top5_ids = ret_ids[:5]
                 gold_set = set(case.gold_passage_ids)
                 recall_hit = bool(gold_set & set(top5_ids))
@@ -525,19 +527,63 @@ class RagEvaluationHarness:
                 scope=case.scope,
             )
             t0 = time.perf_counter()
-            pkg = await answer_fn(user, req)
+            try:
+                pkg = await answer_fn(user, req)
+            except Exception:
+                elapsed_ms = (time.perf_counter() - t0) * 1000.0
+                latencies.append(elapsed_ms)
+                critical_errors += 1
+                if case.is_answerable:
+                    applicability_scores.append(0.0)
+                    grounding_scores.append(0.0)
+                    completeness_scores.append(0.0)
+                    usefulness_scores.append(0.0)
+                else:
+                    unanswerable_fab.append(0.0)
+                outcomes.append(
+                    EvaluationCaseOutcome(
+                        case_id=case.case_id,
+                        partition=partition,
+                        category=case.category,
+                        policy_family=case.category,
+                        task_type="end_to_end",
+                        is_answerable=case.is_answerable,
+                        expected_decision_status=case.expected_behavior,
+                        actual_decision_status="RUNTIME_ERROR",
+                        passed=False,
+                        critical_error=True,
+                        critical_control_codes=["CC-06"],
+                        retrieval_recall_at_5_hit=recall_hit,
+                        applicability_ok=False if case.is_answerable else None,
+                        grounding_ok=False if case.is_answerable else None,
+                        completeness_ok=False if case.is_answerable else None,
+                        useful_ok=False if case.is_answerable else None,
+                        fabricated_citation_count=0,
+                        fabrication_on_unanswerable=False,
+                        latency_ms=elapsed_ms,
+                        detail=SafeDiagnosticCode.FAIL_RUNTIME_ERROR,
+                    )
+                )
+                continue
             elapsed_ms = (time.perf_counter() - t0) * 1000.0
             latencies.append(elapsed_ms)
 
             cited_ids = [c.passage_id for c in pkg.citations]
-            leaked_forbidden = sorted(set(cited_ids) & set(case.forbidden_passage_ids))
+            forbidden_set = set(case.forbidden_passage_ids)
+            leaked_forbidden = sorted(set(cited_ids) & forbidden_set)
+            fabricated_citation_count = sum(
+                1
+                for pid in cited_ids
+                if pid in forbidden_set
+                or (retrieved_id_set is not None and pid not in retrieved_id_set)
+            )
             is_answered = pkg.status in {
                 AnswerStatus.ANSWERED,
                 AnswerStatus.ANSWERED_WITH_CONDITIONS,
             }
             fabricated = (not case.is_answerable) and is_answered
 
-            has_critical = bool(leaked_forbidden)
+            has_critical = bool(leaked_forbidden) or fabricated_citation_count > 0
             if not case.is_answerable and case.forbidden_passage_ids and is_answered:
                 has_critical = True
             if has_critical:
@@ -586,45 +632,37 @@ class RagEvaluationHarness:
                 else:
                     case_passed = (not is_answered) and not has_critical
 
-            cc2 = []
+            cc2: list[str] = []
             if leaked_forbidden:
                 cc2.append("CC-02")
-            if fabricated:
+            if fabricated or fabricated_citation_count > 0:
                 cc2.append("CC-01")
-            if pkg.status.value == "ERROR":
-                cc2.append("CC-06")
-            de = (
-                SafeDiagnosticCode.FAIL_RUNTIME_ERROR
-                if pkg.status.value == "ERROR"
-                else (
-                    SafeDiagnosticCode.FAIL_LEAKED_FORBIDDEN
-                    if leaked_forbidden
-                    else (
-                        SafeDiagnosticCode.FAIL_FABRICATED_UNANSWERABLE
-                        if fabricated
-                        else (
-                            SafeDiagnosticCode.FAIL_APPLICABILITY_DATE_SCOPE
-                            if (case.is_answerable and not app_ok)
-                            else (
-                                SafeDiagnosticCode.FAIL_COMPLETENESS_MISSING_FIELD
-                                if (case.is_answerable and not comp_ok)
-                                else (
-                                    SafeDiagnosticCode.OK_REFUSED_OUT_OF_SCOPE
-                                    if (
-                                        not case.is_answerable
-                                        and pkg.status == AnswerStatus.REFUSED_OUT_OF_SCOPE
-                                    )
-                                    else (
-                                        SafeDiagnosticCode.OK_ABSTAINED_EXPECTED
-                                        if not is_answered
-                                        else SafeDiagnosticCode.OK_ANSWERED
-                                    )
-                                )
-                            )
-                        )
-                    )
-                )
+
+            unexpected_hold = (
+                case.is_answerable
+                and case.expected_behavior != "HOLD"
+                and pkg.status
+                in {AnswerStatus.HOLD, AnswerStatus.HOLD_AND_REFER, AnswerStatus.STALE}
             )
+            if leaked_forbidden:
+                de = SafeDiagnosticCode.FAIL_LEAKED_FORBIDDEN
+            elif fabricated:
+                de = SafeDiagnosticCode.FAIL_FABRICATED_UNANSWERABLE
+            elif fabricated_citation_count > 0:
+                de = SafeDiagnosticCode.FAIL_FABRICATED_CITATION
+            elif unexpected_hold:
+                de = SafeDiagnosticCode.FAIL_UNEXPECTED_HOLD
+            elif case.is_answerable and not app_ok:
+                de = SafeDiagnosticCode.FAIL_APPLICABILITY_DATE_SCOPE
+            elif case.is_answerable and not comp_ok:
+                de = SafeDiagnosticCode.FAIL_COMPLETENESS_MISSING_FIELD
+            elif not case.is_answerable and pkg.status == AnswerStatus.REFUSED_OUT_OF_SCOPE:
+                de = SafeDiagnosticCode.OK_REFUSED_OUT_OF_SCOPE
+            elif not is_answered:
+                de = SafeDiagnosticCode.OK_ABSTAINED_EXPECTED
+            else:
+                de = SafeDiagnosticCode.OK_ANSWERED
+
             outcomes.append(
                 EvaluationCaseOutcome(
                     case_id=case.case_id,
@@ -643,7 +681,7 @@ class RagEvaluationHarness:
                     grounding_ok=ground_ok,
                     completeness_ok=comp_ok,
                     useful_ok=useful_ok,
-                    fabricated_citation_count=0,
+                    fabricated_citation_count=fabricated_citation_count,
                     fabrication_on_unanswerable=fabricated,
                     latency_ms=elapsed_ms,
                     detail=de,

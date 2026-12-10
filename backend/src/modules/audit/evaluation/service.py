@@ -18,6 +18,16 @@ from src.shared.auth import AuthenticatedUser, ensure_partition_access
 from src.shared.enums import EvalPartition, ReleaseGate
 
 
+def _parse_safe_diagnostic_code(raw: str | None) -> SafeDiagnosticCode | None:
+    """Safely parse persisted detail without failing on historical free-text rows."""
+    if not raw:
+        return None
+    try:
+        return SafeDiagnosticCode(raw)
+    except ValueError:
+        return None
+
+
 class EvaluationService:
     """Evaluates RFP Section 8 quantitative thresholds while isolating sealed_100."""
 
@@ -191,7 +201,7 @@ class EvaluationService:
                 is_answerable=row.is_answerable,
                 passed=row.passed,
                 critical_error=row.critical_error,
-                detail=SafeDiagnosticCode(row.detail) if row.detail else None,
+                detail=_parse_safe_diagnostic_code(row.detail),
             )
             for row in rows
         ]

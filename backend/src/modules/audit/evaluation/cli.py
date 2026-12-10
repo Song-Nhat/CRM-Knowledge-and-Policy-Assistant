@@ -58,6 +58,8 @@ async def _run_cli(args: argparse.Namespace) -> dict[str, object]:
         "rubric_version": "RUBRIC-G2-SEALED-V2.2",
         "partition": partition.value,
         "mode": report.mode,
+        "evaluation_scope": "retrieval_only",
+        "e2e_thresholds_evaluated": False,
         "total_rows_loaded": report.total_rows_loaded,
         "usable_cases": report.usable_cases,
         "skipped_locked_cases": report.skipped_locked_cases,
