@@ -54,7 +54,7 @@ async def _run_cli(args: argparse.Namespace) -> dict[str, object]:
     req = report.to_run_request(release_gate=ReleaseGate.G2)
     failures = EvaluationService().check_section8_thresholds(req)
     sanitized_cases = [c.model_dump(mode="json") for c in report.cases]
-    aggregate = {
+    aggregate: dict[str, object] = {
         "rubric_version": "RUBRIC-G2-SEALED-V2.2",
         "partition": partition.value,
         "mode": report.mode,
