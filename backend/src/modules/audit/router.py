@@ -39,7 +39,7 @@ async def get_restricted_audit_logs(
 
 @router.get("/cost-meter", response_model=CostMeterSummaryResponse)
 async def get_monthly_cost_meter(
-    month_key: str | None = Query(default=None, pattern=r"^\d{4}-\d{2}$"),
+    month_key: str | None = Query(default=None, pattern=r"^\d{4}-(0[1-9]|1[0-2])$"),
     db: AsyncSession = Depends(get_db),
     current_user: AuthenticatedUser = Depends(
         require_roles(UserRole.ADMINISTRATOR, UserRole.POLICY_OWNER)

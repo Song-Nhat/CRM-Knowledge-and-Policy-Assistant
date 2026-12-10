@@ -408,6 +408,8 @@ class SelectionService:
         if isinstance(raw, bool):
             raise ValueError(f"Boolean is not a valid numeric value: {raw}")
         if isinstance(raw, Decimal):
+            if not raw.is_finite():
+                raise ValueError(f"Non-finite decimal is not a valid numeric value: {raw}")
             return raw
         if isinstance(raw, int):
             return Decimal(raw)
@@ -507,8 +509,14 @@ class SelectionService:
             return any(actual_dec == self._parse_decimal(item) for item in items)
 
         if resolved_op == ComparisonOperator.BETWEEN:
+            if ";" not in target:
+                raise ValueError("BETWEEN threshold_value must use 'low;high' format.")
             low_s, high_s = [part.strip() for part in target.split(";", maxsplit=1)]
-            return self._parse_decimal(low_s) <= actual_dec <= self._parse_decimal(high_s)
+            low = self._parse_decimal(low_s)
+            high = self._parse_decimal(high_s)
+            if low > high:
+                raise ValueError("BETWEEN threshold_value requires low <= high.")
+            return low <= actual_dec <= high
 
         bound = self._parse_decimal(target)
         comparators = {

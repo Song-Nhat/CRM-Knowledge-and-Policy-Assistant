@@ -2,7 +2,7 @@
 
 from datetime import date
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 from src.modules.knowledge.schemas import PassageSummary
 from src.shared.enums import PolicyLifecycleStatus
@@ -18,6 +18,11 @@ class RetrievalSearchRequest(BaseModel):
     allow_future_preview: bool = False
     statuses: list[PolicyLifecycleStatus] | None = None
     top_k: int = Field(default=8, ge=1, le=8)
+
+    @field_validator("query", mode="before")
+    @classmethod
+    def _strip_query(cls, value: object) -> object:
+        return value.strip() if isinstance(value, str) else value
 
 
 class RetrievalSearchResponse(BaseModel):

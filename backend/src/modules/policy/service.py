@@ -27,6 +27,7 @@ from src.shared.enums import (
     PolicyLifecycleStatus,
     UserRole,
 )
+from src.shared.exceptions import AccessDenied, PolicyNotFound, PolicyWithdrawn
 from src.shared.scope import scope_matches_filter
 
 _PRIVILEGED_POLICY_ROLES: frozenset[UserRole] = frozenset(
@@ -220,6 +221,17 @@ class PolicyService:
             return False
         return True
 
+    @staticmethod
+    def _parse_finite_decimal(raw: str | Decimal, label: str) -> Decimal:
+        """Parse a finite Decimal value or raise ValueError without leaking internal reprs."""
+        try:
+            value = raw if isinstance(raw, Decimal) else Decimal(raw.strip())
+        except InvalidOperation as exc:
+            raise ValueError(f"{label} must be a valid finite decimal number.") from exc
+        if not value.is_finite():
+            raise ValueError(f"{label} must be a finite number (NaN/Infinity not allowed).")
+        return value
+
     def evaluate_numeric_threshold(
         self, operator: ComparisonOperator, actual: Decimal, target: str
     ) -> bool:
@@ -230,6 +242,7 @@ class PolicyService:
             if isinstance(actual, Decimal):
                 return actual.is_finite()
             return bool(str(actual).strip())
+        actual_val = self._parse_finite_decimal(actual, "actual_value")
         if operator == ComparisonOperator.IN:
             sep = ";" if ";" in target else ","
             items = [part.strip() for part in target.split(sep) if part.strip()]
@@ -238,22 +251,32 @@ class PolicyService:
             parsed_targets: set[Decimal] = set()
             for item in items:
                 try:
-                    parsed_targets.add(Decimal(item))
+                    item_val = Decimal(item)
                 except InvalidOperation:
                     return False
-            return actual in parsed_targets
+                if not item_val.is_finite():
+                    raise ValueError(
+                        "IN threshold_value items must be finite numbers "
+                        "(NaN/Infinity not allowed)."
+                    )
+                parsed_targets.add(item_val)
+            return actual_val in parsed_targets
         if operator == ComparisonOperator.BETWEEN:
             if ";" not in target:
                 raise ValueError("BETWEEN threshold_value must use 'low;high' format.")
             low_s, high_s = [part.strip() for part in target.split(";", maxsplit=1)]
-            return Decimal(low_s) <= actual <= Decimal(high_s)
-        bound = Decimal(target.strip())
+            low = self._parse_finite_decimal(low_s, "BETWEEN lower bound")
+            high = self._parse_finite_decimal(high_s, "BETWEEN upper bound")
+            if low > high:
+                raise ValueError("BETWEEN threshold_value requires low <= high.")
+            return low <= actual_val <= high
+        bound = self._parse_finite_decimal(target, "threshold_value")
         comparators = {
-            ComparisonOperator.LE: actual <= bound,
-            ComparisonOperator.LT: actual < bound,
-            ComparisonOperator.GE: actual >= bound,
-            ComparisonOperator.GT: actual > bound,
-            ComparisonOperator.EQ: actual == bound,
+            ComparisonOperator.LE: actual_val <= bound,
+            ComparisonOperator.LT: actual_val < bound,
+            ComparisonOperator.GE: actual_val >= bound,
+            ComparisonOperator.GT: actual_val > bound,
+            ComparisonOperator.EQ: actual_val == bound,
         }
         return comparators.get(operator, False)
 
@@ -282,6 +305,25 @@ class PolicyService:
         allow_historical: bool = False,
     ) -> list[CriticalFieldItem]:
         """Fetch deterministic structured critical fields guarded by audience & lifecycle RBAC."""
+        version = await db.get(PolicyVersion, policy_version_id)
+        if version is None:
+            raise PolicyNotFound(f"Policy version {policy_version_id} was not found.")
+        if version.status == PolicyLifecycleStatus.WITHDRAWN.value:
+            raise PolicyWithdrawn(
+                f"Policy version {policy_version_id} is withdrawn and cannot be viewed."
+            )
+
+        is_reader_only = not bool(user.roles & _PRIVILEGED_POLICY_ROLES)
+        allowed_reader_statuses = {PolicyLifecycleStatus.EFFECTIVE.value}
+        if allow_historical:
+            allowed_reader_statuses.add(PolicyLifecycleStatus.SUPERSEDED.value)
+        if is_reader_only and version.status not in allowed_reader_statuses:
+            if version.status == PolicyLifecycleStatus.SUPERSEDED.value:
+                raise AccessDenied("Superseded policy version requires explicit historical mode.")
+            raise AccessDenied(
+                f"Reader cannot access policy version in '{version.status}' lifecycle state."
+            )
+
         rows = (
             await db.execute(
                 select(CriticalField).where(
@@ -291,11 +333,6 @@ class PolicyService:
                 )
             )
         ).scalars().all()
-
-        is_reader_only = not bool(user.roles & _PRIVILEGED_POLICY_ROLES)
-        allowed_reader_statuses = {PolicyLifecycleStatus.EFFECTIVE.value}
-        if allow_historical:
-            allowed_reader_statuses.add(PolicyLifecycleStatus.SUPERSEDED.value)
 
         visible_rows: list[CriticalField] = []
         for r in rows:

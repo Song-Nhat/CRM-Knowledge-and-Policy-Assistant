@@ -1,6 +1,6 @@
 """Pydantic schemas for Chinese-Wall evaluation runs and Section 8 threshold gates."""
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 from src.shared.enums import EvalPartition, ReleaseGate
 
@@ -51,6 +51,12 @@ class EvaluationRunCreateRequest(BaseModel):
     usefulness_rate: float = Field(..., ge=0.0, le=1.0)
     fabrication_on_unanswerable_rate: float = Field(..., ge=0.0, le=1.0)
     notes: str | None = Field(default=None, max_length=2000)
+
+    @model_validator(mode="after")
+    def _validate_error_bounds(self) -> "EvaluationRunCreateRequest":
+        if self.critical_control_errors > self.total_cases:
+            raise ValueError("critical_control_errors cannot exceed total_cases.")
+        return self
 
 
 class EvaluationRunResponse(BaseModel):

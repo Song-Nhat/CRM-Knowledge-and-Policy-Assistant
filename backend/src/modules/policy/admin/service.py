@@ -487,7 +487,7 @@ class AdminService:
             f"doc_cache_keys:{document_version_id}",
             f"search_index_keys:{document_version_id}",
         ]
-        client = redis.from_url(settings.REDIS_URL, socket_connect_timeout=2, socket_timeout=2)
+        client = redis.from_url(settings.REDIS_URL, socket_connect_timeout=0.5, socket_timeout=0.5)
         try:
             now_vn = datetime.now(ZoneInfo(settings.APP_TIMEZONE)).isoformat()
             client.set(f"ckpa:withdrawn:pv:{policy_version_id}", now_vn)
@@ -537,12 +537,26 @@ class AdminService:
                 broker=settings.CELERY_BROKER_URL,
                 backend=settings.CELERY_RESULT_BACKEND,
             )
-            async_result = await asyncio.to_thread(
-                purge_app.send_task,
-                "src.tasks.index_task.withdraw_and_purge_cache",
-                args=(policy_version_id, document_version_id),
+            purge_app.conf.broker_connection_retry = False
+            purge_app.conf.broker_connection_max_retries = 0
+            purge_app.conf.broker_transport_options = {
+                "socket_connect_timeout": 0.5,
+                "socket_timeout": 0.5,
+                "max_retries": 0,
+            }
+            async_result = await asyncio.wait_for(
+                asyncio.to_thread(
+                    purge_app.send_task,
+                    "src.tasks.index_task.withdraw_and_purge_cache",
+                    args=(policy_version_id, document_version_id),
+                    retry=False,
+                ),
+                timeout=1.5,
             )
-            task_payload = await asyncio.to_thread(async_result.get, timeout=5.0)
+            task_payload = await asyncio.wait_for(
+                asyncio.to_thread(async_result.get, timeout=3.0),
+                timeout=3.5,
+            )
             if isinstance(task_payload, dict):
                 raw_elapsed = task_payload.get("elapsed_seconds")
                 return {
@@ -554,11 +568,12 @@ class AdminService:
                     "source": "celery_worker",
                 }
             return {"source": "celery_queued_no_worker_reply"}
-        except (KombuError, CeleryError, TimeoutError) as exc:
+        except (KombuError, CeleryError, TimeoutError, OSError) as exc:
             logging.getLogger(__name__).warning(
-                "withdrawal_cache_purge_celery_failed_attempting_direct_redis",
-                exc_info=exc,
-                extra={"policy_version_id": policy_version_id},
+                "withdrawal_cache_purge_celery_failed_attempting_direct_redis "
+                "policy_version_id=%s error_type=%s",
+                policy_version_id,
+                type(exc).__name__,
             )
             try:
                 return await asyncio.to_thread(
@@ -566,7 +581,7 @@ class AdminService:
                     policy_version_id,
                     document_version_id,
                 )
-            except redis.RedisError as redis_exc:
+            except (redis.RedisError, OSError, TimeoutError) as redis_exc:
                 self._emergency_disabled = True
                 self._emergency_disable_reason = (
                     "OPS 05 fail-closed: both Celery broker and direct Redis purge failed."
@@ -671,7 +686,7 @@ class AdminService:
             client, should_close = self._get_emergency_redis_client()
             try:
                 client.set(settings.EMERGENCY_DISABLE_CACHE_KEY, payload_json)
-            except redis.RedisError:
+            except (redis.RedisError, OSError, TimeoutError):
                 if not should_close:
                     self._reset_emergency_redis_client()
                 raise
@@ -679,11 +694,11 @@ class AdminService:
                 if should_close:
                     client.close()
 
-        redis_error: redis.RedisError | None = None
+        redis_error: Exception | None = None
         try:
             await asyncio.to_thread(_write_emergency_disable_redis)
             redis_persisted = True
-        except redis.RedisError as exc:
+        except (redis.RedisError, OSError, TimeoutError) as exc:
             if not disabled:
                 raise AuthorityUnavailable(
                     "OPS 05 fail-closed: cannot clear emergency disable while Redis is unavailable."
@@ -744,7 +759,7 @@ class AdminService:
             client, should_close = self._get_emergency_redis_client()
             try:
                 return client.get(settings.EMERGENCY_DISABLE_CACHE_KEY)
-            except redis.RedisError:
+            except (redis.RedisError, OSError, TimeoutError):
                 if not should_close:
                     self._reset_emergency_redis_client()
                 raise
@@ -785,7 +800,7 @@ class AdminService:
                         "referral_endpoint": "/api/v1/referral",
                         "source": "redis_raw",
                     }
-        except redis.RedisError:
+        except (redis.RedisError, OSError, TimeoutError):
             if settings.APP_ENV.strip().lower() in {"production", "staging"}:
                 return {
                     "disabled": True,
@@ -879,14 +894,14 @@ class AdminService:
                             t_probes = int(raw_total or 0)
                             h_probes = int(raw_healthy or 0)
                         counts_ok = True
-                    except redis.RedisError as exc:
+                    except (redis.RedisError, OSError, TimeoutError) as exc:
                         r_ok = False
                         h_ok = False
                         logging.getLogger(__name__).warning(
-                            "ops06_uptime_redis_counter_unavailable_using_database",
-                            exc_info=exc,
+                            "ops06_uptime_redis_counter_unavailable_using_database error_type=%s",
+                            type(exc).__name__,
                         )
-            except redis.RedisError:
+            except (redis.RedisError, OSError, TimeoutError):
                 r_ok = False
                 h_ok = False
             finally:

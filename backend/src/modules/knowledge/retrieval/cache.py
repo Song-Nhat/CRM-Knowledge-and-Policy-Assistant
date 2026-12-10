@@ -448,11 +448,11 @@ class PermissionScopedRetrievalCache:
             try:
                 client.incr(_REDIS_EPOCH_KEY)
                 self._clear_redis_backoff()
-            except (redis.RedisError, OSError) as exc:
+            except (redis.RedisError, OSError, TimeoutError) as exc:
                 logger.warning(
-                    "retrieval_cache_redis_epoch_bump_failed",
-                    exc_info=exc,
-                    extra={"epoch_key": _REDIS_EPOCH_KEY},
+                    "retrieval_cache_redis_epoch_bump_failed epoch_key=%s error_type=%s",
+                    _REDIS_EPOCH_KEY,
+                    type(exc).__name__,
                 )
                 self._note_redis_failure(client)
         return count
