@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from datetime import date
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, status
 from pydantic import BaseModel, Field
 
 from src.modules.policy.schemas import ApplicabilityCandidate, CriticalFieldItem
@@ -13,6 +13,7 @@ from src.modules.policy.selection.service import SelectionService
 from src.shared.auth import AuthenticatedUser, get_current_user
 from src.shared.contracts import PolicyGateDecision
 from src.shared.enums import UserRole
+from src.shared.exceptions import AccessDenied
 
 router = APIRouter(tags=["Selection"])
 
@@ -99,12 +100,10 @@ async def run_selection(
     - Mandatory Hold decision (DAT 04/05/08, OPS 03)
     """
     if body.allow_future_preview and not (current_user.roles & _FUTURE_PREVIEW_ALLOWED_ROLES):
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail=(
-                "FUTURE_PREVIEW_FORBIDDEN: Chỉ policy_owner, steward hoặc "
-                "administrator mới được xem trước phiên bản SCHEDULED."
-            ),
+        raise AccessDenied(
+            "FUTURE_PREVIEW_FORBIDDEN: Chỉ policy_owner, steward hoặc "
+            "administrator mới được xem trước phiên bản SCHEDULED.",
+            error_code="FUTURE_PREVIEW_FORBIDDEN",
         )
 
     gate = _synthesise_gate(
