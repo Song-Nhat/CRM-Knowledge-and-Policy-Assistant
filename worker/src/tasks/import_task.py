@@ -5,14 +5,18 @@ import os
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
+import structlog
+from celery import Task
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from src.celery_app import app
+from src.tasks._error_handling import DEFAULT_MAX_RETRIES, handle_task_exception
 from src.tasks.index_task import _bump_retrieval_cache_epoch
 
 VN_TZ = ZoneInfo("Asia/Ho_Chi_Minh")
 DEFAULT_DATABASE_URL = "postgresql+asyncpg://ckpa:ckpa_pass@localhost:5432/ckpa_db"
+logger = structlog.get_logger(__name__)
 
 
 def _load_ingestion_service():
@@ -114,18 +118,48 @@ async def _check_staleness_async(
     }
 
 
-@app.task(name="src.tasks.import_task.run_batch_import")
-def run_batch_import(batch_id: str, source_type: str, batch_type: str) -> dict[str, object]:
+@app.task(
+    bind=True,
+    max_retries=DEFAULT_MAX_RETRIES,
+    name="src.tasks.import_task.run_batch_import",
+)
+def run_batch_import(
+    self: Task, batch_id: str, source_type: str, batch_type: str
+) -> dict[str, object]:
     """Process a validated UTF-8 CSV batch idempotently inside Base Scope limits."""
     database_url = os.getenv("DATABASE_URL", DEFAULT_DATABASE_URL)
-    return asyncio.run(
-        _run_batch_import_async(batch_id, source_type, batch_type, database_url)
-    )
+    try:
+        return asyncio.run(
+            _run_batch_import_async(batch_id, source_type, batch_type, database_url)
+        )
+    except Exception as exc:
+        handle_task_exception(
+            self,
+            exc,
+            logger=logger,
+            event="run_batch_import",
+            context={"batch_id": batch_id, "source_type": source_type, "batch_type": batch_type},
+        )
+        raise  # pragma: no cover - unreachable
 
 
-@app.task(name="src.tasks.import_task.check_staleness")
-def check_staleness() -> dict[str, object]:
+@app.task(
+    bind=True,
+    max_retries=DEFAULT_MAX_RETRIES,
+    name="src.tasks.import_task.check_staleness",
+)
+def check_staleness(self: Task) -> dict[str, object]:
     """Monitor corpus Snapshot Age against IMPORT_SNAPSHOT_STALENESS_HOURS (default 25h)."""
     threshold_hours = int(os.getenv("IMPORT_SNAPSHOT_STALENESS_HOURS", "25"))
     database_url = os.getenv("DATABASE_URL", DEFAULT_DATABASE_URL)
-    return asyncio.run(_check_staleness_async(database_url, threshold_hours))
+    try:
+        return asyncio.run(_check_staleness_async(database_url, threshold_hours))
+    except Exception as exc:
+        handle_task_exception(
+            self,
+            exc,
+            logger=logger,
+            event="check_staleness",
+            context={"threshold_hours": threshold_hours},
+        )
+        raise  # pragma: no cover - unreachable
