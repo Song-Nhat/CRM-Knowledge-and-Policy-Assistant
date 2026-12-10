@@ -640,6 +640,95 @@ async function setupApiMocks(page: Page) {
         json: { status: "withdrawn", stale_answers_marked: 3 },
       });
     }
+    if (method === "GET" && path.endsWith("/api/v1/identity/dev-users")) {
+      return route.fulfill({
+        json: [
+          {
+            user_id: "s5-ngoc-duy",
+            email: "ngoc.duy@songnhat.vn",
+            full_name: "Ngô Ngọc Duy",
+            roles: ["administrator"],
+          },
+          {
+            user_id: "p4-tra-my",
+            email: "tra.my@songnhat.vn",
+            full_name: "Phạm Trà My",
+            roles: ["reader"],
+          },
+        ],
+      });
+    }
+    if (method === "GET" && path.endsWith("/api/v1/selection/scope-options")) {
+      return route.fulfill({
+        json: {
+          dimensions: [
+            {
+              key: "company",
+              label_vi: "Công ty",
+              options: [
+                { value: "SN", label_vi: "SongNhat" },
+                { value: "all", label_vi: "Tất cả" },
+              ],
+            },
+            {
+              key: "branch",
+              label_vi: "Chi nhánh",
+              options: [
+                { value: "all", label_vi: "Tất cả" },
+                { value: "HCM", label_vi: "TP. HCM" },
+                { value: "HN", label_vi: "Hà Nội" },
+              ],
+            },
+            {
+              key: "role",
+              label_vi: "Vai trò",
+              options: [
+                { value: "all", label_vi: "Tất cả" },
+                { value: "sales", label_vi: "Kinh doanh" },
+                { value: "cskh", label_vi: "Chăm sóc KH / Bảo hành" },
+              ],
+            },
+            {
+              key: "customer_category",
+              label_vi: "Nhóm KH",
+              options: [
+                { value: "all", label_vi: "Tất cả" },
+                { value: "b2b", label_vi: "B2B" },
+                { value: "b2c", label_vi: "B2C" },
+              ],
+            },
+            {
+              key: "product",
+              label_vi: "Sản phẩm",
+              options: [
+                { value: "all", label_vi: "Tất cả" },
+                { value: "industrial", label_vi: "Thiết bị công nghiệp" },
+              ],
+            },
+            {
+              key: "transaction_scope",
+              label_vi: "Phạm vi GD",
+              options: [
+                { value: "all", label_vi: "Tất cả" },
+                { value: "standard_discount", label_vi: "Chiết khấu tiêu chuẩn" },
+              ],
+            },
+          ],
+          source: "corpus_db",
+        },
+      });
+    }
+    if (method === "POST" && path.endsWith("/api/v1/admin/reindex-embeddings")) {
+      return route.fulfill({
+        status: 202,
+        json: {
+          dispatched_versions: 11,
+          unindexed_passages_before: 12,
+          embedding_provider_configured: true,
+          message: "Đã gửi 11 phiên bản tài liệu vào hàng đợi lập chỉ mục pgvector.",
+        },
+      });
+    }
 
     return route.fulfill({ status: 404, json: { detail: `Unmocked ${method} ${path}` } });
   });
@@ -1490,4 +1579,120 @@ test("Login page displays expired-session alert when redirected with ?reason=exp
   await page.goto("/login?reason=expired");
   await expect(page.getByTestId("session-expired-banner")).toBeVisible();
   await expect(page.getByTestId("session-expired-banner")).toContainText(/hết hạn|thu hồi/i);
+});
+
+test("Admin Users (/admin/users): lists DB users, creates user, checks SoD & soft-deactivates via 2-step ConfirmDialog, and blocks reader", async ({
+  page,
+}) => {
+  const usersState = [
+    {
+      user_id: "s5-ngoc-duy",
+      email: "ngoc.duy@songnhat.vn",
+      full_name: "Ngô Ngọc Duy",
+      company: "SN",
+      branch: "all",
+      department: "ops",
+      is_active: true,
+      roles: ["administrator"],
+      allowed_audiences: ["reader", "administrator"],
+    },
+    {
+      user_id: "p4-tra-my",
+      email: "tra.my@songnhat.vn",
+      full_name: "Phạm Trà My",
+      company: "SN",
+      branch: "HCM",
+      department: "sales",
+      is_active: true,
+      roles: ["reader"],
+      allowed_audiences: ["reader", "sales"],
+    },
+  ];
+
+  await page.route("**/api/v1/identity/users**", async (route) => {
+    const req = route.request();
+    const method = req.method();
+    const url = new URL(req.url());
+    const path = url.pathname;
+    if (method === "GET" && path.endsWith("/api/v1/identity/users")) {
+      return route.fulfill({
+        json: {
+          items: usersState,
+          total: usersState.length,
+          active_count: usersState.filter((u) => u.is_active).length,
+          max_named_users: 20,
+        },
+      });
+    }
+    if (method === "POST" && path.endsWith("/api/v1/identity/users")) {
+      const body = req.postDataJSON() as {
+        user_id: string;
+        email: string;
+        full_name: string;
+        company: string;
+        branch: string;
+        department: string;
+        roles: string[];
+        allowed_audiences: string[];
+      };
+      const created = { ...body, is_active: true };
+      usersState.push(created);
+      return route.fulfill({ status: 201, json: created });
+    }
+    if (method === "POST" && /\/api\/v1\/identity\/users\/.+\/status$/.test(path)) {
+      const targetId = path.split("/").slice(-2)[0];
+      const body = req.postDataJSON() as { is_active: boolean };
+      const idx = usersState.findIndex((u) => u.user_id === targetId);
+      if (idx >= 0) {
+        usersState[idx] = { ...usersState[idx], is_active: body.is_active };
+        return route.fulfill({ json: usersState[idx] });
+      }
+    }
+    return route.fallback();
+  });
+
+  await seedAuthSession(page, MOCK_USER_PROFILE);
+  await page.goto("/admin/users");
+
+  await expect(page.getByTestId("active-users-kpi")).toContainText("2 / 20");
+  await expect(page.getByTestId("iam-users-table")).toContainText("Phạm Trà My");
+
+  // Create new user & verify client SoD check
+  await page.getByTestId("create-user-button").click();
+  const createDialog = page.getByRole("dialog", { name: "Tạo tài khoản IAM mới" });
+  await expect(createDialog).toBeVisible();
+  await createDialog.getByLabel(/Mã tài khoản/).fill("sales-dn-01");
+  await createDialog.getByLabel(/Email doanh nghiệp/).fill("sales.dn01@songnhat.vn");
+  await createDialog.getByLabel(/Họ và tên/).fill("Trần Kinh Doanh DN");
+
+  // Trigger SoD warning by adding independent_evaluator alongside reader
+  await createDialog.getByRole("checkbox", { name: /independent_evaluator/ }).check();
+  await expect(createDialog).toContainText("RULE-11-05");
+  await expect(createDialog.getByRole("button", { name: "Tạo tài khoản" })).toBeDisabled();
+  await createDialog.getByRole("checkbox", { name: /independent_evaluator/ }).uncheck();
+
+  await createDialog.getByRole("button", { name: "Tạo tài khoản" }).click();
+  await expect(createDialog).toBeHidden();
+  await expect(page.getByTestId("iam-users-table")).toContainText("sales-dn-01");
+
+  // 2-step ConfirmDialog deactivate user
+  const readerRow = page.getByTestId("user-row-p4-tra-my");
+  await readerRow.getByRole("button", { name: "Vô hiệu hóa" }).click();
+  const deactivateDialog = page.getByRole("dialog", { name: /Vô hiệu hóa tài khoản p4-tra-my/ });
+  await expect(deactivateDialog).toBeVisible();
+  await deactivateDialog.getByRole("checkbox").check();
+  await deactivateDialog.getByLabel(/Lý do kiểm toán/).fill("Nhân viên chuyển công tác");
+  await deactivateDialog.getByRole("button", { name: "Xác nhận vô hiệu hóa" }).click();
+  await expect(deactivateDialog).toBeHidden();
+
+  // Reader role gets 403 block notice
+  await seedAuthSession(page, {
+    ...MOCK_USER_PROFILE,
+    user_id: "p4-tra-my",
+    email: "tra.my@songnhat.vn",
+    roles: ["reader"],
+    allowed_audiences: ["reader", "sales"],
+  });
+  await page.goto("/admin/users");
+  await expect(page.getByTestId("admin-users-forbidden")).toBeVisible();
 });

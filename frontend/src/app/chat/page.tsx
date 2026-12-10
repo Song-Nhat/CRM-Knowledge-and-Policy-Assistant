@@ -46,6 +46,7 @@ import {
   askPolicyQuestion,
   createLocalReferral,
   formatApiError,
+  getSelectionScopeOptions,
   getStoredUserProfile,
   regenerateAnswerPackage,
   submitKNW01Flag,
@@ -199,6 +200,16 @@ export default function ChatWorkspacePage() {
   const [taskId, setTaskId] = useState<string | undefined>(undefined);
   const [governingDate, setGoverningDate] = useState("");
   const [scope, setScope] = useState(DEFAULT_SCOPE);
+  const [scopeDimensions, setScopeDimensions] = useState<
+    { key: ScopeDimKey; label: string; options: { value: string; label: string }[]; defaultValue: string }[]
+  >(() =>
+    SCOPE_DIMENSIONS.map((d) => ({
+      key: d.key,
+      label: d.label,
+      options: d.options.map((opt) => ({ value: opt, label: formatScopeValueVi(opt) })),
+      defaultValue: d.defaultValue,
+    }))
+  );
   const [showRawScope, setShowRawScope] = useState(false);
   const [allowFuture, setAllowFuture] = useState(false);
 
@@ -226,6 +237,37 @@ export default function ChatWorkspacePage() {
     const syncAuth = () => setProfile(getStoredUserProfile());
     syncAuth();
     return subscribeAuthChange(syncAuth);
+  }, []);
+
+  useEffect(() => {
+    let cancelled = false;
+    void getSelectionScopeOptions()
+      .then((res) => {
+        if (cancelled || !Array.isArray(res?.dimensions) || res.dimensions.length === 0) return;
+        setScopeDimensions((prev) =>
+          prev.map((dim) => {
+            const remote = res.dimensions.find((item) => item.key === dim.key);
+            if (!remote || !Array.isArray(remote.options) || remote.options.length === 0) {
+              return dim;
+            }
+            return {
+              key: dim.key,
+              label: remote.label_vi || dim.label,
+              options: remote.options.map((opt) => ({
+                value: opt.value,
+                label: opt.label_vi || formatScopeValueVi(opt.value),
+              })),
+              defaultValue: dim.defaultValue,
+            };
+          })
+        );
+      })
+      .catch(() => {
+        // Keep deterministic static fallback if scope-options endpoint is unavailable.
+      });
+    return () => {
+      cancelled = true;
+    };
   }, []);
 
   const canPreviewFuture = Boolean(
@@ -680,16 +722,12 @@ export default function ChatWorkspacePage() {
                   />
                 ) : (
                   <Grid columns={{ minWidth: 150 }} gap={2} data-testid="scope-grid">
-                    {SCOPE_DIMENSIONS.map((dim) => {
+                    {scopeDimensions.map((dim) => {
                       const currentVal = scopeDims[dim.key];
-                      const options = (
-                        dim.options.includes(currentVal)
-                          ? dim.options
-                          : [...dim.options, currentVal]
-                      ).map((opt) => ({
-                        value: opt,
-                        label: formatScopeValueVi(opt),
-                      }));
+                      const hasCurrent = dim.options.some((opt) => opt.value === currentVal);
+                      const options = hasCurrent
+                        ? dim.options
+                        : [...dim.options, { value: currentVal, label: formatScopeValueVi(currentVal) }];
                       return (
                         <Selector
                           key={dim.key}

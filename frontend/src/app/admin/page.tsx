@@ -62,6 +62,7 @@ import {
   listChangeImpacts,
   listPilotEffortLogs,
   listQuarantineItems,
+  reindexEmbeddings,
   setEmergencyDisable,
   subscribeAuthChange,
   transitionPolicyLifecycle,
@@ -234,6 +235,10 @@ export default function AdminConsolePage() {
   const [withdrawDialogError, setWithdrawDialogError] = useState<string | null>(null);
   const [withdrawBusy, setWithdrawBusy] = useState(false);
 
+  const [reindexDialogOpen, setReindexDialogOpen] = useState(false);
+  const [reindexBusy, setReindexBusy] = useState(false);
+  const [reindexError, setReindexError] = useState<string | null>(null);
+
   // Tab 2: Cost Meter & Open Handover Export
   const [costMeter, setCostMeter] = useState<CostMeterSummary | null>(null);
   const [costLoading, setCostLoading] = useState(false);
@@ -298,6 +303,9 @@ export default function AdminConsolePage() {
   const canAccessAdmin = Boolean(profile?.roles.some((role) => ADMIN_ALLOWED_ROLES.has(role)));
   const canManagePolicies = Boolean(
     profile?.roles.some((r) => r === "administrator" || r === "policy_owner")
+  );
+  const canReindexEmbeddings = Boolean(
+    profile?.roles.some((r) => r === "administrator" || r === "steward")
   );
   const visibleTabs = canManageOps
     ? ADMIN_TABS
@@ -460,6 +468,23 @@ export default function AdminConsolePage() {
       reportError(formatApiError(err, "Không thể tải cấu hình vận hành."));
     } finally {
       setSummaryLoading(false);
+    }
+  }
+
+  async function executeReindexEmbeddings() {
+    setReindexBusy(true);
+    setReindexError(null);
+    try {
+      const res = await reindexEmbeddings();
+      setReindexDialogOpen(false);
+      reportSuccess(res.message);
+      await loadSummary();
+    } catch (err) {
+      setReindexError(
+        formatApiError(err, "Không thể gửi yêu cầu đồng bộ vector pgvector.")
+      );
+    } finally {
+      setReindexBusy(false);
     }
   }
 
@@ -928,14 +953,29 @@ export default function AdminConsolePage() {
                     trả lời.
                   </Text>
                 </VStack>
-                <Button
-                  label="Tải cấu hình vận hành"
-                  variant="secondary"
-                  size="sm"
-                  isDisabled={summaryLoading}
-                  isLoading={summaryLoading}
-                  onClick={() => void loadSummary()}
-                />
+                <HStack gap={2} wrap="wrap">
+                  {canReindexEmbeddings && (
+                    <Button
+                      label="Đồng bộ lại vector"
+                      variant="secondary"
+                      size="sm"
+                      data-testid="reindex-embeddings-button"
+                      isDisabled={reindexBusy}
+                      onClick={() => {
+                        setReindexError(null);
+                        setReindexDialogOpen(true);
+                      }}
+                    />
+                  )}
+                  <Button
+                    label="Tải cấu hình vận hành"
+                    variant="secondary"
+                    size="sm"
+                    isDisabled={summaryLoading}
+                    isLoading={summaryLoading}
+                    onClick={() => void loadSummary()}
+                  />
+                </HStack>
               </HStack>
 
               {summaryLoading && !summary ? (
@@ -979,6 +1019,41 @@ export default function AdminConsolePage() {
                       </Text>
                     }
                     sub={`Ngưỡng cũ: > ${summary.snapshot_staleness_threshold_hours} giờ`}
+                  />
+                  <KpiCard
+                    label="Độ phủ Vector (pgvector)"
+                    value={
+                      <HStack gap={2} align="center" wrap="wrap">
+                        <Text size="base" weight="bold" data-testid="vector-coverage-value">
+                          {summary.indexed_passages_count ?? 0} / {summary.active_passages_count ?? 0}
+                        </Text>
+                        <StatusBadge
+                          tone={
+                            summary.embedding_provider_configured === false
+                              ? "warn"
+                              : (summary.active_passages_count ?? 0) > 0 &&
+                                  (summary.indexed_passages_count ?? 0) >=
+                                    (summary.active_passages_count ?? 0)
+                                ? "ok"
+                                : "crit"
+                          }
+                          label={
+                            summary.embedding_provider_configured === false
+                              ? "Chưa cấu hình provider"
+                              : (summary.active_passages_count ?? 0) > 0 &&
+                                  (summary.indexed_passages_count ?? 0) >=
+                                    (summary.active_passages_count ?? 0)
+                                ? "Đã đồng bộ"
+                                : "Chờ đồng bộ"
+                          }
+                        />
+                      </HStack>
+                    }
+                    sub={
+                      canReindexEmbeddings
+                        ? "Nhấn Đồng bộ lại vector ở góc trên khi có đoạn chưa lập chỉ mục"
+                        : "Chỉ administrator hoặc steward được kích hoạt reindex"
+                    }
                   />
                 </Grid>
               ) : null}
@@ -1872,6 +1947,25 @@ export default function AdminConsolePage() {
           }
         }}
         onConfirm={() => void executeEmergencyToggle()}
+      />
+
+      {/* ConfirmDialog: Reindex Embeddings */}
+      <ConfirmDialog
+        open={reindexDialogOpen}
+        title="Xác nhận đồng bộ lại chỉ mục Vector (pgvector)"
+        description="Hệ thống sẽ gửi các phiên bản tài liệu đang hiệu lực nhưng chưa có vector embedding vào hàng đợi worker để lập chỉ mục."
+        tone="primary"
+        confirmLabel="Xác nhận đồng bộ"
+        cancelLabel="Hủy"
+        busy={reindexBusy}
+        errorMessage={reindexError}
+        onCancel={() => {
+          if (!reindexBusy) {
+            setReindexError(null);
+            setReindexDialogOpen(false);
+          }
+        }}
+        onConfirm={() => void executeReindexEmbeddings()}
       />
     </VStack>
   );
