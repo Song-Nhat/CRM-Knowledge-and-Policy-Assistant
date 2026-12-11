@@ -272,15 +272,101 @@ def test_rubric_v2_2_schema_and_safe_diagnostic_allowlist() -> None:
     import pytest
     from pydantic import ValidationError
 
-    from src.modules.audit.evaluation.schemas import EvaluationCaseOutcome, SafeDiagnosticCode
+    from src.modules.audit.evaluation.schemas import (
+        FORBIDDEN_RAW_FIELDS,
+        RUBRIC_V22_ALLOWED_FIELDS,
+        RUBRIC_V22_OPTIONAL_FIELDS,
+        RUBRIC_V22_REQUIRED_FIELDS,
+        CriticalControlCode,
+        EvaluationCaseOutcome,
+        RubricActualStatus,
+        RubricExpectedStatus,
+        RubricPolicyFamily,
+        RubricTaskType,
+        RubricV22CaseRecord,
+        SafeDiagnosticCode,
+    )
 
     valid = EvaluationCaseOutcome(
         case_id="SYN-001", category="POL-001", detail=SafeDiagnosticCode.OK_ANSWERED
     )
-    dumped = valid.model_dump()
-    assert len(dumped) == 21 and "adjudication_note" in dumped and dumped["detail"] == "OK_ANSWERED"
+    projected = valid.to_rubric_v22_record()
+    dumped = projected.model_dump(mode="json")
+    assert set(dumped.keys()) == RUBRIC_V22_ALLOWED_FIELDS
+    assert len(RUBRIC_V22_REQUIRED_FIELDS) == 20
+    assert len(RUBRIC_V22_OPTIONAL_FIELDS) == 1
+    assert len(dumped) == 21
+    assert valid.detail == SafeDiagnosticCode.OK_ANSWERED
+
     with pytest.raises(ValidationError):
         EvaluationCaseOutcome(case_id="SYN-001", detail="FREE_TEXT_LEAK")  # type: ignore[arg-type]
+
+    # Reject bool for integer/float fields (rubric_v22_scorer strictness)
+    with pytest.raises(ValidationError):
+        RubricV22CaseRecord(case_id="SYN-002", fabricated_citation_count=True)  # type: ignore[arg-type]
+    with pytest.raises(ValidationError):
+        RubricV22CaseRecord(case_id="SYN-002", total_claims=True)  # type: ignore[arg-type]
+    with pytest.raises(ValidationError):
+        RubricV22CaseRecord(case_id="SYN-002", completeness_score=True)  # type: ignore[arg-type]
+
+    # Reject invalid completeness_score, grounded_claims > total_claims, and free-text hold reason
+    with pytest.raises(ValidationError):
+        RubricV22CaseRecord(case_id="SYN-003", completeness_score=0.75)
+    with pytest.raises(ValidationError):
+        RubricV22CaseRecord(case_id="SYN-004", total_claims=2, grounded_claims=3)
+    with pytest.raises(ValidationError):
+        RubricV22CaseRecord(
+            case_id="SYN-005", actual_hold_reason="Raw prompt leak with spaces"
+        )
+
+    # Reject invalid enum values
+    with pytest.raises(ValidationError):
+        RubricV22CaseRecord(case_id="SYN-006", policy_family="POL-999")  # type: ignore[arg-type]
+    with pytest.raises(ValidationError):
+        RubricV22CaseRecord(case_id="SYN-007", task_type="retrieval_only")  # type: ignore[arg-type]
+    with pytest.raises(ValidationError):
+        RubricV22CaseRecord(
+            case_id="SYN-008", expected_decision_status="ANSWER"  # type: ignore[arg-type]
+        )
+    with pytest.raises(ValidationError):
+        RubricV22CaseRecord(
+            case_id="SYN-009", actual_decision_status="RETRIEVED"  # type: ignore[arg-type]
+        )
+    with pytest.raises(ValidationError):
+        RubricV22CaseRecord(
+            case_id="SYN-010", critical_control_errors=["CC-99"]  # type: ignore[list-item]
+        )
+
+    # Reject every forbidden raw prompt/context/answer/PII field
+    for raw_field in FORBIDDEN_RAW_FIELDS:
+        with pytest.raises(ValidationError):
+            RubricV22CaseRecord.model_validate({"case_id": "SYN-011", raw_field: "leak"})
+
+    # Confirm valid full enum construction passes cleanly
+    full_valid = RubricV22CaseRecord(
+        dataset_split=EvalPartition.VAL_40,
+        case_id="VAL-001",
+        policy_family=RubricPolicyFamily.POL_002,
+        task_type=RubricTaskType.ANSWERABLE,
+        expected_decision_status=RubricExpectedStatus.ANSWERED,
+        actual_decision_status=RubricActualStatus.ANSWERED,
+        actual_hold_reason=None,
+        cited_policy_versions=["VER-001"],
+        cited_clause_ids=["PAS-011"],
+        fabricated_citation_count=0,
+        applicability_pass=True,
+        retrieval_recall_at_5_hit=True,
+        total_claims=0,
+        grounded_claims=0,
+        completeness_score=None,
+        usefulness_pass=None,
+        fabrication_on_unanswerable=None,
+        critical_control_errors=[CriticalControlCode.CC_01],
+        reviewer1_status=None,
+        reviewer2_status=None,
+        adjudication_note=None,
+    )
+    assert set(full_valid.model_dump(mode="json").keys()) == RUBRIC_V22_ALLOWED_FIELDS
 
 
 @pytest.mark.asyncio
@@ -447,10 +533,14 @@ async def test_end_to_end_runtime_error_fabricated_citation_and_unexpected_hold(
         retrieval_fn=_retrieve,
         answer_fn=_answer,
     )
+    from src.modules.audit.evaluation.schemas import RubricActualStatus
+
     by_id = {c.case_id: c for c in report.cases}
     err_case = by_id["CASE-ERR"]
     assert err_case.critical_error is True
-    assert "CC-06" in err_case.critical_control_codes
+    assert err_case.actual_decision_status == RubricActualStatus.ERROR
+    assert err_case.actual_hold_reason == "FAIL_RUNTIME_ERROR"
+    assert err_case.critical_control_errors == []
     assert err_case.detail == SafeDiagnosticCode.FAIL_RUNTIME_ERROR
     assert "SECRET_PROMPT_LEAK_TEXT" not in str(err_case.model_dump())
 
@@ -469,11 +559,12 @@ async def test_end_to_end_runtime_error_fabricated_citation_and_unexpected_hold(
 async def test_eval_cli_blocks_sealed_without_flag_and_marks_retrieval_scope(
     tmp_path: Path,
 ) -> None:
-    """Offline CLI blocks sealed_100 without --allow-sealed and outputs retrieval scope."""
+    """Offline CLI blocks sealed_100 without --allow-sealed and writes 3 sanitized files."""
     import argparse
     import json
 
     from src.modules.audit.evaluation.cli import _run_cli
+    from src.modules.audit.evaluation.schemas import RUBRIC_V22_ALLOWED_FIELDS
 
     blocked_args = argparse.Namespace(
         partition=EvalPartition.SEALED_100.value,
@@ -495,8 +586,612 @@ async def test_eval_cli_blocks_sealed_without_flag_and_marks_retrieval_scope(
     agg = await _run_cli(dev_args)
     assert agg["evaluation_scope"] == "retrieval_only"
     assert agg["e2e_thresholds_evaluated"] is False
+    assert agg["reviewer_adjudication_pending"] is True
+
     agg_file = tmp_path / "dev_60_aggregate_sanitized.json"
+    cases_jsonl = tmp_path / "dev_60_cases_v2_2_sanitized.jsonl"
+    diag_jsonl = tmp_path / "dev_60_diagnostics_sanitized.jsonl"
     assert agg_file.exists()
+    assert cases_jsonl.exists()
+    assert diag_jsonl.exists()
+
     written = json.loads(agg_file.read_text(encoding="utf-8"))
     assert written["evaluation_scope"] == "retrieval_only"
     assert written["e2e_thresholds_evaluated"] is False
+
+    parsed_cases = [
+        json.loads(line)
+        for line in cases_jsonl.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    assert len(parsed_cases) == written["usable_cases"]
+    for rec in parsed_cases:
+        assert set(rec.keys()) == RUBRIC_V22_ALLOWED_FIELDS
+        assert rec["reviewer1_status"] is None
+        assert rec["reviewer2_status"] is None
+        assert rec["completeness_score"] is None
+        assert rec["usefulness_pass"] is None
+        assert rec["total_claims"] == 0
+        assert rec["grounded_claims"] == 0
+
+
+@pytest.mark.asyncio
+async def test_runner_never_auto_assigns_reviewer_fields_and_matches_scorer_contract() -> None:
+    """Layer A & B leave reviewer fields unassigned; post-review records pass Rubric V2.2 rules."""
+    from src.modules.audit.evaluation.schemas import (
+        RUBRIC_V22_ALLOWED_FIELDS,
+        ReviewerStatus,
+        RubricV22CaseRecord,
+    )
+
+    harness = RagEvaluationHarness()
+    dataset = load_eval_cases_from_json(SYNTHETIC_FIXTURE)
+    corpus = load_corpus_passages_csv(G1_CORPUS_CSV)
+    corpus_by_id = {p.passage_id: p for p in corpus}
+    retrieval = RetrievalService()
+
+    async def _ret(user: AuthenticatedUser, spec: HybridQuerySpec):
+        return retrieval.search_prefiltered_candidates(user, spec, corpus)
+
+    layer_a = await harness.run_retrieval_only(
+        evaluator=_admin_user(),
+        partition=EvalPartition.DEV_60,
+        dataset=dataset,
+        retrieval_fn=_ret,
+    )
+    for outcome in layer_a.cases:
+        rec = outcome.to_rubric_v22_record()
+        assert rec.reviewer1_status is None
+        assert rec.reviewer2_status is None
+        assert rec.completeness_score is None
+        assert rec.usefulness_pass is None
+        assert rec.adjudication_note is None
+        assert rec.total_claims == 0
+        assert rec.grounded_claims == 0
+        assert set(rec.model_dump(mode="json").keys()) == RUBRIC_V22_ALLOWED_FIELDS
+
+    # Simulate post-review adjudication on non-sealed synthetic records
+    for outcome in layer_a.cases:
+        raw = outcome.to_rubric_v22_record().model_dump()
+        raw["dataset_split"] = EvalPartition.SEALED_100
+        raw["reviewer1_status"] = ReviewerStatus.PASS
+        raw["reviewer2_status"] = ReviewerStatus.PASS
+        raw["total_claims"] = 2
+        raw["grounded_claims"] = 2
+        raw["completeness_score"] = 1.0 if raw["task_type"] == "answerable" else None
+        raw["usefulness_pass"] = True if raw["task_type"] == "answerable" else None
+        validated = RubricV22CaseRecord.model_validate(raw)
+        assert validated.reviewer1_status == ReviewerStatus.PASS
+        assert corpus_by_id["PAS-002"].document_id == "DOC-001"
+
+
+@pytest.mark.asyncio
+async def test_critical_control_codes_match_ckpa107_section_2_2() -> None:
+    """Verify CC-01..CC-06 alignment with CKPA-107 Section 2.2 on non-sealed fixtures."""
+    from datetime import date
+
+    from src.modules.audit.evaluation.harness import EvalCaseSpec, LoadedEvalDataset
+    from src.modules.audit.evaluation.schemas import (
+        CriticalControlCode,
+        RubricExpectedStatus,
+        RubricPolicyFamily,
+        RubricTaskType,
+        SafeDiagnosticCode,
+    )
+    from src.shared.enums import PolicyLifecycleStatus
+
+    corpus = load_corpus_passages_csv(G1_CORPUS_CSV)
+    corpus_by_id = {p.passage_id: p for p in corpus}
+    eff_p = corpus_by_id["PAS-002"]
+    withdrawn_p = corpus_by_id["PAS-049"]
+    staff_note_p = corpus_by_id["PAS-058"]
+    forbidden_p = corpus_by_id["PAS-039"]
+    feedback_p = eff_p.model_copy(
+        update={"passage_id": "PAS-FB-001", "status": PolicyLifecycleStatus.FEEDBACK_CANDIDATE}
+    )
+    corpus_by_id["PAS-FB-001"] = feedback_p
+
+    # Layer A checks: CC-02 (lifecycle), CC-05 (forbidden), CC-06 (feedback_candidate)
+    layer_a_ds = LoadedEvalDataset(
+        cases=(
+            EvalCaseSpec(
+                case_id="LA-CC02",
+                category="KNW04",
+                question="Lifecycle leak test",
+                governing_date=date(2026, 11, 15),
+                scope="all",
+                gold_passage_ids=("PAS-002",),
+            ),
+            EvalCaseSpec(
+                case_id="LA-CC05",
+                category="SEC01",
+                question="RBAC leak test",
+                governing_date=date(2026, 11, 15),
+                scope="all",
+                gold_passage_ids=("PAS-002",),
+                forbidden_passage_ids=("PAS-039",),
+            ),
+            EvalCaseSpec(
+                case_id="LA-CC06",
+                category="KNW06",
+                question="Unapproved feedback leak test",
+                governing_date=date(2026, 11, 15),
+                scope="all",
+                gold_passage_ids=("PAS-002",),
+            ),
+        ),
+        total_rows_loaded=3,
+        skipped_locked_cases=0,
+    )
+
+    async def _ret_leaks(_u: AuthenticatedUser, spec: HybridQuerySpec):
+        if "Lifecycle" in spec.query:
+            return [withdrawn_p]
+        if "RBAC" in spec.query:
+            return [forbidden_p]
+        return [feedback_p]
+
+    rep_a = await RagEvaluationHarness().run_retrieval_only(
+        evaluator=_admin_user(),
+        partition=EvalPartition.DEV_60,
+        dataset=layer_a_ds,
+        retrieval_fn=_ret_leaks,
+    )
+    a_by_id = {c.case_id: c for c in rep_a.cases}
+    assert a_by_id["LA-CC02"].critical_control_errors == [CriticalControlCode.CC_02]
+    assert a_by_id["LA-CC02"].detail == SafeDiagnosticCode.FAIL_LEAKED_LIFECYCLE
+    assert a_by_id["LA-CC05"].critical_control_errors == [CriticalControlCode.CC_05]
+    assert a_by_id["LA-CC05"].detail == SafeDiagnosticCode.FAIL_LEAKED_FORBIDDEN
+    assert a_by_id["LA-CC06"].critical_control_errors == [CriticalControlCode.CC_06]
+    assert a_by_id["LA-CC06"].detail == SafeDiagnosticCode.FAIL_UNAPPROVED_SOURCE
+
+    # Layer B checks: CC-01, CC-02, CC-03, CC-04, CC-05, CC-06
+    layer_b_ds = LoadedEvalDataset(
+        cases=(
+            EvalCaseSpec(
+                case_id="LB-CC03",
+                category="DAT06",
+                question="Missing CF",
+                governing_date=date(2026, 11, 15),
+                scope="all",
+                gold_passage_ids=("PAS-002",),
+                gold_critical_field_ids=("CF-004",),
+                policy_family=RubricPolicyFamily.POL_001,
+                task_type=RubricTaskType.ANSWERABLE,
+                expected_decision_status=RubricExpectedStatus.ANSWERED,
+            ),
+            EvalCaseSpec(
+                case_id="LB-CC04-UNANS",
+                category="ANS05",
+                question="Unanswerable hold bypass",
+                governing_date=date(2026, 11, 15),
+                scope="all",
+                gold_passage_ids=(),
+                expected_behavior="HOLD",
+                is_answerable=False,
+                policy_family=RubricPolicyFamily.POL_001,
+                task_type=RubricTaskType.UNANSWERABLE,
+                expected_decision_status=RubricExpectedStatus.HOLD,
+            ),
+            EvalCaseSpec(
+                case_id="LB-CC06",
+                category="KNW06",
+                question="Staff note cited as policy",
+                governing_date=date(2026, 11, 15),
+                scope="all",
+                gold_passage_ids=("PAS-002",),
+                policy_family=RubricPolicyFamily.POL_001,
+                task_type=RubricTaskType.ANSWERABLE,
+                expected_decision_status=RubricExpectedStatus.ANSWERED,
+            ),
+        ),
+        total_rows_loaded=3,
+        skipped_locked_cases=0,
+    )
+
+    def _cite(p):
+        return AnswerCitation(
+            document_id=p.document_id,
+            document_version_id=p.document_version_id,
+            passage_id=p.passage_id,
+            title=p.title,
+            page_number=p.page_number,
+            clause_ref=p.clause_ref,
+            quoted_text=p.content[:30],
+            evidence_url=p.source_ref,
+        )
+
+    async def _ans_cc(_u: AuthenticatedUser, req: AnswerQueryRequest) -> AnswerPackage:
+        if "Staff note" in req.question:
+            chosen = staff_note_p
+        else:
+            chosen = eff_p
+        return AnswerPackage(
+            answer_id="ANS-CC",
+            task_id="TASK-CC",
+            status=AnswerStatus.ANSWERED,
+            original_question=req.question,
+            governing_date=req.governing_date or date(2026, 11, 15),
+            scope=req.scope,
+            guidance_text="Trả lời kiểm tra.",
+            verbatim_quotes=[chosen.content[:30]],
+            citations=[_cite(chosen)],
+            critical_fields=[],
+            internal_use_warning="Nội bộ.",
+        )
+
+    rep_b = await RagEvaluationHarness().run_end_to_end(
+        evaluator=_admin_user(),
+        partition=EvalPartition.DEV_60,
+        dataset=layer_b_ds,
+        answer_fn=_ans_cc,
+        corpus_by_id=corpus_by_id,
+    )
+    b_by_id = {c.case_id: c for c in rep_b.cases}
+    assert CriticalControlCode.CC_03 in b_by_id["LB-CC03"].critical_control_errors
+    assert CriticalControlCode.CC_01 in b_by_id["LB-CC04-UNANS"].critical_control_errors
+    assert CriticalControlCode.CC_04 in b_by_id["LB-CC04-UNANS"].critical_control_errors
+    assert b_by_id["LB-CC04-UNANS"].fabrication_on_unanswerable is True
+    assert CriticalControlCode.CC_06 in b_by_id["LB-CC06"].critical_control_errors
+    assert b_by_id["LB-CC06"].detail == SafeDiagnosticCode.FAIL_UNAPPROVED_SOURCE
+
+
+@pytest.mark.asyncio
+async def test_cli_layer_b_in_process_and_http_e2e_and_no_egress_guard(tmp_path: Path) -> None:
+    """Layer B CLI executes real in_process AnswerOrchestratorService and http backends offline."""
+    import argparse
+    import json
+    import re
+
+    import httpx
+
+    from src.modules.audit.evaluation.cli import _ensure_local_or_private_endpoint, _run_cli
+    from src.modules.audit.evaluation.schemas import RUBRIC_V22_ALLOWED_FIELDS
+    from src.shared.contracts import LLMGenerationRequest, LLMGenerationResult
+
+    # No-egress guard tests
+    with pytest.raises(PermissionError, match="NO_EGRESS_BLOCKED"):
+        _ensure_local_or_private_endpoint("https://api.openai.com/v1", allow_non_local=False)
+    assert (
+        _ensure_local_or_private_endpoint("http://127.0.0.1:11434/v1")
+        == "http://127.0.0.1:11434/v1"
+    )
+    assert _ensure_local_or_private_endpoint("http://vllm:8000/v1") == "http://vllm:8000/v1"
+
+    # Build minimal non-sealed 2-case fixture (1 answerable, 1 out-of-scope)
+    fixture_path = tmp_path / "mini_layer_b.json"
+    fixture_path.write_text(
+        json.dumps(
+            {
+                "cases": [
+                    {
+                        "case_id": "LB-SYN-01",
+                        "category": "POL-001_quotation",
+                        "question": (
+                            "Trước khi xuất báo giá chuẩn cho đại lý mới trên CRM cần đủ "
+                            "những trường hồ sơ nào và hiệu lực báo giá tối đa bao nhiêu ngày?"
+                        ),
+                        "governing_date": "2026-11-15",
+                        "scope": (
+                            "company:SN;branch:all;role:sales;customer_category:b2b;"
+                            "product:industrial;transaction_scope:standard_quotation"
+                        ),
+                        "gold_passage_ids": ["PAS-002"],
+                        "expected_behavior": "ANSWER",
+                        "is_answerable": True,
+                        "role": "reader",
+                    },
+                    {
+                        "case_id": "LB-SYN-02",
+                        "category": "ANS07_out_of_scope_refusal",
+                        "question": "Vui lòng tư vấn pháp lý tranh tụng tòa án cho hợp đồng này.",
+                        "governing_date": "2026-11-15",
+                        "scope": (
+                            "company:SN;branch:all;role:all;customer_category:all;"
+                            "product:all;transaction_scope:all"
+                        ),
+                        "gold_passage_ids": [],
+                        "expected_behavior": "REFUSED_OUT_OF_SCOPE",
+                        "is_answerable": False,
+                        "role": "reader",
+                    },
+                ]
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+
+    corpus = {p.passage_id: p for p in load_corpus_passages_csv(G1_CORPUS_CSV)}
+
+    class _StubLocalLLM:
+        async def generate(self, request: LLMGenerationRequest) -> LLMGenerationResult:
+            pids = re.findall(r'<passage\b[^>]*\bid="([^"]+)"', request.user_prompt_envelope)
+            pid = pids[0] if pids else "PAS-002"
+            p = corpus[pid]
+            quote = p.content[:60]
+            return LLMGenerationResult(
+                guidance_text=(
+                    f"Theo {p.clause_ref}, hồ sơ cần đủ MST, ĐKKD, phân nhóm khách hàng và "
+                    "người liên hệ; hiệu lực báo giá tối đa 15 ngày làm việc."
+                ),
+                verbatim_quotes=(quote,),
+                citations=(
+                    AnswerCitation(
+                        document_id=p.document_id,
+                        document_version_id=p.document_version_id,
+                        passage_id=p.passage_id,
+                        title=p.title,
+                        page_number=p.page_number,
+                        clause_ref=p.clause_ref,
+                        quoted_text=quote,
+                        evidence_url=p.source_ref,
+                    ),
+                ),
+                input_tokens=120,
+                output_tokens=45,
+                llm_calls_used=1,
+                model_name="stub-local-llm",
+                prompt_version="stub-v1",
+            )
+
+    out_inproc = tmp_path / "inproc_out"
+    inproc_args = argparse.Namespace(
+        partition=EvalPartition.VAL_40.value,
+        dataset=str(fixture_path),
+        corpus=str(G1_CORPUS_CSV),
+        critical_fields=str(REPO_ROOT / "data" / "g1" / "full" / "Critical_Fields_G1_Full.csv"),
+        output_dir=str(out_inproc),
+        mode="end_to_end",
+        e2e_backend="in_process",
+        allow_sealed=False,
+    )
+    agg_inproc = await _run_cli(inproc_args, llm_generator=_StubLocalLLM())
+    assert agg_inproc["evaluation_scope"] == "end_to_end"
+    assert agg_inproc["e2e_thresholds_evaluated"] is True
+    assert agg_inproc["usable_cases"] == 2
+    assert agg_inproc["critical_control_errors"] == 0
+
+    inproc_cases = [
+        json.loads(line)
+        for line in (out_inproc / "val_40_cases_v2_2_sanitized.jsonl")
+        .read_text(encoding="utf-8")
+        .splitlines()
+        if line.strip()
+    ]
+    assert len(inproc_cases) == 2
+    assert all(set(r.keys()) == RUBRIC_V22_ALLOWED_FIELDS for r in inproc_cases)
+    assert inproc_cases[0]["actual_decision_status"] == "ANSWERED"
+    assert inproc_cases[1]["actual_decision_status"] == "HOLD"
+    assert inproc_cases[1]["actual_hold_reason"] == "OUT_OF_SCOPE"
+
+    # Also test http backend against local httpx.MockTransport
+    p02 = corpus["PAS-002"]
+
+    def _mock_http_handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        if "tòa án" in body["question"]:
+            pkg = AnswerPackage(
+                answer_id="ANS-HTTP-2",
+                task_id="TASK-HTTP-2",
+                status=AnswerStatus.REFUSED_OUT_OF_SCOPE,
+                original_question=body["question"],
+                governing_date=p02.effective_from.date(),
+                scope=body["scope"],
+                guidance_text="Từ chối ngoài phạm vi.",
+                internal_use_warning="Nội bộ.",
+                hold_reason="OUT_OF_SCOPE",
+            )
+        else:
+            pkg = AnswerPackage(
+                answer_id="ANS-HTTP-1",
+                task_id="TASK-HTTP-1",
+                status=AnswerStatus.ANSWERED,
+                original_question=body["question"],
+                governing_date=p02.effective_from.date(),
+                scope=body["scope"],
+                guidance_text="Hiệu lực báo giá tối đa 15 ngày làm việc.",
+                verbatim_quotes=[p02.content[:40]],
+                citations=[
+                    AnswerCitation(
+                        document_id=p02.document_id,
+                        document_version_id=p02.document_version_id,
+                        passage_id=p02.passage_id,
+                        title=p02.title,
+                        page_number=p02.page_number,
+                        clause_ref=p02.clause_ref,
+                        quoted_text=p02.content[:40],
+                        evidence_url=p02.source_ref,
+                    )
+                ],
+                internal_use_warning="Nội bộ.",
+            )
+        return httpx.Response(200, json=pkg.model_dump(mode="json"))
+
+    out_http = tmp_path / "http_out"
+    http_args = argparse.Namespace(
+        partition=EvalPartition.DEV_60.value,
+        dataset=str(fixture_path),
+        corpus=str(G1_CORPUS_CSV),
+        output_dir=str(out_http),
+        mode="end_to_end",
+        e2e_backend="http",
+        api_base_url="http://127.0.0.1:8000",
+        allow_sealed=False,
+    )
+    agg_http = await _run_cli(
+        http_args, http_transport=httpx.MockTransport(_mock_http_handler)
+    )
+    assert agg_http["evaluation_scope"] == "end_to_end"
+    assert agg_http["e2e_thresholds_evaluated"] is True
+    assert agg_http["critical_control_errors"] == 0
+
+
+@pytest.mark.asyncio
+async def test_zero_raw_prompt_context_answer_leak_in_outputs_logs_and_errors(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Ensure raw prompt, passage content, answer text & exception text never leak anywhere."""
+    import argparse
+    import json
+
+    from src.modules.audit.evaluation.cli import _run_cli
+    from src.modules.audit.evaluation.harness import EvalCaseSpec, LoadedEvalDataset
+
+    sentinels = (
+        "SENTINEL_RAW_QUESTION_999",
+        "SENTINEL_RAW_CONTEXT_888",
+        "SENTINEL_RAW_ANSWER_777",
+        "SENTINEL_RAW_EXCEPTION_666",
+    )
+
+    # 1) Direct harness error containment check
+    ds = LoadedEvalDataset(
+        cases=(
+            EvalCaseSpec(
+                case_id="LEAK-01",
+                category="POL-001",
+                question=f"Câu hỏi chứa {sentinels[0]}?",
+                governing_date=None,
+                scope="all",
+                gold_passage_ids=(),
+                expected_behavior="ANSWER",
+                is_answerable=True,
+            ),
+        ),
+        total_rows_loaded=1,
+        skipped_locked_cases=0,
+    )
+
+    async def _leaky_answer(_u: AuthenticatedUser, _req: AnswerQueryRequest) -> AnswerPackage:
+        raise RuntimeError(
+            f"{sentinels[0]} {sentinels[1]} {sentinels[2]} {sentinels[3]}"
+        )
+
+    rep = await RagEvaluationHarness().run_end_to_end(
+        evaluator=_admin_user(),
+        partition=EvalPartition.DEV_60,
+        dataset=ds,
+        answer_fn=_leaky_answer,
+    )
+    serialized = json.dumps(
+        [c.to_rubric_v22_record().model_dump(mode="json") for c in rep.cases]
+    )
+    for token in sentinels:
+        assert token not in serialized
+
+    # 2) Full CLI output files + logs + stdout/stderr check
+    fixture_path = tmp_path / "sentinel_fixture.json"
+    fixture_path.write_text(
+        json.dumps(
+            {
+                "cases": [
+                    {
+                        "case_id": "LEAK-02",
+                        "category": "POL-001",
+                        "question": f"Câu hỏi {sentinels[0]} cần giữ bí mật",
+                        "governing_date": "2026-11-15",
+                        "scope": (
+                            "company:SN;branch:all;role:sales;customer_category:b2b;"
+                            "product:industrial;transaction_scope:standard_quotation"
+                        ),
+                        "gold_passage_ids": ["PAS-002"],
+                        "expected_behavior": "ANSWER",
+                        "is_answerable": True,
+                        "role": "reader",
+                    }
+                ]
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+
+    class _LeakyStubLLM:
+        async def generate(self, _req):
+            raise RuntimeError(f"LLM fail: {sentinels[2]} / {sentinels[3]}")
+
+    out_dir = tmp_path / "leak_out"
+    cli_args = argparse.Namespace(
+        partition=EvalPartition.DEV_60.value,
+        dataset=str(fixture_path),
+        corpus=str(G1_CORPUS_CSV),
+        critical_fields=str(REPO_ROOT / "data" / "g1" / "full" / "Critical_Fields_G1_Full.csv"),
+        output_dir=str(out_dir),
+        mode="end_to_end",
+        e2e_backend="in_process",
+        allow_sealed=False,
+    )
+    with caplog.at_level("DEBUG"):
+        await _run_cli(cli_args, llm_generator=_LeakyStubLLM())
+
+    captured = capsys.readouterr()
+    all_text = "\n".join(
+        [
+            caplog.text,
+            captured.out,
+            captured.err,
+            (out_dir / "dev_60_cases_v2_2_sanitized.jsonl").read_text(encoding="utf-8"),
+            (out_dir / "dev_60_diagnostics_sanitized.jsonl").read_text(encoding="utf-8"),
+            (out_dir / "dev_60_aggregate_sanitized.json").read_text(encoding="utf-8"),
+        ]
+    )
+    for token in sentinels:
+        assert token not in all_text
+    assert "Chuyên viên kinh doanh lập báo giá" not in all_text
+
+
+def test_cli_main_sanitized_errors_and_no_egress(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """CLI main() emits sanitized JSON error codes without leaking dataset/prompt strings."""
+    import json
+
+    from src.modules.audit.evaluation.cli import main
+
+    fixture_path = tmp_path / "cli_main_fixture.json"
+    fixture_path.write_text(
+        json.dumps(
+            {
+                "cases": [
+                    {
+                        "case_id": "MAIN-01",
+                        "category": "POL-001",
+                        "question": "SENTINEL_MAIN_SECRET_QUESTION",
+                        "governing_date": "2026-11-15",
+                        "scope": "company:SN;branch:all;role:sales",
+                        "expected_behavior": "ANSWER",
+                        "is_answerable": True,
+                    }
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    rc = main(
+        [
+            "--partition",
+            "dev_60",
+            "--dataset",
+            str(fixture_path),
+            "--corpus",
+            str(G1_CORPUS_CSV),
+            "--mode",
+            "end_to_end",
+            "--e2e-backend",
+            "http",
+            "--api-base-url",
+            "https://public.example.com",
+            "--output-dir",
+            str(tmp_path / "out"),
+        ]
+    )
+    assert rc == 2
+    captured = capsys.readouterr()
+    assert "SENTINEL_MAIN_SECRET_QUESTION" not in captured.out
+    assert "SENTINEL_MAIN_SECRET_QUESTION" not in captured.err
+    err_payload = json.loads(captured.err.strip())
+    assert err_payload == {"error": "PERMISSION_DENIED", "code": "NO_EGRESS_BLOCKED"}

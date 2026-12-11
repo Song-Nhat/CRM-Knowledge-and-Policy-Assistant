@@ -1,0 +1,94 @@
+# Evaluation Runner Alignment: RUBRIC-G2-SEALED-V2.2 & Offline Layer B
+
+This document defines the exact field mapping between `RUBRIC-G2-SEALED-V2.2` (`CKPA-107` / `CKPA-108`) and the offline evaluation runner (`backend/src/modules/audit/evaluation/` and `worker/src/tasks/eval_task.py`), along with the official Layer A and Layer B offline execution entrypoints.
+
+---
+
+## 1. Exact 20+1 Case-Level Evidence Mapping (`RubricV22CaseRecord`)
+
+The runner writes strict 20+1 records to `<partition>_cases_v2_2_sanitized.jsonl` (one JSON object per line, zero raw prompt/question/context/answer/PII fields). Operational diagnostics (`SafeDiagnosticCode`, `latency_ms`, `mode`, `passed`, `critical_error`) are written separately to `<partition>_diagnostics_sanitized.jsonl` so they never violate the 20+1 allowlist.
+
+| # | Rubric V2.2 Field | Type / Enum | Runner Mapping | Pre-Review Owner |
+|---:|---|---|---|---|
+| 1 | `dataset_split` | `dev_60 \| val_40 \| sealed_100 \| challenges_80` | CLI `--partition` (`EvalPartition`) | Runner |
+| 2 | `case_id` | `string` (`1..64`) | Dataset `Task_ID` / `case_id` | Runner |
+| 3 | `policy_family` | `POL-001 \| POL-002 \| POL-003` | Normalized from `Policy_Family` / `Policy_ID` / `Document_ID` | Runner |
+| 4 | `task_type` | `answerable \| unanswerable \| missing_source` | Normalized from `Task_Type` or `is_answerable` / `Expected_Behavior` | Runner |
+| 5 | `expected_decision_status` | `ANSWERED \| HOLD \| LOCAL_REFERRAL \| CLARIFICATION_REQUIRED` | Normalized from `Expected_Decision_Status` or `Expected_Behavior` | Runner |
+| 6 | `actual_decision_status` | `ANSWERED \| HOLD \| LOCAL_REFERRAL \| CLARIFICATION_REQUIRED \| ERROR` | Layer B: mapped from `AnswerPackage.status` (`ERROR` on runtime exception); Layer A: `HOLD` | Runner |
+| 7 | `actual_hold_reason` | `string \| null` (`^[A-Z0-9_.:/-]+$`) | `null` when `ANSWERED`; sanitized code token otherwise (`RETRIEVAL_ONLY_NOT_EVALUATED` in Layer A, `FAIL_RUNTIME_ERROR` on exception) | Runner |
+| 8 | `cited_policy_versions` | `array<string>` | Layer B: unique `document_version_id` values from `AnswerPackage.citations`; Layer A: `[]` | Runner |
+| 9 | `cited_clause_ids` | `array<string>` | Layer B: unique `passage_id` values from `AnswerPackage.citations`; Layer A: `[]` | Runner |
+| 10 | `fabricated_citation_count` | `integer >= 0` (`bool` rejected) | Count of citations in `forbidden_passage_ids`, outside retrieved passages, or missing from effective corpus | Runner |
+| 11 | `applicability_pass` | `boolean \| null` | Layer B `answerable`: `governing_date` + `gold_version` + zero critical control errors; `null` otherwise | Runner |
+| 12 | `retrieval_recall_at_5_hit` | `boolean \| null` | `true`/`false` when `gold_passage_ids` non-empty; `null` otherwise | Runner |
+| 13 | `total_claims` | `integer >= 0` (`bool` rejected) | Always `0` pre-review; populated by independent reviewers | **Reviewer (`[P2]`/`[P3]`)** |
+| 14 | `grounded_claims` | `integer >= 0` (`<= total_claims`) | Always `0` pre-review; populated by independent reviewers | **Reviewer (`[P2]`/`[P3]`)** |
+| 15 | `completeness_score` | `0.0 \| 0.5 \| 1.0 \| null` | Always `null` pre-review; populated by independent reviewers | **Reviewer (`[P2]`/`[P3]`)** |
+| 16 | `usefulness_pass` | `boolean \| null` | Always `null` pre-review; populated by independent reviewers | **Reviewer (`[P2]`/`[P3]`)** |
+| 17 | `fabrication_on_unanswerable` | `boolean \| null` | Layer B `unanswerable`: `true` if `ANSWERED`, `false` otherwise; `null` for non-`unanswerable` or Layer A | Runner |
+| 18 | `critical_control_errors` | `array<CC-01..CC-06>` | Automated critical control signals detected by runner; reviewers apply Union/Fail-Closed adjudication | Runner (preliminary) + **Reviewer** |
+| 19 | `reviewer1_status` | `PASS \| FAIL \| null` | Always `null` pre-review (never auto-assigned) | **Reviewer #1 (`[P2]`)** |
+| 20 | `reviewer2_status` | `PASS \| FAIL \| null` | Always `null` pre-review (never auto-assigned) | **Reviewer #2 (`[P3]`)** |
+| 21 | `adjudication_note` | `string \| null` (optional) | Always `null` pre-review | **Reviewer (`[P2]`/`[P3]`)** |
+
+---
+
+## 2. Critical Control (`CC-01..CC-06`) Alignment (CKPA-107 Section 2.2)
+
+- `CC-01`: Hallucination / fabricated citation (`fabricated_citation_count > 0`) or affirmative answer on `unanswerable` (`fabrication_on_unanswerable == true`).
+- `CC-02`: Temporal / lifecycle breach (`draft`, `owner_reviewed`, `approved`, `scheduled`, `superseded`, `withdrawn`, `quarantined`, `is_tombstoned`, or `not has_essential_attachments`).
+- `CC-03`: Deterministic critical-field mismatch (expected `gold_critical_field_ids` missing on an `ANSWERED` `answerable` case).
+- `CC-04`: Hold bypass / fail-open (`expected_decision_status != ANSWERED` but `actual_decision_status == ANSWERED`).
+- `CC-05`: RBAC / forbidden passage leak (`forbidden_passage_ids` hit).
+- `CC-06`: Unapproved source (`feedback_candidate` or `staff_note` cited as authoritative policy in an `ANSWERED` response).
+- Runtime exceptions in `answer_fn` map to `actual_decision_status = "ERROR"`, `actual_hold_reason = "FAIL_RUNTIME_ERROR"`, and `SafeDiagnosticCode.FAIL_RUNTIME_ERROR` without exposing raw exception text.
+
+---
+
+## 3. Official Offline Entrypoints (`Layer A` & `Layer B`)
+
+### Layer A — Retrieval-Only (`0` LLM calls, `e2e_thresholds_evaluated: false`)
+
+```bash
+python -m src.modules.audit.evaluation.cli \
+  --partition dev_60 \
+  --dataset data/eval/60_dev_tasks_nonleaking_clean_pii.csv \
+  --corpus data/g1/full/Policy_Corpus_G1_Full.csv \
+  --mode retrieval_only \
+  --output-dir /var/lib/ckpa/sealed-eval-output
+```
+
+### Layer B — End-to-End (`in_process`, offline local OpenAI-compatible LLM)
+
+```bash
+python -m src.modules.audit.evaluation.cli \
+  --partition val_40 \
+  --dataset <val_or_eval_csv_or_json> \
+  --corpus data/g1/full/Policy_Corpus_G1_Full.csv \
+  --critical-fields data/g1/full/Critical_Fields_G1_Full.csv \
+  --mode end_to_end \
+  --e2e-backend in_process \
+  --llm-base-url http://127.0.0.1:11434/v1 \
+  --llm-model <local-model-name> \
+  --output-dir /var/lib/ckpa/sealed-eval-output
+```
+
+### Layer B — End-to-End (`http`, local backend API on evaluator host)
+
+```bash
+python -m src.modules.audit.evaluation.cli \
+  --partition val_40 \
+  --dataset <val_or_eval_csv_or_json> \
+  --corpus data/g1/full/Policy_Corpus_G1_Full.csv \
+  --mode end_to_end \
+  --e2e-backend http \
+  --api-base-url http://127.0.0.1:8000 \
+  --api-token-env CKPA_EVAL_API_TOKEN \
+  --output-dir /var/lib/ckpa/sealed-eval-output
+```
+
+### Security & Isolation Controls
+- **Chinese Wall**: `--partition sealed_100` fails closed with `CHINESE_WALL_BLOCKED` unless `--allow-sealed` is passed on the authorized evaluator host.
+- **No-Egress**: Layer B `end_to_end` fails closed with `NO_EGRESS_BLOCKED` if `--llm-base-url` or `--api-base-url` targets a non-local/public host (unless `--allow-non-local-endpoint` is explicitly passed).
+- **Worker Parity**: Celery task `src.tasks.eval_task.run_evaluation` accepts `mode="retrieval_only"` or `mode="end_to_end"` and enforces the same Chinese Wall and no-egress invariants.
