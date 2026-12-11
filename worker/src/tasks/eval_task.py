@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+import os
 from datetime import datetime
 from pathlib import Path
+from typing import Literal
 from zoneinfo import ZoneInfo
 
 import structlog
@@ -15,6 +17,8 @@ VN_TZ = ZoneInfo("Asia/Ho_Chi_Minh")
 logger = structlog.get_logger(__name__)
 _DEFAULT_DEV_DATASET = Path("data/eval/60_dev_tasks_nonleaking_clean_pii.csv")
 _DEFAULT_G1_CORPUS = Path("data/g1/full/Policy_Corpus_G1_Full.csv")
+_DEFAULT_G1_CRITICAL_FIELDS = Path("data/g1/full/Critical_Fields_G1_Full.csv")
+_VALID_MODES: frozenset[str] = frozenset({"retrieval_only", "end_to_end"})
 
 
 def _resolve_repo_path(relative_or_abs: str | Path) -> Path:
@@ -34,20 +38,40 @@ async def _run_evaluation_async(
     *,
     dataset_path: str | None = None,
     corpus_path: str | None = None,
+    critical_fields_path: str | None = None,
     mode: str = "retrieval_only",
     allow_sealed: bool = False,
+    llm_base_url: str | None = None,
+    llm_model: str | None = None,
+    allow_non_local_endpoint: bool = False,
+    llm_generator: object | None = None,
 ) -> dict[str, object]:
     """Execute independent two-layer evaluation respecting Chinese Wall isolation."""
+    from src.ai_gateway.gateway import DEFAULT_OPENAI_BASE_URL, OpenAICompatibleGateway
+    from src.config import settings
+    from src.modules.audit.evaluation.cli import (
+        _ensure_local_or_private_endpoint,
+        build_in_process_answer_runner,
+    )
     from src.modules.audit.evaluation.harness import (
         RagEvaluationHarness,
         load_corpus_passages_csv,
+        load_critical_fields_csv,
         load_eval_cases_from_csv,
         load_eval_cases_from_json,
     )
     from src.modules.audit.evaluation.service import EvaluationService
     from src.modules.knowledge.retrieval.service import RetrievalService
     from src.shared.auth import AuthenticatedUser
+    from src.shared.contracts import LLMGeneratorPort
     from src.shared.enums import EvalPartition, ReleaseGate, UserRole
+
+    normalized_mode = mode.strip().lower()
+    if normalized_mode not in _VALID_MODES:
+        raise ValueError(f"Unsupported evaluation mode: {mode!r}")
+    typed_mode: Literal["retrieval_only", "end_to_end"] = (
+        "end_to_end" if normalized_mode == "end_to_end" else "retrieval_only"
+    )
 
     eval_partition = EvalPartition(partition)
     if eval_partition == EvalPartition.SEALED_100 and not allow_sealed:
@@ -71,6 +95,7 @@ async def _run_evaluation_async(
         else load_eval_cases_from_csv(resolved_dataset)
     )
     corpus = load_corpus_passages_csv(resolved_corpus)
+    corpus_by_id = {p.passage_id: p for p in corpus}
 
     retrieval = RetrievalService()
 
@@ -78,18 +103,60 @@ async def _run_evaluation_async(
         return retrieval.search_prefiltered_candidates(user, spec, corpus)
 
     harness = RagEvaluationHarness()
-    report = await harness.run_retrieval_only(
-        evaluator=evaluator,
-        partition=eval_partition,
-        dataset=dataset,
-        retrieval_fn=_retrieve,
-    )
+    if typed_mode == "end_to_end":
+        resolved_cf = _resolve_repo_path(critical_fields_path or _DEFAULT_G1_CRITICAL_FIELDS)
+        critical_fields = load_critical_fields_csv(resolved_cf) if resolved_cf.is_file() else []
+        generator: LLMGeneratorPort
+        if llm_generator is not None:
+            generator = llm_generator  # type: ignore[assignment]
+        else:
+            raw_url = (
+                llm_base_url
+                or settings.LLM_BASE_URL
+                or os.getenv("LLM_BASE_URL", "")
+                or DEFAULT_OPENAI_BASE_URL
+            ).strip()
+            safe_url = _ensure_local_or_private_endpoint(
+                raw_url, allow_non_local=allow_non_local_endpoint
+            )
+            generator = OpenAICompatibleGateway(
+                base_url=safe_url,
+                api_key=settings.LLM_API_KEY,
+                model=(llm_model or settings.LLM_MODEL).strip(),
+            )
+        answer_runner = build_in_process_answer_runner(
+            corpus=corpus,
+            critical_fields=critical_fields,
+            llm_generator=generator,
+        )
+        report = await harness.run_end_to_end(
+            evaluator=evaluator,
+            partition=eval_partition,
+            dataset=dataset,
+            answer_fn=answer_runner,
+            retrieval_fn=_retrieve,
+            corpus_by_id=corpus_by_id,
+            prompt_version="worker-in-process",
+        )
+        e2e_evaluated = True
+    else:
+        report = await harness.run_retrieval_only(
+            evaluator=evaluator,
+            partition=eval_partition,
+            dataset=dataset,
+            retrieval_fn=_retrieve,
+        )
+        e2e_evaluated = False
+
     eval_req = report.to_run_request(release_gate=ReleaseGate.G2)
     failures = EvaluationService().check_section8_thresholds(eval_req)
     return {
         "run_id": run_id,
+        "rubric_version": "RUBRIC-G2-SEALED-V2.2",
         "partition": eval_partition.value,
-        "mode": mode,
+        "mode": typed_mode,
+        "evaluation_scope": typed_mode,
+        "e2e_thresholds_evaluated": e2e_evaluated,
         "status": "completed",
         "total_rows_loaded": report.total_rows_loaded,
         "usable_cases": report.usable_cases,
@@ -97,6 +164,11 @@ async def _run_evaluation_async(
         "recall_at_5": round(report.recall_at_5, 4),
         "hit_at_8": round(report.hit_at_8, 4),
         "mrr": round(report.mrr, 4),
+        "applicability_rate": round(report.applicability_rate, 4),
+        "grounding_rate": round(report.grounding_rate, 4),
+        "completeness_rate": round(report.completeness_rate, 4),
+        "usefulness_rate": round(report.usefulness_rate, 4),
+        "fabrication_on_unanswerable_rate": round(report.fabrication_on_unanswerable_rate, 4),
         "critical_control_errors": report.critical_control_errors,
         "p95_latency_ms": round(report.p95_latency_ms, 2),
         "passed_thresholds": len(failures) == 0,
@@ -111,8 +183,12 @@ def run_evaluation(
     partition: str,
     dataset_path: str | None = None,
     corpus_path: str | None = None,
+    critical_fields_path: str | None = None,
     mode: str = "retrieval_only",
     allow_sealed: bool = False,
+    llm_base_url: str | None = None,
+    llm_model: str | None = None,
+    allow_non_local_endpoint: bool = False,
 ) -> dict[str, object]:
     """Execute independent batch evaluation for dev_60, val_40, sealed_100, or challenges_80."""
     try:
@@ -122,8 +198,12 @@ def run_evaluation(
                 partition,
                 dataset_path=dataset_path,
                 corpus_path=corpus_path,
+                critical_fields_path=critical_fields_path,
                 mode=mode,
                 allow_sealed=allow_sealed,
+                llm_base_url=llm_base_url,
+                llm_model=llm_model,
+                allow_non_local_endpoint=allow_non_local_endpoint,
             )
         )
     except Exception as exc:

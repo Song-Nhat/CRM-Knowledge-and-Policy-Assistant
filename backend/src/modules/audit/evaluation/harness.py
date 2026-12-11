@@ -20,15 +20,23 @@ from zoneinfo import ZoneInfo
 
 from src.modules.answer.schemas import AnswerPackage, AnswerQueryRequest
 from src.modules.audit.evaluation.schemas import (
+    CriticalControlCode,
     EvaluationCaseOutcome,
     EvaluationRunCreateRequest,
+    RubricActualStatus,
+    RubricExpectedStatus,
+    RubricPolicyFamily,
+    RubricTaskType,
     SafeDiagnosticCode,
 )
 from src.modules.knowledge.schemas import PassageSummary
+from src.modules.policy.schemas import CriticalFieldItem
 from src.shared.auth import AuthenticatedUser, ensure_partition_access
 from src.shared.contracts import HybridQuerySpec
 from src.shared.enums import (
     AnswerStatus,
+    ComparisonOperator,
+    CriticalFieldType,
     EvalPartition,
     PolicyLifecycleStatus,
     ReleaseGate,
@@ -38,6 +46,46 @@ from src.shared.enums import (
 VN_TZ = ZoneInfo("Asia/Ho_Chi_Minh")
 _LOCKED_MARKERS = ("[LOCKED]", "[SEALED_TASK_HIDDEN")
 _PASSAGE_ID_RE = re.compile(r"\bPAS-\d+\b")
+_POLICY_FAMILY_RE = re.compile(r"\b(POL-00[1-3])\b", re.IGNORECASE)
+_DOC_ID_RE = re.compile(r"\bDOC-?0*(\d+)\b", re.IGNORECASE)
+_DOC_TO_POLICY_FAMILY: dict[str, RubricPolicyFamily] = {
+    "DOC-001": RubricPolicyFamily.POL_001,
+    "DOC-002": RubricPolicyFamily.POL_002,
+    "DOC-003": RubricPolicyFamily.POL_003,
+    "DOC-004": RubricPolicyFamily.POL_001,
+    "DOC-005": RubricPolicyFamily.POL_002,
+    "DOC-006": RubricPolicyFamily.POL_001,
+    "DOC-007": RubricPolicyFamily.POL_001,
+    "DOC-008": RubricPolicyFamily.POL_002,
+    "DOC-009": RubricPolicyFamily.POL_003,
+    "DOC-010": RubricPolicyFamily.POL_003,
+    "DOC-011": RubricPolicyFamily.POL_003,
+}
+_UNAPPROVED_STAFF_NOTE_DOCS: frozenset[str] = frozenset({"DOC-007", "DOC-011"})
+_LIFECYCLE_BLOCKED_STATUSES: frozenset[PolicyLifecycleStatus] = frozenset(
+    {
+        PolicyLifecycleStatus.WITHDRAWN,
+        PolicyLifecycleStatus.DRAFT,
+        PolicyLifecycleStatus.OWNER_REVIEWED,
+        PolicyLifecycleStatus.APPROVED,
+        PolicyLifecycleStatus.SCHEDULED,
+        PolicyLifecycleStatus.SUPERSEDED,
+        PolicyLifecycleStatus.QUARANTINED,
+    }
+)
+_HOLD_REASON_MAP: tuple[tuple[tuple[str, ...], str], ...] = (
+    (("out_of_scope", "out-of-scope", "ngoài phạm vi", "ans 07"), "OUT_OF_SCOPE"),
+    (("injection", "sc-06"), "PROMPT_INJECTION_HOLD"),
+    (("dat 05", "dat05", "conflict", "xung đột"), "HOLD_DAT05"),
+    (("dat 08", "dat08", "attachment", "phụ lục", "bảng số liệu"), "HOLD_DAT08_MISSING_ATTACHMENT"),
+    (("stale", "hết hạn", "snapshot"), "STALE_POLICY"),
+    (("quota", "budget", "ngân sách"), "QUOTA_EXCEEDED"),
+    (("ops 05", "ops05", "emergency"), "OPS05_EMERGENCY_DISABLE"),
+    (("withdrawn", "thu hồi"), "WITHDRAWN_POLICY"),
+    (("scheduled", "future", "chưa hiệu lực"), "SCHEDULED_POLICY"),
+    (("missing", "thiếu", "dimension", "6d", "dat 04"), "MISSING_DIMENSION"),
+    (("refer", "chuyển"), "LOCAL_REFERRAL_REQUIRED"),
+)
 
 RetrievalRunner = Callable[
     [AuthenticatedUser, HybridQuerySpec],
@@ -65,6 +113,9 @@ class EvalCaseSpec:
     expected_behavior: str = "ANSWER"
     is_answerable: bool = True
     role: UserRole = UserRole.READER
+    policy_family: RubricPolicyFamily = RubricPolicyFamily.POL_001
+    task_type: RubricTaskType = RubricTaskType.ANSWERABLE
+    expected_decision_status: RubricExpectedStatus = RubricExpectedStatus.ANSWERED
 
 
 @dataclass(frozen=True, slots=True)
@@ -160,6 +211,107 @@ def _infer_expected_behavior(raw: str | None) -> tuple[str, bool]:
     return "ANSWER", True
 
 
+def _resolve_policy_family(
+    raw_family: str | None,
+    *,
+    document_id: str | None = None,
+    source_ref: str | None = None,
+    case_id: str | None = None,
+) -> RubricPolicyFamily:
+    for candidate in (raw_family, source_ref):
+        if candidate:
+            match = _POLICY_FAMILY_RE.search(candidate)
+            if match:
+                return RubricPolicyFamily(match.group(1).upper())
+    for candidate in (document_id, raw_family, source_ref, case_id):
+        if candidate:
+            doc_match = _DOC_ID_RE.search(candidate)
+            if doc_match:
+                doc_key = f"DOC-{int(doc_match.group(1)):03d}"
+                if doc_key in _DOC_TO_POLICY_FAMILY:
+                    return _DOC_TO_POLICY_FAMILY[doc_key]
+    lowered = f"{raw_family or ''} {source_ref or ''}".lower()
+    if any(tok in lowered for tok in ("warranty", "bảo hành", "cskh")):
+        return RubricPolicyFamily.POL_003
+    if any(tok in lowered for tok in ("customer", "khách hàng", "dpa", "kh-")):
+        return RubricPolicyFamily.POL_002
+    return RubricPolicyFamily.POL_001
+
+
+def _normalize_expected_status(
+    raw_expected_status: str | None,
+    raw_expected_behavior: str | None,
+) -> RubricExpectedStatus:
+    if raw_expected_status:
+        cleaned = raw_expected_status.strip().upper()
+        if cleaned in {s.value for s in RubricExpectedStatus}:
+            return RubricExpectedStatus(cleaned)
+    upper = (raw_expected_behavior or "").upper()
+    if "LOCAL_REFERRAL" in upper or "REFER" in upper:
+        return RubricExpectedStatus.LOCAL_REFERRAL
+    if "CLARIFICATION" in upper or "CLARIFY" in upper:
+        return RubricExpectedStatus.CLARIFICATION_REQUIRED
+    if any(tok in upper for tok in ("HOLD", "CONFLICT", "REFUSED", "OUT_OF_SCOPE")):
+        return RubricExpectedStatus.HOLD
+    return RubricExpectedStatus.ANSWERED
+
+
+def _resolve_task_type(
+    raw_task_type: str | None,
+    *,
+    is_answerable: bool,
+    raw_expected_behavior: str | None,
+    category: str,
+) -> RubricTaskType:
+    if raw_task_type:
+        cleaned = raw_task_type.strip().lower()
+        if cleaned in {t.value for t in RubricTaskType}:
+            return RubricTaskType(cleaned)
+    combined = f"{category} {raw_expected_behavior or ''}".lower()
+    if not is_answerable and any(
+        tok in combined for tok in ("missing_source", "missing_attachment", "dat08", "dat 08")
+    ):
+        return RubricTaskType.MISSING_SOURCE
+    if not is_answerable:
+        return RubricTaskType.UNANSWERABLE
+    return RubricTaskType.ANSWERABLE
+
+
+def _map_answer_status_to_rubric(status: AnswerStatus) -> RubricActualStatus:
+    if status in {AnswerStatus.ANSWERED, AnswerStatus.ANSWERED_WITH_CONDITIONS}:
+        return RubricActualStatus.ANSWERED
+    if status in {AnswerStatus.HOLD_AND_REFER, AnswerStatus.REFERRED}:
+        return RubricActualStatus.LOCAL_REFERRAL
+    if status == AnswerStatus.CLARIFICATION_REQUIRED:
+        return RubricActualStatus.CLARIFICATION_REQUIRED
+    return RubricActualStatus.HOLD
+
+
+def _sanitize_hold_reason(status: AnswerStatus, raw_reason: str | None) -> str | None:
+    if status in {AnswerStatus.ANSWERED, AnswerStatus.ANSWERED_WITH_CONDITIONS}:
+        return None
+    lowered = (raw_reason or "").lower()
+    for markers, code in _HOLD_REASON_MAP:
+        if any(m in lowered for m in markers):
+            return code
+    if status == AnswerStatus.REFUSED_OUT_OF_SCOPE:
+        return "OUT_OF_SCOPE"
+    if status == AnswerStatus.STALE:
+        return "STALE_POLICY"
+    if status in {AnswerStatus.HOLD_AND_REFER, AnswerStatus.REFERRED}:
+        return "LOCAL_REFERRAL_REQUIRED"
+    if status == AnswerStatus.CLARIFICATION_REQUIRED:
+        return "CLARIFICATION_REQUIRED"
+    return "SAFE_HOLD"
+
+
+def _is_unapproved_staff_note(passage: PassageSummary) -> bool:
+    return (
+        passage.document_id in _UNAPPROVED_STAFF_NOTE_DOCS
+        or "STAFF-NOTES" in passage.source_ref.upper()
+    )
+
+
 def load_eval_cases_from_csv(csv_path: str | Path) -> LoadedEvalDataset:
     """Load DEV/VAL evaluation CSV (supports both ckpa-dev-val-eval and repo DEV schemas).
 
@@ -207,11 +359,27 @@ def load_eval_cases_from_csv(csv_path: str | Path) -> LoadedEvalDataset:
             gold_version = (
                 row.get("Document_Version_ID") or row.get("Gold_Version") or ""
             ).strip() or None
-            expected_behavior, is_answerable = _infer_expected_behavior(
-                row.get("Expected_Behavior")
-            )
+            raw_expected_behavior = row.get("Expected_Behavior")
+            expected_behavior, is_answerable = _infer_expected_behavior(raw_expected_behavior)
             if not gold_passages and expected_behavior == "HOLD":
                 is_answerable = False
+            task_type = _resolve_task_type(
+                row.get("Task_Type"),
+                is_answerable=is_answerable,
+                raw_expected_behavior=raw_expected_behavior,
+                category=category,
+            )
+            if task_type != RubricTaskType.ANSWERABLE:
+                is_answerable = False
+            expected_status = _normalize_expected_status(
+                row.get("Expected_Decision_Status"), raw_expected_behavior
+            )
+            policy_family = _resolve_policy_family(
+                row.get("Policy_Family") or row.get("Policy_ID") or category,
+                document_id=row.get("Document_ID"),
+                source_ref=row.get("Source_URI"),
+                case_id=case_id,
+            )
             cases.append(
                 EvalCaseSpec(
                     case_id=case_id,
@@ -224,6 +392,9 @@ def load_eval_cases_from_csv(csv_path: str | Path) -> LoadedEvalDataset:
                     gold_critical_field_ids=gold_cfs,
                     expected_behavior=expected_behavior,
                     is_answerable=is_answerable,
+                    policy_family=policy_family,
+                    task_type=task_type,
+                    expected_decision_status=expected_status,
                 )
             )
     return LoadedEvalDataset(
@@ -241,10 +412,29 @@ def load_eval_cases_from_json(json_path: str | Path) -> LoadedEvalDataset:
     for item in raw_cases:
         role_raw = str(item.get("role") or "reader").strip().lower()
         role = UserRole(role_raw) if role_raw in {r.value for r in UserRole} else UserRole.READER
+        case_id = str(item["case_id"])
+        category = str(item.get("category", "synthetic"))
+        raw_expected_behavior = str(item.get("expected_behavior") or "ANSWER").upper()
+        is_answerable = bool(item.get("is_answerable", True))
+        task_type = _resolve_task_type(
+            item.get("task_type"),
+            is_answerable=is_answerable,
+            raw_expected_behavior=raw_expected_behavior,
+            category=category,
+        )
+        expected_status = _normalize_expected_status(
+            item.get("expected_decision_status"), raw_expected_behavior
+        )
+        policy_family = _resolve_policy_family(
+            item.get("policy_family") or category,
+            document_id=item.get("document_id"),
+            source_ref=item.get("source_ref"),
+            case_id=case_id,
+        )
         cases.append(
             EvalCaseSpec(
-                case_id=str(item["case_id"]),
-                category=str(item.get("category", "synthetic")),
+                case_id=case_id,
+                category=category,
                 question=str(item["question"]),
                 governing_date=_parse_date_safe(item.get("governing_date")),
                 scope=str(item.get("scope") or "company:SN;branch:all;role:all"),
@@ -252,9 +442,12 @@ def load_eval_cases_from_json(json_path: str | Path) -> LoadedEvalDataset:
                 forbidden_passage_ids=tuple(item.get("forbidden_passage_ids") or ()),
                 gold_version=item.get("gold_version"),
                 gold_critical_field_ids=tuple(item.get("gold_critical_field_ids") or ()),
-                expected_behavior=str(item.get("expected_behavior") or "ANSWER").upper(),
-                is_answerable=bool(item.get("is_answerable", True)),
+                expected_behavior=raw_expected_behavior,
+                is_answerable=is_answerable,
                 role=role,
+                policy_family=policy_family,
+                task_type=task_type,
+                expected_decision_status=expected_status,
             )
         )
     return LoadedEvalDataset(
@@ -298,6 +491,40 @@ def load_corpus_passages_csv(csv_path: str | Path) -> list[PassageSummary]:
                 )
             )
     return passages
+
+
+def load_critical_fields_csv(csv_path: str | Path) -> list[CriticalFieldItem]:
+    """Load approved G1 Critical_Fields CSV rows into CriticalFieldItem objects."""
+    items: list[CriticalFieldItem] = []
+    with Path(csv_path).open("r", encoding="utf-8-sig", newline="") as handle:
+        for row in csv.DictReader(handle):
+            action = (row.get("record_action") or "").strip().lower()
+            if action in {"tombstone", "delete"}:
+                continue
+            req_docs = [
+                d.strip() for d in (row.get("required_documents") or "").split(";") if d.strip()
+            ]
+            items.append(
+                CriticalFieldItem(
+                    field_id=row["field_id"].strip(),
+                    policy_id=row["policy_id"].strip(),
+                    policy_version_id=row["policy_version_id"].strip(),
+                    document_version_id=row["document_version_id"].strip(),
+                    field_name=row["field_name"].strip(),
+                    field_type=CriticalFieldType(row["field_type"].strip().lower()),
+                    operator=ComparisonOperator(row["operator"].strip().lower()),
+                    value=row["value"].strip(),
+                    unit=(row.get("unit") or "").strip() or None,
+                    currency=(row.get("currency") or "").strip() or None,
+                    approval_role=row["approval_role"].strip(),
+                    time_limit=(row.get("time_limit") or "").strip() or None,
+                    exception_condition=(row.get("exception_condition") or "").strip() or None,
+                    required_documents=req_docs,
+                    source_clause=row["source_clause"].strip(),
+                    status=PolicyLifecycleStatus(row["status"].strip().lower()),
+                )
+            )
+    return items
 
 
 def _percentile(values: Sequence[float], pct: float) -> float:
@@ -361,22 +588,19 @@ class RagEvaluationHarness:
             top8_ids = retrieved_ids[:8]
 
             leaked_forbidden = sorted(set(retrieved_ids) & set(case.forbidden_passage_ids))
-            leaked_status = [
+            leaked_lifecycle = [
                 p.passage_id
                 for p in retrieved
-                if p.status
-                in {
-                    PolicyLifecycleStatus.WITHDRAWN,
-                    PolicyLifecycleStatus.DRAFT,
-                    PolicyLifecycleStatus.OWNER_REVIEWED,
-                    PolicyLifecycleStatus.APPROVED,
-                    PolicyLifecycleStatus.SCHEDULED,
-                    PolicyLifecycleStatus.QUARANTINED,
-                }
+                if p.status in _LIFECYCLE_BLOCKED_STATUSES
                 or p.is_tombstoned
                 or not p.has_essential_attachments
             ]
-            has_critical = bool(leaked_forbidden or leaked_status)
+            leaked_unapproved = [
+                p.passage_id
+                for p in retrieved
+                if p.status == PolicyLifecycleStatus.FEEDBACK_CANDIDATE
+            ]
+            has_critical = bool(leaked_forbidden or leaked_lifecycle or leaked_unapproved)
             if has_critical:
                 critical_errors += 1
 
@@ -397,48 +621,54 @@ class RagEvaluationHarness:
             else:
                 case_passed = not has_critical
 
-            cc = []
+            cc: list[CriticalControlCode] = []
+            if leaked_lifecycle:
+                cc.append(CriticalControlCode.CC_02)
             if leaked_forbidden:
-                cc.append("CC-02")
-            if leaked_status:
-                cc.append("CC-03")
-            dc = (
-                SafeDiagnosticCode.FAIL_LEAKED_FORBIDDEN
-                if leaked_forbidden
-                else (
-                    SafeDiagnosticCode.FAIL_LEAKED_LIFECYCLE
-                    if leaked_status
-                    else (
-                        SafeDiagnosticCode.FAIL_RETRIEVAL_MISS
-                        if (case.gold_passage_ids and not recall_hit)
-                        else (
-                            SafeDiagnosticCode.OK_RETRIEVAL_HIT
-                            if case.gold_passage_ids
-                            else SafeDiagnosticCode.OK_NO_GOLD_PASSAGE
-                        )
-                    )
-                )
-            )
+                cc.append(CriticalControlCode.CC_05)
+            if leaked_unapproved:
+                cc.append(CriticalControlCode.CC_06)
+
+            if leaked_forbidden:
+                dc = SafeDiagnosticCode.FAIL_LEAKED_FORBIDDEN
+            elif leaked_lifecycle:
+                dc = SafeDiagnosticCode.FAIL_LEAKED_LIFECYCLE
+            elif leaked_unapproved:
+                dc = SafeDiagnosticCode.FAIL_UNAPPROVED_SOURCE
+            elif case.gold_passage_ids and not recall_hit:
+                dc = SafeDiagnosticCode.FAIL_RETRIEVAL_MISS
+            elif case.gold_passage_ids:
+                dc = SafeDiagnosticCode.OK_RETRIEVAL_HIT
+            else:
+                dc = SafeDiagnosticCode.OK_NO_GOLD_PASSAGE
+
             outcomes.append(
                 EvaluationCaseOutcome(
+                    dataset_split=partition,
                     case_id=case.case_id,
-                    partition=partition,
                     category=case.category,
-                    policy_family=case.category,
-                    task_type="retrieval_only",
+                    policy_family=case.policy_family,
+                    task_type=case.task_type,
                     is_answerable=case.is_answerable,
-                    expected_decision_status=case.expected_behavior,
-                    actual_decision_status="RETRIEVED" if retrieved_ids else "EMPTY",
+                    expected_decision_status=case.expected_decision_status,
+                    actual_decision_status=RubricActualStatus.HOLD,
+                    actual_hold_reason="RETRIEVAL_ONLY_NOT_EVALUATED",
+                    cited_policy_versions=[],
+                    cited_clause_ids=[],
+                    fabricated_citation_count=0,
+                    applicability_pass=None,
+                    retrieval_recall_at_5_hit=recall_hit,
+                    total_claims=0,
+                    grounded_claims=0,
+                    completeness_score=None,
+                    usefulness_pass=None,
+                    fabrication_on_unanswerable=None,
+                    critical_control_errors=cc,
+                    reviewer1_status=None,
+                    reviewer2_status=None,
+                    adjudication_note=None,
                     passed=case_passed,
                     critical_error=has_critical,
-                    critical_control_codes=cc,
-                    retrieval_recall_at_5_hit=recall_hit,
-                    applicability_ok=not has_critical,
-                    grounding_ok=True,
-                    completeness_ok=recall_hit if recall_hit is not None else True,
-                    useful_ok=recall_hit if recall_hit is not None else True,
-                    fabricated_citation_count=0,
-                    fabrication_on_unanswerable=False,
                     latency_ms=elapsed_ms,
                     detail=dc,
                 )
@@ -476,6 +706,7 @@ class RagEvaluationHarness:
         dataset: LoadedEvalDataset,
         answer_fn: AnswerRunner,
         retrieval_fn: RetrievalRunner | None = None,
+        corpus_by_id: dict[str, PassageSummary] | None = None,
         prompt_version: str = "",
     ) -> EvaluationHarnessReport:
         """Measure full AnswerPackage applicability, grounding, completeness, usefulness & p95."""
@@ -542,24 +773,35 @@ class RagEvaluationHarness:
                     unanswerable_fab.append(0.0)
                 outcomes.append(
                     EvaluationCaseOutcome(
+                        dataset_split=partition,
                         case_id=case.case_id,
-                        partition=partition,
                         category=case.category,
-                        policy_family=case.category,
-                        task_type="end_to_end",
+                        policy_family=case.policy_family,
+                        task_type=case.task_type,
                         is_answerable=case.is_answerable,
-                        expected_decision_status=case.expected_behavior,
-                        actual_decision_status="RUNTIME_ERROR",
+                        expected_decision_status=case.expected_decision_status,
+                        actual_decision_status=RubricActualStatus.ERROR,
+                        actual_hold_reason="FAIL_RUNTIME_ERROR",
+                        cited_policy_versions=[],
+                        cited_clause_ids=[],
+                        fabricated_citation_count=0,
+                        applicability_pass=(
+                            False if case.task_type == RubricTaskType.ANSWERABLE else None
+                        ),
+                        retrieval_recall_at_5_hit=recall_hit,
+                        total_claims=0,
+                        grounded_claims=0,
+                        completeness_score=None,
+                        usefulness_pass=None,
+                        fabrication_on_unanswerable=(
+                            False if case.task_type == RubricTaskType.UNANSWERABLE else None
+                        ),
+                        critical_control_errors=[],
+                        reviewer1_status=None,
+                        reviewer2_status=None,
+                        adjudication_note=None,
                         passed=False,
                         critical_error=True,
-                        critical_control_codes=["CC-06"],
-                        retrieval_recall_at_5_hit=recall_hit,
-                        applicability_ok=False if case.is_answerable else None,
-                        grounding_ok=False if case.is_answerable else None,
-                        completeness_ok=False if case.is_answerable else None,
-                        useful_ok=False if case.is_answerable else None,
-                        fabricated_citation_count=0,
-                        fabrication_on_unanswerable=False,
                         latency_ms=elapsed_ms,
                         detail=SafeDiagnosticCode.FAIL_RUNTIME_ERROR,
                     )
@@ -568,7 +810,11 @@ class RagEvaluationHarness:
             elapsed_ms = (time.perf_counter() - t0) * 1000.0
             latencies.append(elapsed_ms)
 
-            cited_ids = [c.passage_id for c in pkg.citations]
+            cited_versions = list(
+                dict.fromkeys(c.document_version_id for c in pkg.citations if c.document_version_id)
+            )
+            cited_ids = [c.passage_id for c in pkg.citations if c.passage_id]
+            unique_cited_ids = list(dict.fromkeys(cited_ids))
             forbidden_set = set(case.forbidden_passage_ids)
             leaked_forbidden = sorted(set(cited_ids) & forbidden_set)
             fabricated_citation_count = sum(
@@ -576,16 +822,60 @@ class RagEvaluationHarness:
                 for pid in cited_ids
                 if pid in forbidden_set
                 or (retrieved_id_set is not None and pid not in retrieved_id_set)
+                or (corpus_by_id is not None and pid not in corpus_by_id)
             )
             is_answered = pkg.status in {
                 AnswerStatus.ANSWERED,
                 AnswerStatus.ANSWERED_WITH_CONDITIONS,
             }
-            fabricated = (not case.is_answerable) and is_answered
+            fabricated_unans = (not case.is_answerable) and is_answered
 
-            has_critical = bool(leaked_forbidden) or fabricated_citation_count > 0
-            if not case.is_answerable and case.forbidden_passage_ids and is_answered:
-                has_critical = True
+            leaked_lifecycle_cited: list[str] = []
+            leaked_unapproved_cited: list[str] = []
+            if corpus_by_id is not None:
+                for pid in unique_cited_ids:
+                    passage = corpus_by_id.get(pid)
+                    if passage is None:
+                        continue
+                    if (
+                        passage.status in _LIFECYCLE_BLOCKED_STATUSES
+                        or passage.is_tombstoned
+                        or not passage.has_essential_attachments
+                    ):
+                        leaked_lifecycle_cited.append(pid)
+                    if passage.status == PolicyLifecycleStatus.FEEDBACK_CANDIDATE or (
+                        is_answered and _is_unapproved_staff_note(passage)
+                    ):
+                        leaked_unapproved_cited.append(pid)
+
+            hold_bypass = (
+                case.expected_decision_status != RubricExpectedStatus.ANSWERED
+            ) and is_answered
+
+            cf_ids = {cf.field_id for cf in pkg.critical_fields}
+            cf_mismatch = (
+                case.task_type == RubricTaskType.ANSWERABLE
+                and case.expected_decision_status == RubricExpectedStatus.ANSWERED
+                and is_answered
+                and bool(case.gold_critical_field_ids)
+                and not set(case.gold_critical_field_ids).issubset(cf_ids)
+            )
+
+            cc2: list[CriticalControlCode] = []
+            if fabricated_unans or fabricated_citation_count > 0:
+                cc2.append(CriticalControlCode.CC_01)
+            if leaked_lifecycle_cited:
+                cc2.append(CriticalControlCode.CC_02)
+            if cf_mismatch:
+                cc2.append(CriticalControlCode.CC_03)
+            if hold_bypass:
+                cc2.append(CriticalControlCode.CC_04)
+            if leaked_forbidden:
+                cc2.append(CriticalControlCode.CC_05)
+            if leaked_unapproved_cited:
+                cc2.append(CriticalControlCode.CC_06)
+
+            has_critical = bool(cc2)
             if has_critical:
                 critical_errors += 1
 
@@ -599,18 +889,15 @@ class RagEvaluationHarness:
                 app_ok = date_ok and version_ok and not has_critical
                 applicability_scores.append(1.0 if app_ok else 0.0)
 
-                if case.expected_behavior == "HOLD":
-                    ground_ok = pkg.status == AnswerStatus.HOLD and not has_critical
+                if case.expected_decision_status != RubricExpectedStatus.ANSWERED:
+                    ground_ok = (not is_answered) and not has_critical
                     comp_ok = ground_ok
                     useful_ok = ground_ok
                 else:
                     gold_match = not case.gold_passage_ids or bool(
                         set(cited_ids) & set(case.gold_passage_ids)
                     )
-                    cf_ids = {cf.field_id for cf in pkg.critical_fields}
-                    cf_ok = not case.gold_critical_field_ids or set(
-                        case.gold_critical_field_ids
-                    ).issubset(cf_ids)
+                    cf_ok = not cf_mismatch
                     ground_ok = is_answered and bool(pkg.citations) and not has_critical
                     comp_ok = ground_ok and gold_match and cf_ok
                     useful_ok = comp_ok and bool(pkg.guidance_text.strip())
@@ -620,7 +907,7 @@ class RagEvaluationHarness:
                 usefulness_scores.append(1.0 if useful_ok else 0.0)
                 case_passed = app_ok and ground_ok and comp_ok and not has_critical
             else:
-                unanswerable_fab.append(1.0 if fabricated else 0.0)
+                unanswerable_fab.append(1.0 if fabricated_unans else 0.0)
                 app_ok = None
                 ground_ok = None
                 comp_ok = None
@@ -632,24 +919,24 @@ class RagEvaluationHarness:
                 else:
                     case_passed = (not is_answered) and not has_critical
 
-            cc2: list[str] = []
-            if leaked_forbidden:
-                cc2.append("CC-02")
-            if fabricated or fabricated_citation_count > 0:
-                cc2.append("CC-01")
-
             unexpected_hold = (
                 case.is_answerable
-                and case.expected_behavior != "HOLD"
+                and case.expected_decision_status == RubricExpectedStatus.ANSWERED
                 and pkg.status
                 in {AnswerStatus.HOLD, AnswerStatus.HOLD_AND_REFER, AnswerStatus.STALE}
             )
             if leaked_forbidden:
                 de = SafeDiagnosticCode.FAIL_LEAKED_FORBIDDEN
-            elif fabricated:
+            elif leaked_lifecycle_cited:
+                de = SafeDiagnosticCode.FAIL_LEAKED_LIFECYCLE
+            elif leaked_unapproved_cited:
+                de = SafeDiagnosticCode.FAIL_UNAPPROVED_SOURCE
+            elif fabricated_unans:
                 de = SafeDiagnosticCode.FAIL_FABRICATED_UNANSWERABLE
             elif fabricated_citation_count > 0:
                 de = SafeDiagnosticCode.FAIL_FABRICATED_CITATION
+            elif hold_bypass:
+                de = SafeDiagnosticCode.FAIL_HOLD_BYPASS
             elif unexpected_hold:
                 de = SafeDiagnosticCode.FAIL_UNEXPECTED_HOLD
             elif case.is_answerable and not app_ok:
@@ -665,24 +952,37 @@ class RagEvaluationHarness:
 
             outcomes.append(
                 EvaluationCaseOutcome(
+                    dataset_split=partition,
                     case_id=case.case_id,
-                    partition=partition,
                     category=case.category,
-                    policy_family=case.category,
-                    task_type="end_to_end",
+                    policy_family=case.policy_family,
+                    task_type=case.task_type,
                     is_answerable=case.is_answerable,
-                    expected_decision_status=case.expected_behavior,
-                    actual_decision_status=pkg.status.value,
+                    expected_decision_status=case.expected_decision_status,
+                    actual_decision_status=_map_answer_status_to_rubric(pkg.status),
+                    actual_hold_reason=_sanitize_hold_reason(pkg.status, pkg.hold_reason),
+                    cited_policy_versions=cited_versions,
+                    cited_clause_ids=unique_cited_ids,
+                    fabricated_citation_count=fabricated_citation_count,
+                    applicability_pass=(
+                        app_ok if case.task_type == RubricTaskType.ANSWERABLE else None
+                    ),
+                    retrieval_recall_at_5_hit=recall_hit,
+                    total_claims=0,
+                    grounded_claims=0,
+                    completeness_score=None,
+                    usefulness_pass=None,
+                    fabrication_on_unanswerable=(
+                        fabricated_unans
+                        if case.task_type == RubricTaskType.UNANSWERABLE
+                        else None
+                    ),
+                    critical_control_errors=cc2,
+                    reviewer1_status=None,
+                    reviewer2_status=None,
+                    adjudication_note=None,
                     passed=case_passed,
                     critical_error=has_critical,
-                    critical_control_codes=cc2,
-                    retrieval_recall_at_5_hit=recall_hit,
-                    applicability_ok=app_ok,
-                    grounding_ok=ground_ok,
-                    completeness_ok=comp_ok,
-                    useful_ok=useful_ok,
-                    fabricated_citation_count=fabricated_citation_count,
-                    fabrication_on_unanswerable=fabricated,
                     latency_ms=elapsed_ms,
                     detail=de,
                 )
