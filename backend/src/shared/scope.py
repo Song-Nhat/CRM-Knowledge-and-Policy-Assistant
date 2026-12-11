@@ -5,6 +5,7 @@ from __future__ import annotations
 import re
 
 SCOPE_WILDCARDS: frozenset[str] = frozenset({"", "all", "*", "any", "unspecified", "tất cả"})
+_SOFT_SCOPE_STOPWORDS: frozenset[str] = frozenset({"all", "and", "or", "of"})
 _SCOPE_KEY_ALIASES: dict[str, str] = {"customer_category": "customer_group"}
 _COMPANY_VALUE_ALIASES: dict[str, str] = {"songnhat": "sn"}
 _ROLE_VALUE_ALIASES: dict[str, str] = {"cs": "crm", "warranty": "cskh"}
@@ -172,8 +173,13 @@ def parse_scope_6dim(raw_scope: str) -> dict[str, set[str]]:
     return dims
 
 
-def scope_matches_filter(candidate_scope: str, scope_filter: str) -> bool:
-    """Return True when candidate_scope satisfies every non-wildcard scope_filter dimension."""
+def scope_matches_filter(
+    candidate_scope: str,
+    scope_filter: str,
+    *,
+    soft_dimensions: frozenset[str] = frozenset(),
+) -> bool:
+    """Return True when candidate_scope satisfies every hard non-wildcard scope_filter dimension."""
     clean_filter = (scope_filter or "").strip().lower()
     clean_candidate = (candidate_scope or "").strip().lower()
     if clean_filter in SCOPE_WILDCARDS or clean_candidate in SCOPE_WILDCARDS:
@@ -189,9 +195,14 @@ def scope_matches_filter(candidate_scope: str, scope_filter: str) -> bool:
     cand_dims = parse_scope_6dim(candidate_scope)
     if not cand_dims:
         if ":" not in clean_candidate and "=" not in clean_candidate:
-            return all(any(v in clean_candidate for v in vals) for vals in req_dims.values())
+            hard_req = {k: vals for k, vals in req_dims.items() if k not in soft_dimensions}
+            if not hard_req:
+                return True
+            return all(any(v in clean_candidate for v in vals) for vals in hard_req.values())
         return True
     for key, req_vals in req_dims.items():
+        if key in soft_dimensions:
+            continue
         cand_vals = cand_dims.get(key)
         if cand_vals is None:
             continue
@@ -205,6 +216,43 @@ def scope_matches_filter(candidate_scope: str, scope_filter: str) -> bool:
             continue
         return False
     return True
+
+
+def compute_soft_scope_overlap(
+    candidate_scope: str,
+    scope_filter: str,
+    *,
+    dimensions: frozenset[str] = frozenset({"transaction_scope"}),
+) -> float:
+    """Compute bounded [0.0, 1.0] lexical overlap across soft scope dimensions for ranking."""
+    req_dims = parse_scope_6dim(scope_filter)
+    cand_dims = parse_scope_6dim(candidate_scope)
+    if not req_dims or not cand_dims:
+        return 0.0
+    scores: list[float] = []
+    for dim in dimensions:
+        req_vals = req_dims.get(dim)
+        cand_vals = cand_dims.get(dim)
+        if not req_vals or not cand_vals:
+            continue
+        if req_vals & cand_vals:
+            scores.append(1.0)
+            continue
+        req_toks = {
+            tok
+            for val in req_vals
+            for tok in re.split(r"[\s_]+", val)
+            if tok and tok not in _SOFT_SCOPE_STOPWORDS
+        }
+        cand_toks = {
+            tok
+            for val in cand_vals
+            for tok in re.split(r"[\s_]+", val)
+            if tok and tok not in _SOFT_SCOPE_STOPWORDS
+        }
+        if req_toks and cand_toks:
+            scores.append((len(req_toks & cand_toks) / len(req_toks)) * 0.8)
+    return (sum(scores) / len(scores)) if scores else 0.0
 
 
 def scopes_overlap_6dim(scope_a: str, scope_b: str) -> bool:
