@@ -267,3 +267,52 @@ async def test_search_hybrid_vector_ranking_and_graceful_fallback() -> None:
     fallback_ranks = await svc._compute_vector_ranks(_BrokenDB(), [p1, p2], [0.0, 1.0])
     assert fallback_ranks == {}
     _ = hashlib.sha256(b"ok").hexdigest()
+
+
+def test_retrieval_soft_transaction_scope_and_ranking_boost() -> None:
+    """Layer 3 treats transaction_scope as soft + ranking boost, while hard 5D dims stay strict."""
+    svc = RetrievalService()
+    query_scope = (
+        "company:SN;branch:all;role:cskh;customer_category:b2b_enterprise;"
+        "product:industrial;transaction_scope:warranty_intake"
+    )
+    p_match = _passage(
+        "PAS-MATCH",
+        "Hồ sơ tiếp nhận bảo hành",
+        "Chứng từ bảo hành thiết bị công nghiệp gồm 3 tài liệu bắt buộc.",
+        scope=(
+            "company:SN;branch:all;role:cskh;customer_group:b2b;"
+            "product:industrial;transaction_scope:warranty_intake_docs"
+        ),
+    )
+    p_sibling = _passage(
+        "PAS-SIBLING",
+        "Định tuyến bảo hành thiết bị",
+        "Chứng từ bảo hành thiết bị công nghiệp chuyển về kỹ thuật.",
+        scope=(
+            "company:SN;branch:all;role:cskh;customer_group:b2b;"
+            "product:industrial;transaction_scope:tier1_internal_routing"
+        ),
+    )
+    p_wrong_role = _passage(
+        "PAS-SALES",
+        "Báo giá thiết bị bảo hành",
+        "Chứng từ bảo hành thiết bị công nghiệp cho bộ phận kinh doanh.",
+        scope=(
+            "company:SN;branch:all;role:sales;customer_group:b2b;"
+            "product:industrial;transaction_scope:warranty_intake_docs"
+        ),
+    )
+    assert scope_matches_filter(p_match.scope, query_scope) is False
+    res = svc.search_prefiltered_candidates(
+        _reader(),
+        HybridQuerySpec(
+            query="Chứng từ bảo hành thiết bị công nghiệp",
+            scope_filter=query_scope,
+            top_k=5,
+        ),
+        [p_sibling, p_match, p_wrong_role],
+    )
+    ids = [p.passage_id for p in res]
+    assert "PAS-SALES" not in ids
+    assert ids[:2] == ["PAS-MATCH", "PAS-SIBLING"]

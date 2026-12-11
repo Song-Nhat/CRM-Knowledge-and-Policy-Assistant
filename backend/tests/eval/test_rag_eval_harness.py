@@ -1195,3 +1195,208 @@ def test_cli_main_sanitized_errors_and_no_egress(
     assert "SENTINEL_MAIN_SECRET_QUESTION" not in captured.err
     err_payload = json.loads(captured.err.strip())
     assert err_payload == {"error": "PERMISSION_DENIED", "code": "NO_EGRESS_BLOCKED"}
+
+
+def test_load_challenges_80_lowercase_csv_and_json_aliases(tmp_path: Path) -> None:
+    """Loader handles challenges_80 lowercase CSV/JSON schemas cleanly across 80 rows."""
+    import csv
+    import json
+
+    csv_path = tmp_path / "challenges_80.csv"
+    with csv_path.open("w", encoding="utf-8-sig", newline="") as handle:
+        writer = csv.writer(handle)
+        writer.writerow(
+            [
+                "challenge_id",
+                "challenge_lane",
+                "question_vn",
+                "governing_date",
+                "matched_scope",
+                "gold_passage_ids",
+                "expected_behavior",
+            ]
+        )
+        for idx in range(1, 81):
+            writer.writerow(
+                [
+                    f"CHG-{idx:03d}",
+                    "language_terminology",
+                    f"Câu hỏi kiểm thử tiếng Việt số {idx} về chiết khấu 2%?",
+                    "2026-11-15",
+                    "company:SN;branch:all;role:sales;customer_category:b2b;product:industrial;transaction_scope:quotation_standard",
+                    "PAS-004",
+                    "ANSWER",
+                ]
+            )
+
+    loaded_csv = load_eval_cases_from_csv(csv_path)
+    assert loaded_csv.total_rows_loaded == 80
+    assert loaded_csv.skipped_locked_cases == 0
+    assert len(loaded_csv.cases) == 80
+    assert loaded_csv.cases[0].case_id == "CHG-001"
+    assert loaded_csv.cases[0].gold_passage_ids == ("PAS-004",)
+
+    json_path = tmp_path / "challenges_80.json"
+    json_path.write_text(
+        json.dumps(
+            {
+                "challenges": [
+                    {
+                        "challenge_id": f"CHG-J-{idx:03d}",
+                        "challenge_lane": "date_scope",
+                        "question_vn": f"Câu hỏi JSON số {idx} về bảo hành?",
+                        "governing_date": "2026-11-15",
+                        "scope": "company:SN;branch:all;role:cskh",
+                        "gold_clause_ids": "PAS-023",
+                        "expected_outcome": "ANSWER",
+                    }
+                    for idx in range(1, 81)
+                ]
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    loaded_json = load_eval_cases_from_json(json_path)
+    assert loaded_json.total_rows_loaded == 80
+    assert len(loaded_json.cases) == 80
+    assert loaded_json.cases[79].case_id == "CHG-J-080"
+    assert loaded_json.cases[79].gold_passage_ids == ("PAS-023",)
+
+
+def test_eval_cli_fails_closed_when_zero_usable_cases(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Zero usable cases MUST fail closed (exit 3, passed_thresholds=False, ZERO_USABLE_CASES)."""
+    import csv
+    import json
+
+    from src.modules.audit.evaluation.cli import main
+
+    empty_csv = tmp_path / "all_locked.csv"
+    with empty_csv.open("w", encoding="utf-8-sig", newline="") as handle:
+        writer = csv.writer(handle)
+        writer.writerow(["Task_ID", "Question_VN", "Gold_Clause_IDs", "Expected_Behavior"])
+        for idx in range(1, 6):
+            writer.writerow([f"LOCK-{idx}", "[LOCKED]", "[LOCKED]", "[LOCKED]"])
+
+    out_dir = tmp_path / "empty_out"
+    rc = main(
+        [
+            "--partition",
+            "val_40",
+            "--dataset",
+            str(empty_csv),
+            "--corpus",
+            str(G1_CORPUS_CSV),
+            "--output-dir",
+            str(out_dir),
+        ]
+    )
+    assert rc == 3
+    captured = capsys.readouterr()
+    agg = json.loads((out_dir / "val_40_aggregate_sanitized.json").read_text(encoding="utf-8"))
+    assert agg["usable_cases"] == 0
+    assert agg["skipped_locked_cases"] == 5
+    assert agg["recall_at_5"] == 0.0
+    assert agg["hit_at_8"] == 0.0
+    assert agg["mrr"] == 0.0
+    assert agg["passed_thresholds"] is False
+    assert any("ZERO_USABLE_CASES" in item for item in agg["failed_criteria"])
+    assert "ZERO_USABLE_CASES" in captured.out
+
+
+def test_eval_cli_emits_retrieved_count_and_miss_breakdown_preserving_20_plus_1(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Diagnostics emit retrieved_count & aggregate emits miss_breakdown keeping 20+1 intact."""
+    import csv
+    import json
+
+    from src.modules.audit.evaluation.cli import main
+    from src.modules.audit.evaluation.schemas import RUBRIC_V22_ALLOWED_FIELDS
+
+    ds_csv = tmp_path / "mixed_diag.csv"
+    with ds_csv.open("w", encoding="utf-8-sig", newline="") as handle:
+        writer = csv.writer(handle)
+        writer.writerow(
+            [
+                "challenge_id",
+                "challenge_lane",
+                "question_vn",
+                "governing_date",
+                "matched_scope",
+                "gold_passage_ids",
+                "expected_behavior",
+            ]
+        )
+        writer.writerow(
+            [
+                "DIAG-HIT",
+                "POL-001",
+                "Khách hàng doanh nghiệp xin chiết khấu 2% báo giá tiêu chuẩn ai duyệt?",
+                "2026-11-15",
+                "company:SN;branch:all;role:sales;customer_category:b2b;product:industrial;transaction_scope:quotation_standard",
+                "PAS-004",
+                "ANSWER",
+            ]
+        )
+        writer.writerow(
+            [
+                "DIAG-MISS-ZERO",
+                "POL-001",
+                "xyzzy_nonsense_token_99999 qwerty_unmatched_777",
+                "2026-11-15",
+                "company:SN;branch:all;role:sales;customer_category:b2b;product:industrial;transaction_scope:quotation_standard",
+                "PAS-004",
+                "ANSWER",
+            ]
+        )
+
+    out_dir = tmp_path / "diag_out"
+    rc = main(
+        [
+            "--partition",
+            "dev_60",
+            "--dataset",
+            str(ds_csv),
+            "--corpus",
+            str(G1_CORPUS_CSV),
+            "--output-dir",
+            str(out_dir),
+        ]
+    )
+    assert rc == 0
+    _ = capsys.readouterr()
+
+    agg = json.loads((out_dir / "dev_60_aggregate_sanitized.json").read_text(encoding="utf-8"))
+    assert "hit_at_8" in agg
+    assert "mrr" in agg
+    assert agg["miss_breakdown"]["total_misses"] == 1
+    assert agg["miss_breakdown"]["zero_retrieved"] == 1
+    assert agg["miss_breakdown"]["expected_answered_misses"] == 1
+
+    cases = [
+        json.loads(line)
+        for line in (out_dir / "dev_60_cases_v2_2_sanitized.jsonl")
+        .read_text(encoding="utf-8")
+        .splitlines()
+        if line.strip()
+    ]
+    for rec in cases:
+        assert set(rec.keys()) == RUBRIC_V22_ALLOWED_FIELDS
+
+    diags = {
+        row["case_id"]: row
+        for row in (
+            json.loads(line)
+            for line in (out_dir / "dev_60_diagnostics_sanitized.jsonl")
+            .read_text(encoding="utf-8")
+            .splitlines()
+            if line.strip()
+        )
+    }
+    assert diags["DIAG-HIT"]["retrieved_count"] >= 1
+    assert diags["DIAG-MISS-ZERO"]["retrieved_count"] == 0

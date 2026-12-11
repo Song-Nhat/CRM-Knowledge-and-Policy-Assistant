@@ -461,6 +461,8 @@ async def _run_cli(
 
     req = report.to_run_request(release_gate=ReleaseGate.G2)
     failures = EvaluationService().check_section8_thresholds(req)
+    if report.usable_cases == 0:
+        failures.insert(0, "ZERO_USABLE_CASES: 0 usable evaluation cases were processed.")
 
     cases_filename = f"{partition.value}_cases_v2_2_sanitized.jsonl"
     diagnostics_filename = f"{partition.value}_diagnostics_sanitized.jsonl"
@@ -485,9 +487,12 @@ async def _run_cli(
         "grounding_rate": round(report.grounding_rate, 4),
         "completeness_rate": round(report.completeness_rate, 4),
         "recall_at_5": round(report.recall_at_5, 4),
+        "hit_at_8": round(report.hit_at_8, 4),
+        "mrr": round(report.mrr, 4),
         "usefulness_rate": round(report.usefulness_rate, 4),
         "fabrication_on_unanswerable_rate": round(report.fabrication_on_unanswerable_rate, 4),
         "p95_latency_ms": round(report.p95_latency_ms, 2),
+        "miss_breakdown": dict(report.miss_breakdown),
         "passed_thresholds": len(failures) == 0,
         "failed_criteria": failures,
         "generated_at_vn": datetime.now(VN_TZ).isoformat(),
@@ -549,6 +554,9 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps({"error": type(exc).__name__}), file=sys.stderr)
         return 1
     print(json.dumps(result, indent=2, ensure_ascii=False))
+    usable_raw = result.get("usable_cases", 0)
+    if isinstance(usable_raw, int) and usable_raw == 0:
+        return 3
     return 0
 
 

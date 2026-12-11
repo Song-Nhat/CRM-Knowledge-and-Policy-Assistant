@@ -199,6 +199,7 @@ class EvaluationCaseDiagnosticRecord(BaseModel):
     mode: Literal["retrieval_only", "end_to_end"]
     passed: bool
     critical_error: bool
+    retrieved_count: int = Field(default=0, ge=0)
     latency_ms: float = Field(default=0.0, ge=0.0)
     detail: SafeDiagnosticCode | None = None
 
@@ -212,6 +213,7 @@ class EvaluationCaseOutcome(RubricV22CaseRecord):
     is_answerable: bool = True
     passed: bool = False
     critical_error: bool = False
+    retrieved_count: int = Field(default=0, ge=0)
     latency_ms: float = Field(default=0.0, ge=0.0)
     detail: SafeDiagnosticCode | None = None
 
@@ -253,6 +255,7 @@ class EvaluationCaseOutcome(RubricV22CaseRecord):
             mode=mode,
             passed=self.passed,
             critical_error=self.critical_error,
+            retrieved_count=self.retrieved_count,
             latency_ms=self.latency_ms,
             detail=self.detail,
         )

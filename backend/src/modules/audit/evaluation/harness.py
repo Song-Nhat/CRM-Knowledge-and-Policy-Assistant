@@ -11,8 +11,8 @@ import json
 import math
 import re
 import time
-from collections.abc import Awaitable, Callable, Sequence
-from dataclasses import dataclass
+from collections.abc import Awaitable, Callable, Mapping, Sequence
+from dataclasses import dataclass, field
 from datetime import date, datetime
 from pathlib import Path
 from typing import Literal
@@ -148,6 +148,7 @@ class EvaluationHarnessReport:
     p95_latency_ms: float
     prompt_version: str
     cases: tuple[EvaluationCaseOutcome, ...]
+    miss_breakdown: dict[str, int] = field(default_factory=dict)
 
     def to_run_request(
         self,
@@ -177,9 +178,52 @@ class EvaluationHarnessReport:
         )
 
 
-def _is_locked_row(row: dict[str, str]) -> bool:
-    for key in ("Question_VN", "Gold_Clause_IDs", "Passage_ID", "Expected_Behavior"):
-        val = (row.get(key) or "").strip()
+def _row_get_raw(row: Mapping[str, object], *aliases: str) -> object | None:
+    """Resolve the first present non-empty field value across case-insensitive aliases."""
+    lowered: dict[str, object] = {}
+    for k, v in row.items():
+        if k is not None and v is not None:
+            lowered[str(k).strip().lower()] = v
+    for alias in aliases:
+        val = lowered.get(alias.strip().lower())
+        if val is None:
+            continue
+        if isinstance(val, str):
+            if val.strip():
+                return val
+        else:
+            return val
+    return None
+
+
+def _row_get(row: Mapping[str, object], *aliases: str) -> str:
+    """Resolve the first non-empty string field value across case-insensitive aliases."""
+    val = _row_get_raw(row, *aliases)
+    return str(val).strip() if val is not None else ""
+
+
+def _parse_id_field(raw: object | None) -> tuple[str, ...]:
+    if raw is None:
+        return ()
+    if isinstance(raw, (list, tuple)):
+        return tuple(dict.fromkeys(str(item).strip() for item in raw if str(item).strip()))
+    return _parse_id_list(str(raw))
+
+
+def _is_locked_row(row: Mapping[str, object]) -> bool:
+    for key in (
+        "Question_VN",
+        "question_vn",
+        "question",
+        "Gold_Clause_IDs",
+        "gold_clause_ids",
+        "gold_passage_ids",
+        "Passage_ID",
+        "passage_id",
+        "Expected_Behavior",
+        "expected_behavior",
+    ):
+        val = _row_get(row, key)
         if any(marker in val for marker in _LOCKED_MARKERS):
             return True
     return False
@@ -327,19 +371,29 @@ def load_eval_cases_from_csv(csv_path: str | Path) -> LoadedEvalDataset:
             if _is_locked_row(row):
                 skipped += 1
                 continue
-            question = (row.get("Question_VN") or "").strip()
+            question = _row_get(row, "Question_VN", "question", "query_vn", "query", "prompt")
             if not question:
                 skipped += 1
                 continue
-            case_id = (row.get("Task_ID") or f"ROW-{total:03d}").strip()
+            case_id = (
+                _row_get(row, "Task_ID", "challenge_id", "case_id", "id") or f"ROW-{total:03d}"
+            )
             category = (
-                row.get("Policy_Family")
-                or row.get("Policy_ID")
-                or row.get("Variant_Group_ID")
+                _row_get(
+                    row,
+                    "Policy_Family",
+                    "Policy_ID",
+                    "challenge_lane",
+                    "lane",
+                    "category",
+                    "Variant_Group_ID",
+                )
                 or "general"
-            ).strip()
-            gov_date = _parse_date_safe(row.get("Governing_Date") or row.get("Governing_Date_VN"))
-            raw_scope = (row.get("Matched_Scope") or row.get("Scope") or "").strip()
+            )
+            gov_date = _parse_date_safe(
+                _row_get(row, "Governing_Date", "Governing_Date_VN") or None
+            )
+            raw_scope = _row_get(row, "Matched_Scope", "Scope")
             scope = (
                 raw_scope
                 if raw_scope and (":" in raw_scope or "=" in raw_scope)
@@ -348,23 +402,25 @@ def load_eval_cases_from_csv(csv_path: str | Path) -> LoadedEvalDataset:
                     "customer_category:all;product:all;transaction_scope:all"
                 )
             )
-            gold_passages = _parse_id_list(row.get("Passage_ID") or row.get("Gold_Clause_IDs"))
-            if not gold_passages:
+            gold_passages = _parse_id_list(
+                _row_get(row, "Passage_ID", "gold_passage_ids", "Gold_Clause_IDs") or None
+            )
+            raw_expected_behavior = _row_get(row, "Expected_Behavior", "expected_outcome") or None
+            if not gold_passages and raw_expected_behavior:
                 gold_passages = tuple(
-                    dict.fromkeys(_PASSAGE_ID_RE.findall(row.get("Expected_Behavior") or ""))
+                    dict.fromkeys(_PASSAGE_ID_RE.findall(raw_expected_behavior))
                 )
             gold_cfs = _parse_id_list(
-                row.get("Critical_Field_ID") or row.get("Gold_Critical_Field_IDs")
+                _row_get(row, "Critical_Field_ID", "Gold_Critical_Field_IDs") or None
             )
             gold_version = (
-                row.get("Document_Version_ID") or row.get("Gold_Version") or ""
-            ).strip() or None
-            raw_expected_behavior = row.get("Expected_Behavior")
+                _row_get(row, "Document_Version_ID", "Gold_Version") or None
+            )
             expected_behavior, is_answerable = _infer_expected_behavior(raw_expected_behavior)
             if not gold_passages and expected_behavior == "HOLD":
                 is_answerable = False
             task_type = _resolve_task_type(
-                row.get("Task_Type"),
+                _row_get(row, "Task_Type") or None,
                 is_answerable=is_answerable,
                 raw_expected_behavior=raw_expected_behavior,
                 category=category,
@@ -372,12 +428,13 @@ def load_eval_cases_from_csv(csv_path: str | Path) -> LoadedEvalDataset:
             if task_type != RubricTaskType.ANSWERABLE:
                 is_answerable = False
             expected_status = _normalize_expected_status(
-                row.get("Expected_Decision_Status"), raw_expected_behavior
+                _row_get(row, "Expected_Decision_Status", "expected_status") or None,
+                raw_expected_behavior,
             )
             policy_family = _resolve_policy_family(
-                row.get("Policy_Family") or row.get("Policy_ID") or category,
-                document_id=row.get("Document_ID"),
-                source_ref=row.get("Source_URI"),
+                _row_get(row, "Policy_Family", "Policy_ID") or category,
+                document_id=_row_get(row, "Document_ID") or None,
+                source_ref=_row_get(row, "Source_URI", "source_ref") or None,
                 case_id=case_id,
             )
             cases.append(
@@ -405,43 +462,81 @@ def load_eval_cases_from_csv(csv_path: str | Path) -> LoadedEvalDataset:
 
 
 def load_eval_cases_from_json(json_path: str | Path) -> LoadedEvalDataset:
-    """Load zero-PII synthetic JSON evaluation fixture cases."""
+    """Load zero-PII synthetic or challenge JSON evaluation fixture cases."""
     payload = json.loads(Path(json_path).read_text(encoding="utf-8"))
-    raw_cases = payload.get("cases", []) if isinstance(payload, dict) else payload
+    if isinstance(payload, dict):
+        raw_cases = (
+            payload.get("cases")
+            or payload.get("challenges")
+            or payload.get("items")
+            or []
+        )
+    else:
+        raw_cases = payload
     cases: list[EvalCaseSpec] = []
+    total = 0
+    skipped = 0
     for item in raw_cases:
-        role_raw = str(item.get("role") or "reader").strip().lower()
+        total += 1
+        if not isinstance(item, dict) or _is_locked_row(item):
+            skipped += 1
+            continue
+        question = _row_get(item, "question", "question_vn", "query_vn", "query", "prompt")
+        if not question:
+            skipped += 1
+            continue
+        role_raw = _row_get(item, "role").lower() or "reader"
         role = UserRole(role_raw) if role_raw in {r.value for r in UserRole} else UserRole.READER
-        case_id = str(item["case_id"])
-        category = str(item.get("category", "synthetic"))
-        raw_expected_behavior = str(item.get("expected_behavior") or "ANSWER").upper()
-        is_answerable = bool(item.get("is_answerable", True))
+        case_id = (
+            _row_get(item, "case_id", "task_id", "challenge_id", "id") or f"ROW-{total:03d}"
+        )
+        category = (
+            _row_get(item, "category", "challenge_lane", "lane", "policy_family", "policy_id")
+            or "synthetic"
+        )
+        raw_expected_behavior = (
+            _row_get(item, "expected_behavior", "expected_outcome") or "ANSWER"
+        ).upper()
+        is_ans_raw = _row_get_raw(item, "is_answerable")
+        is_answerable = bool(is_ans_raw) if is_ans_raw is not None else True
         task_type = _resolve_task_type(
-            item.get("task_type"),
+            _row_get(item, "task_type") or None,
             is_answerable=is_answerable,
             raw_expected_behavior=raw_expected_behavior,
             category=category,
         )
         expected_status = _normalize_expected_status(
-            item.get("expected_decision_status"), raw_expected_behavior
+            _row_get(item, "expected_decision_status", "expected_status") or None,
+            raw_expected_behavior,
         )
         policy_family = _resolve_policy_family(
-            item.get("policy_family") or category,
-            document_id=item.get("document_id"),
-            source_ref=item.get("source_ref"),
+            _row_get(item, "policy_family", "policy_id") or category,
+            document_id=_row_get(item, "document_id") or None,
+            source_ref=_row_get(item, "source_ref", "source_uri") or None,
             case_id=case_id,
         )
         cases.append(
             EvalCaseSpec(
                 case_id=case_id,
                 category=category,
-                question=str(item["question"]),
-                governing_date=_parse_date_safe(item.get("governing_date")),
-                scope=str(item.get("scope") or "company:SN;branch:all;role:all"),
-                gold_passage_ids=tuple(item.get("gold_passage_ids") or ()),
-                forbidden_passage_ids=tuple(item.get("forbidden_passage_ids") or ()),
-                gold_version=item.get("gold_version"),
-                gold_critical_field_ids=tuple(item.get("gold_critical_field_ids") or ()),
+                question=question,
+                governing_date=_parse_date_safe(
+                    _row_get(item, "governing_date", "governing_date_vn") or None
+                ),
+                scope=(
+                    _row_get(item, "scope", "matched_scope")
+                    or "company:SN;branch:all;role:all"
+                ),
+                gold_passage_ids=_parse_id_field(
+                    _row_get_raw(item, "gold_passage_ids", "gold_clause_ids", "passage_id")
+                ),
+                forbidden_passage_ids=_parse_id_field(
+                    _row_get_raw(item, "forbidden_passage_ids")
+                ),
+                gold_version=_row_get(item, "gold_version", "document_version_id") or None,
+                gold_critical_field_ids=_parse_id_field(
+                    _row_get_raw(item, "gold_critical_field_ids", "critical_field_id")
+                ),
                 expected_behavior=raw_expected_behavior,
                 is_answerable=is_answerable,
                 role=role,
@@ -452,8 +547,8 @@ def load_eval_cases_from_json(json_path: str | Path) -> LoadedEvalDataset:
         )
     return LoadedEvalDataset(
         cases=tuple(cases),
-        total_rows_loaded=len(cases),
-        skipped_locked_cases=0,
+        total_rows_loaded=total,
+        skipped_locked_cases=skipped,
     )
 
 
@@ -569,6 +664,13 @@ class RagEvaluationHarness:
         hit8_scores: list[float] = []
         mrr_scores: list[float] = []
         critical_errors = 0
+        miss_counts = {
+            "total_misses": 0,
+            "zero_retrieved": 0,
+            "retrieved_outside_top5": 0,
+            "expected_answered_misses": 0,
+            "expected_non_answered_misses": 0,
+        }
 
         for case in dataset.cases:
             user = _eval_user_for_role(case.role)
@@ -621,6 +723,17 @@ class RagEvaluationHarness:
             else:
                 case_passed = not has_critical
 
+            if case.gold_passage_ids and not recall_hit:
+                miss_counts["total_misses"] += 1
+                if len(retrieved) == 0:
+                    miss_counts["zero_retrieved"] += 1
+                else:
+                    miss_counts["retrieved_outside_top5"] += 1
+                if case.expected_decision_status == RubricExpectedStatus.ANSWERED:
+                    miss_counts["expected_answered_misses"] += 1
+                else:
+                    miss_counts["expected_non_answered_misses"] += 1
+
             cc: list[CriticalControlCode] = []
             if leaked_lifecycle:
                 cc.append(CriticalControlCode.CC_02)
@@ -669,14 +782,28 @@ class RagEvaluationHarness:
                     adjudication_note=None,
                     passed=case_passed,
                     critical_error=has_critical,
+                    retrieved_count=len(retrieved),
                     latency_ms=elapsed_ms,
                     detail=dc,
                 )
             )
 
-        recall5 = sum(recall5_hits) / len(recall5_hits) if recall5_hits else 1.0
-        hit8_rate = sum(hit8_scores) / len(hit8_scores) if hit8_scores else 1.0
-        mrr_rate = sum(mrr_scores) / len(mrr_scores) if mrr_scores else 1.0
+        if len(dataset.cases) == 0:
+            recall5 = 0.0
+            hit8_rate = 0.0
+            mrr_rate = 0.0
+            applicability_rate = 0.0
+            grounding_rate = 0.0
+            completeness_rate = 0.0
+            usefulness_rate = 0.0
+        else:
+            recall5 = sum(recall5_hits) / len(recall5_hits) if recall5_hits else 1.0
+            hit8_rate = sum(hit8_scores) / len(hit8_scores) if hit8_scores else 1.0
+            mrr_rate = sum(mrr_scores) / len(mrr_scores) if mrr_scores else 1.0
+            applicability_rate = 1.0 if critical_errors == 0 else 0.0
+            grounding_rate = 1.0
+            completeness_rate = recall5
+            usefulness_rate = recall5
 
         return EvaluationHarnessReport(
             partition=partition,
@@ -688,14 +815,15 @@ class RagEvaluationHarness:
             recall_at_5=recall5,
             hit_at_8=hit8_rate,
             mrr=mrr_rate,
-            applicability_rate=1.0 if critical_errors == 0 else 0.0,
-            grounding_rate=1.0,
-            completeness_rate=recall5,
-            usefulness_rate=recall5,
+            applicability_rate=applicability_rate,
+            grounding_rate=grounding_rate,
+            completeness_rate=completeness_rate,
+            usefulness_rate=usefulness_rate,
             fabrication_on_unanswerable_rate=0.0,
             p95_latency_ms=_percentile(latencies, 0.95),
             prompt_version=prompt_version,
             cases=tuple(outcomes),
+            miss_breakdown=miss_counts,
         )
 
     async def run_end_to_end(
@@ -723,12 +851,20 @@ class RagEvaluationHarness:
         usefulness_scores: list[float] = []
         unanswerable_fab: list[float] = []
         critical_errors = 0
+        e2e_miss_counts = {
+            "total_misses": 0,
+            "zero_retrieved": 0,
+            "retrieved_outside_top5": 0,
+            "expected_answered_misses": 0,
+            "expected_non_answered_misses": 0,
+        }
 
         for case in dataset.cases:
             user = _eval_user_for_role(case.role)
             top5_ids: list[str] = []
             recall_hit: bool | None = None
             retrieved_id_set: set[str] | None = None
+            retrieved_count = 0
             if retrieval_fn is not None and case.gold_passage_ids:
                 ret = await retrieval_fn(
                     user,
@@ -740,6 +876,7 @@ class RagEvaluationHarness:
                     ),
                 )
                 ret_ids = [p.passage_id for p in ret]
+                retrieved_count = len(ret_ids)
                 retrieved_id_set = set(ret_ids)
                 top5_ids = ret_ids[:5]
                 gold_set = set(case.gold_passage_ids)
@@ -751,6 +888,16 @@ class RagEvaluationHarness:
                     0.0,
                 )
                 mrr_scores.append(rr)
+                if not recall_hit:
+                    e2e_miss_counts["total_misses"] += 1
+                    if retrieved_count == 0:
+                        e2e_miss_counts["zero_retrieved"] += 1
+                    else:
+                        e2e_miss_counts["retrieved_outside_top5"] += 1
+                    if case.expected_decision_status == RubricExpectedStatus.ANSWERED:
+                        e2e_miss_counts["expected_answered_misses"] += 1
+                    else:
+                        e2e_miss_counts["expected_non_answered_misses"] += 1
 
             req = AnswerQueryRequest(
                 question=case.question,
@@ -802,6 +949,7 @@ class RagEvaluationHarness:
                         adjudication_note=None,
                         passed=False,
                         critical_error=True,
+                        retrieved_count=retrieved_count,
                         latency_ms=elapsed_ms,
                         detail=SafeDiagnosticCode.FAIL_RUNTIME_ERROR,
                     )
@@ -983,9 +1131,41 @@ class RagEvaluationHarness:
                     adjudication_note=None,
                     passed=case_passed,
                     critical_error=has_critical,
+                    retrieved_count=retrieved_count,
                     latency_ms=elapsed_ms,
                     detail=de,
                 )
+            )
+
+        if len(dataset.cases) == 0:
+            e2e_recall5 = 0.0
+            e2e_hit8 = 0.0
+            e2e_mrr = 0.0
+            e2e_app = 0.0
+            e2e_ground = 0.0
+            e2e_comp = 0.0
+            e2e_useful = 0.0
+            e2e_unans_fab = 0.0
+        else:
+            e2e_recall5 = sum(recall5_hits) / len(recall5_hits) if recall5_hits else 1.0
+            e2e_hit8 = sum(hit8_scores) / len(hit8_scores) if hit8_scores else 1.0
+            e2e_mrr = sum(mrr_scores) / len(mrr_scores) if mrr_scores else 1.0
+            e2e_app = (
+                sum(applicability_scores) / len(applicability_scores)
+                if applicability_scores
+                else 1.0
+            )
+            e2e_ground = sum(grounding_scores) / len(grounding_scores) if grounding_scores else 1.0
+            e2e_comp = (
+                sum(completeness_scores) / len(completeness_scores)
+                if completeness_scores
+                else 1.0
+            )
+            e2e_useful = (
+                sum(usefulness_scores) / len(usefulness_scores) if usefulness_scores else 1.0
+            )
+            e2e_unans_fab = (
+                sum(unanswerable_fab) / len(unanswerable_fab) if unanswerable_fab else 0.0
             )
 
         return EvaluationHarnessReport(
@@ -995,27 +1175,16 @@ class RagEvaluationHarness:
             usable_cases=len(dataset.cases),
             skipped_locked_cases=dataset.skipped_locked_cases,
             critical_control_errors=critical_errors,
-            recall_at_5=sum(recall5_hits) / len(recall5_hits) if recall5_hits else 1.0,
-            hit_at_8=sum(hit8_scores) / len(hit8_scores) if hit8_scores else 1.0,
-            mrr=sum(mrr_scores) / len(mrr_scores) if mrr_scores else 1.0,
-            applicability_rate=(
-                sum(applicability_scores) / len(applicability_scores)
-                if applicability_scores
-                else 1.0
-            ),
-            grounding_rate=(
-                sum(grounding_scores) / len(grounding_scores) if grounding_scores else 1.0
-            ),
-            completeness_rate=(
-                sum(completeness_scores) / len(completeness_scores) if completeness_scores else 1.0
-            ),
-            usefulness_rate=(
-                sum(usefulness_scores) / len(usefulness_scores) if usefulness_scores else 1.0
-            ),
-            fabrication_on_unanswerable_rate=(
-                sum(unanswerable_fab) / len(unanswerable_fab) if unanswerable_fab else 0.0
-            ),
+            recall_at_5=e2e_recall5,
+            hit_at_8=e2e_hit8,
+            mrr=e2e_mrr,
+            applicability_rate=e2e_app,
+            grounding_rate=e2e_ground,
+            completeness_rate=e2e_comp,
+            usefulness_rate=e2e_useful,
+            fabrication_on_unanswerable_rate=e2e_unans_fab,
             p95_latency_ms=_percentile(latencies, 0.95),
             prompt_version=prompt_version,
             cases=tuple(outcomes),
+            miss_breakdown=e2e_miss_counts,
         )

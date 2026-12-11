@@ -23,7 +23,7 @@ from src.modules.knowledge.schemas import PassageSummary
 from src.shared.auth import AuthenticatedUser, check_policy_audience
 from src.shared.contracts import HybridQuerySpec
 from src.shared.enums import PolicyLifecycleStatus, UserRole
-from src.shared.scope import scope_matches_filter
+from src.shared.scope import compute_soft_scope_overlap, scope_matches_filter
 from src.shared.vn_glossary import (
     VIETNAMESE_CRM_SYNONYMS,
     VIETNAMESE_NEGATIONS,
@@ -40,6 +40,7 @@ _PRIVILEGED_LIFECYCLE_ROLES: frozenset[UserRole] = frozenset(
         UserRole.ADMINISTRATOR,
     }
 )
+_RETRIEVAL_SOFT_SCOPE_DIMS: frozenset[str] = frozenset({"transaction_scope"})
 
 UNACCENT_NEGATIONS_MAP: dict[str, str] = {
     "khong duoc": "không được",
@@ -306,7 +307,11 @@ class RetrievalService:
 
     @classmethod
     def _scope_matches(cls, passage_scope: str, scope_filter: str) -> bool:
-        return scope_matches_filter(passage_scope, scope_filter)
+        return scope_matches_filter(
+            passage_scope,
+            scope_filter,
+            soft_dimensions=_RETRIEVAL_SOFT_SCOPE_DIMS,
+        )
 
     def prefilter_passages(
         self,
@@ -561,6 +566,7 @@ class RetrievalService:
             normalized_query=normalized,
             expanded_terms=expanded,
             prefiltered=prefiltered,
+            scope_filter=spec.scope_filter,
         )
         vector_ranks = (
             await self._compute_vector_ranks(db, prefiltered, query_embedding)
@@ -595,6 +601,7 @@ class RetrievalService:
         normalized_query: str,
         expanded_terms: Sequence[str],
         prefiltered: Sequence[PassageSummary],
+        scope_filter: str | None = None,
     ) -> tuple[dict[str, float], dict[str, float], set[str]]:
         """Score prefiltered passages with word-boundary field-weighted BM25 + clause/title trgm."""
         base_tokens = _tokenize_words(normalized_query, drop_stopwords=True)
@@ -628,6 +635,13 @@ class RetrievalService:
             if " " in clean_p:
                 phrases.append(clean_p)
         unique_phrases = list(dict.fromkeys(phrases))
+        trigram_phrases: list[str] = []
+        if len(base_tokens) >= 3:
+            for i in range(len(base_tokens) - 2):
+                trigram_phrases.append(
+                    f"{base_tokens[i]} {base_tokens[i + 1]} {base_tokens[i + 2]}"
+                )
+        unique_trigram_phrases = list(dict.fromkeys(trigram_phrases))
         unaccent_phrases = list(
             dict.fromkeys(
                 _strip_vietnamese_diacritics(p)
@@ -716,10 +730,25 @@ class RetrievalService:
 
             hay_exact, hay_folded = doc_haystacks[pid]
             phrase_hits_exact = sum(1 for ph in unique_phrases if ph in hay_exact)
+            trigram_phrase_hits_exact = sum(1 for ph in unique_trigram_phrases if ph in hay_exact)
             phrase_hits_folded = sum(1 for ph in unaccent_phrases if ph in hay_folded)
-            phrase_boost = (phrase_hits_exact * 0.45) + (phrase_hits_folded * 0.25)
+            phrase_boost = (
+                (phrase_hits_exact * 0.45)
+                + (trigram_phrase_hits_exact * 0.35)
+                + (phrase_hits_folded * 0.25)
+            )
 
-            bm25_scores[pid] = exact_score + (0.65 * unaccent_score) + phrase_boost
+            raw_bm25 = exact_score + (0.65 * unaccent_score) + phrase_boost
+            if scope_filter and raw_bm25 > 0.0:
+                raw_bm25 += (
+                    compute_soft_scope_overlap(
+                        p.scope,
+                        scope_filter,
+                        dimensions=_RETRIEVAL_SOFT_SCOPE_DIMS,
+                    )
+                    * 1.25
+                )
+            bm25_scores[pid] = raw_bm25
 
             header_folded = _strip_vietnamese_diacritics(
                 f"{p.clause_ref} {p.title} {p.content[:320]}"
@@ -930,6 +959,7 @@ class RetrievalService:
             normalized_query=normalized,
             expanded_terms=expanded,
             prefiltered=eligible,
+            scope_filter=spec.scope_filter,
         )
         if query_terms and all(score <= 0.0 for score in bm25_scores.values()):
             return []
