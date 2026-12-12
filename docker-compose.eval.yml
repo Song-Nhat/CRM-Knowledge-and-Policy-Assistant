@@ -1,0 +1,96 @@
+# Layer A evaluation overlay: no host ports and no external network egress.
+
+services:
+  db:
+    networks: !override [ckpa-strict-internal]
+    ports: !reset []
+    pull_policy: never
+
+  redis:
+    networks: !override [ckpa-strict-internal]
+    ports: !reset []
+    pull_policy: never
+
+  backend:
+    networks: !override [ckpa-strict-internal]
+    ports: !reset []
+    pull_policy: never
+    profiles: !override [app, eval]
+    env_file: !reset []
+    environment:
+      LLM_ALLOW_TRAINING: "false"
+      LLM_ZERO_DATA_RETENTION: "true"
+      LLM_TELEMETRY_ENABLED: "false"
+      DO_NOT_TRACK: "1"
+      ANONYMIZED_TELEMETRY: "false"
+      POSTHOG_DISABLED: "true"
+      OPENAI_API_KEY: ""
+      GEMINI_API_KEY: ""
+      GROQ_API_KEY: ""
+      LLM_API_KEY: ""
+      PYTHONNOUSERSITE: "1"
+    volumes: !override
+      - ./data:/app/data:ro
+      - ./prompts:/app/prompts:ro
+
+  worker:
+    networks: !override [ckpa-strict-internal]
+    ports: !reset []
+    pull_policy: never
+    profiles: !override [app, eval]
+    env_file: !reset []
+    environment:
+      LLM_ALLOW_TRAINING: "false"
+      LLM_ZERO_DATA_RETENTION: "true"
+      LLM_TELEMETRY_ENABLED: "false"
+      DO_NOT_TRACK: "1"
+      ANONYMIZED_TELEMETRY: "false"
+      POSTHOG_DISABLED: "true"
+      OPENAI_API_KEY: ""
+      GEMINI_API_KEY: ""
+      GROQ_API_KEY: ""
+      LLM_API_KEY: ""
+      PYTHONNOUSERSITE: "1"
+    volumes: !override
+      - ./data:/app/data:ro
+      - ./backend:/backend:ro
+
+  beat:
+    networks: !override [ckpa-strict-internal]
+    ports: !reset []
+    pull_policy: never
+    profiles: [app]
+    env_file: !reset []
+    environment:
+      LLM_ALLOW_TRAINING: "false"
+      LLM_ZERO_DATA_RETENTION: "true"
+      LLM_TELEMETRY_ENABLED: "false"
+      DO_NOT_TRACK: "1"
+      ANONYMIZED_TELEMETRY: "false"
+      POSTHOG_DISABLED: "true"
+      OPENAI_API_KEY: ""
+      GEMINI_API_KEY: ""
+      GROQ_API_KEY: ""
+      LLM_API_KEY: ""
+      PYTHONNOUSERSITE: "1"
+    volumes: !override []
+
+  frontend:
+    networks: !override [ckpa-strict-internal]
+    ports: !reset []
+    pull_policy: never
+    env_file: !reset []
+    environment:
+      NEXT_TELEMETRY_DISABLED: "1"
+      DO_NOT_TRACK: "1"
+
+  nginx:
+    networks: !override [ckpa-strict-internal]
+    ports: !reset []
+    pull_policy: never
+
+networks: !override
+  ckpa-strict-internal:
+    driver: bridge
+    internal: true
+    name: ckpa-strict-internal

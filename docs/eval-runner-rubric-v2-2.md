@@ -62,7 +62,7 @@ python -m src.modules.audit.evaluation.cli \
 ### Layer B — End-to-End (`in_process`, offline local OpenAI-compatible LLM)
 
 ```bash
-python -m src.modules.audit.evaluation.cli \
+PYTHONPATH=backend python -m src.modules.audit.evaluation.cli \
   --partition val_40 \
   --dataset <val_or_eval_csv_or_json> \
   --corpus data/g1/full/Policy_Corpus_G1_Full.csv \
@@ -71,6 +71,30 @@ python -m src.modules.audit.evaluation.cli \
   --e2e-backend in_process \
   --llm-base-url http://127.0.0.1:11434/v1 \
   --llm-model <local-model-name> \
+  --output-dir /var/lib/ckpa/sealed-eval-output
+```
+
+### Layer B — Approved SEC 04 Cloud API (host-side only)
+
+Layer A remains inside the zero-egress `eval` Compose profile. Layer B Cloud API
+evaluation is a separate host-side CLI run; do not attach Cloud API credentials
+or an egress-capable network to the evaluation Compose stack. Run only after
+written approval from `[P5]` and `[P1]`, using an endpoint and account approved
+for zero data retention and no training. Set `CKPA_EVAL_LLM_API_KEY` in the
+host environment before running:
+
+```bash
+PYTHONPATH=backend python -m src.modules.audit.evaluation.cli \
+  --partition val_40 \
+  --dataset <val_or_eval_csv_or_json> \
+  --corpus data/g1/full/Policy_Corpus_G1_Full.csv \
+  --critical-fields data/g1/full/Critical_Fields_G1_Full.csv \
+  --mode end_to_end \
+  --e2e-backend in_process \
+  --llm-base-url "${CKPA_EVAL_LLM_BASE_URL}" \
+  --llm-model <approved-model-name> \
+  --llm-api-key-env CKPA_EVAL_LLM_API_KEY \
+  --allow-non-local-endpoint \
   --output-dir /var/lib/ckpa/sealed-eval-output
 ```
 
