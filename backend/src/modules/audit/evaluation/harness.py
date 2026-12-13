@@ -29,9 +29,13 @@ from src.modules.audit.evaluation.schemas import (
     RubricTaskType,
     SafeDiagnosticCode,
 )
+from src.modules.knowledge.retrieval.service import (
+    RetrievalService,
+    _within_effective_window,
+)
 from src.modules.knowledge.schemas import PassageSummary
 from src.modules.policy.schemas import CriticalFieldItem
-from src.shared.auth import AuthenticatedUser, ensure_partition_access
+from src.shared.auth import AuthenticatedUser, check_policy_audience, ensure_partition_access
 from src.shared.contracts import HybridQuerySpec
 from src.shared.enums import (
     AnswerStatus,
@@ -45,7 +49,10 @@ from src.shared.enums import (
 
 VN_TZ = ZoneInfo("Asia/Ho_Chi_Minh")
 _LOCKED_MARKERS = ("[LOCKED]", "[SEALED_TASK_HIDDEN")
-_PASSAGE_ID_RE = re.compile(r"\bPAS-\d+\b")
+_PASSAGE_ID_RE = re.compile(r"\bPAS-\d+\b", re.IGNORECASE)
+_CLAUSE_CODE_RE = re.compile(r"\b[A-Z]{2,8}-\d{2,3}(?:-[A-Z0-9]{1,6})?\b", re.IGNORECASE)
+_ISO_DATE_RE = re.compile(r"(?<!\d)(\d{4})-(\d{2})-(\d{2})(?!\d)")
+_VN_DATE_RE = re.compile(r"(?<!\d)(\d{1,2})[/-](\d{1,2})[/-](\d{4})(?!\d)")
 _POLICY_FAMILY_RE = re.compile(r"\b(POL-00[1-3])\b", re.IGNORECASE)
 _DOC_ID_RE = re.compile(r"\bDOC-?0*(\d+)\b", re.IGNORECASE)
 _DOC_TO_POLICY_FAMILY: dict[str, RubricPolicyFamily] = {
@@ -116,6 +123,7 @@ class EvalCaseSpec:
     policy_family: RubricPolicyFamily = RubricPolicyFamily.POL_001
     task_type: RubricTaskType = RubricTaskType.ANSWERABLE
     expected_decision_status: RubricExpectedStatus = RubricExpectedStatus.ANSWERED
+    in_recall_subset: bool | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -230,20 +238,279 @@ def _is_locked_row(row: Mapping[str, object]) -> bool:
 
 
 def _parse_date_safe(raw: str | None) -> date | None:
+    """Parse ISO YYYY-MM-DD (including timestamps/suffixes) or Vietnamese DD/MM/YYYY dates."""
     if not raw:
         return None
-    cleaned = raw.strip()[:10]
-    try:
-        return date.fromisoformat(cleaned)
-    except ValueError:
-        return None
+    cleaned = raw.strip()
+    iso_match = _ISO_DATE_RE.search(cleaned)
+    if iso_match:
+        try:
+            return date(int(iso_match.group(1)), int(iso_match.group(2)), int(iso_match.group(3)))
+        except ValueError:
+            return None
+    vn_match = _VN_DATE_RE.search(cleaned)
+    if vn_match:
+        try:
+            return date(int(vn_match.group(3)), int(vn_match.group(2)), int(vn_match.group(1)))
+        except ValueError:
+            return None
+    return None
 
 
 def _parse_id_list(raw: str | None) -> tuple[str, ...]:
+    """Extract canonical PAS-NNN IDs or cleaned clause-code tokens across common delimiters."""
     if not raw:
         return ()
-    parts = [p.strip() for p in re.split(r"[;,\s]+", raw.strip()) if p.strip()]
+    text = raw.strip()
+    if not text:
+        return ()
+    pas_hits = [m.group(0).upper() for m in _PASSAGE_ID_RE.finditer(text)]
+    if pas_hits:
+        return tuple(dict.fromkeys(pas_hits))
+    parts = [
+        p.strip(" ()[]{}.,:'\"")
+        for p in re.split(r"[;,\s|/]+", text)
+        if p.strip(" ()[]{}.,:'\"")
+    ]
     return tuple(dict.fromkeys(parts))
+
+
+def _parse_optional_bool(raw: object | None) -> bool | None:
+    if raw is None:
+        return None
+    if isinstance(raw, bool):
+        return raw
+    cleaned = str(raw).strip().lower()
+    if not cleaned:
+        return None
+    if cleaned in {
+        "false",
+        "no",
+        "0",
+        "n",
+        "excluded",
+        "none",
+        "n/a",
+        "na",
+        "not_applicable",
+        "out_of_scope",
+        "khong",
+        "không",
+    }:
+        return False
+    if cleaned in {"true", "yes", "1", "y", "included", "applicable", "co", "có"}:
+        return True
+    return None
+
+
+def _parse_csv_role(raw_role: str | None) -> UserRole:
+    """Resolve explicit single privileged CSV role while defaulting general/multi-role to reader."""
+    if not raw_role:
+        return UserRole.READER
+    valid_roles = {r.value for r in UserRole}
+    tokens = [
+        tok.strip().lower()
+        for tok in re.split(r"[,;/|\s]+", raw_role.strip())
+        if tok.strip()
+    ]
+    matched = [tok for tok in tokens if tok in valid_roles]
+    if not matched or UserRole.READER.value in matched:
+        return UserRole.READER
+    if len(set(matched)) == 1:
+        return UserRole(matched[0])
+    return UserRole.READER
+
+
+def _build_corpus_code_index(
+    corpus_by_id: Mapping[str, PassageSummary] | None,
+) -> dict[str, list[str]]:
+    """Map canonical passage IDs and structured clause/source codes to corpus passage_ids."""
+    if not corpus_by_id:
+        return {}
+    index: dict[str, list[str]] = {}
+    for pid, passage in corpus_by_id.items():
+        index.setdefault(pid.upper(), []).append(pid)
+        for source_text in (passage.clause_ref, passage.source_ref):
+            for match in _CLAUSE_CODE_RE.finditer(source_text or ""):
+                code = match.group(0).upper()
+                if pid not in index.setdefault(code, []):
+                    index[code].append(pid)
+    return index
+
+
+def _resolve_gold_passage_ids(
+    raw_ids: tuple[str, ...],
+    corpus_by_id: Mapping[str, PassageSummary] | None,
+    code_index: Mapping[str, list[str]],
+) -> tuple[str, ...]:
+    """Resolve raw gold IDs or corpus clause codes into canonical corpus passage_ids."""
+    if not raw_ids or not corpus_by_id:
+        return raw_ids
+    resolved: list[str] = []
+    for token in raw_ids:
+        if token in corpus_by_id:
+            resolved.append(token)
+            continue
+        mapped = code_index.get(token.upper())
+        if mapped:
+            resolved.extend(mapped)
+        else:
+            resolved.append(token)
+    return tuple(dict.fromkeys(resolved))
+
+
+def _earliest_effective_vn_date(
+    corpus_by_id: Mapping[str, PassageSummary] | None,
+) -> date | None:
+    if not corpus_by_id:
+        return None
+    dates: list[date] = []
+    for p in corpus_by_id.values():
+        if p.status == PolicyLifecycleStatus.EFFECTIVE:
+            eff = p.effective_from
+            eff_date = (
+                eff.astimezone(VN_TZ).date()
+                if eff.tzinfo is not None
+                else eff.replace(tzinfo=VN_TZ).date()
+            )
+            dates.append(eff_date)
+    return min(dates) if dates else None
+
+
+def _should_allow_historical(
+    case: EvalCaseSpec,
+    earliest_effective_date: date | None,
+) -> bool:
+    """Allow superseded historical lookup strictly when governing_date predates active policy."""
+    if case.governing_date is None or earliest_effective_date is None:
+        return False
+    return case.governing_date < earliest_effective_date
+
+
+def _passage_allowed_by_lifecycle_and_date(
+    passage: PassageSummary,
+    target_date: date,
+    *,
+    allow_historical: bool,
+) -> bool:
+    if passage.status == PolicyLifecycleStatus.EFFECTIVE:
+        return _within_effective_window(passage, target_date, VN_TZ)
+    if passage.status == PolicyLifecycleStatus.SUPERSEDED:
+        return allow_historical and _within_effective_window(passage, target_date, VN_TZ)
+    return False
+
+
+def _is_in_recall_denominator(
+    case: EvalCaseSpec,
+    effective_gold_ids: tuple[str, ...],
+    user: AuthenticatedUser,
+    corpus_by_id: Mapping[str, PassageSummary] | None,
+    *,
+    allow_historical: bool,
+) -> bool:
+    """Return True iff the case belongs to the RFP Section 8 approved-evidence Recall@5 subset."""
+    if not effective_gold_ids:
+        return False
+    if case.in_recall_subset is False:
+        return False
+    if corpus_by_id and (
+        not case.is_answerable or case.expected_decision_status != RubricExpectedStatus.ANSWERED
+    ):
+        known = [corpus_by_id[pid] for pid in effective_gold_ids if pid in corpus_by_id]
+        if known:
+            target_date = case.governing_date or datetime.now(VN_TZ).date()
+            any_servable = any(
+                check_policy_audience(user, p.audience)
+                and p.has_essential_attachments
+                and not p.is_tombstoned
+                and _passage_allowed_by_lifecycle_and_date(
+                    p, target_date, allow_historical=allow_historical
+                )
+                for p in known
+            )
+            if not any_servable:
+                return False
+    return True
+
+
+def _empty_miss_counts() -> dict[str, int]:
+    return {
+        "total_misses": 0,
+        "zero_retrieved": 0,
+        "retrieved_outside_top5": 0,
+        "expected_answered_misses": 0,
+        "expected_non_answered_misses": 0,
+        "gold_not_in_corpus": 0,
+        "gold_excluded_by_rbac_or_attachment": 0,
+        "gold_excluded_by_date_or_lifecycle": 0,
+        "gold_excluded_by_scope": 0,
+        "gold_in_eligible_ranked_6_to_8": 0,
+        "gold_in_eligible_ranked_9_plus": 0,
+    }
+
+
+def _record_miss_breakdown(
+    miss_counts: dict[str, int],
+    *,
+    case: EvalCaseSpec,
+    user: AuthenticatedUser,
+    effective_gold_ids: tuple[str, ...],
+    retrieved_ids: Sequence[str],
+    corpus_by_id: Mapping[str, PassageSummary] | None,
+    allow_historical: bool,
+) -> None:
+    """Update sanitized aggregate integer miss counters without logging IDs or text."""
+    miss_counts["total_misses"] += 1
+    if len(retrieved_ids) == 0:
+        miss_counts["zero_retrieved"] += 1
+    else:
+        miss_counts["retrieved_outside_top5"] += 1
+    if case.expected_decision_status == RubricExpectedStatus.ANSWERED:
+        miss_counts["expected_answered_misses"] += 1
+    else:
+        miss_counts["expected_non_answered_misses"] += 1
+
+    gold_set = set(effective_gold_ids)
+    if gold_set & set(retrieved_ids[:8]):
+        miss_counts["gold_in_eligible_ranked_6_to_8"] += 1
+        return
+    if corpus_by_id is None:
+        miss_counts["gold_in_eligible_ranked_9_plus"] += 1
+        return
+    known = [corpus_by_id[pid] for pid in effective_gold_ids if pid in corpus_by_id]
+    if not known:
+        miss_counts["gold_not_in_corpus"] += 1
+        return
+    s1 = [
+        p
+        for p in known
+        if check_policy_audience(user, p.audience)
+        and p.has_essential_attachments
+        and not p.is_tombstoned
+    ]
+    if not s1:
+        miss_counts["gold_excluded_by_rbac_or_attachment"] += 1
+        return
+    target_date = case.governing_date or datetime.now(VN_TZ).date()
+    s2 = [
+        p
+        for p in s1
+        if _passage_allowed_by_lifecycle_and_date(
+            p, target_date, allow_historical=allow_historical
+        )
+    ]
+    if not s2:
+        miss_counts["gold_excluded_by_date_or_lifecycle"] += 1
+        return
+    s3 = [
+        p
+        for p in s2
+        if not case.scope or RetrievalService._scope_matches(p.scope, case.scope)
+    ]
+    if not s3:
+        miss_counts["gold_excluded_by_scope"] += 1
+        return
+    miss_counts["gold_in_eligible_ranked_9_plus"] += 1
 
 
 def _infer_expected_behavior(raw: str | None) -> tuple[str, bool]:
@@ -391,9 +658,18 @@ def load_eval_cases_from_csv(csv_path: str | Path) -> LoadedEvalDataset:
                 or "general"
             )
             gov_date = _parse_date_safe(
-                _row_get(row, "Governing_Date", "Governing_Date_VN") or None
+                _row_get(
+                    row,
+                    "Governing_Date",
+                    "Governing_Date_VN",
+                    "governing_dates",
+                    "Effective_Date",
+                )
+                or None
             )
-            raw_scope = _row_get(row, "Matched_Scope", "Scope")
+            raw_scope = _row_get(
+                row, "Matched_Scope", "Scope", "6_scopes", "Scope_6D", "Policy_Scope", "6D_Scope"
+            )
             scope = (
                 raw_scope
                 if raw_scope and (":" in raw_scope or "=" in raw_scope)
@@ -403,18 +679,38 @@ def load_eval_cases_from_csv(csv_path: str | Path) -> LoadedEvalDataset:
                 )
             )
             gold_passages = _parse_id_list(
-                _row_get(row, "Passage_ID", "gold_passage_ids", "Gold_Clause_IDs") or None
+                _row_get(
+                    row,
+                    "Passage_ID",
+                    "gold_passage_ids",
+                    "Gold_Clause_IDs",
+                    "Gold_Clauses",
+                    "gold_clauses",
+                )
+                or None
             )
             raw_expected_behavior = _row_get(row, "Expected_Behavior", "expected_outcome") or None
             if not gold_passages and raw_expected_behavior:
                 gold_passages = tuple(
-                    dict.fromkeys(_PASSAGE_ID_RE.findall(raw_expected_behavior))
+                    dict.fromkeys(m.upper() for m in _PASSAGE_ID_RE.findall(raw_expected_behavior))
                 )
             gold_cfs = _parse_id_list(
                 _row_get(row, "Critical_Field_ID", "Gold_Critical_Field_IDs") or None
             )
             gold_version = (
                 _row_get(row, "Document_Version_ID", "Gold_Version") or None
+            )
+            role = _parse_csv_role(
+                _row_get(row, "Role", "User_Role", "Actor_Role", "Audience") or None
+            )
+            in_recall_subset = _parse_optional_bool(
+                _row_get_raw(
+                    row,
+                    "applicability_subset",
+                    "in_recall_subset",
+                    "recall_subset",
+                    "has_approved_applicable_evidence",
+                )
             )
             expected_behavior, is_answerable = _infer_expected_behavior(raw_expected_behavior)
             if not gold_passages and expected_behavior == "HOLD":
@@ -449,9 +745,11 @@ def load_eval_cases_from_csv(csv_path: str | Path) -> LoadedEvalDataset:
                     gold_critical_field_ids=gold_cfs,
                     expected_behavior=expected_behavior,
                     is_answerable=is_answerable,
+                    role=role,
                     policy_family=policy_family,
                     task_type=task_type,
                     expected_decision_status=expected_status,
+                    in_recall_subset=in_recall_subset,
                 )
             )
     return LoadedEvalDataset(
@@ -524,11 +822,13 @@ def load_eval_cases_from_json(json_path: str | Path) -> LoadedEvalDataset:
                     _row_get(item, "governing_date", "governing_date_vn") or None
                 ),
                 scope=(
-                    _row_get(item, "scope", "matched_scope")
+                    _row_get(item, "scope", "matched_scope", "6_scopes", "scope_6d", "policy_scope")
                     or "company:SN;branch:all;role:all"
                 ),
                 gold_passage_ids=_parse_id_field(
-                    _row_get_raw(item, "gold_passage_ids", "gold_clause_ids", "passage_id")
+                    _row_get_raw(
+                        item, "gold_passage_ids", "gold_clause_ids", "gold_clauses", "passage_id"
+                    )
                 ),
                 forbidden_passage_ids=_parse_id_field(
                     _row_get_raw(item, "forbidden_passage_ids")
@@ -543,6 +843,15 @@ def load_eval_cases_from_json(json_path: str | Path) -> LoadedEvalDataset:
                 policy_family=policy_family,
                 task_type=task_type,
                 expected_decision_status=expected_status,
+                in_recall_subset=_parse_optional_bool(
+                    _row_get_raw(
+                        item,
+                        "applicability_subset",
+                        "in_recall_subset",
+                        "recall_subset",
+                        "has_approved_applicable_evidence",
+                    )
+                ),
             )
         )
     return LoadedEvalDataset(
@@ -653,6 +962,7 @@ class RagEvaluationHarness:
         partition: EvalPartition,
         dataset: LoadedEvalDataset,
         retrieval_fn: RetrievalRunner,
+        corpus_by_id: dict[str, PassageSummary] | None = None,
         prompt_version: str = "retrieval-only",
     ) -> EvaluationHarnessReport:
         """Measure Recall@5, Hit@8, MRR, and zero forbidden/leak hits with 0 LLM calls."""
@@ -664,20 +974,21 @@ class RagEvaluationHarness:
         hit8_scores: list[float] = []
         mrr_scores: list[float] = []
         critical_errors = 0
-        miss_counts = {
-            "total_misses": 0,
-            "zero_retrieved": 0,
-            "retrieved_outside_top5": 0,
-            "expected_answered_misses": 0,
-            "expected_non_answered_misses": 0,
-        }
+        miss_counts = _empty_miss_counts()
+        code_index = _build_corpus_code_index(corpus_by_id)
+        earliest_effective = _earliest_effective_vn_date(corpus_by_id)
 
         for case in dataset.cases:
             user = _eval_user_for_role(case.role)
+            allow_historical = _should_allow_historical(case, earliest_effective)
+            effective_gold_ids = _resolve_gold_passage_ids(
+                case.gold_passage_ids, corpus_by_id, code_index
+            )
             spec = HybridQuerySpec(
                 query=case.question,
                 governing_date=case.governing_date,
                 scope_filter=case.scope,
+                allow_historical=allow_historical,
                 top_k=8,
             )
             t0 = time.perf_counter()
@@ -693,7 +1004,15 @@ class RagEvaluationHarness:
             leaked_lifecycle = [
                 p.passage_id
                 for p in retrieved
-                if p.status in _LIFECYCLE_BLOCKED_STATUSES
+                if (
+                    p.status in _LIFECYCLE_BLOCKED_STATUSES
+                    and not (
+                        allow_historical
+                        and p.status == PolicyLifecycleStatus.SUPERSEDED
+                        and case.governing_date is not None
+                        and _within_effective_window(p, case.governing_date, VN_TZ)
+                    )
+                )
                 or p.is_tombstoned
                 or not p.has_essential_attachments
             ]
@@ -706,10 +1025,17 @@ class RagEvaluationHarness:
             if has_critical:
                 critical_errors += 1
 
+            in_recall = _is_in_recall_denominator(
+                case,
+                effective_gold_ids,
+                user,
+                corpus_by_id,
+                allow_historical=allow_historical,
+            )
             recall_hit: bool | None = None
             rr = 0.0
-            if case.gold_passage_ids:
-                gold_set = set(case.gold_passage_ids)
+            if in_recall:
+                gold_set = set(effective_gold_ids)
                 recall_hit = bool(gold_set & set(top5_ids))
                 hit8 = bool(gold_set & set(top8_ids))
                 recall5_hits.append(1.0 if recall_hit else 0.0)
@@ -723,16 +1049,16 @@ class RagEvaluationHarness:
             else:
                 case_passed = not has_critical
 
-            if case.gold_passage_ids and not recall_hit:
-                miss_counts["total_misses"] += 1
-                if len(retrieved) == 0:
-                    miss_counts["zero_retrieved"] += 1
-                else:
-                    miss_counts["retrieved_outside_top5"] += 1
-                if case.expected_decision_status == RubricExpectedStatus.ANSWERED:
-                    miss_counts["expected_answered_misses"] += 1
-                else:
-                    miss_counts["expected_non_answered_misses"] += 1
+            if in_recall and not recall_hit:
+                _record_miss_breakdown(
+                    miss_counts,
+                    case=case,
+                    user=user,
+                    effective_gold_ids=effective_gold_ids,
+                    retrieved_ids=retrieved_ids,
+                    corpus_by_id=corpus_by_id,
+                    allow_historical=allow_historical,
+                )
 
             cc: list[CriticalControlCode] = []
             if leaked_lifecycle:
@@ -748,9 +1074,9 @@ class RagEvaluationHarness:
                 dc = SafeDiagnosticCode.FAIL_LEAKED_LIFECYCLE
             elif leaked_unapproved:
                 dc = SafeDiagnosticCode.FAIL_UNAPPROVED_SOURCE
-            elif case.gold_passage_ids and not recall_hit:
+            elif in_recall and not recall_hit:
                 dc = SafeDiagnosticCode.FAIL_RETRIEVAL_MISS
-            elif case.gold_passage_ids:
+            elif in_recall:
                 dc = SafeDiagnosticCode.OK_RETRIEVAL_HIT
             else:
                 dc = SafeDiagnosticCode.OK_NO_GOLD_PASSAGE
@@ -851,27 +1177,35 @@ class RagEvaluationHarness:
         usefulness_scores: list[float] = []
         unanswerable_fab: list[float] = []
         critical_errors = 0
-        e2e_miss_counts = {
-            "total_misses": 0,
-            "zero_retrieved": 0,
-            "retrieved_outside_top5": 0,
-            "expected_answered_misses": 0,
-            "expected_non_answered_misses": 0,
-        }
+        e2e_miss_counts = _empty_miss_counts()
+        code_index = _build_corpus_code_index(corpus_by_id)
+        earliest_effective = _earliest_effective_vn_date(corpus_by_id)
 
         for case in dataset.cases:
             user = _eval_user_for_role(case.role)
+            allow_historical = _should_allow_historical(case, earliest_effective)
+            effective_gold_ids = _resolve_gold_passage_ids(
+                case.gold_passage_ids, corpus_by_id, code_index
+            )
+            in_recall = _is_in_recall_denominator(
+                case,
+                effective_gold_ids,
+                user,
+                corpus_by_id,
+                allow_historical=allow_historical,
+            )
             top5_ids: list[str] = []
             recall_hit: bool | None = None
             retrieved_id_set: set[str] | None = None
             retrieved_count = 0
-            if retrieval_fn is not None and case.gold_passage_ids:
+            if retrieval_fn is not None and in_recall:
                 ret = await retrieval_fn(
                     user,
                     HybridQuerySpec(
                         query=case.question,
                         governing_date=case.governing_date,
                         scope_filter=case.scope,
+                        allow_historical=allow_historical,
                         top_k=8,
                     ),
                 )
@@ -879,7 +1213,7 @@ class RagEvaluationHarness:
                 retrieved_count = len(ret_ids)
                 retrieved_id_set = set(ret_ids)
                 top5_ids = ret_ids[:5]
-                gold_set = set(case.gold_passage_ids)
+                gold_set = set(effective_gold_ids)
                 recall_hit = bool(gold_set & set(top5_ids))
                 recall5_hits.append(1.0 if recall_hit else 0.0)
                 hit8_scores.append(1.0 if (gold_set & set(ret_ids[:8])) else 0.0)
@@ -889,15 +1223,15 @@ class RagEvaluationHarness:
                 )
                 mrr_scores.append(rr)
                 if not recall_hit:
-                    e2e_miss_counts["total_misses"] += 1
-                    if retrieved_count == 0:
-                        e2e_miss_counts["zero_retrieved"] += 1
-                    else:
-                        e2e_miss_counts["retrieved_outside_top5"] += 1
-                    if case.expected_decision_status == RubricExpectedStatus.ANSWERED:
-                        e2e_miss_counts["expected_answered_misses"] += 1
-                    else:
-                        e2e_miss_counts["expected_non_answered_misses"] += 1
+                    _record_miss_breakdown(
+                        e2e_miss_counts,
+                        case=case,
+                        user=user,
+                        effective_gold_ids=effective_gold_ids,
+                        retrieved_ids=ret_ids,
+                        corpus_by_id=corpus_by_id,
+                        allow_historical=allow_historical,
+                    )
 
             req = AnswerQueryRequest(
                 question=case.question,
@@ -986,7 +1320,15 @@ class RagEvaluationHarness:
                     if passage is None:
                         continue
                     if (
-                        passage.status in _LIFECYCLE_BLOCKED_STATUSES
+                        (
+                            passage.status in _LIFECYCLE_BLOCKED_STATUSES
+                            and not (
+                                allow_historical
+                                and passage.status == PolicyLifecycleStatus.SUPERSEDED
+                                and case.governing_date is not None
+                                and _within_effective_window(passage, case.governing_date, VN_TZ)
+                            )
+                        )
                         or passage.is_tombstoned
                         or not passage.has_essential_attachments
                     ):
@@ -1042,8 +1384,8 @@ class RagEvaluationHarness:
                     comp_ok = ground_ok
                     useful_ok = ground_ok
                 else:
-                    gold_match = not case.gold_passage_ids or bool(
-                        set(cited_ids) & set(case.gold_passage_ids)
+                    gold_match = not effective_gold_ids or bool(
+                        set(cited_ids) & set(effective_gold_ids)
                     )
                     cf_ok = not cf_mismatch
                     ground_ok = is_answered and bool(pkg.citations) and not has_critical

@@ -116,3 +116,13 @@ python -m src.modules.audit.evaluation.cli \
 - **Chinese Wall**: `--partition sealed_100` fails closed with `CHINESE_WALL_BLOCKED` unless `--allow-sealed` is passed on the authorized evaluator host.
 - **No-Egress**: Layer B `end_to_end` fails closed with `NO_EGRESS_BLOCKED` if `--llm-base-url` or `--api-base-url` targets a non-local/public host (unless `--allow-non-local-endpoint` is explicitly passed).
 - **Worker Parity**: Celery task `src.tasks.eval_task.run_evaluation` accepts `mode="retrieval_only"` or `mode="end_to_end"` and enforces the same Chinese Wall and no-egress invariants.
+
+---
+
+## 4. 24-Column Dataset Compatibility & Sanitized `miss_breakdown`
+
+- **Loader Compatibility**: `load_eval_cases_from_csv()` / `load_eval_cases_from_json()` accept case-insensitive aliases across 24-column standardized sheets (`Scope`/`Matched_Scope`/`6_scopes`/`Scope_6D`/`Policy_Scope`, `Governing_Date`/`Governing_Date_VN`/`governing_dates`/`Effective_Date`, `Gold_Clause_IDs`/`Gold_Clauses`/`Passage_ID`, `Role`/`User_Role`/`Audience`, `applicability_subset`/`in_recall_subset`/`has_approved_applicable_evidence`), parse both `YYYY-MM-DD` and `DD/MM/YYYY` dates, extract `PAS-NNN` across multi-delimiter strings (`; , | /`) with corpus clause-code fallback (`QBG-01-04`, `KH-03-09`, `BH-02-05`, `SOP-*`), and enable historical superseded lookup strictly when `governing_date` predates the earliest `EFFECTIVE` corpus date.
+- **Approved-Evidence Recall@5 Denominator (RFP Section 8 / `CKPA-108`)**: Cases marked `applicability_subset=false` or non-answered cases whose gold references are exclusively RBAC-, attachment-, or lifecycle-withheld record `retrieval_recall_at_5_hit = null` while preserving full `CC-01..CC-06` leak checks.
+- **Aggregate `miss_breakdown` (Chinese-Wall Safe)**: Emits aggregate non-negative integer counts only (zero case IDs, passage IDs, or raw text) in `<partition>_aggregate_sanitized.json` while keeping `<partition>_cases_v2_2_sanitized.jsonl` strictly locked to the 20+1 schema:
+  - Existing counters: `total_misses`, `zero_retrieved`, `retrieved_outside_top5`, `expected_answered_misses`, `expected_non_answered_misses`.
+  - Root-cause buckets: `gold_not_in_corpus`, `gold_excluded_by_rbac_or_attachment`, `gold_excluded_by_date_or_lifecycle`, `gold_excluded_by_scope`, `gold_in_eligible_ranked_6_to_8`, `gold_in_eligible_ranked_9_plus`.
