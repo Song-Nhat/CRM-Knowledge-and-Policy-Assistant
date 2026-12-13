@@ -3,17 +3,176 @@
 from __future__ import annotations
 
 import re
+from functools import lru_cache
 
-SCOPE_WILDCARDS: frozenset[str] = frozenset({"", "all", "*", "any", "unspecified", "tất cả"})
+_SCOPE_KV_SPLIT_RE = re.compile(r"[:=]")
+_SCOPE_VAL_SPLIT_RE = re.compile(r"[,/|]")
+_SCOPE_TOKEN_SPLIT_RE = re.compile(r"[\s_]+")
+
+SCOPE_WILDCARDS: frozenset[str] = frozenset(
+    {
+        "",
+        "all",
+        "*",
+        "any",
+        "unspecified",
+        "tất cả",
+        "toàn quốc",
+        "toàn_quốc",
+        "toan quoc",
+        "toan_quoc",
+        "nationwide",
+        "vn",
+        "vietnam",
+        "all_branches",
+    }
+)
 _SOFT_SCOPE_STOPWORDS: frozenset[str] = frozenset({"all", "and", "or", "of"})
 _SCOPE_KEY_ALIASES: dict[str, str] = {"customer_category": "customer_group"}
 _COMPANY_VALUE_ALIASES: dict[str, str] = {"songnhat": "sn"}
-_ROLE_VALUE_ALIASES: dict[str, str] = {"cs": "crm", "warranty": "cskh"}
+_BRANCH_VALUE_ALIASES: dict[str, str] = {
+    "tp.hcm": "hcm",
+    "tp hcm": "hcm",
+    "tp_hcm": "hcm",
+    "tphcm": "hcm",
+    "hồ chí minh": "hcm",
+    "ho chi minh": "hcm",
+    "ho_chi_minh": "hcm",
+    "tp. hồ chí minh": "hcm",
+    "tp hồ chí minh": "hcm",
+    "miền nam": "hcm",
+    "mien nam": "hcm",
+    "mien_nam": "hcm",
+    "south": "hcm",
+    "hà nội": "hn",
+    "ha noi": "hn",
+    "ha_noi": "hn",
+    "miền bắc": "hn",
+    "mien bac": "hn",
+    "mien_bac": "hn",
+    "north": "hn",
+    "đà nẵng": "dn",
+    "da nang": "dn",
+    "da_nang": "dn",
+    "đn": "dn",
+    "miền trung": "dn",
+    "mien trung": "dn",
+    "mien_trung": "dn",
+    "central": "dn",
+}
+_ROLE_VALUE_ALIASES: dict[str, str] = {
+    "cs": "crm",
+    "crm_staff": "crm",
+    "crm_data": "crm",
+    "customer_data": "crm",
+    "quan_tri_crm": "crm",
+    "quản trị crm": "crm",
+    "warranty": "cskh",
+    "warranty_staff": "cskh",
+    "cskh_staff": "cskh",
+    "service": "cskh",
+    "service_engineer": "cskh",
+    "customer_service": "cskh",
+    "customer_support": "cskh",
+    "chăm sóc khách hàng": "cskh",
+    "bảo hành": "cskh",
+    "bao_hanh": "cskh",
+    "sales_staff": "sales",
+    "sales_rep": "sales",
+    "sales_executive": "sales",
+    "technical_sales": "sales",
+    "inside_sales": "sales",
+    "commercial": "sales",
+    "kinh_doanh": "sales",
+    "kinh doanh": "sales",
+    "cvkd": "sales",
+    "reader": "all",
+    "staff": "all",
+    "employee": "all",
+    "user": "all",
+    "nhân viên": "all",
+    "nhan_vien": "all",
+}
+_ROLE_DEPARTMENT_FAMILIES: dict[str, frozenset[str]] = {
+    "sales": frozenset({"sales", "sales_manager", "sales_director"}),
+    "crm": frozenset({"crm", "crm_admin", "crm_manager", "crm_director"}),
+    "cskh": frozenset({"cskh", "service_manager", "service_director"}),
+}
+_PRODUCT_VALUE_ALIASES: dict[str, str] = {
+    "motor": "motor_3phase",
+    "3_phase_motor": "motor_3phase",
+    "dong_co_3_pha": "motor_3phase",
+    "động cơ 3 pha": "motor_3phase",
+    "động cơ công nghiệp 3 pha": "motor_3phase",
+    "inverter": "mv_inverter",
+    "bien_tan": "mv_inverter",
+    "bien_tan_trung_the": "mv_inverter",
+    "biến tần": "mv_inverter",
+    "biến tần trung thế": "mv_inverter",
+    "ex_d": "explosion_proof_motor",
+    "ex-d": "explosion_proof_motor",
+    "dong_co_phong_no": "explosion_proof_motor",
+    "động cơ phòng nổ": "explosion_proof_motor",
+    "hop_giam_toc": "gearbox",
+    "hộp giảm tốc": "gearbox",
+    "bo_truyen_dong": "gearbox",
+    "bộ truyền động bánh răng": "gearbox",
+    "phu_tung": "spare_parts",
+    "phụ tùng": "spare_parts",
+    "industrial_equipment": "industrial",
+    "thiet_bi_cong_nghiep": "industrial",
+    "thiết bị công nghiệp": "industrial",
+}
+_PRODUCT_PARENT_CHILDREN: dict[str, frozenset[str]] = {
+    "industrial": frozenset(
+        {
+            "motor_3phase",
+            "mv_inverter",
+            "explosion_proof_motor",
+            "gearbox",
+            "spare_parts",
+            "servo",
+            "plc",
+            "hmi",
+            "automation_panel",
+            "hardware",
+            "equipment",
+        }
+    ),
+}
 _TRANSACTION_SCOPE_ALIASES: dict[str, str] = {
     "quotation_standard": "standard_quotation",
     "crm_contact_update": "contact_update",
 }
 _HIERARCHICAL_PARENTS: frozenset[str] = frozenset({"b2b", "b2c"})
+_B2B_CHILD_SEGMENTS: frozenset[str] = frozenset(
+    {
+        "b2b_key_account",
+        "b2b_enterprise",
+        "b2b_factory",
+        "b2b_project",
+        "b2b_distributor",
+        "factory_project",
+        "distributor_tier1",
+        "enterprise",
+        "corporate",
+        "factory",
+        "distributor",
+        "project",
+        "vip",
+        "key_account",
+        "oem",
+        "doanh_nghiep",
+        "doanh nghiệp",
+        "nha_may",
+        "nhà máy",
+        "dai_ly",
+        "đại lý",
+    }
+)
+_B2C_SEGMENTS: frozenset[str] = frozenset(
+    {"b2c", "retail", "individual", "ca_nhan", "cá nhân"}
+)
 
 SCOPE_DIMENSION_LABELS_VI: dict[str, str] = {
     "company": "Công ty",
@@ -129,26 +288,51 @@ def format_scope_option(dim_key: str, raw_val: str) -> tuple[str, str]:
     return clean, SCOPE_LABELS_VI.get(lowered, clean)
 
 
+def _customer_segment_family(value: str) -> str | None:
+    """Classify a normalized customer_group token into canonical 'b2b' or 'b2c' family."""
+    val = value.strip().lower()
+    if val == "b2b" or val.startswith("b2b_") or val in _B2B_CHILD_SEGMENTS:
+        return "b2b"
+    if val == "b2c" or val.startswith("b2c_") or val in _B2C_SEGMENTS:
+        return "b2c"
+    return None
+
+
+def _role_department_family(value: str) -> str | None:
+    """Map canonical role/manager tokens to their department family when known."""
+    val = value.strip().lower()
+    for dept, members in _ROLE_DEPARTMENT_FAMILIES.items():
+        if val in members:
+            return dept
+    return None
+
+
+def _product_parent_covers(parent_val: str, child_val: str) -> bool:
+    """Return True when parent_val (e.g. 'industrial') covers child_val (e.g. 'motor_3phase')."""
+    children = _PRODUCT_PARENT_CHILDREN.get(parent_val)
+    return bool(children and child_val in children)
+
+
 def normalize_scope_value(key: str, value: str) -> str:
-    """Normalize a single scope dimension value using canonical company/role aliases."""
+    """Normalize a single scope dimension value using canonical aliases."""
     norm_key = _SCOPE_KEY_ALIASES.get(key.strip().lower(), key.strip().lower())
     norm_val = value.strip().lower()
     if norm_key == "company":
         return _COMPANY_VALUE_ALIASES.get(norm_val, norm_val)
+    if norm_key == "branch":
+        return _BRANCH_VALUE_ALIASES.get(norm_val, norm_val)
     if norm_key == "role":
         return _ROLE_VALUE_ALIASES.get(norm_val, norm_val)
+    if norm_key == "product":
+        return _PRODUCT_VALUE_ALIASES.get(norm_val, norm_val)
     if norm_key == "transaction_scope":
         return _TRANSACTION_SCOPE_ALIASES.get(norm_val, norm_val)
     return norm_val
 
 
-def parse_scope_6dim(raw_scope: str) -> dict[str, set[str]]:
-    """Parse non-wildcard 6D scope dimensions from a semicolon-delimited scope string.
-
-    Supports both ``:`` and ``=`` delimiters, multi-value tokens separated by ``,``,
-    ``/``, or ``|``, wildcard filtering, ``customer_category`` -> ``customer_group``
-    key aliasing, and canonical ``company`` / ``role`` value aliasing.
-    """
+@lru_cache(maxsize=512)
+def _parse_scope_6dim_cached(raw_scope: str) -> dict[str, frozenset[str]]:
+    """Parse and cache non-wildcard 6D scope dimensions as read-only frozensets."""
     if not raw_scope:
         return {}
     dims: dict[str, set[str]] = {}
@@ -156,21 +340,33 @@ def parse_scope_6dim(raw_scope: str) -> dict[str, set[str]]:
         part = token.strip()
         if not part or (":" not in part and "=" not in part):
             continue
-        raw_key, raw_val = re.split(r"[:=]", part, maxsplit=1)
+        raw_key, raw_val = _SCOPE_KV_SPLIT_RE.split(part, maxsplit=1)
         key = raw_key.strip().lower()
         key = _SCOPE_KEY_ALIASES.get(key, key)
         if not key:
             continue
         vals: set[str] = set()
-        for raw_item in re.split(r"[,/|]", raw_val):
+        for raw_item in _SCOPE_VAL_SPLIT_RE.split(raw_val):
             item = raw_item.strip().lower()
             if item in SCOPE_WILDCARDS:
                 continue
             item = normalize_scope_value(key, item)
+            if item in SCOPE_WILDCARDS:
+                continue
             vals.add(item)
         if vals:
             dims.setdefault(key, set()).update(vals)
-    return dims
+    return {k: frozenset(v) for k, v in dims.items()}
+
+
+def parse_scope_6dim(raw_scope: str) -> dict[str, set[str]]:
+    """Parse non-wildcard 6D scope dimensions from a semicolon-delimited scope string.
+
+    Supports both ``:`` and ``=`` delimiters, multi-value tokens separated by ``,``,
+    ``/``, or ``|``, wildcard filtering, ``customer_category`` -> ``customer_group``
+    key aliasing, and canonical ``company`` / ``branch`` / ``role`` / ``product`` aliasing.
+    """
+    return {k: set(v) for k, v in _parse_scope_6dim_cached(raw_scope).items()}
 
 
 def scope_matches_filter(
@@ -188,11 +384,11 @@ def scope_matches_filter(
     if ":" not in clean_filter and "=" not in clean_filter:
         return clean_filter in clean_candidate
 
-    req_dims = parse_scope_6dim(scope_filter)
+    req_dims = _parse_scope_6dim_cached(scope_filter)
     if not req_dims:
         return True
 
-    cand_dims = parse_scope_6dim(candidate_scope)
+    cand_dims = _parse_scope_6dim_cached(candidate_scope)
     if not cand_dims:
         if ":" not in clean_candidate and "=" not in clean_candidate:
             hard_req = {k: vals for k, vals in req_dims.items() if k not in soft_dimensions}
@@ -201,19 +397,40 @@ def scope_matches_filter(
             return all(any(v in clean_candidate for v in vals) for vals in hard_req.values())
         return True
     for key, req_vals in req_dims.items():
-        if key in soft_dimensions:
-            continue
         cand_vals = cand_dims.get(key)
         if cand_vals is None:
             continue
+        if key == "customer_group":
+            cand_fams = {f for cv in cand_vals if (f := _customer_segment_family(cv))}
+            req_fams = {f for rv in req_vals if (f := _customer_segment_family(rv))}
+            if cand_fams and req_fams and not (cand_fams & req_fams):
+                # Never cross b2b <-> b2c boundary even in soft retrieval mode.
+                return False
+            if key in soft_dimensions:
+                continue
+            if cand_vals & req_vals:
+                continue
+            if any(
+                cv in _HIERARCHICAL_PARENTS
+                and (rv.startswith(f"{cv}_") or _customer_segment_family(rv) == cv)
+                for cv in cand_vals
+                for rv in req_vals
+            ):
+                continue
+            return False
+        if key in soft_dimensions:
+            continue
         if cand_vals & req_vals:
             continue
-        if key == "customer_group" and any(
-            cv in _HIERARCHICAL_PARENTS and rv.startswith(f"{cv}_")
-            for cv in cand_vals
-            for rv in req_vals
+        if key == "product" and any(
+            _product_parent_covers(cv, rv) for cv in cand_vals for rv in req_vals
         ):
             continue
+        if key == "role":
+            cand_depts = {d for cv in cand_vals if (d := _role_department_family(cv))}
+            req_depts = {d for rv in req_vals if (d := _role_department_family(rv))}
+            if cand_depts and req_depts and (cand_depts & req_depts):
+                continue
         return False
     return True
 
@@ -224,9 +441,9 @@ def compute_soft_scope_overlap(
     *,
     dimensions: frozenset[str] = frozenset({"transaction_scope"}),
 ) -> float:
-    """Compute bounded [0.0, 1.0] lexical overlap across soft scope dimensions for ranking."""
-    req_dims = parse_scope_6dim(scope_filter)
-    cand_dims = parse_scope_6dim(candidate_scope)
+    """Compute bounded [0.0, 1.0] hierarchical + lexical overlap across soft scope dimensions."""
+    req_dims = _parse_scope_6dim_cached(scope_filter)
+    cand_dims = _parse_scope_6dim_cached(candidate_scope)
     if not req_dims or not cand_dims:
         return 0.0
     scores: list[float] = []
@@ -238,16 +455,29 @@ def compute_soft_scope_overlap(
         if req_vals & cand_vals:
             scores.append(1.0)
             continue
+        if dim == "product" and any(
+            _product_parent_covers(cv, rv) or _product_parent_covers(rv, cv)
+            for cv in cand_vals
+            for rv in req_vals
+        ):
+            scores.append(0.65)
+            continue
+        if dim == "customer_group":
+            cand_fams = {f for cv in cand_vals if (f := _customer_segment_family(cv))}
+            req_fams = {f for rv in req_vals if (f := _customer_segment_family(rv))}
+            if cand_fams and req_fams and (cand_fams & req_fams):
+                scores.append(0.65)
+                continue
         req_toks = {
             tok
             for val in req_vals
-            for tok in re.split(r"[\s_]+", val)
+            for tok in _SCOPE_TOKEN_SPLIT_RE.split(val)
             if tok and tok not in _SOFT_SCOPE_STOPWORDS
         }
         cand_toks = {
             tok
             for val in cand_vals
-            for tok in re.split(r"[\s_]+", val)
+            for tok in _SCOPE_TOKEN_SPLIT_RE.split(val)
             if tok and tok not in _SOFT_SCOPE_STOPWORDS
         }
         if req_toks and cand_toks:
@@ -262,8 +492,8 @@ def scopes_overlap_6dim(scope_a: str, scope_b: str) -> bool:
     if clean_a in SCOPE_WILDCARDS or clean_b in SCOPE_WILDCARDS:
         return True
 
-    dims_a = parse_scope_6dim(scope_a)
-    dims_b = parse_scope_6dim(scope_b)
+    dims_a = _parse_scope_6dim_cached(scope_a)
+    dims_b = _parse_scope_6dim_cached(scope_b)
     if not dims_a or not dims_b:
         return True
 

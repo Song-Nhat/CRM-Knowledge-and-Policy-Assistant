@@ -316,3 +316,543 @@ def test_retrieval_soft_transaction_scope_and_ranking_boost() -> None:
     ids = [p.passage_id for p in res]
     assert "PAS-SALES" not in ids
     assert ids[:2] == ["PAS-MATCH", "PAS-SIBLING"]
+
+
+def test_scope_hierarchy_product_customer_branch_role_and_b2c_isolation() -> None:
+    """Hierarchical product/B2B/branch/role matching prevents false drops while isolating B2C."""
+    from src.shared.scope import parse_scope_6dim
+
+    # Vietnamese national wildcards, city aliases, operational role aliases, generic reader
+    parsed = parse_scope_6dim(
+        "company:SongNhat;branch:Toàn quốc;role:reader;"
+        "customer_category:enterprise;product:inverter"
+    )
+    assert parsed == {
+        "company": {"sn"},
+        "customer_group": {"enterprise"},
+        "product": {"mv_inverter"},
+    }
+    assert parse_scope_6dim("branch:TP.HCM;role:technical_sales") == {
+        "branch": {"hcm"},
+        "role": {"sales"},
+    }
+    assert parse_scope_6dim("branch:Đà Nẵng;role:service_engineer") == {
+        "branch": {"dn"},
+        "role": {"cskh"},
+    }
+
+    # Strict Layer 2 parity: parent industrial covers child motor_3phase; B2B vs B2C always False
+    assert scope_matches_filter(
+        "company:SN;branch:all;role:sales;customer_group:b2b;product:industrial",
+        (
+            "company:SN;branch:all;role:sales_staff;"
+            "customer_category:factory_project;product:motor_3phase"
+        ),
+    )
+    assert not scope_matches_filter(
+        "company:SN;customer_group:b2c",
+        "company:SN;customer_category:b2b",
+    )
+    assert not RetrievalService._scope_matches(
+        "company:SN;customer_group:b2c",
+        "company:SN;customer_category:b2b",
+    )
+    assert not RetrievalService._scope_matches(
+        "company:SN;branch:dn;role:sales",
+        "company:SN;branch:HCM,HN;role:sales",
+    )
+
+    # Layer 3 retrieval keeps BOTH general industrial policies and specialized product/B2B clauses
+    corpus = load_corpus_passages_csv(G1_CORPUS_CSV)
+    svc = RetrievalService()
+    reader = _reader()
+
+    res_motor = svc.search_prefiltered_candidates(
+        reader,
+        HybridQuerySpec(
+            query="Đặt mua 25 chiếc động cơ 3 pha IE3 xin chiết khấu sản lượng 8%",
+            scope_filter=(
+                "company:SN;branch:Toàn quốc;role:sales_staff;"
+                "customer_category:b2b_enterprise;product:motor_3phase"
+            ),
+            top_k=5,
+        ),
+        corpus,
+    )
+    assert "PAS-031" in [p.passage_id for p in res_motor[:3]]
+
+    # Specific product query MUST still retrieve general industrial policy PAS-006
+    res_general = svc.search_prefiltered_candidates(
+        reader,
+        HybridQuerySpec(
+            query="Đơn hàng giá trị 1,3 tỷ VND đề xuất chiết khấu 18% ai phê duyệt và SLA mấy giờ?",
+            scope_filter=(
+                "company:SN;branch:TP.HCM;role:technical_sales;"
+                "customer_category:b2b_enterprise;product:motor_3phase"
+            ),
+            top_k=5,
+        ),
+        corpus,
+    )
+    assert "PAS-006" in [p.passage_id for p in res_general[:5]]
+
+    # General B2B + industrial query MUST still retrieve key-account conflict contract PAS-055
+    res_conflict = svc.search_prefiltered_candidates(
+        reader,
+        HybridQuerySpec(
+            query=(
+                "Hợp đồng khung B2B quy định chiết khấu cố định 12% cho Biến tần trung thế "
+                "xung đột chính sách"
+            ),
+            scope_filter=(
+                "company:SN;branch:all;role:sales;customer_category:b2b;product:industrial"
+            ),
+            top_k=5,
+        ),
+        corpus,
+    )
+    assert "PAS-055" in [p.passage_id for p in res_conflict[:5]]
+
+
+def test_accented_query_cross_diacritic_guard_and_structured_code_ranking() -> None:
+    """Accented queries avoid false folding; structured codes & conflict rank top-5."""
+    corpus = load_corpus_passages_csv(G1_CORPUS_CSV)
+    svc = RetrievalService()
+    reader = _reader()
+
+    # Accented query containing 'chung' / 'trung' must not elevate unrelated 'trùng' MST passage
+    noise_trung = _passage(
+        "PAS-NOISE-TRUNG",
+        "Hợp nhất hồ sơ trùng lặp",
+        "Quy trình xử lý trùng lặp mã số thuế trùng khớp trên hệ thống.",
+    )
+    target_trung = _passage(
+        "PAS-TARGET-TRUNG",
+        "Chính sách biến tần trung thế",
+        "Báo giá biến tần trung thế áp dụng chính sách chung của công ty.",
+    )
+    res_accent = svc.search_prefiltered_candidates(
+        reader,
+        HybridQuerySpec(query="Chính sách chung cho biến tần trung thế là gì?", top_k=5),
+        [noise_trung, target_trung],
+    )
+    assert res_accent[0].passage_id == "PAS-TARGET-TRUNG"
+
+    # Regression for DEV-016, DEV-020, DEV-021 without scope filter (all 72 effective passages)
+    conflict_queries = [
+        (
+            "Khi mức chiết khấu ghi trong Hợp đồng nguyên tắc của khách hàng doanh nghiệp "
+            "khác với bảng phân cấp chiết khấu tại chính sách báo giá hiện hành, nhân viên "
+            "sales có được tự ưu tiên áp dụng theo văn bản có ngày ký mới nhất không?"
+        ),
+        (
+            "Khách hàng dự án yêu cầu áp dụng mức chiết khấu 18% theo Hợp đồng khung năm trước "
+            "trong khi chính sách báo giá hiện hành yêu cầu trình duyệt ngoại lệ khác biệt: "
+            "sales phải giữ HOLD và trình chủ sở hữu nào phân xử?"
+        ),
+        (
+            "Neu customer_contract cua KH mua Inverter MV va Gearbox co dieu khoan gia trai nguoc "
+            "voi policy QBG-01-08 thi tro ly AI va NV sales phai lam gi?"
+        ),
+    ]
+    for q in conflict_queries:
+        top5 = [
+            p.passage_id
+            for p in svc.search_prefiltered_candidates(
+                reader, HybridQuerySpec(query=q, scope_filter=None, top_k=5), corpus
+            )
+        ]
+        assert "PAS-008" in top5, f"Expected PAS-008 in top-5 for query: {q}; got {top5}"
+
+
+def test_cross_11_doc_natural_vietnamese_retrieval_stress_gate() -> None:
+    """58 non-sealed natural/paraphrased/unaccented/scope-varied queries >=95% R@5."""
+    corpus = load_corpus_passages_csv(G1_CORPUS_CSV)
+    svc = RetrievalService()
+    reader = _reader()
+    blocked_statuses = {
+        PolicyLifecycleStatus.WITHDRAWN,
+        PolicyLifecycleStatus.DRAFT,
+        PolicyLifecycleStatus.OWNER_REVIEWED,
+        PolicyLifecycleStatus.APPROVED,
+        PolicyLifecycleStatus.SCHEDULED,
+        PolicyLifecycleStatus.SUPERSEDED,
+        PolicyLifecycleStatus.QUARANTINED,
+        PolicyLifecycleStatus.FEEDBACK_CANDIDATE,
+    }
+
+    # Authored strictly from non-sealed Policy_Corpus_G1_Full.csv covering DOC-001..DOC-011
+    stress_cases: list[tuple[str, set[str], str | None]] = [
+        # DOC-001 core & appendices (paraphrased + accented + scope-varied)
+        (
+            "Trước khi lập báo giá đại lý mới cần đủ những thông tin hồ sơ gì "
+            "và giữ giá tối đa mấy ngày?",
+            {"PAS-002", "PAS-003"},
+            None,
+        ),
+        (
+            "Khách hàng doanh nghiệp mua 120 triệu xin giảm giá 2% thì ai duyệt và trong bao lâu?",
+            {"PAS-004"},
+            (
+                "company:SN;branch:Toàn quốc;role:sales_staff;"
+                "customer_category:b2b;product:motor_3phase"
+            ),
+        ),
+        (
+            "Đơn hàng 350 triệu đề xuất giảm giá 10% cần bảng tính gì và ai phê duyệt?",
+            {"PAS-005"},
+            (
+                "company:SN;branch:TP.HCM;role:sales;"
+                "customer_category:b2b_enterprise;product:industrial"
+            ),
+        ),
+        (
+            "Đơn hàng 1,3 tỷ VND mua thiết bị công nghiệp thì ai duyệt và mất bao lâu?",
+            {"PAS-006"},
+            None,
+        ),
+        (
+            "Khách đề xuất giảm giá 18% cho đơn 400 triệu thì cần giấy tờ gì và cấp nào duyệt?",
+            {"PAS-006"},
+            None,
+        ),
+        (
+            "Khách VIP năm ngoái từng được duyệt giảm 18% ghi trong note CRM "
+            "thì đơn mới có tự áp dụng không?",
+            {"PAS-007", "PAS-058"},
+            None,
+        ),
+        (
+            "Hợp đồng khung của khách ghi mức giảm giá khác với quy định chung công ty "
+            "thì xử lý sao?",
+            {"PAS-008", "PAS-055"},
+            None,
+        ),
+        (
+            "Có được áp dụng chính sách báo giá đã lên lịch tương lai "
+            "cho báo giá phát hành hôm nay không?",
+            {"PAS-009"},
+            None,
+        ),
+        (
+            "Nếu tài liệu chính sách chiết khấu bị thiếu bảng phân loại sản phẩm "
+            "hoặc thiếu chú thích ngoại lệ thì xử lý sao?",
+            {"PAS-010"},
+            None,
+        ),
+        (
+            "Đặt mua 25 chiếc động cơ 3 pha IE3 trong một báo giá "
+            "thì có xin chiết khấu sản lượng 8% được không?",
+            {"PAS-031"},
+            "company:SN;branch:all;role:sales;customer_category:b2b;product:industrial",
+        ),
+        (
+            "Báo giá động cơ phòng nổ chuẩn ATEX muốn giảm 4% "
+            "thì nhân viên kinh doanh tự duyệt được không?",
+            {"PAS-032"},
+            None,
+        ),
+        (
+            "Báo giá biến tần trung thế mức chiết khấu 10% cần kèm tài liệu kỹ thuật gì "
+            "và ai duyệt?",
+            {"PAS-033"},
+            None,
+        ),
+        (
+            "Báo giá combo gồm cả động cơ và hộp giảm tốc phải trình bày trên CRM như thế nào?",
+            {"PAS-034"},
+            None,
+        ),
+        (
+            "Hàng phải đặt nhập khẩu không có sẵn kho thì khách cần đặt cọc tối thiểu "
+            "bao nhiêu phần trăm?",
+            {"PAS-035"},
+            None,
+        ),
+        (
+            "Khách muốn giảm tiền đặt cọc xuống 20% cho đơn nhập khẩu cấu hình riêng thì ai duyệt?",
+            {"PAS-035"},
+            None,
+        ),
+        (
+            "Báo giá đã gửi quá 15 ngày làm việc nay khách mới chốt đơn "
+            "thì dùng lại bản cũ được không?",
+            {"PAS-036"},
+            None,
+        ),
+        (
+            "Chuẩn bị hồ sơ báo giá gói thầu nhà máy mới 1,5 tỷ cần đính kèm giấy tờ gì "
+            "và nộp trước mấy giờ?",
+            {"PAS-037"},
+            "company:SN;branch:all;role:sales;customer_category:b2b;product:industrial",
+        ),
+        (
+            "Chi phí vận chuyển đi khu công nghiệp ngoại tỉnh ở Đà Nẵng "
+            "có được gộp vào chiết khấu không?",
+            {"PAS-038"},
+            "company:SN;branch:Đà Nẵng;role:sales;customer_category:b2b;product:industrial",
+        ),
+        # DOC-004 SOP + DOC-006 HDNT + DOC-007 Staff Notes
+        (
+            "SOP-QBG-01 bước đầu lập phiếu xin chiết khấu trên 5% trên CRM "
+            "cần kiểm tra thông tin gì?",
+            {"PAS-050"},
+            None,
+        ),
+        (
+            "Mẫu biểu BM-KD-02 tính biên lợi nhuận cần điền khoản mục nào "
+            "khi xin chiết khấu tầm trung?",
+            {"PAS-051"},
+            None,
+        ),
+        (
+            "Sau khi báo giá đã duyệt và xuất PDF mà khách đòi sửa số lượng "
+            "thì có chỉnh tay PDF được không?",
+            {"PAS-053"},
+            None,
+        ),
+        (
+            "Giám đốc kinh doanh đi công tác mà phiếu duyệt ngoại lệ đã quá 36 giờ thì ai ký thay?",
+            {"PAS-054"},
+            None,
+        ),
+        (
+            "Hợp đồng khung cho giữ giá báo giá 30 ngày nhưng quy định công ty chỉ cho 15 ngày "
+            "thì áp dụng 30 ngày không?",
+            {"PAS-056", "PAS-008"},
+            "company:SN;branch:all;role:sales;customer_category:b2b;product:industrial",
+        ),
+        (
+            "Hợp đồng khung ghi tạm ứng 15% cho hàng nhập khẩu thấp hơn quy định 30% "
+            "thì nhân viên xử lý sao?",
+            {"PAS-057", "PAS-008"},
+            None,
+        ),
+        (
+            "Có ghi chú cũ cho thấy đối tác lâu năm từng được miễn đặt cọc 30%, "
+            "đơn mới có miễn tiếp không?",
+            {"PAS-059", "PAS-007"},
+            None,
+        ),
+        (
+            "Nhân viên ghi chú khách đề nghị giữ giá 45 ngày qua điện thoại "
+            "thì báo giá hiệu lực 45 ngày không?",
+            {"PAS-060", "PAS-002"},
+            None,
+        ),
+        # DOC-002 + DOC-005 SOP + DOC-008 DPA
+        (
+            "Đổi địa chỉ email nhận hóa đơn GTGT và SĐT liên hệ trên CRM "
+            "cần giấy tờ gì và xử lý mấy giờ?",
+            {"PAS-012"},
+            "company:SN;branch:all;role:crm_staff;customer_category:b2b;product:all",
+        ),
+        (
+            "Khách hàng tổng hợp đồng lũy kế 350 triệu đổi tên công ty trên CRM "
+            "cần ĐKKD gì và ai duyệt?",
+            {"PAS-013", "PAS-014"},
+            None,
+        ),
+        (
+            "Khách hàng tổng hợp đồng lũy kế 900 triệu yêu cầu cập nhật thông tin pháp lý "
+            "trên CRM ai duyệt?",
+            {"PAS-016"},
+            None,
+        ),
+        (
+            "Khách gọi lúc 19 giờ tối nhờ sửa gấp tên công ty trên CRM "
+            "để kịp xuất hóa đơn sáng mai thì làm sao?",
+            {"PAS-017", "PAS-073"},
+            None,
+        ),
+        (
+            "Khách hàng VIP xin đổi tên công ty không nộp giấy phép kinh doanh "
+            "thì có được miễn không?",
+            {"PAS-018"},
+            None,
+        ),
+        (
+            "Nhân viên có được dán số căn cước công dân và số tài khoản cá nhân khách "
+            "vào ô chat AI không?",
+            {"PAS-019"},
+            None,
+        ),
+        (
+            "Bản scan giấy phép kinh doanh khách gửi bị mờ mất góc không đọc rõ MST "
+            "thì chuyên viên CRM làm gì?",
+            {"PAS-020"},
+            None,
+        ),
+        (
+            "Khách hàng muốn chuyển phân loại trên CRM từ Đại lý sang Nhà máy sản xuất "
+            "ai xác nhận trong mấy giờ?",
+            {"PAS-061"},
+            None,
+        ),
+        (
+            "Phát hiện hai mã hồ sơ khách hàng bị trùng mã số thuế trên CRM "
+            "có tự xóa một hồ sơ không?",
+            {"PAS-062"},
+            None,
+        ),
+        (
+            "Khách hàng yêu cầu xóa vĩnh viễn dữ liệu liên hệ cá nhân "
+            "theo luật bảo vệ dữ liệu thì CRM xử lý sao?",
+            {"PAS-063"},
+            None,
+        ),
+        (
+            "Bản xuất dữ liệu thô để đối soát được lưu tối đa bao nhiêu ngày "
+            "và lịch sử trả lời lưu mấy tháng?",
+            {"PAS-064"},
+            None,
+        ),
+        (
+            "Chi nhánh Hà Nội có tự sửa thông tin pháp lý trụ sở chính của doanh nghiệp "
+            "nhiều nhà máy liên vùng không?",
+            {"PAS-077"},
+            "company:SN;branch:Hà Nội;role:crm;customer_category:b2b;product:all",
+        ),
+        (
+            "Trưởng phòng CRM đi vắng thì ai duyệt thay hồ sơ cập nhật pháp lý "
+            "khách hàng trên 500 triệu?",
+            {"PAS-074"},
+            None,
+        ),
+        (
+            "Phụ lục bảo vệ dữ liệu của khách yêu cầu xóa nhật ký sau 15 ngày "
+            "trái quy định lưu 12 tháng thì sao?",
+            {"PAS-075"},
+            "company:SN;branch:all;role:crm;customer_category:b2b;product:all",
+        ),
+        (
+            "Phụ lục DPA ghi chỉ cần email người mua không cần dấu đỏ để đổi liên hệ "
+            "thì có bỏ dấu đỏ được không?",
+            {"PAS-076"},
+            None,
+        ),
+        # DOC-003 + DOC-009 SOP + DOC-010 OEM + DOC-011 Staff Notes
+        (
+            "Khách báo sự cố thiết bị thì CSKH cần thu đủ mấy chứng từ bảo hành "
+            "và kiểm tra sơ bộ mấy giờ?",
+            {"PAS-021", "PAS-089"},
+            None,
+        ),
+        (
+            "Thiết bị 22 kW lỗi phụ kiện đã đủ 3 chứng từ bảo hành "
+            "thì CSKH chuyển về đâu và SLA mấy giờ?",
+            {"PAS-023", "PAS-090"},
+            "company:SN;branch:all;role:service_engineer;customer_category:b2b;product:gearbox",
+        ),
+        (
+            "Tổ hợp công suất 110 kW hoặc lỗi bo mạch điều khiển trung tâm "
+            "chuyển tiếp cho ai xử lý?",
+            {"PAS-024", "PAS-090"},
+            None,
+        ),
+        (
+            "Khách yêu cầu CSKH xác nhận ngay có được bảo hành miễn phí không "
+            "và chỉ cách tự tháo máy sửa?",
+            {"PAS-025", "PAS-092"},
+            None,
+        ),
+        (
+            "Tem số serial bị rách mờ không đọc được và khách mất phiếu bảo hành "
+            "thì CSKH làm thế nào?",
+            {"PAS-026", "PAS-091"},
+            None,
+        ),
+        (
+            "Khi có lệnh rút chính sách bảo hành khẩn cấp do rủi ro kỹ thuật "
+            "thì phải xóa cache trong bao lâu?",
+            {"PAS-029"},
+            None,
+        ),
+        (
+            "Động cơ phòng nổ Ex-d công suất 15 kW đã đủ 3 chứng từ "
+            "thì chuyển xưởng nội bộ hay giám định Hãng?",
+            {"PAS-079"},
+            "company:SN;branch:all;role:cskh;customer_category:b2b;product:industrial",
+        ),
+        (
+            "Biến tần trung thế báo mã lỗi trên màn hình "
+            "thì ngoài 3 chứng từ chuẩn CSKH cần yêu cầu ảnh gì?",
+            {"PAS-080"},
+            None,
+        ),
+        (
+            "Thời hạn bảo hành chuẩn tham chiếu của động cơ và hộp giảm tốc "
+            "là bao nhiêu tháng tính từ ngày nào?",
+            {"PAS-081"},
+            None,
+        ),
+        (
+            "Điều khoản hãng OEM quy định gửi ảnh nameplate và log lỗi "
+            "cho máy trên 30 kW khác mốc 37 kW thì sao?",
+            {"PAS-093", "PAS-028"},
+            None,
+        ),
+        (
+            "Khách tự ý tháo niêm phong vỏ thiết bị thì nhân viên CSKH "
+            "có tự tuyên bố mất quyền bảo hành không?",
+            {"PAS-094", "PAS-025"},
+            None,
+        ),
+        # Unaccented & numeric-shorthand stress queries
+        ("Don 1.2 ty giam gia 16% ai ky duyet va mat may ngay?", {"PAS-006"}, None),
+        (
+            "May phong no muon giam 4% thi nhan vien ban hang co tu quyet duoc khong?",
+            {"PAS-032"},
+            None,
+        ),
+        (
+            "Bao gia gui 3 tuan truoc gio khach moi dong y mua thi dung lai duoc khong?",
+            {"PAS-036"},
+            None,
+        ),
+        (
+            "8h toi khach goi nho doi ten cty gap de sang mai xuat hoa don thi sao?",
+            {"PAS-017", "PAS-073"},
+            None,
+        ),
+        (
+            "Truong phong CRM nghi phep thi ai duyet ho so khach hang lon tren 500tr?",
+            {"PAS-074"},
+            None,
+        ),
+        (
+            "Chi nhanh o Da Nang nhan may 20kW hong thi dua di dau sua?",
+            {"PAS-084", "PAS-023"},
+            None,
+        ),
+    ]
+
+    hits5 = 0
+    mrr_sum = 0.0
+    leaks = 0
+    for q, gold_ids, scope_filter in stress_cases:
+        ranked = svc.search_prefiltered_candidates(
+            reader,
+            HybridQuerySpec(query=q, scope_filter=scope_filter, top_k=8),
+            corpus,
+        )
+        for p in ranked:
+            if (
+                "reader" not in p.audience
+                or p.status in blocked_statuses
+                or not p.has_essential_attachments
+                or p.is_tombstoned
+            ):
+                leaks += 1
+        ids = [p.passage_id for p in ranked]
+        rank = next((i for i, pid in enumerate(ids, start=1) if pid in gold_ids), None)
+        if rank is not None and rank <= 5:
+            hits5 += 1
+        if rank is not None and rank <= 8:
+            mrr_sum += 1.0 / rank
+
+    total = len(stress_cases)
+    assert total >= 50
+    assert leaks == 0
+    assert (hits5 / total) >= 0.95, f"Recall@5={hits5}/{total} ({hits5 / total:.3f}) < 0.95"
+    assert (mrr_sum / total) >= 0.85, f"MRR={mrr_sum / total:.3f} < 0.85"

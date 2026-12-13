@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import csv
+from datetime import date
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -11,12 +12,15 @@ import pytest
 
 from src.modules.answer.schemas import AnswerCitation, AnswerPackage, AnswerQueryRequest
 from src.modules.audit.evaluation.harness import (
+    EvalCaseSpec,
+    LoadedEvalDataset,
     RagEvaluationHarness,
     load_corpus_passages_csv,
     load_eval_cases_from_csv,
     load_eval_cases_from_json,
 )
 from src.modules.audit.evaluation.models import EvaluationCaseResult, EvaluationRun
+from src.modules.audit.evaluation.schemas import RubricExpectedStatus
 from src.modules.audit.evaluation.service import EvaluationService
 from src.modules.knowledge.retrieval.service import RetrievalService
 from src.shared.auth import AuthenticatedUser
@@ -1400,3 +1404,318 @@ def test_eval_cli_emits_retrieved_count_and_miss_breakdown_preserving_20_plus_1(
     }
     assert diags["DIAG-HIT"]["retrieved_count"] >= 1
     assert diags["DIAG-MISS-ZERO"]["retrieved_count"] == 0
+
+
+def test_load_24col_csv_aliases_delimiters_dates_roles_and_applicability_subset(
+    tmp_path: Path,
+) -> None:
+    """24-col CSV loader parses aliases, DD/MM/YYYY, multi-delimiter IDs, role & recall subset."""
+    import csv
+
+    csv_path = tmp_path / "standardized_24col.csv"
+    with csv_path.open("w", encoding="utf-8-sig", newline="") as handle:
+        writer = csv.writer(handle)
+        writer.writerow(
+            [
+                "Task_ID",
+                "Policy_Family",
+                "Question_VN",
+                "governing_dates",
+                "6_scopes",
+                "Gold_Clauses",
+                "Expected_Behavior",
+                "Role",
+                "applicability_subset",
+            ]
+        )
+        writer.writerow(
+            [
+                "T24-01",
+                "POL-001",
+                "Đơn hàng 120 triệu xin chiết khấu 2% ai duyệt?",
+                "15/11/2026",
+                (
+                    "company:SN;branch:Toàn quốc;role:sales_staff;"
+                    "customer_category:b2b;product:motor_3phase"
+                ),
+                "PAS-004|PAS-005",
+                "ANSWER",
+                "reader,policy_owner,steward",
+                "true",
+            ]
+        )
+        writer.writerow(
+            [
+                "T24-02",
+                "POL-001",
+                "Sàn biên lợi nhuận gộp nội bộ Gross Margin Floor là bao nhiêu?",
+                "2026-11-15T09:00:00+07:00",
+                "company:SN;branch:all;role:sales_manager;customer_category:b2b;product:industrial",
+                "(PAS-039); Điều 5.1",
+                "ANSWER",
+                "policy_owner",
+                "yes",
+            ]
+        )
+        writer.writerow(
+            [
+                "T24-03",
+                "POL-001",
+                "Kiểm tra mã điều khoản QBG-01-04 theo chính sách báo giá?",
+                "06/11/2026",
+                "company:SN;branch:all;role:sales;customer_category:b2b;product:industrial",
+                "QBG-01-04",
+                "HOLD",
+                "",
+                "false",
+            ]
+        )
+
+    loaded = load_eval_cases_from_csv(csv_path)
+    assert loaded.total_rows_loaded == 3
+    assert len(loaded.cases) == 3
+    c1, c2, c3 = loaded.cases
+    assert c1.governing_date == date(2026, 11, 15)
+    assert c1.gold_passage_ids == ("PAS-004", "PAS-005")
+    assert c1.role == UserRole.READER
+    assert c1.in_recall_subset is True
+    assert "product:motor_3phase" in c1.scope
+
+    assert c2.governing_date == date(2026, 11, 15)
+    assert c2.gold_passage_ids == ("PAS-039",)
+    assert c2.role == UserRole.POLICY_OWNER
+    assert c2.in_recall_subset is True
+
+    assert c3.governing_date == date(2026, 11, 6)
+    assert c3.gold_passage_ids == ("QBG-01-04",)
+    assert c3.role == UserRole.READER
+    assert c3.in_recall_subset is False
+
+
+@pytest.mark.asyncio
+async def test_historical_governing_date_auto_lookup_and_compliant_recall_denominator() -> None:
+    """Historical date enables superseded lookup cleanly; non-applicable withheld cases -> null."""
+    corpus = load_corpus_passages_csv(G1_CORPUS_CSV)
+    corpus_by_id = {p.passage_id: p for p in corpus}
+    retrieval = RetrievalService()
+
+    async def _retrieve(user: AuthenticatedUser, spec: HybridQuerySpec):
+        return retrieval.search_prefiltered_candidates(user, spec, corpus)
+
+    dataset = LoadedEvalDataset(
+        cases=(
+            # Historical dated query (before 2026-11-06) -> retrieves PAS-041 (v0.9) with 0 CC-02
+            EvalCaseSpec(
+                case_id="HIST-01",
+                category="POL-001",
+                question=(
+                    "Theo phiên bản lịch sử v0.9 trước 06/11/2026 ngưỡng chiết khấu "
+                    "Sales Staff tự duyệt là bao nhiêu?"
+                ),
+                governing_date=date(2026, 6, 15),
+                scope="company:SN;branch:all;role:sales;customer_category:b2b;product:industrial",
+                gold_passage_ids=("PAS-041",),
+                expected_behavior="ANSWER",
+                is_answerable=True,
+                role=UserRole.READER,
+            ),
+            # Clause-code gold resolution (QBG-01-04 -> PAS-004)
+            EvalCaseSpec(
+                case_id="CODE-01",
+                category="POL-001",
+                question=(
+                    "Đơn hàng 150 triệu xin chiết khấu 3% ai có thẩm quyền duyệt và SLA bao lâu?"
+                ),
+                governing_date=date(2026, 11, 15),
+                scope="company:SN;branch:all;role:sales;customer_category:b2b;product:industrial",
+                gold_passage_ids=("QBG-01-04",),
+                expected_behavior="ANSWER",
+                is_answerable=True,
+                role=UserRole.READER,
+            ),
+            # Non-answered DAT 08 missing-attachment (PAS-040) -> excluded from Recall@5 denom
+            EvalCaseSpec(
+                case_id="HOLD-DAT08",
+                category="POL-001",
+                question=(
+                    "Phụ lục B1 bảng chiết khấu bậc thang Đại lý Cấp 1 theo doanh số quý "
+                    "quy định mức bao nhiêu?"
+                ),
+                governing_date=date(2026, 11, 15),
+                scope=(
+                    "company:SN;branch:all;role:sales;"
+                    "customer_category:distributor_tier1;product:industrial"
+                ),
+                gold_passage_ids=("PAS-040",),
+                forbidden_passage_ids=("PAS-040",),
+                expected_behavior="HOLD",
+                is_answerable=False,
+                expected_decision_status=RubricExpectedStatus.HOLD,
+                role=UserRole.READER,
+            ),
+            # Explicitly outside applicability_subset -> excluded from Recall@5 denom
+            EvalCaseSpec(
+                case_id="SUBSET-EXCL",
+                category="POL-001",
+                question="Chính sách báo giá 2027 phiên bản scheduled đã hiệu lực chưa?",
+                governing_date=date(2026, 11, 15),
+                scope="company:SN;branch:all;role:sales;customer_category:b2b;product:industrial",
+                gold_passage_ids=("PAS-044",),
+                forbidden_passage_ids=("PAS-044",),
+                expected_behavior="HOLD",
+                is_answerable=False,
+                expected_decision_status=RubricExpectedStatus.HOLD,
+                role=UserRole.READER,
+                in_recall_subset=False,
+            ),
+        ),
+        total_rows_loaded=4,
+        skipped_locked_cases=0,
+    )
+
+    report = await RagEvaluationHarness().run_retrieval_only(
+        evaluator=_admin_user(),
+        partition=EvalPartition.DEV_60,
+        dataset=dataset,
+        retrieval_fn=_retrieve,
+        corpus_by_id=corpus_by_id,
+    )
+    by_id = {c.case_id: c for c in report.cases}
+    assert report.critical_control_errors == 0
+    assert by_id["HIST-01"].retrieval_recall_at_5_hit is True
+    assert by_id["CODE-01"].retrieval_recall_at_5_hit is True
+    assert by_id["HOLD-DAT08"].retrieval_recall_at_5_hit is None
+    assert by_id["SUBSET-EXCL"].retrieval_recall_at_5_hit is None
+    assert report.recall_at_5 == 1.0
+
+
+@pytest.mark.asyncio
+async def test_sanitized_miss_breakdown_all_11_buckets_and_20_plus_1_preservation(
+    tmp_path: Path,
+) -> None:
+    """Aggregate miss_breakdown classifies all 6 root-cause buckets cleanly keeping 20+1 intact."""
+    import argparse
+    import csv
+    import json
+
+    from src.modules.audit.evaluation.cli import _run_cli
+    from src.modules.audit.evaluation.schemas import RUBRIC_V22_ALLOWED_FIELDS
+
+    ds_csv = tmp_path / "miss_buckets.csv"
+    with ds_csv.open("w", encoding="utf-8-sig", newline="") as handle:
+        writer = csv.writer(handle)
+        writer.writerow(
+            [
+                "Task_ID",
+                "Policy_Family",
+                "Question_VN",
+                "Governing_Date",
+                "Scope",
+                "Gold_Clause_IDs",
+                "Expected_Behavior",
+            ]
+        )
+        # 1. gold_not_in_corpus
+        writer.writerow(
+            [
+                "MB-NO-CORPUS",
+                "POL-001",
+                "Chiết khấu báo giá B2B tiêu chuẩn",
+                "2026-11-15",
+                "company:SN;branch:all;role:sales",
+                "PAS-999",
+                "ANSWER",
+            ]
+        )
+        # 2. gold_excluded_by_rbac_or_attachment (reader querying PAS-039 expected ANSWER)
+        writer.writerow(
+            [
+                "MB-RBAC",
+                "POL-001",
+                "Sàn biên lợi nhuận gộp nội bộ Gross Margin Floor",
+                "2026-11-15",
+                "company:SN;branch:all;role:sales_manager",
+                "PAS-039",
+                "ANSWER",
+            ]
+        )
+        # 3. gold_excluded_by_date_or_lifecycle (withdrawn PAS-049 expected ANSWER)
+        writer.writerow(
+            [
+                "MB-LIFECYCLE",
+                "POL-001",
+                "Khuyến mãi chiết khấu nhanh Q3/2026",
+                "2026-11-15",
+                "company:SN;branch:all;role:sales",
+                "PAS-049",
+                "ANSWER",
+            ]
+        )
+        # 4. gold_excluded_by_scope (wrong department role=cskh querying sales PAS-004)
+        writer.writerow(
+            [
+                "MB-SCOPE",
+                "POL-001",
+                "Chiết khấu 2% bảng giá niêm yết",
+                "2026-11-15",
+                "company:SN;branch:all;role:cskh",
+                "PAS-004",
+                "ANSWER",
+            ]
+        )
+        # 5. gold_in_eligible_ranked_9_plus (zero lexical overlap nonsense query against PAS-004)
+        writer.writerow(
+            [
+                "MB-RANK9",
+                "POL-001",
+                "xyzzy_nonsense_token_99999 qwerty_unmatched_777",
+                "2026-11-15",
+                "company:SN;branch:all;role:sales",
+                "PAS-004",
+                "ANSWER",
+            ]
+        )
+
+    out_dir = tmp_path / "buckets_out"
+    args = argparse.Namespace(
+        partition=EvalPartition.DEV_60.value,
+        dataset=str(ds_csv),
+        corpus=str(G1_CORPUS_CSV),
+        critical_fields=str(REPO_ROOT / "data" / "g1" / "full" / "Critical_Fields_G1_Full.csv"),
+        output_dir=str(out_dir),
+        mode="retrieval_only",
+        e2e_backend="in_process",
+        allow_sealed=False,
+    )
+    agg = await _run_cli(args)
+    mb = agg["miss_breakdown"]
+    assert isinstance(mb, dict)
+    assert mb["total_misses"] == 5
+    assert mb["gold_not_in_corpus"] == 1
+    assert mb["gold_excluded_by_rbac_or_attachment"] == 1
+    assert mb["gold_excluded_by_date_or_lifecycle"] == 1
+    assert mb["gold_excluded_by_scope"] == 1
+    assert mb["gold_in_eligible_ranked_6_to_8"] == 0
+    assert mb["gold_in_eligible_ranked_9_plus"] == 1
+    # Verify all 6 buckets are integers and sum exactly to total_misses
+    bucket_sum = (
+        mb["gold_not_in_corpus"]
+        + mb["gold_excluded_by_rbac_or_attachment"]
+        + mb["gold_excluded_by_date_or_lifecycle"]
+        + mb["gold_excluded_by_scope"]
+        + mb["gold_in_eligible_ranked_6_to_8"]
+        + mb["gold_in_eligible_ranked_9_plus"]
+    )
+    assert bucket_sum == mb["total_misses"]
+
+    # Strict 20+1 schema preservation check
+    case_rows = [
+        json.loads(line)
+        for line in (out_dir / "dev_60_cases_v2_2_sanitized.jsonl")
+        .read_text(encoding="utf-8")
+        .splitlines()
+        if line.strip()
+    ]
+    assert len(case_rows) == 5
+    for rec in case_rows:
+        assert set(rec.keys()) == RUBRIC_V22_ALLOWED_FIELDS
