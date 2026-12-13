@@ -456,6 +456,7 @@ async def _run_cli(
             partition=partition,
             dataset=dataset,
             retrieval_fn=_retrieve,
+            corpus_by_id=corpus_by_id,
         )
         e2e_evaluated = False
 

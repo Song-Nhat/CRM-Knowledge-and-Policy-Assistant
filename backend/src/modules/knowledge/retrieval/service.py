@@ -26,6 +26,7 @@ from src.shared.enums import PolicyLifecycleStatus, UserRole
 from src.shared.scope import compute_soft_scope_overlap, scope_matches_filter
 from src.shared.vn_glossary import (
     VIETNAMESE_CRM_SYNONYMS,
+    VIETNAMESE_DOMAIN_PARAPHRASES,
     VIETNAMESE_NEGATIONS,
     VIETNAMESE_TECHNICAL_TERMS,
     VIETNAMESE_UNACCENT_MAPPINGS,
@@ -40,7 +41,9 @@ _PRIVILEGED_LIFECYCLE_ROLES: frozenset[UserRole] = frozenset(
         UserRole.ADMINISTRATOR,
     }
 )
-_RETRIEVAL_SOFT_SCOPE_DIMS: frozenset[str] = frozenset({"transaction_scope"})
+_RETRIEVAL_SOFT_SCOPE_DIMS: frozenset[str] = frozenset(
+    {"transaction_scope", "product", "customer_group"}
+)
 
 UNACCENT_NEGATIONS_MAP: dict[str, str] = {
     "khong duoc": "không được",
@@ -84,7 +87,21 @@ _PATTERN_TECH_TERMS = re.compile(
     re.IGNORECASE,
 )
 
+_SORTED_PARAPHRASES = sorted(VIETNAMESE_DOMAIN_PARAPHRASES.keys(), key=len, reverse=True)
+_PATTERN_PARAPHRASES = re.compile(
+    rf"(?<!\w)({'|'.join(re.escape(k) for k in _SORTED_PARAPHRASES)})(?!\w)",
+    re.IGNORECASE,
+)
+
+_SHORTHAND_TR_RE = re.compile(r"\b(\d+(?:[.,]\d+)?)\s*tr\b", re.IGNORECASE)
+_SHORTHAND_KW_RE = re.compile(r"\b(\d+(?:[.,]\d+)?)\s*kw\b", re.IGNORECASE)
+_SHORTHAND_HOUR_RE = re.compile(r"\b(\d+(?:[.,]\d+)?)\s*h\b", re.IGNORECASE)
+
 _WORD_TOKEN_RE = re.compile(r"[^\W_]+", re.UNICODE)
+_STRUCTURED_CODE_RE = re.compile(
+    r"\b(?:[a-z]{2,8}-\d{1,3}(?:-[a-z0-9]{1,6})?|ex-d)\b",
+    re.IGNORECASE,
+)
 _VN_STOPWORDS: frozenset[str] = frozenset(
     {
         "là",
@@ -164,23 +181,149 @@ def _strip_vietnamese_diacritics(text: str) -> str:
 
 
 def _tokenize_words(text: str, *, drop_stopwords: bool = False) -> list[str]:
-    """Extract Unicode word-boundary tokens (never matching substrings inside other words)."""
+    """Extract Unicode word-boundary tokens plus intact structured policy/clause codes."""
+    lowered = unicodedata.normalize("NFC", text).lower()
     tokens = [
         tok
-        for tok in _WORD_TOKEN_RE.findall(unicodedata.normalize("NFC", text).lower())
+        for tok in _WORD_TOKEN_RE.findall(lowered)
         if len(tok) >= 2 or tok.isdigit()
     ]
+    codes = [m.group(0).lower() for m in _STRUCTURED_CODE_RE.finditer(lowered)]
+    if codes:
+        tokens.extend(codes)
     if not drop_stopwords:
         return tokens
     filtered = [tok for tok in tokens if tok not in _VN_STOPWORDS]
     return filtered or tokens
 
 
-def _char_trigrams(text: str) -> set[str]:
-    compact = re.sub(r"\s+", " ", text.strip())
-    if len(compact) < 3:
-        return {compact} if compact else set()
-    return {compact[i : i + 3] for i in range(len(compact) - 2)}
+def _is_predominantly_unaccented_query(text: str) -> bool:
+    """Return True when <20% of alphabetic query tokens carry Vietnamese diacritics."""
+    alpha_tokens = [
+        tok
+        for tok in _WORD_TOKEN_RE.findall(unicodedata.normalize("NFC", text).lower())
+        if len(tok) >= 2 and any(ch.isalpha() for ch in tok)
+    ]
+    if not alpha_tokens:
+        return False
+    accented = sum(1 for tok in alpha_tokens if not tok.isascii())
+    return (accented / len(alpha_tokens)) < 0.20
+
+
+def _tfidf_features(tokens: Sequence[str]) -> Counter[str]:
+    """Build word + boundary-padded char-4gram term frequency vector for sublinear TF-IDF."""
+    counts: Counter[str] = Counter()
+    for tok in tokens:
+        counts[f"w:{tok}"] += 1
+        if len(tok) >= 4 and not tok.isdigit():
+            padded = f"^{tok}$"
+            for idx in range(len(padded) - 3):
+                counts[f"c:{padded[idx : idx + 4]}"] += 1
+    return counts
+
+
+def _normalize_numeric_shorthand(text: str) -> str:
+    """Expand Vietnamese numeric/unit shorthand (500tr, 20kW, 8h) without losing tokens."""
+    out = _SHORTHAND_TR_RE.sub(r"\1 triệu", text)
+    out = _SHORTHAND_KW_RE.sub(r"\1 kw", out)
+    out = _SHORTHAND_HOUR_RE.sub(r"\1 giờ", out)
+    return out
+
+
+@lru_cache(maxsize=512)
+def _index_passage_lexical(
+    clause_ref: str,
+    source_ref: str,
+    title: str,
+    content: str,
+) -> tuple[dict[str, float], dict[str, float], float, str, str]:
+    """Cache pure text-derived lexical structures per immutable passage text."""
+    clause_toks = _tokenize_words(clause_ref)
+    source_codes = [
+        m.group(0).lower()
+        for m in _STRUCTURED_CODE_RE.finditer(unicodedata.normalize("NFC", source_ref).lower())
+    ]
+    title_toks = _tokenize_words(title)
+    body_toks = _tokenize_words(content)
+
+    exact_tf: dict[str, float] = {}
+    for field_toks, field_w in (
+        (clause_toks, 3.0),
+        (source_codes, 2.5),
+        (title_toks, 2.5),
+        (body_toks, 1.0),
+    ):
+        for tok in field_toks:
+            exact_tf[tok] = exact_tf.get(tok, 0.0) + field_w
+
+    unaccent_tf: dict[str, float] = {}
+    for tok, weight in exact_tf.items():
+        folded = _strip_vietnamese_diacritics(tok)
+        if folded:
+            unaccent_tf[folded] = unaccent_tf.get(folded, 0.0) + weight
+
+    doc_length = max(1.0, float(len(clause_toks) + len(title_toks) + len(body_toks)))
+    combined_exact = unicodedata.normalize("NFC", f"{clause_ref} {title} {content}").lower()
+    combined_folded = _strip_vietnamese_diacritics(combined_exact)
+    return exact_tf, unaccent_tf, doc_length, combined_exact, combined_folded
+
+
+@lru_cache(maxsize=1024)
+def _index_passage_tfidf(combined_text: str) -> dict[str, float]:
+    """Lazily cache sublinear word + boundary-padded char-4gram term frequencies."""
+    counts = _tfidf_features(_tokenize_words(combined_text, drop_stopwords=True))
+    return {feat: 1.0 + math.log(cnt) for feat, cnt in counts.items()}
+
+
+@lru_cache(maxsize=128)
+def _build_pool_index(
+    pool_keys: tuple[tuple[str, str, str, str], ...],
+    use_unaccent: bool,
+) -> tuple[
+    dict[str, int],
+    dict[str, int],
+    float,
+    dict[str, float],
+    tuple[float, ...],
+    tuple[dict[str, float], ...],
+    tuple[tuple[dict[str, float], dict[str, float], float, str, str], ...],
+]:
+    """Cache pool-level DF, IDF, and L2 TF-IDF norms over immutable text tuples only."""
+    doc_lex = tuple(_index_passage_lexical(*key) for key in pool_keys)
+    df_exact: Counter[str] = Counter()
+    df_unaccent: Counter[str] = Counter()
+    df_tfidf: Counter[str] = Counter()
+    total_dl = 0.0
+    doc_tfidf_list: list[dict[str, float]] = []
+
+    for exact_tf, unaccent_tf, doc_len, combined_exact, combined_folded in doc_lex:
+        total_dl += doc_len
+        for tok in exact_tf:
+            df_exact[tok] += 1
+        for tok in unaccent_tf:
+            df_unaccent[tok] += 1
+        tfidf_src = combined_folded if use_unaccent else combined_exact
+        doc_feat = _index_passage_tfidf(tfidf_src)
+        doc_tfidf_list.append(doc_feat)
+        for feat in doc_feat:
+            df_tfidf[feat] += 1
+
+    n_docs = max(1, len(pool_keys))
+    avg_dl = total_dl / n_docs
+    idf_map = {feat: math.log(1.0 + (n_docs / (df_f + 1.0))) for feat, df_f in df_tfidf.items()}
+    doc_norms = tuple(
+        math.sqrt(sum((sub_tf * idf_map[feat]) ** 2 for feat, sub_tf in doc_feat.items()))
+        for doc_feat in doc_tfidf_list
+    )
+    return (
+        dict(df_exact),
+        dict(df_unaccent),
+        avg_dl,
+        idf_map,
+        doc_norms,
+        tuple(doc_tfidf_list),
+        doc_lex,
+    )
 
 
 def _is_postgresql_session(db: object | None) -> bool:
@@ -245,6 +388,43 @@ def _within_effective_window(passage: PassageSummary, target_date: date, tz: Zon
     return True
 
 
+@lru_cache(maxsize=512)
+def _normalize_query_vi_cached(query: str) -> tuple[str, tuple[str, ...]]:
+    """Normalize whitespace, shorthand, unaccented phrases, synonyms & preserve negations."""
+    cleaned = re.sub(r"\s+", " ", unicodedata.normalize("NFC", query).strip())
+    normalized = _normalize_numeric_shorthand(cleaned.lower())
+
+    # Step 1: Map common unaccented CRM terms to standard Vietnamese accented terms (VN 01)
+    normalized = _PATTERN_UNACCENT.sub(
+        lambda m: VIETNAMESE_UNACCENT_MAPPINGS[m.group(0).lower()],
+        normalized,
+    )
+
+    # Step 1b: Map unaccented negation variants to preserved accented negations
+    normalized = _PATTERN_NEG.sub(
+        lambda m: UNACCENT_NEGATIONS_MAP[m.group(0).lower()],
+        normalized,
+    )
+
+    # Step 2: Tokenize and expand approved CRM abbreviations, technical terms & paraphrases
+    tokens = _tokenize_words(normalized)
+    expanded: list[str] = []
+    for token in tokens:
+        if token in VIETNAMESE_CRM_SYNONYMS:
+            expanded.extend(VIETNAMESE_CRM_SYNONYMS[token])
+    for match in _PATTERN_TECH_TERMS.finditer(normalized):
+        mapped = VIETNAMESE_TECHNICAL_TERMS.get(match.group(0).lower())
+        if mapped:
+            expanded.append(mapped)
+    for match in _PATTERN_PARAPHRASES.finditer(normalized):
+        paraphrases = VIETNAMESE_DOMAIN_PARAPHRASES.get(match.group(0).lower())
+        if paraphrases:
+            expanded.extend(paraphrases)
+
+    # Step 3: Explicit preservation guarantee - negations are preserved and never stripped
+    return normalized, tuple(dict.fromkeys(expanded))
+
+
 class RetrievalService:
     """Filters by permission/lifecycle before ranking and preserves Vietnamese negations."""
 
@@ -264,35 +444,9 @@ class RetrievalService:
         return list(dict.fromkeys(found))
 
     def normalize_query_vi(self, query: str) -> tuple[str, list[str]]:
-        """Normalize whitespace, map unaccented phrases, expand CRM synonyms, preserve negations."""
-        cleaned = re.sub(r"\s+", " ", unicodedata.normalize("NFC", query).strip())
-        normalized = cleaned.lower()
-
-        # Step 1: Map common unaccented CRM terms to standard Vietnamese accented terms (VN 01)
-        normalized = _PATTERN_UNACCENT.sub(
-            lambda m: VIETNAMESE_UNACCENT_MAPPINGS[m.group(0).lower()],
-            normalized,
-        )
-
-        # Step 1b: Map unaccented negation variants to preserved accented negations
-        normalized = _PATTERN_NEG.sub(
-            lambda m: UNACCENT_NEGATIONS_MAP[m.group(0).lower()],
-            normalized,
-        )
-
-        # Step 2: Tokenize and expand approved CRM abbreviations & bilingual technical terms
-        tokens = _tokenize_words(normalized)
-        expanded: list[str] = []
-        for token in tokens:
-            if token in VIETNAMESE_CRM_SYNONYMS:
-                expanded.extend(VIETNAMESE_CRM_SYNONYMS[token])
-        for match in _PATTERN_TECH_TERMS.finditer(normalized):
-            mapped = VIETNAMESE_TECHNICAL_TERMS.get(match.group(0).lower())
-            if mapped:
-                expanded.append(mapped)
-
-        # Step 3: Explicit preservation guarantee - negations are preserved and never stripped
-        return normalized, list(dict.fromkeys(expanded))
+        """Normalize whitespace, shorthand, unaccented phrases, synonyms & preserve negations."""
+        normalized, expanded = _normalize_query_vi_cached(query)
+        return normalized, list(expanded)
 
     def normalize_query_vi_full(self, query: str) -> dict[str, object]:
         """Full audit normalization payload including detected negations (ANS 02)."""
@@ -567,6 +721,7 @@ class RetrievalService:
             expanded_terms=expanded,
             prefiltered=prefiltered,
             scope_filter=spec.scope_filter,
+            allow_unaccent_folding=_is_predominantly_unaccented_query(spec.query),
         )
         vector_ranks = (
             await self._compute_vector_ranks(db, prefiltered, query_embedding)
@@ -602,8 +757,14 @@ class RetrievalService:
         expanded_terms: Sequence[str],
         prefiltered: Sequence[PassageSummary],
         scope_filter: str | None = None,
+        allow_unaccent_folding: bool | None = None,
     ) -> tuple[dict[str, float], dict[str, float], set[str]]:
-        """Score prefiltered passages with word-boundary field-weighted BM25 + clause/title trgm."""
+        """Score prefiltered passages with field-weighted BM25+ (IDF phrases) & TF-IDF cosine."""
+        use_unaccent = (
+            _is_predominantly_unaccented_query(normalized_query)
+            if allow_unaccent_folding is None
+            else allow_unaccent_folding
+        )
         base_tokens = _tokenize_words(normalized_query, drop_stopwords=True)
         expanded_tokens = [
             tok
@@ -617,24 +778,30 @@ class RetrievalService:
             query_term_weights[tok] = max(query_term_weights.get(tok, 0.0), 0.55)
 
         unaccent_query_weights: dict[str, float] = {}
-        for tok, weight in query_term_weights.items():
-            folded = _strip_vietnamese_diacritics(tok)
-            if folded and folded == tok:
-                # Apply accent-folded matching only for unaccented query tokens so
-                # distinct accented syllables (e.g. "nhập khẩu" vs "chiết khấu") never collide.
-                unaccent_query_weights[folded] = max(
-                    unaccent_query_weights.get(folded, 0.0), weight
-                )
+        if use_unaccent:
+            # Apply accent-folded matching ONLY for predominantly unaccented queries so accented
+            # Vietnamese queries never suffer cross-diacritic collisions (e.g. "chung" vs "chứng").
+            for tok, weight in query_term_weights.items():
+                folded = _strip_vietnamese_diacritics(tok)
+                if folded:
+                    unaccent_query_weights[folded] = max(
+                        unaccent_query_weights.get(folded, 0.0), weight
+                    )
 
-        phrases: list[str] = []
+        # Build deduplicated 2-word and 3-word compound phrases with base vs expanded weights
+        bigram_weights: dict[str, float] = {}
         if len(base_tokens) >= 2:
             for i in range(len(base_tokens) - 1):
-                phrases.append(f"{base_tokens[i]} {base_tokens[i + 1]}")
+                ph = f"{base_tokens[i]} {base_tokens[i + 1]}"
+                bigram_weights[ph] = max(bigram_weights.get(ph, 0.0), 1.0)
         for phrase in expanded_terms:
             clean_p = unicodedata.normalize("NFC", phrase).strip().lower()
-            if " " in clean_p:
-                phrases.append(clean_p)
-        unique_phrases = list(dict.fromkeys(phrases))
+            p_toks = _tokenize_words(clean_p, drop_stopwords=True)
+            if len(p_toks) >= 2:
+                for i in range(len(p_toks) - 1):
+                    ph = f"{p_toks[i]} {p_toks[i + 1]}"
+                    bigram_weights[ph] = max(bigram_weights.get(ph, 0.0), 0.65)
+
         trigram_phrases: list[str] = []
         if len(base_tokens) >= 3:
             for i in range(len(base_tokens) - 2):
@@ -642,73 +809,66 @@ class RetrievalService:
                     f"{base_tokens[i]} {base_tokens[i + 1]} {base_tokens[i + 2]}"
                 )
         unique_trigram_phrases = list(dict.fromkeys(trigram_phrases))
-        unaccent_phrases = list(
-            dict.fromkeys(
-                _strip_vietnamese_diacritics(p)
-                for p in unique_phrases
-                if _strip_vietnamese_diacritics(p) == p
-            )
-        )
 
-        doc_weighted_tf: dict[str, dict[str, float]] = {}
-        doc_unaccent_tf: dict[str, dict[str, float]] = {}
-        doc_lengths: dict[str, float] = {}
-        df_exact: Counter[str] = Counter()
-        df_unaccent: Counter[str] = Counter()
-        doc_haystacks: dict[str, tuple[str, str]] = {}
+        unaccent_bigrams: dict[str, float] = {}
+        if use_unaccent:
+            for ph, ph_w in bigram_weights.items():
+                folded_ph = _strip_vietnamese_diacritics(ph)
+                if folded_ph:
+                    unaccent_bigrams[folded_ph] = max(unaccent_bigrams.get(folded_ph, 0.0), ph_w)
 
-        for p in prefiltered:
-            clause_toks = _tokenize_words(p.clause_ref)
-            title_toks = _tokenize_words(p.title)
-            body_toks = _tokenize_words(p.content)
-
-            exact_tf: dict[str, float] = {}
-            unaccent_tf: dict[str, float] = {}
-            for field_toks, field_w in (
-                (clause_toks, 3.0),
-                (title_toks, 2.5),
-                (body_toks, 1.0),
-            ):
-                for tok in field_toks:
-                    exact_tf[tok] = exact_tf.get(tok, 0.0) + field_w
-                    folded = _strip_vietnamese_diacritics(tok)
-                    if folded:
-                        unaccent_tf[folded] = unaccent_tf.get(folded, 0.0) + field_w
-
-            doc_weighted_tf[p.passage_id] = exact_tf
-            doc_unaccent_tf[p.passage_id] = unaccent_tf
-            doc_lengths[p.passage_id] = max(
-                1.0, float(len(clause_toks) + len(title_toks) + len(body_toks))
-            )
-            for tok in exact_tf:
-                df_exact[tok] += 1
-            for tok in unaccent_tf:
-                df_unaccent[tok] += 1
-
-            combined_exact = unicodedata.normalize(
-                "NFC", f"{p.clause_ref} {p.title} {p.content}"
-            ).lower()
-            doc_haystacks[p.passage_id] = (
-                combined_exact,
-                _strip_vietnamese_diacritics(combined_exact),
-            )
+        pool_keys = tuple((p.clause_ref, p.source_ref, p.title, p.content) for p in prefiltered)
+        (
+            df_exact,
+            df_unaccent,
+            avg_dl,
+            idf_map,
+            doc_norms,
+            doc_tfidf_dicts,
+            doc_lex,
+        ) = _build_pool_index(pool_keys, use_unaccent)
 
         n_docs = max(1, len(prefiltered))
-        avg_dl = sum(doc_lengths.values()) / n_docs
         k1 = 1.5
         b = 0.75
 
+        # Document frequencies for compound phrases so rare domain phrases outweigh boilerplate
+        df_bigram: Counter[str] = Counter()
+        df_trigram: Counter[str] = Counter()
+        df_unaccent_bigram: Counter[str] = Counter()
+        for _, _, _, hay_exact, hay_folded in doc_lex:
+            for ph in bigram_weights:
+                if ph in hay_exact:
+                    df_bigram[ph] += 1
+            for ph in unique_trigram_phrases:
+                if ph in hay_exact:
+                    df_trigram[ph] += 1
+            for ph in unaccent_bigrams:
+                if ph in hay_folded:
+                    df_unaccent_bigram[ph] += 1
+
+        # Build query TF-IDF vector
+        query_tfidf_tokens = list(base_tokens) + expanded_tokens
+        if use_unaccent:
+            query_tfidf_tokens = [
+                f for tok in query_tfidf_tokens if (f := _strip_vietnamese_diacritics(tok))
+            ]
+        query_feat_counts = _tfidf_features(query_tfidf_tokens)
+        query_tfidf_vec: dict[str, float] = {}
+        for feat, cnt in query_feat_counts.items():
+            idf_f = idf_map.get(feat)
+            if idf_f is None:
+                continue
+            query_tfidf_vec[feat] = (1.0 + math.log(cnt)) * idf_f
+        query_tfidf_norm = math.sqrt(sum(v * v for v in query_tfidf_vec.values()))
+
         bm25_scores: dict[str, float] = {}
         trgm_scores: dict[str, float] = {}
-        query_folded = _strip_vietnamese_diacritics(normalized_query)
-        query_trigrams = _char_trigrams(query_folded)
 
-        for p in prefiltered:
+        for idx, p in enumerate(prefiltered):
             pid = p.passage_id
-            dl = doc_lengths[pid]
+            exact_tf, unaccent_tf, dl, hay_exact, hay_folded = doc_lex[idx]
             norm_denom = k1 * (1.0 - b + b * (dl / avg_dl))
-            exact_tf = doc_weighted_tf[pid]
-            unaccent_tf = doc_unaccent_tf[pid]
 
             exact_score = 0.0
             for term, q_w in query_term_weights.items():
@@ -728,17 +888,24 @@ class RetrievalService:
                 idf = math.log(1.0 + (n_docs - df + 0.5) / (df + 0.5))
                 unaccent_score += q_w * idf * ((tf * (k1 + 1.0)) / (tf + norm_denom))
 
-            hay_exact, hay_folded = doc_haystacks[pid]
-            phrase_hits_exact = sum(1 for ph in unique_phrases if ph in hay_exact)
-            trigram_phrase_hits_exact = sum(1 for ph in unique_trigram_phrases if ph in hay_exact)
-            phrase_hits_folded = sum(1 for ph in unaccent_phrases if ph in hay_folded)
-            phrase_boost = (
-                (phrase_hits_exact * 0.45)
-                + (trigram_phrase_hits_exact * 0.35)
-                + (phrase_hits_folded * 0.25)
-            )
+            phrase_boost = 0.0
+            for ph, ph_w in bigram_weights.items():
+                if ph in hay_exact:
+                    df_p = df_bigram[ph]
+                    idf_p = math.log(1.0 + (n_docs - df_p + 0.5) / (df_p + 0.5))
+                    phrase_boost += ph_w * idf_p * 0.55
+            for ph in unique_trigram_phrases:
+                if ph in hay_exact:
+                    df_p = df_trigram[ph]
+                    idf_p = math.log(1.0 + (n_docs - df_p + 0.5) / (df_p + 0.5))
+                    phrase_boost += idf_p * 0.45
+            for ph, ph_w in unaccent_bigrams.items():
+                if ph in hay_folded:
+                    df_p = df_unaccent_bigram[ph]
+                    idf_p = math.log(1.0 + (n_docs - df_p + 0.5) / (df_p + 0.5))
+                    phrase_boost += ph_w * idf_p * 0.35
 
-            raw_bm25 = exact_score + (0.65 * unaccent_score) + phrase_boost
+            raw_bm25 = exact_score + (0.70 * unaccent_score) + phrase_boost
             if scope_filter and raw_bm25 > 0.0:
                 raw_bm25 += (
                     compute_soft_scope_overlap(
@@ -746,21 +913,19 @@ class RetrievalService:
                         scope_filter,
                         dimensions=_RETRIEVAL_SOFT_SCOPE_DIMS,
                     )
-                    * 1.25
+                    * 1.50
                 )
             bm25_scores[pid] = raw_bm25
 
-            header_folded = _strip_vietnamese_diacritics(
-                f"{p.clause_ref} {p.title} {p.content[:320]}"
-            )
-            header_trigrams = _char_trigrams(header_folded)
-            if query_trigrams and header_trigrams:
-                overlap_count = len(query_trigrams & header_trigrams)
-                denom = min(len(query_trigrams), len(header_trigrams))
-                union_len = len(query_trigrams | header_trigrams)
-                trgm_scores[pid] = (
-                    0.65 * (overlap_count / denom) + 0.35 * (overlap_count / union_len)
-                )
+            doc_norm = doc_norms[idx]
+            if query_tfidf_norm > 0.0 and doc_norm > 0.0:
+                doc_feat = doc_tfidf_dicts[idx]
+                dot = 0.0
+                for feat, w_q in query_tfidf_vec.items():
+                    sub_tf = doc_feat.get(feat)
+                    if sub_tf is not None:
+                        dot += w_q * sub_tf * idf_map[feat]
+                trgm_scores[pid] = dot / (query_tfidf_norm * doc_norm)
             else:
                 trgm_scores[pid] = 0.0
 
@@ -902,15 +1067,23 @@ class RetrievalService:
             )
             trgm_ranks = {pid: rank for rank, pid in enumerate(trgm_ordered, start=1)}
 
-        rrf_scores = {
-            p.passage_id: self.compute_rrf_score(
-                vector_ranks.get(p.passage_id),
-                fts_ranks.get(p.passage_id),
-                trgm_ranks.get(p.passage_id),
-                k=60,
-            )
-            for p in pool
-        }
+        max_bm25 = max(bm25_scores.values(), default=0.0)
+        rrf_scores: dict[str, float] = {}
+        for p in pool:
+            pid = p.passage_id
+            score = 0.0
+            v_rank = vector_ranks.get(pid)
+            f_rank = fts_ranks.get(pid)
+            t_rank = trgm_ranks.get(pid)
+            if v_rank is not None:
+                score += 1.0 / (60 + v_rank)
+            if f_rank is not None:
+                score += 1.0 / (60 + f_rank)
+            if t_rank is not None:
+                score += 0.40 / (60 + t_rank)
+            if max_bm25 > 0.0:
+                score += 0.008 * (bm25_scores.get(pid, 0.0) / max_bm25)
+            rrf_scores[pid] = score
         ranked = sorted(
             pool,
             key=lambda p: (
@@ -960,6 +1133,7 @@ class RetrievalService:
             expanded_terms=expanded,
             prefiltered=eligible,
             scope_filter=spec.scope_filter,
+            allow_unaccent_folding=_is_predominantly_unaccented_query(spec.query),
         )
         if query_terms and all(score <= 0.0 for score in bm25_scores.values()):
             return []
