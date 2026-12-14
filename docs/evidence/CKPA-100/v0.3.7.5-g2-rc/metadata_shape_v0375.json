@@ -1,0 +1,92 @@
+﻿{
+    "sealed_100":  {
+                       "raw_schema_keys":  [
+                                               "Task_ID",
+                                               "Legacy_Task_ID",
+                                               "Partition",
+                                               "Provisional_Partition",
+                                               "Policy_Family",
+                                               "Policy_Family_Name",
+                                               "Variant_Group_ID",
+                                               "Question_VN",
+                                               "Question_Intent",
+                                               "Governing_Date",
+                                               "Matched_Scope",
+                                               "6_Scopes_Normalized",
+                                               "Gold_Clause_IDs",
+                                               "Gold_Version",
+                                               "Gold_Critical_Field_IDs",
+                                               "Applicability_Subset_Recall5",
+                                               "Exceptions",
+                                               "Expected_Behavior",
+                                               "Referral_Owner",
+                                               "P2_P3_Consensus_Status",
+                                               "Source_URI",
+                                               "Source_URI_Verified",
+                                               "Record_SHA256",
+                                               "Data_Note"
+                                           ],
+                       "hit_stats":  {
+                                         "n":  32,
+                                         "q_words_med":  22.0,
+                                         "unaccent_n":  0,
+                                         "default_scope_n":  0,
+                                         "multi_gold_n":  0,
+                                         "has_gov_date_n":  32,
+                                         "top1_same_doc_n":  24
+                                     },
+                       "miss_stats":  {
+                                          "n":  68,
+                                          "q_words_med":  21.0,
+                                          "unaccent_n":  0,
+                                          "default_scope_n":  0,
+                                          "multi_gold_n":  0,
+                                          "has_gov_date_n":  68,
+                                          "top1_same_doc_n":  39
+                                      }
+                   },
+    "challenges_80":  {
+                          "raw_schema_keys":  [
+                                                  "6_scopes",
+                                                  "applicability_subset",
+                                                  "category",
+                                                  "challenge_id",
+                                                  "exceptions",
+                                                  "expected_action",
+                                                  "expected_behavior",
+                                                  "gold_clauses",
+                                                  "gold_critical_fields",
+                                                  "gold_version",
+                                                  "governing_dates",
+                                                  "oracle",
+                                                  "p2_p3_consensus_status",
+                                                  "policy_family",
+                                                  "prompt",
+                                                  "question_vn",
+                                                  "referral_owner",
+                                                  "referral_route",
+                                                  "rubric",
+                                                  "source_uri",
+                                                  "source_uri_verified",
+                                                  "sub_category"
+                                              ],
+                          "hit_stats":  {
+                                            "n":  27,
+                                            "q_words_med":  23,
+                                            "unaccent_n":  0,
+                                            "default_scope_n":  0,
+                                            "multi_gold_n":  5,
+                                            "has_gov_date_n":  27,
+                                            "top1_same_doc_n":  19
+                                        },
+                          "miss_stats":  {
+                                             "n":  49,
+                                             "q_words_med":  23,
+                                             "unaccent_n":  1,
+                                             "default_scope_n":  0,
+                                             "multi_gold_n":  3,
+                                             "has_gov_date_n":  49,
+                                             "top1_same_doc_n":  26
+                                         }
+                      }
+}

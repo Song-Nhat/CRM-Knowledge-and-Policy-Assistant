@@ -1,0 +1,182 @@
+﻿{
+    "sealed_100":  {
+                       "by_policy_family":  {
+                                                "POL-001":  [
+                                                                20,
+                                                                52
+                                                            ],
+                                                "POL-002":  [
+                                                                4,
+                                                                24
+                                                            ],
+                                                "POL-003":  [
+                                                                8,
+                                                                24
+                                                            ]
+                                            },
+                       "by_category":  {
+                                           "POL-001":  [
+                                                           20,
+                                                           52
+                                                       ],
+                                           "POL-002":  [
+                                                           4,
+                                                           24
+                                                       ],
+                                           "POL-003":  [
+                                                           8,
+                                                           24
+                                                       ]
+                                       },
+                       "by_task_type":  {
+                                            "answerable":  [
+                                                               32,
+                                                               100
+                                                           ]
+                                        },
+                       "by_gold_document":  {
+                                                "DOC-001":  [
+                                                                12,
+                                                                28
+                                                            ],
+                                                "DOC-006":  [
+                                                                2,
+                                                                4
+                                                            ],
+                                                "DOC-004":  [
+                                                                1,
+                                                                4
+                                                            ],
+                                                "DOC-007":  [
+                                                                3,
+                                                                4
+                                                            ],
+                                                "DOC-002":  [
+                                                                4,
+                                                                28
+                                                            ],
+                                                "DOC-005":  [
+                                                                1,
+                                                                4
+                                                            ],
+                                                "DOC-008":  [
+                                                                1,
+                                                                4
+                                                            ],
+                                                "DOC-003":  [
+                                                                2,
+                                                                12
+                                                            ],
+                                                "DOC-009":  [
+                                                                2,
+                                                                4
+                                                            ],
+                                                "DOC-010":  [
+                                                                4,
+                                                                4
+                                                            ],
+                                                "DOC-011":  [
+                                                                0,
+                                                                4
+                                                            ]
+                                            },
+                       "hit_stats":  {
+                                         "n":  32,
+                                         "q_words_med":  22.0,
+                                         "unaccent_n":  0,
+                                         "default_scope_n":  0,
+                                         "multi_gold_n":  0,
+                                         "has_gov_date_n":  32,
+                                         "top1_same_doc_n":  24
+                                     },
+                       "miss_stats":  {
+                                          "n":  68,
+                                          "q_words_med":  21.0,
+                                          "unaccent_n":  0,
+                                          "default_scope_n":  0,
+                                          "multi_gold_n":  0,
+                                          "has_gov_date_n":  68,
+                                          "top1_same_doc_n":  39
+                                      }
+                   },
+    "challenges_80":  {
+                          "by_policy_family":  {
+                                                   "POL-001":  [
+                                                                   17,
+                                                                   36
+                                                               ],
+                                                   "POL-003":  [
+                                                                   6,
+                                                                   27
+                                                               ],
+                                                   "POL-002":  [
+                                                                   4,
+                                                                   13
+                                                               ]
+                                               },
+                          "by_category":  {
+                                              "System-Wide":  [
+                                                                  16,
+                                                                  39
+                                                              ],
+                                              "Vietnam-Oriented (VN 02)":  [
+                                                                               11,
+                                                                               37
+                                                                           ]
+                                          },
+                          "by_task_type":  {
+                                               "unanswerable":  [
+                                                                    2,
+                                                                    8
+                                                                ],
+                                               "answerable":  [
+                                                                  25,
+                                                                  68
+                                                              ]
+                                           },
+                          "by_gold_document":  {
+                                                   "DOC-001":  [
+                                                                   16,
+                                                                   36
+                                                               ],
+                                                   "DOC-003":  [
+                                                                   5,
+                                                                   21
+                                                               ],
+                                                   "DOC-002":  [
+                                                                   6,
+                                                                   17
+                                                               ],
+                                                   "DOC-006":  [
+                                                                   1,
+                                                                   3
+                                                               ],
+                                                   "DOC-008":  [
+                                                                   2,
+                                                                   2
+                                                               ],
+                                                   "DOC-004":  [
+                                                                   0,
+                                                                   3
+                                                               ]
+                                               },
+                          "hit_stats":  {
+                                            "n":  27,
+                                            "q_words_med":  23,
+                                            "unaccent_n":  0,
+                                            "default_scope_n":  0,
+                                            "multi_gold_n":  5,
+                                            "has_gov_date_n":  27,
+                                            "top1_same_doc_n":  19
+                                        },
+                          "miss_stats":  {
+                                             "n":  49,
+                                             "q_words_med":  23,
+                                             "unaccent_n":  1,
+                                             "default_scope_n":  0,
+                                             "multi_gold_n":  3,
+                                             "has_gov_date_n":  49,
+                                             "top1_same_doc_n":  26
+                                         }
+                      }
+}
