@@ -225,6 +225,21 @@ VIETNAMESE_DOMAIN_PARAPHRASES: dict[str, tuple[str, ...]] = {
     "note crm": ("ghi chú crm cũ", "staff_note", "tiền lệ"),
     "căn cước": ("cccd", "dữ liệu cá nhân", "pii"),
     "trái ngược": ("mâu thuẫn", "xung đột", "hold"),
+    "vênh": ("mâu thuẫn", "xung đột", "hold"),
+    "đá nhau": ("mâu thuẫn", "xung đột", "hold"),
+    "email hóa đơn": ("email nhận hóa đơn gtgt", "thông báo đóng dấu đỏ", "chuyên viên crm"),
+    "mộc đỏ": ("đóng dấu đỏ", "thông báo thay đổi thông tin"),
+    "tư cách pháp nhân": (
+        "thông tin pháp lý doanh nghiệp",
+        "giấy chứng nhận đăng ký kinh doanh",
+        "đkkd",
+    ),
+    "giấy phép thành lập": ("giấy chứng nhận đăng ký kinh doanh", "đkkd"),
+    "luồng đầu tiên": ("tuyến 1", "xưởng dịch vụ nội bộ", "37 kw"),
+    "công suất định mức": ("công suất", "tuyến 1", "37 kw"),
+    "du di": ("ngoại lệ", "tiền lệ", "staff_note", "cấm tạo quy tắc chung"),
+    "thông lệ": ("tiền lệ", "staff_note", "lịch sử đơn cũ"),
+    "ngày phát hành": ("ngày chi phối", "governing date", "hướng dẫn lịch sử"),
 }
 
 # Technical and bilingual CRM product terms

@@ -33,6 +33,11 @@ services:
       TRANSFORMERS_OFFLINE: "1"
       HF_HUB_DISABLE_TELEMETRY: "1"
       TOKENIZERS_PARALLELISM: "false"
+      LOCAL_ONNX_RETRIEVAL_ENABLED: "true"
+      LOCAL_RERANKER_ENABLED: "true"
+      LOCAL_EMBEDDING_MODEL_DIR: /opt/ckpa/models/multilingual-e5-small
+      LOCAL_RERANKER_MODEL_DIR: /opt/ckpa/models/mmarco-minilm-reranker
+      RETRIEVAL_RERANK_CANDIDATES: "40"
     volumes: !override
       - ./data:/app/data:ro
       - ./prompts:/app/prompts:ro
@@ -59,6 +64,11 @@ services:
       TRANSFORMERS_OFFLINE: "1"
       HF_HUB_DISABLE_TELEMETRY: "1"
       TOKENIZERS_PARALLELISM: "false"
+      LOCAL_ONNX_RETRIEVAL_ENABLED: "true"
+      LOCAL_RERANKER_ENABLED: "true"
+      LOCAL_EMBEDDING_MODEL_DIR: /opt/ckpa/models/multilingual-e5-small
+      LOCAL_RERANKER_MODEL_DIR: /opt/ckpa/models/mmarco-minilm-reranker
+      RETRIEVAL_RERANK_CANDIDATES: "40"
     volumes: !override
       - ./data:/app/data:ro
       - ./backend:/backend:ro

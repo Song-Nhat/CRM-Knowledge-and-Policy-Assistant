@@ -76,6 +76,9 @@ services:
       LLM_ALLOW_TRAINING: "false"
       LLM_ZERO_DATA_RETENTION: "true"
       LLM_TELEMETRY_ENABLED: "false"
+      LOCAL_ONNX_RETRIEVAL_ENABLED: "${LOCAL_ONNX_RETRIEVAL_ENABLED:-true}"
+      LOCAL_RERANKER_ENABLED: "${LOCAL_RERANKER_ENABLED:-true}"
+      RETRIEVAL_RERANK_CANDIDATES: "${RETRIEVAL_RERANK_CANDIDATES:-40}"
     security_opt:
       - no-new-privileges:true
     ports:
@@ -122,6 +125,9 @@ services:
       LLM_ALLOW_TRAINING: "false"
       LLM_ZERO_DATA_RETENTION: "true"
       LLM_TELEMETRY_ENABLED: "false"
+      LOCAL_ONNX_RETRIEVAL_ENABLED: "${LOCAL_ONNX_RETRIEVAL_ENABLED:-true}"
+      LOCAL_RERANKER_ENABLED: "${LOCAL_RERANKER_ENABLED:-true}"
+      RETRIEVAL_RERANK_CANDIDATES: "${RETRIEVAL_RERANK_CANDIDATES:-40}"
     security_opt:
       - no-new-privileges:true
     command: celery -A src.celery_app worker -l info
@@ -161,6 +167,9 @@ services:
       LLM_ALLOW_TRAINING: "false"
       LLM_ZERO_DATA_RETENTION: "true"
       LLM_TELEMETRY_ENABLED: "false"
+      LOCAL_ONNX_RETRIEVAL_ENABLED: "${LOCAL_ONNX_RETRIEVAL_ENABLED:-true}"
+      LOCAL_RERANKER_ENABLED: "${LOCAL_RERANKER_ENABLED:-true}"
+      RETRIEVAL_RERANK_CANDIDATES: "${RETRIEVAL_RERANK_CANDIDATES:-40}"
     security_opt:
       - no-new-privileges:true
     command: celery -A src.celery_app beat -l info -s /tmp/celerybeat-schedule

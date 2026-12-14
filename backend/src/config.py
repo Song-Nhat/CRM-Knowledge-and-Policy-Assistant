@@ -93,12 +93,12 @@ class Settings(BaseSettings):
 
     # --- Local Offline ONNX Hybrid Retrieval & Cross-Encoder Reranking ---
     LOCAL_ONNX_RETRIEVAL_ENABLED: bool = True
-    LOCAL_RERANKER_ENABLED: bool = False
+    LOCAL_RERANKER_ENABLED: bool = True
     LOCAL_EMBEDDING_MODEL_DIR: str = "models/multilingual-e5-small"
     LOCAL_RERANKER_MODEL_DIR: str = "models/mmarco-minilm-reranker"
-    RETRIEVAL_RERANK_CANDIDATES: int = 12
+    RETRIEVAL_RERANK_CANDIDATES: int = 40
     LOCAL_ONNX_INTRA_THREADS: int = 4
-    LOCAL_EMBEDDING_MIN_COSINE: float = 0.85
+    LOCAL_EMBEDDING_MIN_COSINE: float = 0.825
     LOCAL_RERANKER_MIN_LOGIT: float = -3.5
 
     JWT_ALGORITHM: str = "HS256"
