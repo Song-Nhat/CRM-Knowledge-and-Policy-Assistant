@@ -82,3 +82,9 @@ celerybeat-schedule*
 celerybeat.pid
 dump.rdb
 npm-debug.log*
+
+# Offline ONNX model weights (pinned manifest remains tracked)
+backend/models/*/
+!backend/models/model_manifest.json
+
+graphify-out

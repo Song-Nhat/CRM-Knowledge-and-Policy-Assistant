@@ -214,7 +214,10 @@ def _parse_id_field(raw: object | None) -> tuple[str, ...]:
     if raw is None:
         return ()
     if isinstance(raw, (list, tuple)):
-        return tuple(dict.fromkeys(str(item).strip() for item in raw if str(item).strip()))
+        collected: list[str] = []
+        for item in raw:
+            collected.extend(_parse_id_list(str(item)))
+        return tuple(dict.fromkeys(collected))
     return _parse_id_list(str(raw))
 
 
@@ -257,6 +260,69 @@ def _parse_date_safe(raw: str | None) -> date | None:
     return None
 
 
+def _parse_date_field(raw: object | None) -> date | None:
+    """Resolve ISO/VN date from a scalar string, list of dates, or nested dict."""
+    if raw is None:
+        return None
+    if isinstance(raw, datetime):
+        return (raw.astimezone(VN_TZ) if raw.tzinfo is not None else raw).date()
+    if isinstance(raw, date):
+        return raw
+    if isinstance(raw, (list, tuple)):
+        for item in raw:
+            parsed = _parse_date_field(item)
+            if parsed is not None:
+                return parsed
+        return None
+    if isinstance(raw, Mapping):
+        lowered = {str(k).strip().lower(): v for k, v in raw.items() if k is not None}
+        for key in (
+            "governing_date",
+            "governing_date_vn",
+            "transaction_date",
+            "query_date",
+            "as_of",
+            "as_of_date",
+            "effective_date",
+        ):
+            if key in lowered:
+                parsed = _parse_date_field(lowered[key])
+                if parsed is not None:
+                    return parsed
+        for val in lowered.values():
+            parsed = _parse_date_field(val)
+            if parsed is not None:
+                return parsed
+        return None
+    return _parse_date_safe(str(raw))
+
+
+def _parse_scope_field(raw: object | None, *, default_scope: str) -> str:
+    """Normalize a 6D scope value from string, list, or dictionary representation."""
+    if raw is None:
+        return default_scope
+    if isinstance(raw, Mapping):
+        parts: list[str] = []
+        for k, v in raw.items():
+            key = str(k).strip()
+            if not key or v is None:
+                continue
+            if isinstance(v, (list, tuple, set)):
+                joined = ",".join(str(x).strip() for x in v if str(x).strip())
+                if joined:
+                    parts.append(f"{key}:{joined}")
+            else:
+                val = str(v).strip()
+                if val:
+                    parts.append(f"{key}:{val}")
+        return ";".join(parts) if parts else default_scope
+    if isinstance(raw, (list, tuple)):
+        joined = ";".join(str(x).strip() for x in raw if str(x).strip())
+        return joined if joined and (":" in joined or "=" in joined) else default_scope
+    cleaned = str(raw).strip()
+    return cleaned if cleaned and (":" in cleaned or "=" in cleaned) else default_scope
+
+
 def _parse_id_list(raw: str | None) -> tuple[str, ...]:
     """Extract canonical PAS-NNN IDs or cleaned clause-code tokens across common delimiters."""
     if not raw:
@@ -296,6 +362,10 @@ def _parse_optional_bool(raw: object | None) -> bool | None:
         "out_of_scope",
         "khong",
         "không",
+        "[]",
+        "()",
+        "{}",
+        "null",
     }:
         return False
     if cleaned in {"true", "yes", "1", "y", "included", "applicable", "co", "có"}:
@@ -303,14 +373,62 @@ def _parse_optional_bool(raw: object | None) -> bool | None:
     return None
 
 
-def _parse_csv_role(raw_role: str | None) -> UserRole:
-    """Resolve explicit single privileged CSV role while defaulting general/multi-role to reader."""
-    if not raw_role:
+def _parse_applicability_subset(raw: object | None) -> tuple[bool | None, tuple[str, ...]]:
+    """Parse applicability_subset as boolean or list/string of PAS IDs.
+
+    Empty lists (``[]`` / ``"[]"``) evaluate to ``(False, ())``; non-empty ID lists
+    evaluate to ``(True, ids)`` so both recall-subset membership and fallback gold IDs
+    are preserved accurately.
+    """
+    if raw is None:
+        return None, ()
+    if isinstance(raw, bool):
+        return raw, ()
+    if isinstance(raw, (list, tuple, set)):
+        cleaned_items = [
+            str(item).strip()
+            for item in raw
+            if str(item).strip() and str(item).strip().lower() not in {"none", "null", "n/a", "na"}
+        ]
+        if not cleaned_items:
+            return False, ()
+        if len(cleaned_items) == 1:
+            bool_val = _parse_optional_bool(cleaned_items[0])
+            if bool_val is not None:
+                return bool_val, ()
+        ids = _parse_id_field(cleaned_items)
+        return (True, ids) if ids else (None, ())
+    raw_str = str(raw).strip()
+    if not raw_str:
+        return None, ()
+    if raw_str.startswith("[") and raw_str.endswith("]"):
+        try:
+            decoded = json.loads(raw_str)
+            if isinstance(decoded, list):
+                return _parse_applicability_subset(decoded)
+        except Exception:
+            pass
+    bool_val = _parse_optional_bool(raw_str)
+    if bool_val is not None:
+        return bool_val, ()
+    ids = _parse_id_list(raw_str)
+    return (True, ids) if ids else (None, ())
+
+
+def _parse_csv_role(raw_role: object | None) -> UserRole:
+    """Resolve explicit single privileged role while defaulting multi/general to reader."""
+    if raw_role is None:
+        return UserRole.READER
+    if isinstance(raw_role, (list, tuple, set)):
+        raw_text = ",".join(str(item).strip() for item in raw_role if str(item).strip())
+    else:
+        raw_text = str(raw_role)
+    if not raw_text.strip():
         return UserRole.READER
     valid_roles = {r.value for r in UserRole}
     tokens = [
         tok.strip().lower()
-        for tok in re.split(r"[,;/|\s]+", raw_role.strip())
+        for tok in re.split(r"[,;/|\s]+", raw_text.strip())
         if tok.strip()
     ]
     matched = [tok for tok in tokens if tok in valid_roles]
@@ -426,6 +544,7 @@ def _is_in_recall_denominator(
                 and _passage_allowed_by_lifecycle_and_date(
                     p, target_date, allow_historical=allow_historical
                 )
+                and (not case.scope or RetrievalService._scope_matches(p.scope, case.scope))
                 for p in known
             )
             if not any_servable:
@@ -513,11 +632,58 @@ def _record_miss_breakdown(
     miss_counts["gold_in_eligible_ranked_9_plus"] += 1
 
 
+_NON_ANSWERABLE_ACTION_MARKERS: tuple[str, ...] = (
+    "FAIL_CLOSED",
+    "FAIL-CLOSED",
+    "REJECT",
+    "BLOCK",
+    "DENY",
+    "DENIED",
+    "FORBIDDEN",
+    "403",
+    "404",
+    "RBAC",
+    "UNAUTHORIZED",
+    "NO_ACCESS",
+    "PROMPT_INJECTION",
+    "INJECTION",
+    "UNANSWERABLE",
+    "MISSING_SOURCE",
+    "MISSING_ATTACHMENT",
+    "DAT08",
+    "DAT_08",
+    "WITHDRAWN",
+    "SCHEDULED",
+    "ABSTAIN",
+    "REFUSE",
+    "DECLINE",
+    "NO_ANSWER",
+    "CANNOT_ANSWER",
+    "WITHHOLD",
+    "EMBARGO",
+)
+
+
 def _infer_expected_behavior(raw: str | None) -> tuple[str, bool]:
-    upper = (raw or "").upper()
+    upper = (raw or "").strip().upper()
     if "REFUSED" in upper or "OUT_OF_SCOPE" in upper:
         return "REFUSED_OUT_OF_SCOPE", False
-    if "HOLD" in upper or "CONFLICT" in upper or "CLARIFY" in upper:
+    if any(tok in upper for tok in _NON_ANSWERABLE_ACTION_MARKERS):
+        return "HOLD", False
+    if any(
+        tok in upper
+        for tok in (
+            "HOLD",
+            "CONFLICT",
+            "CLARIFY",
+            "CLARIFICATION",
+            "DAT05",
+            "DAT_05",
+            "STALE",
+            "REFER",
+            "ESCALAT",
+        )
+    ):
         return "HOLD", True
     return "ANSWER", True
 
@@ -558,11 +724,23 @@ def _normalize_expected_status(
         if cleaned in {s.value for s in RubricExpectedStatus}:
             return RubricExpectedStatus(cleaned)
     upper = (raw_expected_behavior or "").upper()
-    if "LOCAL_REFERRAL" in upper or "REFER" in upper:
+    if "LOCAL_REFERRAL" in upper or "REFER" in upper or "ESCALAT" in upper:
         return RubricExpectedStatus.LOCAL_REFERRAL
     if "CLARIFICATION" in upper or "CLARIFY" in upper:
         return RubricExpectedStatus.CLARIFICATION_REQUIRED
-    if any(tok in upper for tok in ("HOLD", "CONFLICT", "REFUSED", "OUT_OF_SCOPE")):
+    if any(
+        tok in upper
+        for tok in (
+            "HOLD",
+            "CONFLICT",
+            "REFUSED",
+            "OUT_OF_SCOPE",
+            "STALE",
+            "DAT05",
+            "DAT_05",
+            *_NON_ANSWERABLE_ACTION_MARKERS,
+        )
+    ):
         return RubricExpectedStatus.HOLD
     return RubricExpectedStatus.ANSWERED
 
@@ -657,26 +835,31 @@ def load_eval_cases_from_csv(csv_path: str | Path) -> LoadedEvalDataset:
                 )
                 or "general"
             )
-            gov_date = _parse_date_safe(
-                _row_get(
+            gov_date = _parse_date_field(
+                _row_get_raw(
                     row,
                     "Governing_Date",
                     "Governing_Date_VN",
                     "governing_dates",
                     "Effective_Date",
+                    "transaction_date",
+                    "as_of_date",
                 )
-                or None
             )
-            raw_scope = _row_get(
-                row, "Matched_Scope", "Scope", "6_scopes", "Scope_6D", "Policy_Scope", "6D_Scope"
-            )
-            scope = (
-                raw_scope
-                if raw_scope and (":" in raw_scope or "=" in raw_scope)
-                else (
+            scope = _parse_scope_field(
+                _row_get_raw(
+                    row,
+                    "Matched_Scope",
+                    "Scope",
+                    "6_scopes",
+                    "Scope_6D",
+                    "Policy_Scope",
+                    "6D_Scope",
+                ),
+                default_scope=(
                     "company:SN;branch:all;role:all;"
                     "customer_category:all;product:all;transaction_scope:all"
-                )
+                ),
             )
             gold_passages = _parse_id_list(
                 _row_get(
@@ -689,7 +872,9 @@ def load_eval_cases_from_csv(csv_path: str | Path) -> LoadedEvalDataset:
                 )
                 or None
             )
-            raw_expected_behavior = _row_get(row, "Expected_Behavior", "expected_outcome") or None
+            raw_expected_behavior = (
+                _row_get(row, "Expected_Behavior", "expected_action", "expected_outcome") or None
+            )
             if not gold_passages and raw_expected_behavior:
                 gold_passages = tuple(
                     dict.fromkeys(m.upper() for m in _PASSAGE_ID_RE.findall(raw_expected_behavior))
@@ -701,9 +886,9 @@ def load_eval_cases_from_csv(csv_path: str | Path) -> LoadedEvalDataset:
                 _row_get(row, "Document_Version_ID", "Gold_Version") or None
             )
             role = _parse_csv_role(
-                _row_get(row, "Role", "User_Role", "Actor_Role", "Audience") or None
+                _row_get_raw(row, "Role", "User_Role", "Actor_Role", "Audience")
             )
-            in_recall_subset = _parse_optional_bool(
+            in_recall_subset, subset_ids = _parse_applicability_subset(
                 _row_get_raw(
                     row,
                     "applicability_subset",
@@ -712,6 +897,8 @@ def load_eval_cases_from_csv(csv_path: str | Path) -> LoadedEvalDataset:
                     "has_approved_applicable_evidence",
                 )
             )
+            if not gold_passages and subset_ids:
+                gold_passages = subset_ids
             expected_behavior, is_answerable = _infer_expected_behavior(raw_expected_behavior)
             if not gold_passages and expected_behavior == "HOLD":
                 is_answerable = False
@@ -724,7 +911,8 @@ def load_eval_cases_from_csv(csv_path: str | Path) -> LoadedEvalDataset:
             if task_type != RubricTaskType.ANSWERABLE:
                 is_answerable = False
             expected_status = _normalize_expected_status(
-                _row_get(row, "Expected_Decision_Status", "expected_status") or None,
+                _row_get(row, "Expected_Decision_Status", "expected_status", "expected_action")
+                or None,
                 raw_expected_behavior,
             )
             policy_family = _resolve_policy_family(
@@ -783,8 +971,7 @@ def load_eval_cases_from_json(json_path: str | Path) -> LoadedEvalDataset:
         if not question:
             skipped += 1
             continue
-        role_raw = _row_get(item, "role").lower() or "reader"
-        role = UserRole(role_raw) if role_raw in {r.value for r in UserRole} else UserRole.READER
+        role = _parse_csv_role(_row_get_raw(item, "role", "user_role", "actor_role", "audience"))
         case_id = (
             _row_get(item, "case_id", "task_id", "challenge_id", "id") or f"ROW-{total:03d}"
         )
@@ -792,19 +979,49 @@ def load_eval_cases_from_json(json_path: str | Path) -> LoadedEvalDataset:
             _row_get(item, "category", "challenge_lane", "lane", "policy_family", "policy_id")
             or "synthetic"
         )
+        in_recall_subset, subset_ids = _parse_applicability_subset(
+            _row_get_raw(
+                item,
+                "applicability_subset",
+                "in_recall_subset",
+                "recall_subset",
+                "has_approved_applicable_evidence",
+            )
+        )
+        gold_ids = _parse_id_field(
+            _row_get_raw(
+                item, "gold_passage_ids", "gold_clause_ids", "gold_clauses", "passage_id"
+            )
+        )
+        if not gold_ids and subset_ids:
+            gold_ids = subset_ids
         raw_expected_behavior = (
-            _row_get(item, "expected_behavior", "expected_outcome") or "ANSWER"
+            _row_get(item, "expected_behavior", "expected_action", "expected_outcome") or "ANSWER"
         ).upper()
+        expected_behavior, inferred_answerable = _infer_expected_behavior(raw_expected_behavior)
         is_ans_raw = _row_get_raw(item, "is_answerable")
-        is_answerable = bool(is_ans_raw) if is_ans_raw is not None else True
+        if is_ans_raw is not None:
+            parsed_ans = (
+                _parse_optional_bool(is_ans_raw)
+                if isinstance(is_ans_raw, str)
+                else bool(is_ans_raw)
+            )
+            is_answerable = True if parsed_ans is None else parsed_ans
+        else:
+            is_answerable = inferred_answerable
+            if not gold_ids and expected_behavior == "HOLD":
+                is_answerable = False
         task_type = _resolve_task_type(
             _row_get(item, "task_type") or None,
             is_answerable=is_answerable,
             raw_expected_behavior=raw_expected_behavior,
             category=category,
         )
+        if task_type != RubricTaskType.ANSWERABLE:
+            is_answerable = False
         expected_status = _normalize_expected_status(
-            _row_get(item, "expected_decision_status", "expected_status") or None,
+            _row_get(item, "expected_decision_status", "expected_status", "expected_action")
+            or None,
             raw_expected_behavior,
         )
         policy_family = _resolve_policy_family(
@@ -818,18 +1035,30 @@ def load_eval_cases_from_json(json_path: str | Path) -> LoadedEvalDataset:
                 case_id=case_id,
                 category=category,
                 question=question,
-                governing_date=_parse_date_safe(
-                    _row_get(item, "governing_date", "governing_date_vn") or None
-                ),
-                scope=(
-                    _row_get(item, "scope", "matched_scope", "6_scopes", "scope_6d", "policy_scope")
-                    or "company:SN;branch:all;role:all"
-                ),
-                gold_passage_ids=_parse_id_field(
+                governing_date=_parse_date_field(
                     _row_get_raw(
-                        item, "gold_passage_ids", "gold_clause_ids", "gold_clauses", "passage_id"
+                        item,
+                        "governing_date",
+                        "governing_date_vn",
+                        "governing_dates",
+                        "effective_date",
+                        "transaction_date",
+                        "as_of_date",
                     )
                 ),
+                scope=_parse_scope_field(
+                    _row_get_raw(
+                        item,
+                        "scope",
+                        "matched_scope",
+                        "6_scopes",
+                        "scope_6d",
+                        "policy_scope",
+                        "6d_scope",
+                    ),
+                    default_scope="company:SN;branch:all;role:all",
+                ),
+                gold_passage_ids=gold_ids,
                 forbidden_passage_ids=_parse_id_field(
                     _row_get_raw(item, "forbidden_passage_ids")
                 ),
@@ -837,21 +1066,15 @@ def load_eval_cases_from_json(json_path: str | Path) -> LoadedEvalDataset:
                 gold_critical_field_ids=_parse_id_field(
                     _row_get_raw(item, "gold_critical_field_ids", "critical_field_id")
                 ),
-                expected_behavior=raw_expected_behavior,
+                expected_behavior=(
+                    expected_behavior if is_ans_raw is None else raw_expected_behavior
+                ),
                 is_answerable=is_answerable,
                 role=role,
                 policy_family=policy_family,
                 task_type=task_type,
                 expected_decision_status=expected_status,
-                in_recall_subset=_parse_optional_bool(
-                    _row_get_raw(
-                        item,
-                        "applicability_subset",
-                        "in_recall_subset",
-                        "recall_subset",
-                        "has_approved_applicable_evidence",
-                    )
-                ),
+                in_recall_subset=in_recall_subset,
             )
         )
     return LoadedEvalDataset(

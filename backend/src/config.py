@@ -91,6 +91,16 @@ class Settings(BaseSettings):
     EMBEDDING_BASE_URL: str = ""
     EMBEDDING_TIMEOUT_SECONDS: float = 3.0
 
+    # --- Local Offline ONNX Hybrid Retrieval & Cross-Encoder Reranking ---
+    LOCAL_ONNX_RETRIEVAL_ENABLED: bool = True
+    LOCAL_RERANKER_ENABLED: bool = False
+    LOCAL_EMBEDDING_MODEL_DIR: str = "models/multilingual-e5-small"
+    LOCAL_RERANKER_MODEL_DIR: str = "models/mmarco-minilm-reranker"
+    RETRIEVAL_RERANK_CANDIDATES: int = 12
+    LOCAL_ONNX_INTRA_THREADS: int = 4
+    LOCAL_EMBEDDING_MIN_COSINE: float = 0.85
+    LOCAL_RERANKER_MIN_LOGIT: float = -3.5
+
     JWT_ALGORITHM: str = "HS256"
     JWT_ACCESS_TOKEN_EXPIRE_MINUTES: int = 60
 

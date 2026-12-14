@@ -29,7 +29,7 @@ Các <type> hợp lệ: feat, fix, docs, style, refactor, perf, test, build, ci,
 ## Kiểm thử & Xác minh
 - [ ] Backend: `ruff check .`, `mypy src`, `APP_ENV=test pytest -q`
 - [ ] Worker: `ruff check worker`, `python -m compileall -q worker/src`, `pytest` (nếu có)
-- [ ] Frontend: `npm run lint`, `npm run build`
+- [ ] Frontend: `npx tsc --noEmit`, `npm run lint`, `npm test`, `npm run build`
 - [ ] DB Migration: đã kiểm tra `alembic upgrade head` & `downgrade` *(hoặc N/A)*
 - [ ] CSV Contracts: `passages_template.csv` (21 cột) & `critical_fields_template.csv` (23 cột) *(hoặc N/A)*
 
@@ -44,7 +44,7 @@ Các <type> hợp lệ: feat, fix, docs, style, refactor, perf, test, build, ci,
 - [ ] **Gate 3 — Không vượt thẩm quyền**: Không tự phê duyệt giao dịch, cam kết điều khoản, hay tư vấn pháp lý/thuế.
 - [ ] **Gate 4 — Hiệu lực & Thu hồi (`Asia/Ho_Chi_Minh`)**: Chính sách `withdrawn` fail-closed ngay lập tức; chính sách `scheduled` không có hiệu lực trước giờ VN.
 - [ ] **Phạm vi `M` vs `O`/`O1`**: Không đưa tính năng tùy chọn `O1` / live CRM / PII khách hàng vào Base Scope khi chưa được duyệt.
-- [ ] **Vệ sinh PR**: Không commit `.env`, secrets, API key, file tạm hay debug log.
+- [ ] **Vệ sinh PR**: Không commit `.env`, secrets, API key, file tạm, trọng số `.onnx` hay debug log.
 
 ## Lưu ý cho Reviewer
 - *(Các điểm cần chú ý, breaking changes, hoặc bước kiểm tra bổ sung nếu có)*

@@ -1,0 +1,61 @@
+{
+  "schema_version": "1.0",
+  "models": [
+    {
+      "name": "multilingual-e5-small",
+      "required": true,
+      "role": "bi_encoder",
+      "repo_id": "Xenova/multilingual-e5-small",
+      "revision": "main",
+      "license": "MIT",
+      "files": [
+        {
+          "remote_path": "onnx/model_quantized.onnx",
+          "local_name": "model_quantized.onnx",
+          "size_bytes": 118308185,
+          "sha256": "f80102d3f2a1229f387d3c81909990d8945513e347b0eab049f7de3c6f98c193"
+        },
+        {
+          "remote_path": "tokenizer.json",
+          "local_name": "tokenizer.json",
+          "size_bytes": 17082730,
+          "sha256": "0b44a9d7b51c3c62626640cda0e2c2f70fdacdc25bbbd68038369d14ebdf4c39"
+        },
+        {
+          "remote_path": "config.json",
+          "local_name": "config.json",
+          "size_bytes": 658,
+          "sha256": "cb99455288675345e1a4f411438d5d0adbba5fbd3a67ea4fb03c015433b996c1"
+        }
+      ]
+    },
+    {
+      "name": "mmarco-minilm-reranker",
+      "required": false,
+      "role": "cross_encoder",
+      "repo_id": "cross-encoder/mmarco-mMiniLMv2-L12-H384-v1",
+      "revision": "main",
+      "license": "Apache-2.0",
+      "files": [
+        {
+          "remote_path": "onnx/model_quint8_avx2.onnx",
+          "local_name": "model_quint8_avx2.onnx",
+          "size_bytes": 118620016,
+          "sha256": "6c2513767fb63d008a4377bef7a7a3555433d9436342bb53e35a3a72ffc52d4b"
+        },
+        {
+          "remote_path": "tokenizer.json",
+          "local_name": "tokenizer.json",
+          "size_bytes": 17082660,
+          "sha256": "62c24cdc13d4c9952d63718d6c9fa4c287974249e16b7ade6d5a85e7bbb75626"
+        },
+        {
+          "remote_path": "config.json",
+          "local_name": "config.json",
+          "size_bytes": 891,
+          "sha256": "cc2cfe51aa3fd759d21d21acf5dfd6994aa67a3c9210636d22e143699d336c77"
+        }
+      ]
+    }
+  ]
+}

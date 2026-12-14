@@ -107,8 +107,8 @@ services:
     image: ckpa-worker:latest
     profiles: [app]
     build:
-      context: ./worker
-      dockerfile: Dockerfile
+      context: .
+      dockerfile: worker/Dockerfile
     restart: unless-stopped
     env_file: .env
     environment:
@@ -147,8 +147,8 @@ services:
     image: ckpa-worker:latest
     profiles: [app]
     build:
-      context: ./worker
-      dockerfile: Dockerfile
+      context: .
+      dockerfile: worker/Dockerfile
     restart: unless-stopped
     env_file: .env
     environment:

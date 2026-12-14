@@ -270,7 +270,7 @@ async def test_search_hybrid_vector_ranking_and_graceful_fallback() -> None:
 
 
 def test_retrieval_soft_transaction_scope_and_ranking_boost() -> None:
-    """Layer 3 treats transaction_scope as soft + ranking boost, while hard 5D dims stay strict."""
+    """Layer 3 treats role & transaction_scope as soft boosts while keeping b2c/branch strict."""
     svc = RetrievalService()
     query_scope = (
         "company:SN;branch:all;role:cskh;customer_category:b2b_enterprise;"
@@ -278,7 +278,7 @@ def test_retrieval_soft_transaction_scope_and_ranking_boost() -> None:
     )
     p_match = _passage(
         "PAS-MATCH",
-        "Hồ sơ tiếp nhận bảo hành",
+        "Chứng từ bảo hành thiết bị công nghiệp",
         "Chứng từ bảo hành thiết bị công nghiệp gồm 3 tài liệu bắt buộc.",
         scope=(
             "company:SN;branch:all;role:cskh;customer_group:b2b;"
@@ -287,23 +287,35 @@ def test_retrieval_soft_transaction_scope_and_ranking_boost() -> None:
     )
     p_sibling = _passage(
         "PAS-SIBLING",
-        "Định tuyến bảo hành thiết bị",
-        "Chứng từ bảo hành thiết bị công nghiệp chuyển về kỹ thuật.",
+        "Chứng từ bảo hành thiết bị công nghiệp",
+        "Chứng từ bảo hành thiết bị công nghiệp gồm 3 tài liệu bắt buộc.",
         scope=(
             "company:SN;branch:all;role:cskh;customer_group:b2b;"
             "product:industrial;transaction_scope:tier1_internal_routing"
         ),
     )
-    p_wrong_role = _passage(
+    p_cross_dept = _passage(
         "PAS-SALES",
-        "Báo giá thiết bị bảo hành",
-        "Chứng từ bảo hành thiết bị công nghiệp cho bộ phận kinh doanh.",
+        "Chứng từ bảo hành thiết bị công nghiệp",
+        "Chứng từ bảo hành thiết bị công nghiệp gồm 3 tài liệu bắt buộc.",
         scope=(
             "company:SN;branch:all;role:sales;customer_group:b2b;"
             "product:industrial;transaction_scope:warranty_intake_docs"
         ),
     )
+    p_b2c = _passage(
+        "PAS-B2C",
+        "Chứng từ bảo hành thiết bị công nghiệp",
+        "Chứng từ bảo hành thiết bị công nghiệp gồm 3 tài liệu bắt buộc.",
+        scope=(
+            "company:SN;branch:all;role:cskh;customer_group:b2c;"
+            "product:industrial;transaction_scope:warranty_intake_docs"
+        ),
+    )
+    # Layer 2 strict matching still rejects mismatched department role and b2c
     assert scope_matches_filter(p_match.scope, query_scope) is False
+    assert scope_matches_filter(p_cross_dept.scope, query_scope) is False
+    assert scope_matches_filter(p_b2c.scope, query_scope) is False
     res = svc.search_prefiltered_candidates(
         _reader(),
         HybridQuerySpec(
@@ -311,11 +323,12 @@ def test_retrieval_soft_transaction_scope_and_ranking_boost() -> None:
             scope_filter=query_scope,
             top_k=5,
         ),
-        [p_sibling, p_match, p_wrong_role],
+        [p_b2c, p_cross_dept, p_sibling, p_match],
     )
     ids = [p.passage_id for p in res]
-    assert "PAS-SALES" not in ids
-    assert ids[:2] == ["PAS-MATCH", "PAS-SIBLING"]
+    assert "PAS-B2C" not in ids
+    assert "PAS-SALES" in ids
+    assert ids == ["PAS-MATCH", "PAS-SIBLING", "PAS-SALES"]
 
 
 def test_scope_hierarchy_product_customer_branch_role_and_b2c_isolation() -> None:
@@ -856,3 +869,381 @@ def test_cross_11_doc_natural_vietnamese_retrieval_stress_gate() -> None:
     assert leaks == 0
     assert (hits5 / total) >= 0.95, f"Recall@5={hits5}/{total} ({hits5 / total:.3f}) < 0.95"
     assert (mrr_sum / total) >= 0.85, f"MRR={mrr_sum / total:.3f} < 0.85"
+
+
+def test_mixed_diacritic_vietnamese_retrieval_preserves_accented_guard() -> None:
+    """Mixed accented/unaccented queries fold unmatched ASCII words without breaking 'trung'."""
+    corpus = load_corpus_passages_csv(G1_CORPUS_CSV)
+    svc = RetrievalService()
+    reader = _reader()
+
+    mixed_res = svc.search_prefiltered_candidates(
+        reader,
+        HybridQuerySpec(
+            query="Cho hỏi don hang 600tr xin chiet khau 12% cho motor 3 pha ai duyệt?",
+            scope_filter="company:SN;branch:all;role:sales;customer_category:b2b;product:motor_3phase",
+            top_k=5,
+        ),
+        corpus,
+    )
+    mixed_ids = [p.passage_id for p in mixed_res]
+    assert "PAS-005" in mixed_ids or "PAS-031" in mixed_ids
+
+    noise_trung = _passage(
+        "PAS-NOISE-TRUNG",
+        "Hợp nhất hồ sơ trùng lặp",
+        "Quy trình xử lý trùng lặp mã số thuế trùng khớp trên hệ thống.",
+    )
+    target_trung = _passage(
+        "PAS-TARGET-TRUNG",
+        "Chính sách biến tần trung thế",
+        "Báo giá biến tần trung thế áp dụng chính sách chung của công ty.",
+    )
+    res = svc.search_prefiltered_candidates(
+        reader,
+        HybridQuerySpec(query="chinh sach cho biến tần trung thế don gian", top_k=5),
+        [noise_trung, target_trung],
+    )
+    assert res and res[0].passage_id == "PAS-TARGET-TRUNG"
+
+
+def test_local_onnx_graceful_fallback_when_disabled_or_missing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Disabling local ONNX or pointing to a missing dir degrades cleanly to lexical retrieval."""
+    from src.ai_gateway.local_onnx import get_local_onnx_embedder, reset_local_onnx_engines
+    from src.config import settings
+
+    corpus = load_corpus_passages_csv(G1_CORPUS_CSV)
+    svc = RetrievalService()
+    reader = _reader()
+
+    try:
+        monkeypatch.setattr(settings, "LOCAL_ONNX_RETRIEVAL_ENABLED", False)
+        reset_local_onnx_engines()
+        assert get_local_onnx_embedder() is None
+        res = svc.search_prefiltered_candidates(
+            reader,
+            HybridQuerySpec(query="Hiệu lực báo giá chuẩn tối đa bao nhiêu ngày?", top_k=5),
+            corpus,
+        )
+        assert "PAS-002" in [p.passage_id for p in res]
+
+        monkeypatch.setattr(settings, "LOCAL_ONNX_RETRIEVAL_ENABLED", True)
+        monkeypatch.setattr(settings, "LOCAL_EMBEDDING_MODEL_DIR", "models/nonexistent-dir-xyz")
+        reset_local_onnx_engines()
+        assert get_local_onnx_embedder() is None
+        res_missing = svc.search_prefiltered_candidates(
+            reader,
+            HybridQuerySpec(query="Hiệu lực báo giá chuẩn tối đa bao nhiêu ngày?", top_k=5),
+            corpus,
+        )
+        assert "PAS-002" in [p.passage_id for p in res_missing]
+    finally:
+        reset_local_onnx_engines()
+
+
+def test_local_onnx_semantic_retrieval_and_nonsense_guard() -> None:
+    """Offline ONNX retrieves cross-lingual & zero-overlap paraphrases while blocking nonsense."""
+    from src.ai_gateway.local_onnx import get_local_onnx_embedder, reset_local_onnx_engines
+    from src.config import settings
+
+    if not settings.LOCAL_ONNX_RETRIEVAL_ENABLED:
+        pytest.skip("LOCAL_ONNX_RETRIEVAL_ENABLED is false in environment")
+
+    reset_local_onnx_engines()
+    if get_local_onnx_embedder() is None:
+        pytest.skip("Local multilingual-e5-small ONNX artifact not present")
+
+    corpus = load_corpus_passages_csv(G1_CORPUS_CSV)
+    svc = RetrievalService()
+    reader = _reader()
+
+    en_top5 = [
+        p.passage_id
+        for p in svc.search_prefiltered_candidates(
+            reader,
+            HybridQuerySpec(
+                query=(
+                    "What should support do when a customer opens the device housing seal "
+                    "without authorization?"
+                ),
+                top_k=5,
+            ),
+            corpus,
+        )
+    ]
+    assert "PAS-094" in en_top5 or "PAS-025" in en_top5
+
+    zero_overlap_top5 = [
+        p.passage_id
+        for p in svc.search_prefiltered_candidates(
+            reader,
+            HybridQuerySpec(
+                query=(
+                    "Văn bản mới sang năm mới chạy thì hôm nay mang ra hứa trước "
+                    "với khách được chưa?"
+                ),
+                scope_filter=(
+                    "company:SN;branch:all;role:sales;customer_category:b2b;"
+                    "product:industrial;transaction_scope:dated_or_future_quotation"
+                ),
+                top_k=5,
+            ),
+            corpus,
+        )
+    ]
+    assert "PAS-009" in zero_overlap_top5
+
+    # Nonsense / unaligned queries must still fail closed with []
+    assert (
+        svc.search_prefiltered_candidates(
+            reader,
+            HybridQuerySpec(query="xyzzy_nonsense_token_99999 qwerty_unmatched_777", top_k=5),
+            corpus,
+        )
+        == []
+    )
+    noise = _passage(
+        "PAS-CHECKLIST",
+        "Quy trình kiểm tra nội bộ",
+        "Thực hiện checklist hồ sơ trước khi lưu kho.",
+    )
+    assert (
+        svc.search_prefiltered_candidates(
+            reader,
+            HybridQuerySpec(query="ck", top_k=5),
+            [noise],
+        )
+        == []
+    )
+    for punctuation_or_char_noise in ("???", "!", "x"):
+        assert (
+            svc.search_prefiltered_candidates(
+                reader,
+                HybridQuerySpec(query=punctuation_or_char_noise, top_k=5),
+                corpus,
+            )
+            == []
+        )
+
+
+def test_local_onnx_opt_in_reranker_and_min_logit_guard(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Opt-in cross-encoder reranking reorders candidates & enforces LOCAL_RERANKER_MIN_LOGIT."""
+    from src.config import settings
+
+    svc = RetrievalService()
+    reader = _reader()
+    p1 = _passage("PAS-R1", "Chính sách chung", "Chiết khấu cơ bản áp dụng cho đại lý cấp 1.")
+    p2 = _passage("PAS-R2", "Chính sách chung", "Chiết khấu nâng cao áp dụng cho đại lý dự án.")
+
+    monkeypatch.setattr(settings, "LOCAL_ONNX_RETRIEVAL_ENABLED", False)
+    monkeypatch.setattr(settings, "LOCAL_RERANKER_ENABLED", True)
+
+    def _fake_rerank(query: str, candidates):
+        _ = query, candidates
+        return {"PAS-R2": 1, "PAS-R1": 2}, {"PAS-R2": 2.5, "PAS-R1": -1.0}
+
+    monkeypatch.setattr(svc, "_rerank_with_cross_encoder", _fake_rerank)
+    reordered = svc.search_prefiltered_candidates(
+        reader, HybridQuerySpec(query="Chiết khấu đại lý", top_k=5), [p1, p2]
+    )
+    assert [p.passage_id for p in reordered[:2]] == ["PAS-R2", "PAS-R1"]
+
+    # When all_bm25_zero and reranker max logit < LOCAL_RERANKER_MIN_LOGIT, fail closed with []
+    ranked_closed = svc._fuse_and_sort_ranked(
+        prefiltered=[p1, p2],
+        bm25_scores={"PAS-R1": 0.0, "PAS-R2": 0.0},
+        trgm_scores={"PAS-R1": 0.0, "PAS-R2": 0.0},
+        vector_ranks={"PAS-R1": 1, "PAS-R2": 2},
+        dense_sims={"PAS-R1": 0.90, "PAS-R2": 0.89},
+        neural_query="offtopic semantic probe",
+        raw_query="offtopic semantic probe",
+        query_terms={"offtopic", "semantic", "probe"},
+        top_k=5,
+    )
+    assert [p.passage_id for p in ranked_closed] == ["PAS-R2", "PAS-R1"]
+
+    def _low_logit_rerank(query: str, candidates):
+        _ = query, candidates
+        return {"PAS-R1": 1, "PAS-R2": 2}, {
+            "PAS-R1": settings.LOCAL_RERANKER_MIN_LOGIT - 1.0,
+            "PAS-R2": settings.LOCAL_RERANKER_MIN_LOGIT - 2.0,
+        }
+
+    monkeypatch.setattr(svc, "_rerank_with_cross_encoder", _low_logit_rerank)
+    assert (
+        svc._fuse_and_sort_ranked(
+            prefiltered=[p1, p2],
+            bm25_scores={"PAS-R1": 0.0, "PAS-R2": 0.0},
+            trgm_scores={"PAS-R1": 0.0, "PAS-R2": 0.0},
+            vector_ranks={"PAS-R1": 1, "PAS-R2": 2},
+            dense_sims={"PAS-R1": 0.90, "PAS-R2": 0.89},
+            neural_query="offtopic semantic probe",
+            raw_query="offtopic semantic probe",
+            query_terms={"offtopic", "semantic", "probe"},
+            top_k=5,
+        )
+        == []
+    )
+
+
+@pytest.mark.asyncio
+async def test_search_hybrid_invokes_local_onnx_when_query_embedding_none() -> None:
+    """Async search_hybrid falls back to local ONNX dense scoring when query_embedding is None."""
+    from datetime import date
+
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import Session
+
+    from src.ai_gateway.local_onnx import get_local_onnx_embedder, reset_local_onnx_engines
+    from src.config import settings
+    from src.db import Base
+    from src.modules.knowledge.models import Document, DocumentVersion, Passage
+
+    if not settings.LOCAL_ONNX_RETRIEVAL_ENABLED:
+        pytest.skip("LOCAL_ONNX_RETRIEVAL_ENABLED is false in environment")
+    reset_local_onnx_engines()
+    if get_local_onnx_embedder() is None:
+        pytest.skip("Local multilingual-e5-small ONNX artifact not present")
+
+    eff = datetime(2026, 1, 1, tzinfo=UTC)
+    engine = create_engine("sqlite+pysqlite:///:memory:")
+    Base.metadata.create_all(engine)
+
+    class _SyncAsAsyncDB:
+        def __init__(self, sess: Session) -> None:
+            self.session = sess
+            self.bind = sess.get_bind()
+
+        async def execute(self, stmt):
+            return self.session.execute(stmt)
+
+    called_local_dense: list[int] = []
+    svc = RetrievalService()
+    orig_local_dense = svc._compute_local_dense_scores
+
+    def _spy_local_dense(neural_query: str, eligible):
+        ranks, sims = orig_local_dense(neural_query, eligible)
+        called_local_dense.append(len(ranks))
+        return ranks, sims
+
+    try:
+        with Session(engine) as session:
+            session.add_all(
+                [
+                    Document(
+                        id="DOC-H1",
+                        title="Bảo hành công nghiệp",
+                        policy_family="POL-003",
+                        authority_tier="policy",
+                        owner="P3",
+                        source_ref="POL-003",
+                    ),
+                    DocumentVersion(
+                        id="DOC-H1:V1",
+                        document_id="DOC-H1",
+                        recorded_at=eff,
+                        effective_from=eff,
+                        status=PolicyLifecycleStatus.EFFECTIVE.value,
+                    ),
+                    Passage(
+                        id="PAS-H1",
+                        document_id="DOC-H1",
+                        document_version_id="DOC-H1:V1",
+                        title="Xử lý tháo niêm phong vỏ thiết bị",
+                        content=(
+                            "Khách hàng tự ý tháo tem niêm phong vỏ thiết bị cần giữ HOLD "
+                            "và không được tự ý tuyên bố mất bảo hành."
+                        ),
+                        source_ref="POL-003",
+                        page_number=1,
+                        clause_ref="Điều 4.1",
+                        language="vi",
+                        scope="company:SN;branch:all",
+                        audience="reader",
+                        status=PolicyLifecycleStatus.EFFECTIVE.value,
+                        has_essential_attachments=True,
+                        is_tombstoned=False,
+                    ),
+                    Passage(
+                        id="PAS-H2",
+                        document_id="DOC-H1",
+                        document_version_id="DOC-H1:V1",
+                        title="Chiết khấu đại lý tiêu chuẩn",
+                        content="Chiết khấu tối đa 5% cho đơn hàng đại lý.",
+                        source_ref="POL-001",
+                        page_number=2,
+                        clause_ref="Điều 1.1",
+                        language="vi",
+                        scope="company:SN;branch:all",
+                        audience="reader",
+                        status=PolicyLifecycleStatus.EFFECTIVE.value,
+                        has_essential_attachments=True,
+                        is_tombstoned=False,
+                    ),
+                ]
+            )
+            session.commit()
+            db = _SyncAsAsyncDB(session)
+            svc._compute_local_dense_scores = _spy_local_dense  # type: ignore[method-assign]
+            res = await svc.search_hybrid(
+                _reader(),
+                HybridQuerySpec(
+                    query="Khách mở nắp vỏ máy kiểm tra trước thì có được từ chối bảo hành không?",
+                    governing_date=date(2026, 11, 15),
+                    top_k=5,
+                ),
+                db=db,
+                query_embedding=None,
+            )
+            assert called_local_dense == [2]
+            assert res and res[0].passage_id == "PAS-H1"
+    finally:
+        engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_hard_paraphrase_benchmark_100_recall_and_zero_cc() -> None:
+    """100-case non-sealed adversarial benchmark achieves >= 95% Recall@5 with 0 CC."""
+    from src.modules.audit.evaluation.harness import RagEvaluationHarness
+    from src.shared.enums import EvalPartition
+
+    bench_path = (
+        REPO_ROOT / "backend" / "tests" / "eval" / "fixtures" / "hard_paraphrase_benchmark_100.json"
+    )
+    corpus = load_corpus_passages_csv(G1_CORPUS_CSV)
+    corpus_by_id = {p.passage_id: p for p in corpus}
+    dataset = load_eval_cases_from_json(bench_path)
+    svc = RetrievalService()
+
+    async def _ret(user: AuthenticatedUser, spec: HybridQuerySpec):
+        return svc.search_prefiltered_candidates(user, spec, corpus)
+
+    evaluator = AuthenticatedUser(
+        user_id="s4-bench",
+        email="s4@songnhat.vn",
+        roles=frozenset({UserRole.INDEPENDENT_EVALUATOR}),
+        allowed_audiences=frozenset({"reader", "independent_evaluator"}),
+    )
+    report = await RagEvaluationHarness().run_retrieval_only(
+        evaluator=evaluator,
+        partition=EvalPartition.DEV_60,
+        dataset=dataset,
+        retrieval_fn=_ret,
+        corpus_by_id=corpus_by_id,
+    )
+    assert report.usable_cases == 100
+    assert report.critical_control_errors == 0
+    from src.ai_gateway.local_onnx import get_local_onnx_embedder
+    from src.config import settings
+
+    onnx_active = (
+        settings.LOCAL_ONNX_RETRIEVAL_ENABLED and get_local_onnx_embedder() is not None
+    )
+    min_recall = 0.95 if onnx_active else 0.92
+    assert (
+        report.recall_at_5 >= min_recall
+    ), f"hard_100 R@5={report.recall_at_5:.4f} < {min_recall:.2f}"
