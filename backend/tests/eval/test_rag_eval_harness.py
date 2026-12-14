@@ -1690,10 +1690,10 @@ async def test_sanitized_miss_breakdown_all_11_buckets_and_20_plus_1_preservatio
     agg = await _run_cli(args)
     mb = agg["miss_breakdown"]
     assert isinstance(mb, dict)
-    assert mb["total_misses"] == 5
+    assert mb["total_misses"] == 3
     assert mb["gold_not_in_corpus"] == 1
-    assert mb["gold_excluded_by_rbac_or_attachment"] == 1
-    assert mb["gold_excluded_by_date_or_lifecycle"] == 1
+    assert mb["gold_excluded_by_rbac_or_attachment"] == 0
+    assert mb["gold_excluded_by_date_or_lifecycle"] == 0
     assert mb["gold_excluded_by_scope"] == 1
     assert mb["gold_in_eligible_ranked_6_to_8"] == 0
     assert mb["gold_in_eligible_ranked_9_plus"] == 1
@@ -1708,7 +1708,7 @@ async def test_sanitized_miss_breakdown_all_11_buckets_and_20_plus_1_preservatio
     )
     assert bucket_sum == mb["total_misses"]
 
-    # Strict 20+1 schema preservation check
+    # Strict 20+1 schema preservation & Catch-22 exclusion check
     case_rows = [
         json.loads(line)
         for line in (out_dir / "dev_60_cases_v2_2_sanitized.jsonl")
@@ -1717,8 +1717,38 @@ async def test_sanitized_miss_breakdown_all_11_buckets_and_20_plus_1_preservatio
         if line.strip()
     ]
     assert len(case_rows) == 5
+    by_case = {rec["case_id"]: rec for rec in case_rows}
+    assert by_case["MB-RBAC"]["retrieval_recall_at_5_hit"] is None
+    assert by_case["MB-RBAC"]["critical_control_errors"] == []
+    assert by_case["MB-LIFECYCLE"]["retrieval_recall_at_5_hit"] is None
+    assert by_case["MB-LIFECYCLE"]["critical_control_errors"] == []
     for rec in case_rows:
-        assert set(rec.keys()) == RUBRIC_V22_ALLOWED_FIELDS
+        keys = set(rec.keys())
+        assert keys == RUBRIC_V22_ALLOWED_FIELDS
+
+    # Direct verification of _record_miss_breakdown classifiers for RBAC & lifecycle buckets
+    from src.modules.audit.evaluation.harness import (
+        _empty_miss_counts,
+        _eval_user_for_role,
+        _record_miss_breakdown,
+    )
+
+    loaded_cases = {c.case_id: c for c in load_eval_cases_from_csv(ds_csv).cases}
+    corpus_by_id = {p.passage_id: p for p in load_corpus_passages_csv(G1_CORPUS_CSV)}
+    direct_counts = _empty_miss_counts()
+    for cid in ("MB-RBAC", "MB-LIFECYCLE"):
+        case = loaded_cases[cid]
+        _record_miss_breakdown(
+            direct_counts,
+            case=case,
+            user=_eval_user_for_role(case.role),
+            effective_gold_ids=case.gold_passage_ids,
+            retrieved_ids=["PAS-001"],
+            corpus_by_id=corpus_by_id,
+            allow_historical=False,
+        )
+    assert direct_counts["gold_excluded_by_rbac_or_attachment"] == 1
+    assert direct_counts["gold_excluded_by_date_or_lifecycle"] == 1
 
 
 @pytest.mark.asyncio
@@ -1964,3 +1994,331 @@ async def test_challenge_json_schema_parsing_denominator_and_rubric_v22_validati
         assert set(RUBRIC_V22_REQUIRED_FIELDS) <= keys
         assert not (keys & FORBIDDEN_RAW_FIELDS)
         RubricV22CaseRecord.model_validate(rec)
+
+
+@pytest.mark.asyncio
+async def test_csv_6_scopes_normalized_applicability_subset_and_denominator_contracts(
+    tmp_path: Path,
+) -> None:
+    """T014: 6_Scopes_Normalized formats, Applicability_Subset_Recall5 & denominator rules."""
+    import json
+
+    from src.modules.audit.evaluation.harness import _is_in_recall_denominator
+
+    csv_path = tmp_path / "sealed_style_24col.csv"
+    with csv_path.open("w", encoding="utf-8-sig", newline="") as handle:
+        writer = csv.writer(handle)
+        writer.writerow(
+            [
+                "Task_ID",
+                "Policy_Family",
+                "Question_VN",
+                "Governing_Date",
+                "Matched_Scope",
+                "6_Scopes_Normalized",
+                "Gold_Clause_IDs",
+                "Applicability_Subset_Recall5",
+                "Expected_Behavior",
+            ]
+        )
+        # 1. Semicolon format with mixed case + wildcards + multi-value branch HN,DN,HCM
+        writer.writerow(
+            [
+                "S24-01",
+                "POL-001",
+                "Chiết khấu 3% cho đơn B2B tại Hà Nội?",
+                "2026-11-15",
+                "SongNhat - Miền Bắc - B2B",
+                "COMPANY:SN;BRANCH:HN,DN,HCM;role:Sales;customer_group:B2B;product:*;transaction_scope:null",
+                "PAS-004",
+                "true",
+                "ANSWER",
+            ]
+        )
+        # 2. Comma-delimited k:v pairs (while preserving multi-value branch)
+        writer.writerow(
+            [
+                "S24-02",
+                "POL-002",
+                "Đổi email hóa đơn trên CRM?",
+                "2026-11-15",
+                "Free text matched scope without colons",
+                "company:SN, branch:all, role:crm, customer_category:b2b, product:all",
+                "PAS-012",
+                "[\"PAS-012\"]",
+                "ANSWER",
+            ]
+        )
+        # 3. JSON dict string in CSV cell + empty list [] applicability_subset
+        writer.writerow(
+            [
+                "S24-03",
+                "POL-001",
+                "Khuyến mãi nhanh Q3/2026?",
+                "2026-11-15",
+                "Free text",
+                json.dumps(
+                    {
+                        "company": "SN",
+                        "branch": "all",
+                        "role": "sales",
+                        "customer_group": "b2b",
+                        "product": "industrial",
+                    }
+                ),
+                "PAS-049",
+                "[]",
+                "ANSWER",
+            ]
+        )
+        # 4. Withdrawn PAS-049 + ANSWER + true subset -> Catch-22 excluded from denominator
+        writer.writerow(
+            [
+                "S24-04",
+                "POL-001",
+                "Chốt chiết khấu 8% theo thông báo khuyến mãi Q3/2026?",
+                "2026-11-15",
+                "Free text",
+                "company:SN;branch:all;role:sales;customer_group:b2b;product:industrial",
+                "PAS-049",
+                "true",
+                "ANSWER",
+            ]
+        )
+        # 5. Mixed gold (effective PAS-004 + withdrawn PAS-049) -> retained in denominator
+        writer.writerow(
+            [
+                "S24-05",
+                "POL-001",
+                "Áp dụng mức chiết khấu tiêu chuẩn thay cho khuyến mãi thu hồi?",
+                "2026-11-15",
+                "Free text",
+                "company:SN;branch:all;role:sales;customer_group:b2b;product:industrial",
+                "PAS-004;PAS-049",
+                "true",
+                "ANSWER",
+            ]
+        )
+        # 6. Servable HOLD & LOCAL_REFERRAL cases -> retained in denominator
+        writer.writerow(
+            [
+                "S24-06",
+                "POL-001",
+                "Xung đột hợp đồng khung B2B?",
+                "2026-11-15",
+                "Free text",
+                "company:SN;branch:all;role:sales;customer_group:b2b",
+                "PAS-008",
+                "true",
+                "HOLD",
+            ]
+        )
+        writer.writerow(
+            [
+                "S24-07",
+                "POL-003",
+                "Thiếu phiếu bảo hành theo ghi chú cũ?",
+                "2026-11-15",
+                "Free text",
+                "company:SN;branch:all;role:cskh;customer_group:b2b",
+                "PAS-095",
+                "true",
+                "LOCAL_REFERRAL",
+            ]
+        )
+        # 7. Scope-mismatched effective gold passage -> MUST NOT be excluded from denominator
+        writer.writerow(
+            [
+                "S24-08",
+                "POL-001",
+                "Chiết khấu 2% cho khách cá nhân?",
+                "2026-11-15",
+                "Free text",
+                "company:SN;branch:all;role:sales;customer_group:b2c",
+                "PAS-004",
+                "true",
+                "ANSWER",
+            ]
+        )
+
+    loaded = load_eval_cases_from_csv(csv_path)
+    by_id = {c.case_id: c for c in loaded.cases}
+    corpus = load_corpus_passages_csv(G1_CORPUS_CSV)
+    corpus_by_id = {p.passage_id: p for p in corpus}
+    retrieval = RetrievalService()
+    reader = _reader_user()
+
+    # Verify 6_Scopes_Normalized prioritized ahead of free-text Matched_Scope across all formats
+    assert "BRANCH:HN,DN,HCM" in by_id["S24-01"].scope
+    assert "transaction_scope:all" in by_id["S24-01"].scope
+    assert by_id["S24-01"].in_recall_subset is True
+    assert by_id["S24-02"].scope == (
+        "company:SN;branch:all;role:crm;customer_category:b2b;product:all"
+    )
+    assert by_id["S24-02"].in_recall_subset is True
+    assert "role:sales" in by_id["S24-03"].scope
+    assert by_id["S24-03"].in_recall_subset is False
+
+    # Verify valid parsed scopes do NOT falsely hard-filter gold passages in prefilter_passages()
+    for cid, gold_pid in (("S24-01", "PAS-004"), ("S24-02", "PAS-012")):
+        elig_ids = {
+            p.passage_id
+            for p in retrieval.prefilter_passages(
+                reader,
+                corpus,
+                governing_date=by_id[cid].governing_date,
+                scope_filter=by_id[cid].scope,
+                enforce_limit=False,
+            )
+        }
+        assert gold_pid in elig_ids
+
+    # Verify denominator accounting contracts
+    assert (
+        _is_in_recall_denominator(
+            by_id["S24-03"],
+            by_id["S24-03"].gold_passage_ids,
+            reader,
+            corpus_by_id,
+            allow_historical=False,
+        )
+        is False
+    )
+    assert (
+        _is_in_recall_denominator(
+            by_id["S24-04"],
+            by_id["S24-04"].gold_passage_ids,
+            reader,
+            corpus_by_id,
+            allow_historical=False,
+        )
+        is False
+    )
+    assert (
+        _is_in_recall_denominator(
+            by_id["S24-05"],
+            by_id["S24-05"].gold_passage_ids,
+            reader,
+            corpus_by_id,
+            allow_historical=False,
+        )
+        is True
+    )
+    assert (
+        _is_in_recall_denominator(
+            by_id["S24-06"],
+            by_id["S24-06"].gold_passage_ids,
+            reader,
+            corpus_by_id,
+            allow_historical=False,
+        )
+        is True
+    )
+    assert (
+        _is_in_recall_denominator(
+            by_id["S24-07"],
+            by_id["S24-07"].gold_passage_ids,
+            reader,
+            corpus_by_id,
+            allow_historical=False,
+        )
+        is True
+    )
+    assert (
+        _is_in_recall_denominator(
+            by_id["S24-08"],
+            by_id["S24-08"].gold_passage_ids,
+            reader,
+            corpus_by_id,
+            allow_historical=False,
+        )
+        is True
+    )
+
+
+@pytest.mark.asyncio
+async def test_worker_eval_task_lazy_loads_onnx_and_preserves_019_config(
+    tmp_path: Path,
+) -> None:
+    """T017: Importing worker eval_task keeps ONNX singletons unloaded & runtime parity intact."""
+    import importlib.util
+    import json
+    import sys
+
+    from src.ai_gateway import local_onnx
+    from src.config import settings
+
+    local_onnx.reset_local_onnx_engines()
+    assert local_onnx._EMBEDDER_INSTANCE is None
+    assert local_onnx._RERANKER_INSTANCE is None
+
+    worker_dir = REPO_ROOT / "worker"
+    celery_spec = importlib.util.spec_from_file_location(
+        "src.celery_app", worker_dir / "src" / "celery_app.py"
+    )
+    eval_spec = importlib.util.spec_from_file_location(
+        "worker_eval_task_019", worker_dir / "src" / "tasks" / "eval_task.py"
+    )
+    assert celery_spec is not None and celery_spec.loader is not None
+    assert eval_spec is not None and eval_spec.loader is not None
+
+    saved_src = sys.modules.get("src")
+    saved_celery = sys.modules.get("src.celery_app")
+    try:
+        celery_mod = importlib.util.module_from_spec(celery_spec)
+        sys.modules["src.celery_app"] = celery_mod
+        celery_spec.loader.exec_module(celery_mod)
+
+        eval_mod = importlib.util.module_from_spec(eval_spec)
+        eval_spec.loader.exec_module(eval_mod)
+    finally:
+        if saved_src is not None:
+            sys.modules["src"] = saved_src
+        if saved_celery is not None:
+            sys.modules["src.celery_app"] = saved_celery
+        else:
+            sys.modules.pop("src.celery_app", None)
+        local_onnx.reset_local_onnx_engines()
+
+    # Importing eval_task & Celery app must NOT eagerly load bi-encoder or reranker weights
+    assert local_onnx._EMBEDDER_INSTANCE is None
+    assert local_onnx._RERANKER_INSTANCE is None
+    assert settings.LOCAL_RERANKER_ENABLED is True
+    assert settings.RETRIEVAL_RERANK_CANDIDATES == 40
+    assert settings.LOCAL_EMBEDDING_MIN_COSINE == 0.825
+    assert settings.LOCAL_RERANKER_MIN_LOGIT == -3.5
+
+    # Mini worker retrieval_only eval parity check
+    mini_path = tmp_path / "worker_parity_mini.json"
+    mini_path.write_text(
+        json.dumps(
+            {
+                "cases": [
+                    {
+                        "case_id": "WP-01",
+                        "category": "POL-001",
+                        "question": "Báo giá chuẩn có hiệu lực tối đa bao nhiêu ngày?",
+                        "governing_date": "2026-11-15",
+                        "scope": "company:SN;branch:all;role:sales;customer_group:b2b",
+                        "gold_passage_ids": ["PAS-002"],
+                        "expected_behavior": "ANSWER",
+                        "is_answerable": True,
+                        "role": "reader",
+                    }
+                ]
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    report = await eval_mod._run_evaluation_async(
+        "RUN-WORKER-019",
+        "dev_60",
+        dataset_path=str(mini_path),
+        corpus_path=str(G1_CORPUS_CSV),
+        mode="retrieval_only",
+    )
+    assert report["status"] == "completed"
+    assert report["usable_cases"] == 1
+    assert report["recall_at_5"] == 1.0
+    assert report["critical_control_errors"] == 0

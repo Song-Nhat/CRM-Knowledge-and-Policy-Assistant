@@ -298,7 +298,7 @@ def _parse_date_field(raw: object | None) -> date | None:
 
 
 def _parse_scope_field(raw: object | None, *, default_scope: str) -> str:
-    """Normalize a 6D scope value from string, list, or dictionary representation."""
+    """Normalize a 6D scope value from string, JSON dict string, list, or mapping."""
     if raw is None:
         return default_scope
     if isinstance(raw, Mapping):
@@ -313,14 +313,54 @@ def _parse_scope_field(raw: object | None, *, default_scope: str) -> str:
                     parts.append(f"{key}:{joined}")
             else:
                 val = str(v).strip()
+                if val.lower() in {"null", "none", "n/a", "na"}:
+                    val = "all"
                 if val:
                     parts.append(f"{key}:{val}")
         return ";".join(parts) if parts else default_scope
     if isinstance(raw, (list, tuple)):
         joined = ";".join(str(x).strip() for x in raw if str(x).strip())
-        return joined if joined and (":" in joined or "=" in joined) else default_scope
+        return (
+            _parse_scope_field(joined, default_scope=default_scope)
+            if joined and (":" in joined or "=" in joined)
+            else default_scope
+        )
     cleaned = str(raw).strip()
-    return cleaned if cleaned and (":" in cleaned or "=" in cleaned) else default_scope
+    if not cleaned:
+        return default_scope
+    if cleaned.startswith("{") and cleaned.endswith("}"):
+        try:
+            decoded = json.loads(cleaned)
+            if isinstance(decoded, Mapping):
+                return _parse_scope_field(decoded, default_scope=default_scope)
+        except Exception:
+            pass
+    if ":" not in cleaned and "=" not in cleaned:
+        return default_scope
+    tokens = [
+        tok.strip()
+        for tok in re.split(r"[;\n]+|,(?=\s*[A-Za-z0-9_]+\s*[:=])", cleaned)
+        if tok.strip()
+    ]
+    normalized_parts: list[str] = []
+    for tok in tokens:
+        if ":" in tok:
+            k, v = tok.split(":", 1)
+            sep = ":"
+        elif "=" in tok:
+            k, v = tok.split("=", 1)
+            sep = "="
+        else:
+            continue
+        key = k.strip()
+        val = v.strip()
+        if not key:
+            continue
+        if val.lower() in {"null", "none", "n/a", "na"}:
+            val = "all"
+        if val:
+            normalized_parts.append(f"{key}{sep}{val}")
+    return ";".join(normalized_parts) if normalized_parts else default_scope
 
 
 def _parse_id_list(raw: str | None) -> tuple[str, ...]:
@@ -531,9 +571,7 @@ def _is_in_recall_denominator(
         return False
     if case.in_recall_subset is False:
         return False
-    if corpus_by_id and (
-        not case.is_answerable or case.expected_decision_status != RubricExpectedStatus.ANSWERED
-    ):
+    if corpus_by_id:
         known = [corpus_by_id[pid] for pid in effective_gold_ids if pid in corpus_by_id]
         if known:
             target_date = case.governing_date or datetime.now(VN_TZ).date()
@@ -544,7 +582,6 @@ def _is_in_recall_denominator(
                 and _passage_allowed_by_lifecycle_and_date(
                     p, target_date, allow_historical=allow_historical
                 )
-                and (not case.scope or RetrievalService._scope_matches(p.scope, case.scope))
                 for p in known
             )
             if not any_servable:
@@ -846,21 +883,25 @@ def load_eval_cases_from_csv(csv_path: str | Path) -> LoadedEvalDataset:
                     "as_of_date",
                 )
             )
-            scope = _parse_scope_field(
-                _row_get_raw(
-                    row,
-                    "Matched_Scope",
-                    "Scope",
-                    "6_scopes",
-                    "Scope_6D",
-                    "Policy_Scope",
-                    "6D_Scope",
-                ),
-                default_scope=(
-                    "company:SN;branch:all;role:all;"
-                    "customer_category:all;product:all;transaction_scope:all"
-                ),
+            scope = (
+                "company:SN;branch:all;role:all;"
+                "customer_category:all;product:all;transaction_scope:all"
             )
+            for scope_alias in (
+                "6_Scopes_Normalized",
+                "Scope",
+                "6_scopes",
+                "Scope_6D",
+                "Policy_Scope",
+                "6D_Scope",
+                "Matched_Scope",
+            ):
+                raw_scope_val = _row_get_raw(row, scope_alias)
+                if raw_scope_val is not None:
+                    parsed_scope = _parse_scope_field(raw_scope_val, default_scope="")
+                    if parsed_scope:
+                        scope = parsed_scope
+                        break
             gold_passages = _parse_id_list(
                 _row_get(
                     row,
@@ -891,6 +932,7 @@ def load_eval_cases_from_csv(csv_path: str | Path) -> LoadedEvalDataset:
             in_recall_subset, subset_ids = _parse_applicability_subset(
                 _row_get_raw(
                     row,
+                    "Applicability_Subset_Recall5",
                     "applicability_subset",
                     "in_recall_subset",
                     "recall_subset",
