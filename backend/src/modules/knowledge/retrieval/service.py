@@ -4,6 +4,7 @@ import asyncio
 import logging
 import math
 import re
+import statistics
 import unicodedata
 from collections import Counter
 from collections.abc import Sequence
@@ -13,6 +14,7 @@ from zoneinfo import ZoneInfo
 
 from sqlalchemy import func, select
 
+from src.ai_gateway.local_onnx import get_local_onnx_embedder, get_local_onnx_reranker
 from src.config import settings
 from src.modules.knowledge.models import DocumentVersion, Passage, PassageEmbedding
 from src.modules.knowledge.retrieval.cache import (
@@ -42,7 +44,7 @@ _PRIVILEGED_LIFECYCLE_ROLES: frozenset[UserRole] = frozenset(
     }
 )
 _RETRIEVAL_SOFT_SCOPE_DIMS: frozenset[str] = frozenset(
-    {"transaction_scope", "product", "customer_group"}
+    {"transaction_scope", "product", "customer_group", "role"}
 )
 
 UNACCENT_NEGATIONS_MAP: dict[str, str] = {
@@ -716,39 +718,91 @@ class RetrievalService:
         if not prefiltered:
             return []
 
-        bm25_scores, trgm_scores, query_terms = self._compute_bm25_and_header_trgm(
-            normalized_query=normalized,
-            expanded_terms=expanded,
-            prefiltered=prefiltered,
-            scope_filter=spec.scope_filter,
-            allow_unaccent_folding=_is_predominantly_unaccented_query(spec.query),
+        bm25_scores, trgm_scores, soft_scope_scores, query_terms = (
+            self._compute_bm25_and_header_trgm(
+                normalized_query=normalized,
+                expanded_terms=expanded,
+                prefiltered=prefiltered,
+                scope_filter=spec.scope_filter,
+                allow_unaccent_folding=_is_predominantly_unaccented_query(spec.query),
+            )
         )
-        vector_ranks = (
-            await self._compute_vector_ranks(db, prefiltered, query_embedding)
-            if query_embedding is not None
-            else {}
-        )
+        neural_query = self._neural_query_text(spec.query, normalized)
+        dense_sims: dict[str, float] = {}
+        if query_embedding is not None:
+            vector_ranks = await self._compute_vector_ranks(db, prefiltered, query_embedding)
+        else:
+            vector_ranks, dense_sims = await asyncio.to_thread(
+                self._compute_local_dense_scores, neural_query, prefiltered
+            )
         pg_trgm_ranks = await self._compute_pg_trgm_ranks(db, prefiltered, normalized)
 
-        if (
-            status_filter is None
-            and query_terms
-            and all(score <= 0.0 for score in bm25_scores.values())
-            and not vector_ranks
-        ):
-            return []
-
-        result = self._fuse_and_sort_ranked(
+        result = await asyncio.to_thread(
+            self._fuse_and_sort_ranked,
             prefiltered=prefiltered,
             bm25_scores=bm25_scores,
             trgm_scores=trgm_scores,
             vector_ranks=vector_ranks,
+            dense_sims=dense_sims,
+            soft_scope_scores=soft_scope_scores,
             trgm_ranks_override=pg_trgm_ranks or None,
+            neural_query=neural_query,
+            raw_query=spec.query,
+            query_terms=query_terms,
+            has_status_filter=status_filter is not None,
             top_k=spec.top_k,
         )
         if cache is not None:
             await asyncio.to_thread(cache.put, user, spec, result)
         return result
+
+    @staticmethod
+    def _contextual_passage_text(passage: PassageSummary) -> str:
+        return f"{passage.title} | {passage.clause_ref}\n{passage.content}"
+
+    @staticmethod
+    def _neural_query_text(raw_query: str, normalized_query: str) -> str:
+        if _is_predominantly_unaccented_query(raw_query):
+            return normalized_query
+        return re.sub(r"\s+", " ", unicodedata.normalize("NFC", raw_query).strip())
+
+    @staticmethod
+    def _compute_local_dense_scores(
+        neural_query: str,
+        eligible: Sequence[PassageSummary],
+    ) -> tuple[dict[str, int], dict[str, float]]:
+        embedder = get_local_onnx_embedder()
+        if embedder is None or not eligible or not neural_query.strip():
+            return {}, {}
+        items = [
+            (p.passage_id, RetrievalService._contextual_passage_text(p)) for p in eligible
+        ]
+        sims = embedder.score_passages(neural_query, items)
+        ordered = sorted(
+            (pid for pid, sim in sims.items() if sim > 0.0),
+            key=lambda pid: (-sims[pid], pid),
+        )
+        ranks = {pid: rank for rank, pid in enumerate(ordered, start=1)}
+        return ranks, sims
+
+    @staticmethod
+    def _rerank_with_cross_encoder(
+        neural_query: str,
+        candidates: Sequence[PassageSummary],
+    ) -> tuple[dict[str, int], dict[str, float]]:
+        reranker = get_local_onnx_reranker()
+        if reranker is None or not candidates or not neural_query.strip():
+            return {}, {}
+        texts = [RetrievalService._contextual_passage_text(p) for p in candidates]
+        raw_logits = reranker.score_pairs(neural_query, texts)
+        if raw_logits is None or len(raw_logits) != len(candidates):
+            return {}, {}
+        logits = {
+            p.passage_id: float(score) for p, score in zip(candidates, raw_logits, strict=True)
+        }
+        ordered = sorted(logits.keys(), key=lambda pid: (-logits[pid], pid))
+        ranks = {pid: rank for rank, pid in enumerate(ordered, start=1)}
+        return ranks, logits
 
     def _compute_bm25_and_header_trgm(
         self,
@@ -758,7 +812,7 @@ class RetrievalService:
         prefiltered: Sequence[PassageSummary],
         scope_filter: str | None = None,
         allow_unaccent_folding: bool | None = None,
-    ) -> tuple[dict[str, float], dict[str, float], set[str]]:
+    ) -> tuple[dict[str, float], dict[str, float], dict[str, float], set[str]]:
         """Score prefiltered passages with field-weighted BM25+ (IDF phrases) & TF-IDF cosine."""
         use_unaccent = (
             _is_predominantly_unaccented_query(normalized_query)
@@ -864,6 +918,17 @@ class RetrievalService:
 
         bm25_scores: dict[str, float] = {}
         trgm_scores: dict[str, float] = {}
+        soft_scope_scores: dict[str, float] = {}
+
+        # For mixed accented+unaccented Vietnamese queries, fold only ASCII tokens that
+        # have zero exact DF in the pool so accented words never suffer diacritic collisions.
+        mixed_ascii_weights: dict[str, float] = {}
+        if not use_unaccent:
+            mixed_ascii_weights = {
+                tok: q_w * 0.45
+                for tok, q_w in query_term_weights.items()
+                if tok.isascii() and tok.isalpha() and len(tok) >= 3 and df_exact.get(tok, 0) == 0
+            }
 
         for idx, p in enumerate(prefiltered):
             pid = p.passage_id
@@ -880,7 +945,10 @@ class RetrievalService:
                 exact_score += q_w * idf * ((tf * (k1 + 1.0)) / (tf + norm_denom))
 
             unaccent_score = 0.0
-            for term, q_w in unaccent_query_weights.items():
+            active_unaccent_weights = (
+                unaccent_query_weights if use_unaccent else mixed_ascii_weights
+            )
+            for term, q_w in active_unaccent_weights.items():
                 tf = unaccent_tf.get(term, 0.0)
                 if tf <= 0.0:
                     continue
@@ -905,17 +973,18 @@ class RetrievalService:
                     idf_p = math.log(1.0 + (n_docs - df_p + 0.5) / (df_p + 0.5))
                     phrase_boost += ph_w * idf_p * 0.35
 
-            raw_bm25 = exact_score + (0.70 * unaccent_score) + phrase_boost
-            if scope_filter and raw_bm25 > 0.0:
-                raw_bm25 += (
-                    compute_soft_scope_overlap(
-                        p.scope,
-                        scope_filter,
-                        dimensions=_RETRIEVAL_SOFT_SCOPE_DIMS,
-                    )
-                    * 1.50
-                )
+            unaccent_weight = 0.70 if use_unaccent else 1.0
+            raw_bm25 = exact_score + (unaccent_weight * unaccent_score) + phrase_boost
             bm25_scores[pid] = raw_bm25
+            soft_scope_scores[pid] = (
+                compute_soft_scope_overlap(
+                    p.scope,
+                    scope_filter,
+                    dimensions=_RETRIEVAL_SOFT_SCOPE_DIMS,
+                )
+                if scope_filter
+                else 0.0
+            )
 
             doc_norm = doc_norms[idx]
             if query_tfidf_norm > 0.0 and doc_norm > 0.0:
@@ -929,7 +998,7 @@ class RetrievalService:
             else:
                 trgm_scores[pid] = 0.0
 
-        return bm25_scores, trgm_scores, set(query_term_weights.keys())
+        return bm25_scores, trgm_scores, soft_scope_scores, set(query_term_weights.keys())
 
     async def _compute_vector_ranks(
         self,
@@ -1045,16 +1114,53 @@ class RetrievalService:
         bm25_scores: dict[str, float],
         trgm_scores: dict[str, float],
         vector_ranks: dict[str, int],
+        dense_sims: dict[str, float] | None = None,
+        soft_scope_scores: dict[str, float] | None = None,
         trgm_ranks_override: dict[str, int] | None = None,
+        neural_query: str = "",
+        raw_query: str = "",
+        query_terms: set[str] | None = None,
+        allow_rerank: bool = True,
+        has_status_filter: bool = False,
         top_k: int | None = None,
     ) -> list[PassageSummary]:
         pool = list(prefiltered)
         if not pool:
             return []
+        if not has_status_filter and not query_terms:
+            return []
+
+        all_bm25_zero = (
+            not has_status_filter
+            and bool(query_terms)
+            and all(score <= 0.0 for score in bm25_scores.values())
+        )
+        if all_bm25_zero:
+            if not vector_ranks:
+                return []
+            raw_toks = _tokenize_words(raw_query or neural_query, drop_stopwords=True)
+            if len(raw_toks) <= 1 and (not raw_toks or len(raw_toks[0]) <= 3):
+                return []
+            if (
+                dense_sims
+                and max(dense_sims.values(), default=0.0) < settings.LOCAL_EMBEDDING_MIN_COSINE
+            ):
+                return []
+
+        scope_map = soft_scope_scores or {}
+        sim_map = dense_sims or {}
+        if sim_map:
+            vec_ordered = sorted(
+                (p.passage_id for p in pool if sim_map.get(p.passage_id, 0.0) > 0.0),
+                key=lambda pid: (-round(sim_map[pid], 6), -scope_map.get(pid, 0.0), pid),
+            )
+            eff_vector_ranks = {pid: rank for rank, pid in enumerate(vec_ordered, start=1)}
+        else:
+            eff_vector_ranks = vector_ranks
 
         fts_ordered = sorted(
             (p.passage_id for p in pool if bm25_scores.get(p.passage_id, 0.0) > 0.0),
-            key=lambda pid: (-bm25_scores[pid], pid),
+            key=lambda pid: (-round(bm25_scores[pid], 9), -scope_map.get(pid, 0.0), pid),
         )
         fts_ranks = {pid: rank for rank, pid in enumerate(fts_ordered, start=1)}
 
@@ -1062,39 +1168,102 @@ class RetrievalService:
             trgm_ranks = trgm_ranks_override
         else:
             trgm_ordered = sorted(
-                (p.passage_id for p in pool if trgm_scores.get(p.passage_id, 0.0) > 0.0),
-                key=lambda pid: (-trgm_scores[pid], pid),
+                (p.passage_id for p in pool if trgm_scores.get(p.passage_id, 0.0) >= 0.03),
+                key=lambda pid: (-round(trgm_scores[pid], 9), -scope_map.get(pid, 0.0), pid),
             )
+            if not trgm_ordered:
+                trgm_ordered = sorted(
+                    (p.passage_id for p in pool if trgm_scores.get(p.passage_id, 0.0) > 0.0),
+                    key=lambda pid: (-round(trgm_scores[pid], 9), -scope_map.get(pid, 0.0), pid),
+                )
             trgm_ranks = {pid: rank for rank, pid in enumerate(trgm_ordered, start=1)}
 
         max_bm25 = max(bm25_scores.values(), default=0.0)
-        rrf_scores: dict[str, float] = {}
+        bm_strength = (
+            min(1.0, max_bm25 / 8.0)
+            if (eff_vector_ranks and max_bm25 > 0.0)
+            else (1.0 if max_bm25 > 0.0 else 0.0)
+        )
+        bm_scale = max(max_bm25, 10.0)
+        if sim_map:
+            sim_vals = list(sim_map.values())
+            med_sim = statistics.median(sim_vals)
+            max_sim = max(sim_vals)
+            sim_span = max(0.015, max_sim - med_sim)
+        else:
+            med_sim = 0.0
+            sim_span = 1.0
+        stage1_scores: dict[str, float] = {}
         for p in pool:
             pid = p.passage_id
             score = 0.0
-            v_rank = vector_ranks.get(pid)
+            v_rank = eff_vector_ranks.get(pid)
             f_rank = fts_ranks.get(pid)
             t_rank = trgm_ranks.get(pid)
+            has_signal = (v_rank is not None) or (f_rank is not None) or (t_rank is not None)
             if v_rank is not None:
-                score += 1.0 / (60 + v_rank)
+                rel_sim = (
+                    max(0.0, (sim_map.get(pid, 0.0) - med_sim) / sim_span) if sim_map else 0.0
+                )
+                score += (1.35 / (20 + v_rank)) + (0.025 * rel_sim)
             if f_rank is not None:
-                score += 1.0 / (60 + f_rank)
+                bm25_norm = bm25_scores.get(pid, 0.0) / bm_scale
+                score += bm_strength * ((1.20 / (18 + f_rank)) + (0.040 * bm25_norm))
             if t_rank is not None:
-                score += 0.40 / (60 + t_rank)
-            if max_bm25 > 0.0:
-                score += 0.008 * (bm25_scores.get(pid, 0.0) / max_bm25)
-            rrf_scores[pid] = score
-        ranked = sorted(
+                score += (bm_strength if max_bm25 > 0.0 else 1.0) * (0.35 / (20 + t_rank))
+            if has_signal:
+                score += 0.030 * scope_map.get(pid, 0.0)
+            stage1_scores[pid] = score
+
+        stage1_ranked = sorted(
             pool,
             key=lambda p: (
-                -rrf_scores[p.passage_id],
-                -bm25_scores.get(p.passage_id, 0.0),
-                -trgm_scores.get(p.passage_id, 0.0),
+                -stage1_scores[p.passage_id],
+                -round(sim_map.get(p.passage_id, 0.0), 6),
+                -round(bm25_scores.get(p.passage_id, 0.0), 9),
+                -round(trgm_scores.get(p.passage_id, 0.0), 9),
+                -scope_map.get(p.passage_id, 0.0),
                 p.passage_id,
             ),
         )
         limit = min(top_k or settings.ANSWER_MAX_PASSAGES, settings.ANSWER_MAX_PASSAGES)
-        return ranked[:limit]
+        rerank_n = min(len(stage1_ranked), max(limit, int(settings.RETRIEVAL_RERANK_CANDIDATES)))
+        stage1_top = stage1_ranked[:rerank_n]
+
+        if settings.LOCAL_RERANKER_ENABLED and allow_rerank and neural_query and stage1_top:
+            rerank_ranks, rerank_logits = self._rerank_with_cross_encoder(neural_query, stage1_top)
+            if (
+                all_bm25_zero
+                and rerank_logits
+                and max(rerank_logits.values()) < settings.LOCAL_RERANKER_MIN_LOGIT
+            ):
+                return []
+            if rerank_ranks:
+                final_scores: dict[str, float] = {}
+                for p in stage1_top:
+                    pid = p.passage_id
+                    logit = rerank_logits[pid]
+                    clamped = max(-20.0, min(20.0, logit))
+                    sig = 1.0 / (1.0 + math.exp(-clamped))
+                    final_scores[pid] = (
+                        stage1_scores[pid]
+                        + (0.65 / (20 + rerank_ranks[pid]))
+                        + (0.02 * sig)
+                    )
+                reranked = sorted(
+                    stage1_top,
+                    key=lambda p: (
+                        -final_scores[p.passage_id],
+                        -rerank_logits[p.passage_id],
+                        -sim_map.get(p.passage_id, 0.0),
+                        -bm25_scores.get(p.passage_id, 0.0),
+                        -trgm_scores.get(p.passage_id, 0.0),
+                        p.passage_id,
+                    ),
+                )
+                return reranked[:limit]
+
+        return stage1_ranked[:limit]
 
     def search_prefiltered_candidates(
         self,
@@ -1102,7 +1271,7 @@ class RetrievalService:
         spec: HybridQuerySpec,
         candidates: list[PassageSummary],
     ) -> list[PassageSummary]:
-        """Pre-filter, rank deterministically via word-boundary BM25 + header trgm RRF."""
+        """Pre-filter, rank via hybrid dense+BM25+trgm RRF, and cross-encoder rerank."""
         if self._cache is not None:
             cached = self._cache.get(user, spec)
             if cached is not None:
@@ -1128,21 +1297,28 @@ class RetrievalService:
         if not eligible:
             return []
 
-        bm25_scores, trgm_scores, query_terms = self._compute_bm25_and_header_trgm(
-            normalized_query=normalized,
-            expanded_terms=expanded,
-            prefiltered=eligible,
-            scope_filter=spec.scope_filter,
-            allow_unaccent_folding=_is_predominantly_unaccented_query(spec.query),
+        bm25_scores, trgm_scores, soft_scope_scores, query_terms = (
+            self._compute_bm25_and_header_trgm(
+                normalized_query=normalized,
+                expanded_terms=expanded,
+                prefiltered=eligible,
+                scope_filter=spec.scope_filter,
+                allow_unaccent_folding=_is_predominantly_unaccented_query(spec.query),
+            )
         )
-        if query_terms and all(score <= 0.0 for score in bm25_scores.values()):
-            return []
+        neural_query = self._neural_query_text(spec.query, normalized)
+        vector_ranks, dense_sims = self._compute_local_dense_scores(neural_query, eligible)
 
         ranked = self._fuse_and_sort_ranked(
             prefiltered=eligible,
             bm25_scores=bm25_scores,
             trgm_scores=trgm_scores,
-            vector_ranks={},
+            vector_ranks=vector_ranks,
+            dense_sims=dense_sims,
+            soft_scope_scores=soft_scope_scores,
+            neural_query=neural_query,
+            raw_query=spec.query,
+            query_terms=query_terms,
             top_k=spec.top_k,
         )
 

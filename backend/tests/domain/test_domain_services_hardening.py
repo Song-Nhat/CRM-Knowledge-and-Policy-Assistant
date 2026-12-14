@@ -36,6 +36,7 @@ from src.shared.enums import (
     UserRole,
 )
 from src.shared.exceptions import AccessDenied, AuthorityUnavailable
+from src.shared.scope import scope_matches_filter
 
 
 def _user(
@@ -424,9 +425,16 @@ def test_retrieval_scope_matches_6dim_wildcard_and_rejects_mismatch() -> None:
         "company:SN;branch:all;role:all;customer_category:all;"
         "product:all;transaction_scope:all"
     )
-    mismatch_scope = (
+    hard_mismatch_scope = (
+        "company:SN;branch:all;role:sales;customer_category:b2c;"
+        "product:all;transaction_scope:all"
+    )
+    role_diff_scope = (
         "company:SN;branch:all;role:cskh;customer_category:all;"
         "product:all;transaction_scope:all"
     )
     assert RetrievalService._scope_matches(passage_scope, default_scope) is True
-    assert RetrievalService._scope_matches(passage_scope, mismatch_scope) is False
+    assert RetrievalService._scope_matches(passage_scope, hard_mismatch_scope) is False
+    # Department role is soft-boosted in Layer 3 retrieval while Layer 2 strict matching rejects it
+    assert RetrievalService._scope_matches(passage_scope, role_diff_scope) is True
+    assert scope_matches_filter(passage_scope, role_diff_scope) is False

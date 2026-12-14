@@ -9,3 +9,6 @@ tzdata>=2024.1
 pydantic>=2.7
 pydantic-settings>=2.2
 pgvector>=0.3
+onnxruntime>=1.19
+tokenizers>=0.20
+numpy>=1.26

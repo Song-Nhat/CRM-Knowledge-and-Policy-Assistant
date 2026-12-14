@@ -7,7 +7,7 @@ from functools import lru_cache
 
 _SCOPE_KV_SPLIT_RE = re.compile(r"[:=]")
 _SCOPE_VAL_SPLIT_RE = re.compile(r"[,/|]")
-_SCOPE_TOKEN_SPLIT_RE = re.compile(r"[\s_]+")
+_SCOPE_TOKEN_SPLIT_RE = re.compile(r"[\s_&]+")
 
 SCOPE_WILDCARDS: frozenset[str] = frozenset(
     {
@@ -17,6 +17,8 @@ SCOPE_WILDCARDS: frozenset[str] = frozenset(
         "any",
         "unspecified",
         "tất cả",
+        "tất_cả",
+        "tat_ca",
         "toàn quốc",
         "toàn_quốc",
         "toan quoc",
@@ -25,11 +27,29 @@ SCOPE_WILDCARDS: frozenset[str] = frozenset(
         "vn",
         "vietnam",
         "all_branches",
+        "all_roles",
+        "all_products",
+        "all_customers",
+        "chung",
+        "general",
+        "toàn hệ thống",
+        "toan he thong",
+        "all_company",
+        "both",
     }
 )
 _SOFT_SCOPE_STOPWORDS: frozenset[str] = frozenset({"all", "and", "or", "of"})
 _SCOPE_KEY_ALIASES: dict[str, str] = {"customer_category": "customer_group"}
-_COMPANY_VALUE_ALIASES: dict[str, str] = {"songnhat": "sn"}
+_COMPANY_VALUE_ALIASES: dict[str, str] = {
+    "songnhat": "sn",
+    "song nhat": "sn",
+    "song_nhat": "sn",
+    "song nhật": "sn",
+    "song_nhật": "sn",
+    "công ty song nhật": "sn",
+    "cong ty song nhat": "sn",
+    "sn_vn": "sn",
+}
 _BRANCH_VALUE_ALIASES: dict[str, str] = {
     "tp.hcm": "hcm",
     "tp hcm": "hcm",
@@ -40,6 +60,9 @@ _BRANCH_VALUE_ALIASES: dict[str, str] = {
     "ho_chi_minh": "hcm",
     "tp. hồ chí minh": "hcm",
     "tp hồ chí minh": "hcm",
+    "sài gòn": "hcm",
+    "sai gon": "hcm",
+    "saigon": "hcm",
     "miền nam": "hcm",
     "mien nam": "hcm",
     "mien_nam": "hcm",
@@ -143,6 +166,9 @@ _PRODUCT_PARENT_CHILDREN: dict[str, frozenset[str]] = {
 _TRANSACTION_SCOPE_ALIASES: dict[str, str] = {
     "quotation_standard": "standard_quotation",
     "crm_contact_update": "contact_update",
+    "future_policy": "dated_or_future_quotation",
+    "historical_transaction": "historical_policy",
+    "permissions_&_withdrawal": "permissions_withdrawal",
 }
 _HIERARCHICAL_PARENTS: frozenset[str] = frozenset({"b2b", "b2c"})
 _B2B_CHILD_SEGMENTS: frozenset[str] = frozenset(
@@ -454,6 +480,13 @@ def compute_soft_scope_overlap(
             continue
         if req_vals & cand_vals:
             scores.append(1.0)
+            continue
+        if dim == "role":
+            cand_depts = {d for cv in cand_vals if (d := _role_department_family(cv))}
+            req_depts = {d for rv in req_vals if (d := _role_department_family(rv))}
+            scores.append(
+                0.85 if (cand_depts and req_depts and (cand_depts & req_depts)) else 0.0
+            )
             continue
         if dim == "product" and any(
             _product_parent_covers(cv, rv) or _product_parent_covers(rv, cv)

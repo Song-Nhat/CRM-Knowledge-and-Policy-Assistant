@@ -29,6 +29,10 @@ services:
       GROQ_API_KEY: ""
       LLM_API_KEY: ""
       PYTHONNOUSERSITE: "1"
+      HF_HUB_OFFLINE: "1"
+      TRANSFORMERS_OFFLINE: "1"
+      HF_HUB_DISABLE_TELEMETRY: "1"
+      TOKENIZERS_PARALLELISM: "false"
     volumes: !override
       - ./data:/app/data:ro
       - ./prompts:/app/prompts:ro
@@ -51,6 +55,10 @@ services:
       GROQ_API_KEY: ""
       LLM_API_KEY: ""
       PYTHONNOUSERSITE: "1"
+      HF_HUB_OFFLINE: "1"
+      TRANSFORMERS_OFFLINE: "1"
+      HF_HUB_DISABLE_TELEMETRY: "1"
+      TOKENIZERS_PARALLELISM: "false"
     volumes: !override
       - ./data:/app/data:ro
       - ./backend:/backend:ro
