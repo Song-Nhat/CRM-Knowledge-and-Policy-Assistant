@@ -4,7 +4,8 @@ node_modules
 **/node_modules
 .venv
 **/.venv
-backend/models/*/
+backend/models/**
+!backend/models/model_manifest.json
 *.onnx
 _restricted_out_of_repo
 graphify-out
