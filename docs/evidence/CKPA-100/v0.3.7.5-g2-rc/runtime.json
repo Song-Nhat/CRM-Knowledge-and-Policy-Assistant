@@ -1,0 +1,10 @@
+{
+  "local_onnx_retrieval_enabled": true,
+  "local_embedding_model_dir": "/opt/ckpa/models/multilingual-e5-small",
+  "local_embedding_min_cosine": 0.85,
+  "local_reranker_enabled": false,
+  "hf_hub_offline": "1",
+  "transformers_offline": "1",
+  "onnx_embedder_loaded": true,
+  "onnx_embedding_dim": 384
+}

@@ -1,0 +1,76 @@
+CKPA-100 / CKPA-106 Layer A run log
+Target: v0.3.7.5-g2-rc
+Commit: 080678652c99db080ab568c6a82b3e87fa47fb54
+Host: HAI
+Mode: retrieval_only
+Network: none
+Run date: 2026-12-15
+Data level: aggregate/sanitized only
+
+[runtime]
+local_onnx_retrieval_enabled=true
+local_embedding_model_dir=/opt/ckpa/models/multilingual-e5-small
+local_embedding_min_cosine=0.85
+local_reranker_enabled=false
+hf_hub_offline=1
+transformers_offline=1
+onnx_embedder_loaded=true
+onnx_embedding_dim=384
+
+[commands]
+sealed_100=docker run --rm --network none -v C:\ckpa-eval-sealed\sealed-eval-repo:/sealed:ro -v C:\Users\quyha\.copilot\session-state\f35d6742-eb07-45a4-890c-929b5a89df87\files\release-v0.3.7.5-g2-rc\source\CRM-Knowledge-and-Policy-Assistant-0.3.7.5-g2-rc\data:/app/data:ro -v C:\ckpa-eval-sealed\eval-out-v0375:/tmp/eval-out ckpa-backend:latest python -m src.modules.audit.evaluation.cli --partition sealed_100 --allow-sealed --dataset /sealed/sealed_100.csv --corpus /app/data/g1/full/Policy_Corpus_G1_Full.csv --mode retrieval_only --output-dir /tmp/eval-out/sealed_100
+challenges_80=docker run --rm --network none -v C:\ckpa-eval-sealed\sealed-eval-repo:/sealed:ro -v C:\Users\quyha\.copilot\session-state\f35d6742-eb07-45a4-890c-929b5a89df87\files\release-v0.3.7.5-g2-rc\source\CRM-Knowledge-and-Policy-Assistant-0.3.7.5-g2-rc\data:/app/data:ro -v C:\ckpa-eval-sealed\eval-out-v0375:/tmp/eval-out ckpa-backend:latest python -m src.modules.audit.evaluation.cli --partition challenges_80 --dataset /sealed/80_constructed_challenges_standardized.json --corpus /app/data/g1/full/Policy_Corpus_G1_Full.csv --mode retrieval_only --output-dir /tmp/eval-out/challenges_80
+
+[sealed_100]
+status=FAIL
+total_rows_loaded=100
+usable_cases=100
+recall_at_5=0.32
+completeness=0.32
+usefulness=0.32
+critical_control_errors=0
+hit_at_8=0.42
+mrr=0.206
+p95_latency_ms=46.86
+misses=68
+zero_retrieved=0
+retrieved_outside_top5=68
+gold_in_eligible_ranked_6_to_8=10
+gold_in_eligible_ranked_9_plus=58
+failed_criteria=Completeness<90%,Recall@5<90%,Usefulness<80%
+
+[challenges_80]
+status=FAIL
+total_rows_loaded=80
+usable_cases=80
+recall_at_5=0.3553
+completeness=0.3553
+usefulness=0.3553
+critical_control_errors=0
+hit_at_8=0.4474
+mrr=0.1747
+p95_latency_ms=40.19
+misses=49
+zero_retrieved=0
+retrieved_outside_top5=49
+gold_excluded_by_date_or_lifecycle=4
+gold_in_eligible_ranked_6_to_8=7
+gold_in_eligible_ranked_9_plus=38
+failed_criteria=Completeness<90%,Recall@5<90%,Usefulness<80%
+
+[sealed_repo_integrity]
+commit=33180db7a630fd5074f4de3a24732be65d071ae8
+pre_run_checksum_manifest=9AA8C59A6512A6DD17A9B0E71DDD466E7C7A7640011CDA9B34A62110CEAFDCCF
+post_run_checksum_manifest=9AA8C59A6512A6DD17A9B0E71DDD466E7C7A7640011CDA9B34A62110CEAFDCCF
+pre_post_match=TRUE
+
+[evidence]
+archive=C:\ckpa-eval-sealed\CKPA-100_LayerA_v0375_sanitized_evidence.zip
+archive_sha256=7F37EF0B5E5C9DB49E4AF4FE8DC4C45DE5263CB62C803CECF639C1141A0F17E6
+raw_prompt_context_answer_token=NONE
+
+[final_status]
+ckpa_100=FAIL / IN PROGRESS
+ckpa_106=WAITING_FOR_ADJUDICATION
+layer_b=HOLD
+ops05_002=NOT_RERUN

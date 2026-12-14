@@ -1,0 +1,12 @@
+host=HAI timestamp=2026-12-14T22:41:26.3064391+07:00
+ckpa-backend-1 db:5432 PASS
+ckpa-backend-1 redis:6379 PASS
+ckpa-backend-1 external_dns BLOCKED
+ckpa-backend-1 external_tcp_443 BLOCKED
+ckpa-backend-1 external_https BLOCKED
+ckpa-worker-1 db:5432 PASS
+ckpa-worker-1 redis:6379 PASS
+ckpa-worker-1 external_dns BLOCKED
+ckpa-worker-1 external_tcp_443 BLOCKED
+ckpa-worker-1 external_https BLOCKED
+overall PASS
