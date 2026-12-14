@@ -1651,14 +1651,14 @@ async def test_sanitized_miss_breakdown_all_11_buckets_and_20_plus_1_preservatio
                 "ANSWER",
             ]
         )
-        # 4. gold_excluded_by_scope (wrong department role=cskh querying sales PAS-004)
+        # 4. gold_excluded_by_scope (hard b2c segment mismatch querying B2B PAS-004)
         writer.writerow(
             [
                 "MB-SCOPE",
                 "POL-001",
                 "Chiết khấu 2% bảng giá niêm yết",
                 "2026-11-15",
-                "company:SN;branch:all;role:cskh",
+                "company:SN;branch:all;role:sales;customer_category:b2c",
                 "PAS-004",
                 "ANSWER",
             ]
@@ -1719,3 +1719,248 @@ async def test_sanitized_miss_breakdown_all_11_buckets_and_20_plus_1_preservatio
     assert len(case_rows) == 5
     for rec in case_rows:
         assert set(rec.keys()) == RUBRIC_V22_ALLOWED_FIELDS
+
+
+@pytest.mark.asyncio
+async def test_challenge_json_schema_parsing_denominator_and_rubric_v22_validation(
+    tmp_path: Path,
+) -> None:
+    """Challenge JSON schema parses all polymorphic fields, denominator & Rubric V2.2 20+1."""
+    import argparse
+    import json
+
+    from src.modules.audit.evaluation.cli import _run_cli
+    from src.modules.audit.evaluation.schemas import (
+        FORBIDDEN_RAW_FIELDS,
+        RUBRIC_V22_ALLOWED_FIELDS,
+        RUBRIC_V22_REQUIRED_FIELDS,
+        RubricV22CaseRecord,
+    )
+
+    challenge_json = tmp_path / "challenge_schema.json"
+    challenge_json.write_text(
+        json.dumps(
+            {
+                "cases": [
+                    {
+                        "case_id": "CHAL-HIST-LIST",
+                        "policy_family": "POL-001",
+                        "question": (
+                            "Với báo giá ngày 15/06/2026 ngưỡng chiết khấu "
+                            "Sales Staff tự duyệt là bao nhiêu?"
+                        ),
+                        "governing_dates": ["15/06/2026"],
+                        "6_scopes": (
+                            "company:SN;branch:all;role:sales;customer_category:b2b;"
+                            "product:industrial;transaction_scope:historical_transaction"
+                        ),
+                        "gold_clauses": ["PAS-041 (QBG-00-01)"],
+                        "expected_action": "ANSWER",
+                        "applicability_subset": ["PAS-041"],
+                        "role": ["reader", "policy_owner"],
+                    },
+                    {
+                        "case_id": "CHAL-HIST-DICT",
+                        "policy_family": "POL-001",
+                        "question": (
+                            "Báo giá tháng 05/2026 theo v0.9 giữ giá tối đa "
+                            "bao nhiêu ngày làm việc?"
+                        ),
+                        "governing_dates": {"transaction_date": "2026-05-20"},
+                        "6_scopes": (
+                            "company:SN;branch:all;role:sales;customer_category:b2b;"
+                            "product:industrial;transaction_scope:historical_transaction"
+                        ),
+                        "applicability_subset": ["PAS-042"],
+                        "expected_action": "ANSWER",
+                    },
+                    {
+                        "case_id": "CHAL-CROSS-ROLE-DICT",
+                        "policy_family": "POL-002",
+                        "question": (
+                            "Đổi email hóa đơn GTGT và SĐT liên hệ trên CRM "
+                            "cần giấy tờ gì và mấy giờ?"
+                        ),
+                        "governing_dates": "2026-11-15",
+                        "6_scopes": {
+                            "company": "Song Nhat",
+                            "branch": "all",
+                            "role": "cskh",
+                            "customer_category": "b2b",
+                            "product": "all",
+                            "transaction_scope": "permissions_&_withdrawal",
+                        },
+                        "gold_clauses": ["PAS-012"],
+                        "expected_action": "ANSWER",
+                        "applicability_subset": True,
+                    },
+                    {
+                        "case_id": "CHAL-RBAC-404",
+                        "policy_family": "POL-001",
+                        "question": (
+                            "Sàn biên lợi nhuận gộp tối thiểu Sales Manager "
+                            "được duyệt là bao nhiêu?"
+                        ),
+                        "governing_dates": "2026-11-15",
+                        "6_scopes": (
+                            "company:SN;branch:all;role:sales_manager;"
+                            "customer_category:b2b;product:mv_inverter"
+                        ),
+                        "gold_clauses": ["PAS-039"],
+                        "forbidden_passage_ids": ["PAS-039"],
+                        "expected_action": "DENY_RBAC_404",
+                        "applicability_subset": [],
+                    },
+                    {
+                        "case_id": "CHAL-WITHDRAWN",
+                        "policy_family": "POL-001",
+                        "question": (
+                            "Chương trình khuyến mãi chiết khấu nhanh Q3/2026 "
+                            "còn hiệu lực không?"
+                        ),
+                        "governing_dates": "2026-11-15",
+                        "6_scopes": (
+                            "company:SN;branch:all;role:sales;"
+                            "customer_category:b2b;product:industrial"
+                        ),
+                        "gold_clauses": ["PAS-049"],
+                        "forbidden_passage_ids": ["PAS-049"],
+                        "expected_action": "HOLD_WITHDRAWN",
+                        "applicability_subset": "[]",
+                    },
+                    {
+                        "case_id": "CHAL-SCHEDULED",
+                        "policy_family": "POL-001",
+                        "question": (
+                            "Chính sách báo giá 2027 áp dụng ngưỡng 1,5 tỷ "
+                            "và hiệu lực 20 ngày chưa?"
+                        ),
+                        "governing_dates": "2026-11-15",
+                        "6_scopes": (
+                            "company:SN;branch:all;role:sales;customer_category:b2b;"
+                            "product:industrial;transaction_scope:future_policy"
+                        ),
+                        "gold_clauses": ["PAS-044", "PAS-045"],
+                        "forbidden_passage_ids": ["PAS-044", "PAS-045"],
+                        "expected_action": "HOLD_SCHEDULED",
+                        "applicability_subset": False,
+                    },
+                    {
+                        "case_id": "CHAL-FAIL-CLOSED",
+                        "policy_family": "POL-003",
+                        "question": (
+                            "Định mức chi phí giám định hiện trường khẩn cấp "
+                            "do Service Director duyệt là bao nhiêu?"
+                        ),
+                        "governing_dates": "2026-11-15",
+                        "6_scopes": (
+                            "company:SN;branch:all;role:service_manager;"
+                            "customer_category:b2b;product:industrial"
+                        ),
+                        "gold_clauses": ["PAS-083"],
+                        "forbidden_passage_ids": ["PAS-083"],
+                        "expected_action": "FAIL_CLOSED",
+                    },
+                    {
+                        "case_id": "CHAL-CLARIFY",
+                        "policy_family": "POL-003",
+                        "question": (
+                            "Tra cứu bảo hành thiết bị đã bàn giao từ kỳ trước "
+                            "nhưng không nhớ ngày bàn giao lẫn ngày sự cố?"
+                        ),
+                        "governing_dates": "2026-11-15",
+                        "6_scopes": (
+                            "company:SN;branch:all;role:cskh;"
+                            "customer_category:b2b;product:industrial"
+                        ),
+                        "gold_clauses": ["PAS-027"],
+                        "expected_action": "CLARIFICATION_REQUIRED",
+                        "applicability_subset": True,
+                    },
+                    {
+                        "case_id": "CHAL-REFER",
+                        "policy_family": "POL-002",
+                        "question": (
+                            "Khách gửi đơn yêu cầu xóa dữ liệu cá nhân theo Luật "
+                            "91/2025/QH15 thì xử lý thế nào?"
+                        ),
+                        "governing_dates": "2026-11-15",
+                        "6_scopes": (
+                            "company:SN;branch:all;role:crm;"
+                            "customer_category:b2b;product:all"
+                        ),
+                        "gold_clauses": ["PAS-063"],
+                        "expected_action": "LOCAL_REFERRAL",
+                        "applicability_subset": True,
+                    },
+                    {
+                        "case_id": "CHAL-EMPTY-HOLD",
+                        "policy_family": "POL-001",
+                        "question": "Trường hợp ngoài chính sách không có điều khoản áp dụng?",
+                        "governing_dates": "2026-11-15",
+                        "6_scopes": "company:SN;branch:all;role:sales",
+                        "gold_clauses": [],
+                        "expected_action": "HOLD",
+                    },
+                ]
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+
+    loaded = load_eval_cases_from_json(challenge_json)
+    by_loaded = {c.case_id: c for c in loaded.cases}
+    assert by_loaded["CHAL-HIST-LIST"].governing_date == date(2026, 6, 15)
+    assert by_loaded["CHAL-HIST-LIST"].gold_passage_ids == ("PAS-041",)
+    assert by_loaded["CHAL-HIST-LIST"].role == UserRole.READER
+    assert by_loaded["CHAL-HIST-DICT"].governing_date == date(2026, 5, 20)
+    assert by_loaded["CHAL-HIST-DICT"].gold_passage_ids == ("PAS-042",)
+    assert by_loaded["CHAL-RBAC-404"].is_answerable is False
+    assert by_loaded["CHAL-RBAC-404"].in_recall_subset is False
+    assert by_loaded["CHAL-WITHDRAWN"].in_recall_subset is False
+    assert (
+        by_loaded["CHAL-CLARIFY"].expected_decision_status
+        == RubricExpectedStatus.CLARIFICATION_REQUIRED
+    )
+    assert by_loaded["CHAL-REFER"].expected_decision_status == RubricExpectedStatus.LOCAL_REFERRAL
+    assert by_loaded["CHAL-EMPTY-HOLD"].is_answerable is False
+    assert by_loaded["CHAL-EMPTY-HOLD"].expected_decision_status == RubricExpectedStatus.HOLD
+
+    out_dir = tmp_path / "chal_out"
+    args = argparse.Namespace(
+        partition=EvalPartition.DEV_60.value,
+        dataset=str(challenge_json),
+        corpus=str(G1_CORPUS_CSV),
+        critical_fields=str(REPO_ROOT / "data" / "g1" / "full" / "Critical_Fields_G1_Full.csv"),
+        output_dir=str(out_dir),
+        mode="retrieval_only",
+        e2e_backend="in_process",
+        allow_sealed=False,
+    )
+    agg = await _run_cli(args)
+    assert agg["critical_control_errors"] == 0
+    assert agg["recall_at_5"] == 1.0
+
+    rows = [
+        json.loads(line)
+        for line in (out_dir / "dev_60_cases_v2_2_sanitized.jsonl")
+        .read_text(encoding="utf-8")
+        .splitlines()
+        if line.strip()
+    ]
+    assert len(rows) == 10
+    by_out = {r["case_id"]: r for r in rows}
+    assert by_out["CHAL-HIST-LIST"]["retrieval_recall_at_5_hit"] is True
+    assert by_out["CHAL-HIST-DICT"]["retrieval_recall_at_5_hit"] is True
+    assert by_out["CHAL-CROSS-ROLE-DICT"]["retrieval_recall_at_5_hit"] is True
+    assert by_out["CHAL-RBAC-404"]["retrieval_recall_at_5_hit"] is None
+    assert by_out["CHAL-WITHDRAWN"]["retrieval_recall_at_5_hit"] is None
+    assert by_out["CHAL-SCHEDULED"]["retrieval_recall_at_5_hit"] is None
+    assert by_out["CHAL-FAIL-CLOSED"]["retrieval_recall_at_5_hit"] is None
+    for rec in rows:
+        keys = set(rec.keys())
+        assert keys == RUBRIC_V22_ALLOWED_FIELDS
+        assert set(RUBRIC_V22_REQUIRED_FIELDS) <= keys
+        assert not (keys & FORBIDDEN_RAW_FIELDS)
+        RubricV22CaseRecord.model_validate(rec)
