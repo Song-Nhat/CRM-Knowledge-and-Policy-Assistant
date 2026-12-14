@@ -911,7 +911,11 @@ def test_local_onnx_graceful_fallback_when_disabled_or_missing(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Disabling local ONNX or pointing to a missing dir degrades cleanly to lexical retrieval."""
-    from src.ai_gateway.local_onnx import get_local_onnx_embedder, reset_local_onnx_engines
+    from src.ai_gateway.local_onnx import (
+        get_local_onnx_embedder,
+        get_local_onnx_reranker,
+        reset_local_onnx_engines,
+    )
     from src.config import settings
 
     corpus = load_corpus_passages_csv(G1_CORPUS_CSV)
@@ -930,15 +934,26 @@ def test_local_onnx_graceful_fallback_when_disabled_or_missing(
         assert "PAS-002" in [p.passage_id for p in res]
 
         monkeypatch.setattr(settings, "LOCAL_ONNX_RETRIEVAL_ENABLED", True)
+        monkeypatch.setattr(settings, "LOCAL_RERANKER_ENABLED", True)
         monkeypatch.setattr(settings, "LOCAL_EMBEDDING_MODEL_DIR", "models/nonexistent-dir-xyz")
+        monkeypatch.setattr(settings, "LOCAL_RERANKER_MODEL_DIR", "models/nonexistent-rerank-xyz")
         reset_local_onnx_engines()
         assert get_local_onnx_embedder() is None
+        assert get_local_onnx_reranker() is None
         res_missing = svc.search_prefiltered_candidates(
             reader,
             HybridQuerySpec(query="Hiệu lực báo giá chuẩn tối đa bao nhiêu ngày?", top_k=5),
             corpus,
         )
         assert "PAS-002" in [p.passage_id for p in res_missing]
+        assert (
+            svc.search_prefiltered_candidates(
+                reader,
+                HybridQuerySpec(query="xyzzy_nonsense_token_99999 qwerty_unmatched_777", top_k=5),
+                corpus,
+            )
+            == []
+        )
     finally:
         reset_local_onnx_engines()
 

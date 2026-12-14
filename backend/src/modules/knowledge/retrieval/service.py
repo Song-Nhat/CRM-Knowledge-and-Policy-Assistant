@@ -1396,10 +1396,12 @@ class RetrievalService:
                     ),
                 )
                 return reranked[:limit]
-            if (
-                all_bm25_zero
-                and dense_sims
-                and max(dense_sims.values(), default=0.0) < settings.LOCAL_EMBEDDING_MIN_COSINE
+            if all_bm25_zero and (
+                not eff_vector_ranks
+                or (
+                    dense_sims
+                    and max(dense_sims.values(), default=0.0) < settings.LOCAL_EMBEDDING_MIN_COSINE
+                )
             ):
                 return []
 
