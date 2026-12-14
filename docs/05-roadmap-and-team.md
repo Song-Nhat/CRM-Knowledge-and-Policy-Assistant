@@ -77,7 +77,7 @@ git diff --staged
   - [ ] Task gắn đúng `<ISSUE-KEY>` và không lấn sang `O1` hay tính năng ngoài `Base Scope (M)`.
   - [ ] Đã chạy kiểm tra phù hợp: `.\dev.ps1 lint` & `.\dev.ps1 test` (hoặc `make lint test`).
   - [ ] Kiểm tra phân quyền `audience`, ngày hiệu lực `Asia/Ho_Chi_Minh`, trường trọng yếu xác định và hành vi Fail-Closed / Hold.
-  - [ ] Tuyệt đối **không commit** `.env`, secret/API key, dữ liệu khách hàng thật, log PII hoặc bộ **`100 Sealed`**.
+  - [ ] Tuyệt đối **không commit** `.env`, secret/API key, trọng số mô hình `.onnx`, dữ liệu khách hàng thật, log PII hoặc bộ **`100 Sealed`**.
   - [ ] `git status --short` và `git diff --staged` chỉ chứa các tệp thuộc đúng phạm vi task.
 
 ### 3.3 Quy trình Pull Request & Code Review
