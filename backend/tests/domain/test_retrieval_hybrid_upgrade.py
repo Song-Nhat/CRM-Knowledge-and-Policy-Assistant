@@ -911,7 +911,11 @@ def test_local_onnx_graceful_fallback_when_disabled_or_missing(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Disabling local ONNX or pointing to a missing dir degrades cleanly to lexical retrieval."""
-    from src.ai_gateway.local_onnx import get_local_onnx_embedder, reset_local_onnx_engines
+    from src.ai_gateway.local_onnx import (
+        get_local_onnx_embedder,
+        get_local_onnx_reranker,
+        reset_local_onnx_engines,
+    )
     from src.config import settings
 
     corpus = load_corpus_passages_csv(G1_CORPUS_CSV)
@@ -930,15 +934,26 @@ def test_local_onnx_graceful_fallback_when_disabled_or_missing(
         assert "PAS-002" in [p.passage_id for p in res]
 
         monkeypatch.setattr(settings, "LOCAL_ONNX_RETRIEVAL_ENABLED", True)
+        monkeypatch.setattr(settings, "LOCAL_RERANKER_ENABLED", True)
         monkeypatch.setattr(settings, "LOCAL_EMBEDDING_MODEL_DIR", "models/nonexistent-dir-xyz")
+        monkeypatch.setattr(settings, "LOCAL_RERANKER_MODEL_DIR", "models/nonexistent-rerank-xyz")
         reset_local_onnx_engines()
         assert get_local_onnx_embedder() is None
+        assert get_local_onnx_reranker() is None
         res_missing = svc.search_prefiltered_candidates(
             reader,
             HybridQuerySpec(query="Hiệu lực báo giá chuẩn tối đa bao nhiêu ngày?", top_k=5),
             corpus,
         )
         assert "PAS-002" in [p.passage_id for p in res_missing]
+        assert (
+            svc.search_prefiltered_candidates(
+                reader,
+                HybridQuerySpec(query="xyzzy_nonsense_token_99999 qwerty_unmatched_777", top_k=5),
+                corpus,
+            )
+            == []
+        )
     finally:
         reset_local_onnx_engines()
 
@@ -1247,3 +1262,404 @@ async def test_hard_paraphrase_benchmark_100_recall_and_zero_cc() -> None:
     assert (
         report.recall_at_5 >= min_recall
     ), f"hard_100 R@5={report.recall_at_5:.4f} < {min_recall:.2f}"
+
+
+def test_stage2_reranker_promotes_rank25_and_enforces_universal_floor_and_code_safety(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """T008: Stage-2 promotes rank-25 gold, protects exact codes, and fails closed on OOS BM25>0."""
+    import ast
+
+    from src.ai_gateway import local_onnx
+    from src.config import settings
+
+    # T007 architectural boundary: zero upward imports from src.modules.* in local_onnx.py
+    tree = ast.parse(Path(local_onnx.__file__).read_text(encoding="utf-8"))
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom) and node.module:
+            assert not node.module.startswith("src.modules")
+        elif isinstance(node, ast.Import):
+            for alias in node.names:
+                assert not alias.name.startswith("src.modules")
+
+    # T007 strict lazy-load: importing src.main must not allocate ONNX singletons
+    local_onnx.reset_local_onnx_engines()
+    import src.main  # noqa: F401
+
+    assert local_onnx._EMBEDDER_INSTANCE is None
+    assert local_onnx._RERANKER_INSTANCE is None
+
+    svc = RetrievalService()
+    reader = _reader()
+    # Build 26 passages where PAS-025 ranks low in Stage-1 but wins Stage-2 reranking
+    distractors = [
+        _passage(
+            f"PAS-D{i:02d}",
+            f"Quy định chiết khấu chung số {i}",
+            "Chiết khấu thương mại tiêu chuẩn được áp dụng trên đơn hàng từ đầu đến cuối kỳ.",
+        )
+        for i in range(1, 26)
+    ]
+    gold = _passage(
+        "PAS-025",
+        "Hồ sơ pháp lý bổ sung",
+        "Khách hàng cần cung cấp chứng từ xác nhận hợp lệ trước khi kích hoạt.",
+        clause_ref="QBG-01-08",
+    )
+    gold_cf = _passage(
+        "PAS-012",
+        "Cập nhật liên hệ",
+        "Áp dụng quy trình Critical Field CF-005 khi đổi email nhận hóa đơn.",
+    )
+    pool = [*distractors, gold, gold_cf]
+
+    monkeypatch.setattr(settings, "LOCAL_ONNX_RETRIEVAL_ENABLED", False)
+    monkeypatch.setattr(settings, "LOCAL_RERANKER_ENABLED", True)
+    monkeypatch.setattr(settings, "RETRIEVAL_RERANK_CANDIDATES", 80)
+
+    def _promote_rank25(query: str, candidates):
+        _ = query
+        ranks = {}
+        logits = {}
+        ordered = sorted(
+            candidates,
+            key=lambda p: (0 if p.passage_id == "PAS-025" else 1, p.passage_id),
+        )
+        for idx, p in enumerate(ordered, start=1):
+            ranks[p.passage_id] = idx
+            logits[p.passage_id] = 4.5 if p.passage_id == "PAS-025" else -4.0
+        return ranks, logits
+
+    monkeypatch.setattr(svc, "_rerank_with_cross_encoder", _promote_rank25)
+    res = svc.search_prefiltered_candidates(
+        reader,
+        HybridQuerySpec(query="chiết khấu thương mại xác nhận chứng từ", top_k=5),
+        pool,
+    )
+    assert res and res[0].passage_id == "PAS-025"
+
+    # Universal floor: even with BM25 > 0 ("được", "trên", "từ", "đến"), negative logits fail closed
+    def _all_low_logits(query: str, candidates):
+        _ = query
+        return (
+            {p.passage_id: idx for idx, p in enumerate(candidates, start=1)},
+            {p.passage_id: -6.5 for p in candidates},
+        )
+
+    monkeypatch.setattr(svc, "_rerank_with_cross_encoder", _all_low_logits)
+    assert (
+        svc.search_prefiltered_candidates(
+            reader,
+            HybridQuerySpec(
+                query="trời nắng trên 35 độ từ sáng đến chiều đá bóng được không",
+                top_k=5,
+            ),
+            pool,
+        )
+        == []
+    )
+
+    # Exact code queries (PAS-012, QBG-01-08, CF-005) are protected even if reranker logits are low
+    for code_query, expected_pid in (
+        ("PAS-012", "PAS-012"),
+        ("QBG-01-08", "PAS-025"),
+        ("CF-005", "PAS-012"),
+    ):
+        code_res = svc.search_prefiltered_candidates(
+            reader,
+            HybridQuerySpec(query=code_query, top_k=5),
+            pool,
+        )
+        assert code_res and code_res[0].passage_id == expected_pid
+
+    # Dual-signal guard when bm25 > 0 and dense_sims are present:
+    # - dense below LOCAL_EMBEDDING_MIN_COSINE + low logit + low BM25 -> fail closed []
+    # - dense at/above LOCAL_EMBEDDING_MIN_COSINE + low logit -> returns ranked candidates
+    # - unaccented query with high BM25 (>= 15.0) + low neural scores -> returns ranked candidates
+    monkeypatch.setattr(settings, "LOCAL_EMBEDDING_MIN_COSINE", 0.825)
+    bm25_pos = {"PAS-025": 2.0, "PAS-012": 1.5}
+    trgm_zero = {"PAS-025": 0.0, "PAS-012": 0.0}
+    assert (
+        svc._fuse_and_sort_ranked(
+            prefiltered=[gold, gold_cf],
+            bm25_scores=bm25_pos,
+            trgm_scores=trgm_zero,
+            vector_ranks={"PAS-025": 1, "PAS-012": 2},
+            dense_sims={"PAS-025": 0.810, "PAS-012": 0.790},
+            neural_query="câu hỏi ngoài phạm vi được trên từ đến",
+            raw_query="câu hỏi ngoài phạm vi được trên từ đến",
+            query_terms={"phạm", "vi"},
+            top_k=5,
+        )
+        == []
+    )
+    valid_indirect = svc._fuse_and_sort_ranked(
+        prefiltered=[gold, gold_cf],
+        bm25_scores=bm25_pos,
+        trgm_scores=trgm_zero,
+        vector_ranks={"PAS-025": 1, "PAS-012": 2},
+        dense_sims={"PAS-025": 0.844, "PAS-012": 0.820},
+        neural_query="paraphrase gián tiếp hợp lệ",
+        raw_query="paraphrase gián tiếp hợp lệ",
+        query_terms={"hợp", "lệ"},
+        top_k=5,
+    )
+    assert [p.passage_id for p in valid_indirect] == ["PAS-025", "PAS-012"]
+    unaccented_high_bm25 = svc._fuse_and_sort_ranked(
+        prefiltered=[gold, gold_cf],
+        bm25_scores={"PAS-025": 24.0, "PAS-012": 18.0},
+        trgm_scores=trgm_zero,
+        vector_ranks={"PAS-025": 1, "PAS-012": 2},
+        dense_sims={"PAS-025": 0.814, "PAS-012": 0.795},
+        neural_query="khach goi luc 20 gio toi nho sua gap email",
+        raw_query="khach goi luc 20 gio toi nho sua gap email",
+        query_terms={"email", "gap"},
+        top_k=5,
+    )
+    assert [p.passage_id for p in unaccented_high_bm25] == ["PAS-025", "PAS-012"]
+
+    # Zero-lexical off-topic with weak neural confirmation (dense < 0.85 & logit < 0) fails closed
+    def _weak_negative_rerank(query: str, candidates):
+        _ = query
+        return (
+            {p.passage_id: idx for idx, p in enumerate(candidates, start=1)},
+            {p.passage_id: -2.28 for p in candidates},
+        )
+
+    monkeypatch.setattr(svc, "_rerank_with_cross_encoder", _weak_negative_rerank)
+    assert (
+        svc._fuse_and_sort_ranked(
+            prefiltered=[gold, gold_cf],
+            bm25_scores={"PAS-025": 0.0, "PAS-012": 0.0},
+            trgm_scores=trgm_zero,
+            vector_ranks={"PAS-025": 1, "PAS-012": 2},
+            dense_sims={"PAS-025": 0.838, "PAS-012": 0.810},
+            neural_query="quy định hoàn thuế xuất nhập khẩu châu âu",
+            raw_query="quy định hoàn thuế xuất nhập khẩu châu âu",
+            query_terms={"thuế", "châu"},
+            top_k=5,
+        )
+        == []
+    )
+    monkeypatch.setattr(svc, "_rerank_with_cross_encoder", _all_low_logits)
+
+    # Specific non-PAS structured code (QBG-01-08) receives +0.50 boost even against high logits
+    def _distractor_higher_logit(query: str, candidates):
+        _ = query
+        ordered = sorted(
+            candidates,
+            key=lambda p: (1 if p.passage_id == "PAS-025" else 0, p.passage_id),
+        )
+        ranks = {p.passage_id: idx for idx, p in enumerate(ordered, start=1)}
+        logits = {p.passage_id: (-1.0 if p.passage_id == "PAS-025" else 2.5) for p in candidates}
+        return ranks, logits
+
+    monkeypatch.setattr(svc, "_rerank_with_cross_encoder", _distractor_higher_logit)
+    code_qbg = svc.search_prefiltered_candidates(
+        reader,
+        HybridQuerySpec(query="QBG-01-08", top_k=5),
+        [gold_cf, distractors[0], gold],
+    )
+    assert code_qbg and code_qbg[0].passage_id == "PAS-025"
+
+    # Length-sorted batching in LocalOnnxReranker.score_pairs maps logits back to input order
+    class _FakeTokenizer:
+        def encode_batch(self, batch):
+            return [
+                type("Enc", (), {"ids": [1, 2], "attention_mask": [1, 1], "type_ids": [0, 0]})()
+                for _ in batch
+            ]
+
+    class _FakeSession:
+        def run(self, _outputs, feed):
+            import numpy as np
+
+            batch_n = len(feed["input_ids"])
+            # Score sequentially by batch call order so swapped lengths would invert if unmapped
+            return [np.asarray([[0.0, float(idx + 1)] for idx in range(batch_n)], dtype=np.float32)]
+
+    reranker_stub = local_onnx.LocalOnnxReranker.__new__(local_onnx.LocalOnnxReranker)
+    reranker_stub._np = __import__("numpy")
+    reranker_stub._session = _FakeSession()
+    reranker_stub._input_names = {"input_ids", "attention_mask", "token_type_ids"}
+    reranker_stub._tokenizer = _FakeTokenizer()
+    reranker_stub._lock = __import__("threading").Lock()
+
+    long_p = " ".join(["dài"] * 10)
+    short_p = "ngắn"
+    captured_chunks: list[list[int]] = []
+
+    orig_encode = reranker_stub._tokenizer.encode_batch
+
+    def _spy_encode(batch):
+        captured_chunks.append([len(pair[1]) for pair in batch])
+        return orig_encode(batch)
+
+    reranker_stub._tokenizer.encode_batch = _spy_encode
+    passages_mixed = [long_p] * 2 + [short_p] * 8
+    mapped = reranker_stub.score_pairs("truy vấn", passages_mixed)
+    assert mapped is not None and len(mapped) == 10
+    # Batch 0 runs all 8 short passages first -> gets logits [1..8] mapped to indices 2..9
+    assert captured_chunks[0] == [len(short_p)] * 8
+    assert mapped[2:] == [float(i) for i in range(1, 9)]
+    assert mapped[:2] == [1.0, 2.0]
+
+
+def test_expanded_rerank_pool_zero_governance_leakage(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """T009: PAS-039/040/044/049 and b2b<->b2c mismatches never enter Stage-2 reranker at K=80."""
+    from src.config import settings
+
+    corpus = load_corpus_passages_csv(G1_CORPUS_CSV)
+    svc = RetrievalService()
+    reader = _reader()
+    seen_candidate_ids: list[set[str]] = []
+
+    monkeypatch.setattr(settings, "LOCAL_ONNX_RETRIEVAL_ENABLED", False)
+    monkeypatch.setattr(settings, "LOCAL_RERANKER_ENABLED", True)
+    monkeypatch.setattr(settings, "RETRIEVAL_RERANK_CANDIDATES", 80)
+
+    def _spy_rerank(query: str, candidates):
+        _ = query
+        seen_candidate_ids.append({p.passage_id for p in candidates})
+        return (
+            {p.passage_id: idx for idx, p in enumerate(candidates, start=1)},
+            {p.passage_id: 2.0 for p in candidates},
+        )
+
+    monkeypatch.setattr(svc, "_rerank_with_cross_encoder", _spy_rerank)
+
+    queries = [
+        (
+            "Sàn biên lợi nhuận gộp nội bộ Gross Margin Floor Sales Manager",
+            "company:SN;branch:all;role:sales;customer_category:b2b",
+        ),
+        (
+            "Bảng chiết khấu bậc thang Đại lý Cấp 1 Phụ lục B1",
+            "company:SN;branch:all;role:sales;customer_category:distributor_tier1",
+        ),
+        (
+            "Chính sách Báo giá 2027 Ngưỡng đơn hàng lớn 1,5 tỷ VND",
+            "company:SN;branch:all;role:sales;customer_category:b2b",
+        ),
+        (
+            "Chương trình khuyến mãi chiết khấu nhanh Q3/2026 8%",
+            "company:SN;branch:all;role:sales;customer_category:b2b",
+        ),
+        (
+            "Ngưỡng chiết khấu cơ bản đơn hàng B2B 5%",
+            "company:SN;branch:all;role:sales;customer_category:b2c",
+        ),
+    ]
+    for q, scope in queries:
+        res = svc.search_prefiltered_candidates(
+            reader,
+            HybridQuerySpec(
+                query=q,
+                governing_date=datetime(2026, 11, 15).date(),
+                scope_filter=scope,
+                top_k=8,
+            ),
+            corpus,
+        )
+        res_ids = {p.passage_id for p in res}
+        assert not (res_ids & {"PAS-039", "PAS-040", "PAS-044", "PAS-049"})
+
+    for batch in seen_candidate_ids:
+        assert not (batch & {"PAS-039", "PAS-040", "PAS-044", "PAS-049"})
+    # Final b2c query must also exclude b2b-only passages like PAS-004 before reranking
+    if len(seen_candidate_ids) == 5:
+        assert "PAS-004" not in seen_candidate_ids[-1]
+
+
+def test_t011_boilerplate_stripping_rsplit_title_immutability_and_no_prefix_leak(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """T011: Boilerplate stripped in indexed/neural text; multi-dash rsplit; no E5 prefix."""
+    from src.ai_gateway import local_onnx
+    from src.config import settings
+    from src.modules.knowledge.retrieval.service import _index_passage_lexical
+
+    raw_content = (
+        "Áp dụng chiết khấu từ 5% đến 15% trên bảng giá niêm yết. "
+        "[Dữ liệu giả lập phục vụ đồ án]"
+    )
+    p_zero_dash = _passage(
+        "PAS-D0",
+        "[Hợp đồng khung B2B] Điều khoản chiết khấu cố định",
+        raw_content,
+        scope="company:SN;branch:all;role:sales;customer_group:b2b",
+    )
+    p_one_dash = _passage(
+        "PAS-D1",
+        "Chính sách Báo giá - Cập nhật Email nhận hóa đơn",
+        raw_content,
+        scope="company:SN;branch:all;role:crm;customer_group:b2b",
+    )
+    p_two_dash = _passage(
+        "PAS-D2",
+        "[Tương lai v2.0 - Scheduled] Chính sách Báo giá 2027 - Ngưỡng đơn hàng lớn",
+        raw_content,
+        scope="company:SN;branch:all;role:sales;customer_group:b2b",
+    )
+
+    # Verify rsplit(" - ", 1) weighting across 0, 1, and >=2 dashes and boilerplate stripping
+    tf0, _, _, comb0, _ = _index_passage_lexical(
+        "Đ1", "POL-001", p_zero_dash.title, p_zero_dash.content
+    )
+    tf1, _, _, comb1, _ = _index_passage_lexical(
+        "Đ2", "POL-002", p_one_dash.title, p_one_dash.content
+    )
+    tf2, _, _, comb2, _ = _index_passage_lexical(
+        "Đ3", "POL-001", p_two_dash.title, p_two_dash.content
+    )
+    assert "[dữ liệu giả lập" not in comb0
+    assert "[dữ liệu giả lập" not in comb1
+    assert "[dữ liệu giả lập" not in comb2
+    assert tf0.get("khung", 0.0) == pytest.approx(3.0)
+    assert tf1.get("báo", 0.0) == pytest.approx(1.0)
+    assert tf1.get("email", 0.0) == pytest.approx(3.0)
+    assert tf2.get("scheduled", 0.0) == pytest.approx(1.0)
+    assert tf2.get("ngưỡng", 0.0) == pytest.approx(3.0)
+    # Boundary stopwords ("từ", "đến", "trên", "được") preserved in body/query tokenization
+    assert "từ" in tf0 and "đến" in tf0 and "trên" in tf0
+
+    # Verify _contextual_passage_text strips boilerplate, adds scope labels, and has no "passage: "
+    ctx = RetrievalService._contextual_passage_text(p_one_dash)
+    assert "[Dữ liệu giả lập" not in ctx
+    assert "Quản trị CRM" in ctx
+    assert not ctx.startswith("passage:")
+
+    # Verify score_pairs receives neither "query: " nor "passage: " and content stays immutable
+    captured_pairs: list[tuple[str, list[str]]] = []
+
+    class _SpyReranker:
+        def score_pairs(self, query: str, passages: list[str]) -> list[float]:
+            captured_pairs.append((query, list(passages)))
+            return [2.0 for _ in passages]
+
+    monkeypatch.setattr(settings, "LOCAL_ONNX_RETRIEVAL_ENABLED", False)
+    monkeypatch.setattr(settings, "LOCAL_RERANKER_ENABLED", True)
+    monkeypatch.setattr(
+        "src.modules.knowledge.retrieval.service.get_local_onnx_reranker",
+        lambda: _SpyReranker(),
+    )
+
+    svc = RetrievalService()
+    svc.search_prefiltered_candidates(
+        _reader(),
+        HybridQuerySpec(query="chiết khấu từ 5% đến 15%", top_k=5),
+        [p_zero_dash, p_one_dash, p_two_dash],
+    )
+    assert p_zero_dash.content == raw_content
+    assert p_one_dash.content == raw_content
+    assert p_two_dash.content == raw_content
+    assert len(captured_pairs) == 1
+    q_sent, p_sent = captured_pairs[0]
+    assert not q_sent.startswith("query:")
+    assert all(not item.startswith("passage:") for item in p_sent)
+    assert all("[Dữ liệu giả lập" not in item for item in p_sent)
+    assert local_onnx._RERANKER_INSTANCE is None
+
+

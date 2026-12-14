@@ -31,7 +31,7 @@
     },
     {
       "name": "mmarco-minilm-reranker",
-      "required": false,
+      "required": true,
       "role": "cross_encoder",
       "repo_id": "cross-encoder/mmarco-mMiniLMv2-L12-H384-v1",
       "revision": "main",

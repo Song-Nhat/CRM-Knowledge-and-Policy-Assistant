@@ -25,7 +25,12 @@ from src.modules.knowledge.schemas import PassageSummary
 from src.shared.auth import AuthenticatedUser, check_policy_audience
 from src.shared.contracts import HybridQuerySpec
 from src.shared.enums import PolicyLifecycleStatus, UserRole
-from src.shared.scope import compute_soft_scope_overlap, scope_matches_filter
+from src.shared.scope import (
+    SCOPE_LABELS_VI,
+    compute_soft_scope_overlap,
+    parse_scope_6dim,
+    scope_matches_filter,
+)
 from src.shared.vn_glossary import (
     VIETNAMESE_CRM_SYNONYMS,
     VIETNAMESE_DOMAIN_PARAPHRASES,
@@ -104,6 +109,22 @@ _STRUCTURED_CODE_RE = re.compile(
     r"\b(?:[a-z]{2,8}-\d{1,3}(?:-[a-z0-9]{1,6})?|ex-d)\b",
     re.IGNORECASE,
 )
+_EXACT_PAS_ID_RE = re.compile(r"\bpas-\d+\b", re.IGNORECASE)
+_EXACT_CODE_TOKEN_RE = re.compile(
+    r"\b(?:pas-\d+|cf-\d+|[a-z]{2,8}-\d{1,3}(?:-[a-z0-9]{1,6})?|ex-d)\b",
+    re.IGNORECASE,
+)
+_SYNTHETIC_BOILERPLATE_RE = re.compile(
+    r"\s*\[Dữ liệu giả lập phục vụ đồ án\]\s*",
+    re.IGNORECASE,
+)
+
+
+def _strip_synthetic_boilerplate(text: str) -> str:
+    """Strip corpus benchmark marker from indexed/neural text without mutating source objects."""
+    return _SYNTHETIC_BOILERPLATE_RE.sub(" ", text).strip()
+
+
 _VN_STOPWORDS: frozenset[str] = frozenset(
     {
         "là",
@@ -116,7 +137,6 @@ _VN_STOPWORDS: frozenset[str] = frozenset(
         "trong",
         "khi",
         "thì",
-        "được",
         "có",
         "tại",
         "nào",
@@ -124,8 +144,6 @@ _VN_STOPWORDS: frozenset[str] = frozenset(
         "thế",
         "sao",
         "về",
-        "từ",
-        "đến",
         "một",
         "này",
         "đó",
@@ -137,7 +155,6 @@ _VN_STOPWORDS: frozenset[str] = frozenset(
         "mấy",
         "cần",
         "phải",
-        "trên",
         "theo",
         "gì",
         "ra",
@@ -148,15 +165,12 @@ _VN_STOPWORDS: frozenset[str] = frozenset(
         "nhung",
         "voi",
         "thi",
-        "duoc",
         "co",
         "tai",
         "nao",
         "nhu",
         "the",
         "ve",
-        "tu",
-        "den",
         "mot",
         "nay",
         "do",
@@ -166,7 +180,6 @@ _VN_STOPWORDS: frozenset[str] = frozenset(
         "may",
         "can",
         "phai",
-        "tren",
         "gi",
     }
 )
@@ -240,19 +253,27 @@ def _index_passage_lexical(
     content: str,
 ) -> tuple[dict[str, float], dict[str, float], float, str, str]:
     """Cache pure text-derived lexical structures per immutable passage text."""
+    clean_content = _strip_synthetic_boilerplate(content)
     clause_toks = _tokenize_words(clause_ref)
     source_codes = [
         m.group(0).lower()
         for m in _STRUCTURED_CODE_RE.finditer(unicodedata.normalize("NFC", source_ref).lower())
     ]
-    title_toks = _tokenize_words(title)
-    body_toks = _tokenize_words(content)
+    title_parts = title.rsplit(" - ", maxsplit=1)
+    if len(title_parts) == 2:
+        prefix_toks = _tokenize_words(title_parts[0])
+        subtitle_toks = _tokenize_words(title_parts[1])
+    else:
+        prefix_toks = []
+        subtitle_toks = _tokenize_words(title)
+    body_toks = _tokenize_words(clean_content)
 
     exact_tf: dict[str, float] = {}
     for field_toks, field_w in (
         (clause_toks, 3.0),
         (source_codes, 2.5),
-        (title_toks, 2.5),
+        (prefix_toks, 1.0),
+        (subtitle_toks, 3.0),
         (body_toks, 1.0),
     ):
         for tok in field_toks:
@@ -264,8 +285,10 @@ def _index_passage_lexical(
         if folded:
             unaccent_tf[folded] = unaccent_tf.get(folded, 0.0) + weight
 
-    doc_length = max(1.0, float(len(clause_toks) + len(title_toks) + len(body_toks)))
-    combined_exact = unicodedata.normalize("NFC", f"{clause_ref} {title} {content}").lower()
+    doc_length = max(
+        1.0, float(len(clause_toks) + len(prefix_toks) + len(subtitle_toks) + len(body_toks))
+    )
+    combined_exact = unicodedata.normalize("NFC", f"{clause_ref} {title} {clean_content}").lower()
     combined_folded = _strip_vietnamese_diacritics(combined_exact)
     return exact_tf, unaccent_tf, doc_length, combined_exact, combined_folded
 
@@ -727,7 +750,7 @@ class RetrievalService:
                 allow_unaccent_folding=_is_predominantly_unaccented_query(spec.query),
             )
         )
-        neural_query = self._neural_query_text(spec.query, normalized)
+        neural_query = self._neural_query_text(spec.query, normalized, expanded)
         dense_sims: dict[str, float] = {}
         if query_embedding is not None:
             vector_ranks = await self._compute_vector_ranks(db, prefiltered, query_embedding)
@@ -758,13 +781,46 @@ class RetrievalService:
 
     @staticmethod
     def _contextual_passage_text(passage: PassageSummary) -> str:
-        return f"{passage.title} | {passage.clause_ref}\n{passage.content}"
+        clean_content = _strip_synthetic_boilerplate(passage.content)
+        scope_dims = parse_scope_6dim(passage.scope)
+        scope_tags: list[str] = []
+        for dim in ("role", "customer_group", "product", "transaction_scope"):
+            for val in sorted(scope_dims.get(dim, ())):
+                label = SCOPE_LABELS_VI.get(val)
+                if label and label not in scope_tags:
+                    scope_tags.append(label)
+        header = f"{passage.title} | {passage.clause_ref}"
+        if scope_tags:
+            header = f"{header} | {', '.join(scope_tags[:4])}"
+        return f"{header}\n{clean_content}"
 
     @staticmethod
-    def _neural_query_text(raw_query: str, normalized_query: str) -> str:
-        if _is_predominantly_unaccented_query(raw_query):
-            return normalized_query
-        return re.sub(r"\s+", " ", unicodedata.normalize("NFC", raw_query).strip())
+    def _neural_query_text(
+        raw_query: str,
+        normalized_query: str,
+        expanded_terms: Sequence[str] = (),
+    ) -> str:
+        base = (
+            normalized_query
+            if _is_predominantly_unaccented_query(raw_query)
+            else re.sub(r"\s+", " ", unicodedata.normalize("NFC", raw_query).strip())
+        )
+        alpha_toks = [
+            tok
+            for tok in _WORD_TOKEN_RE.findall(raw_query)
+            if any(ch.isalpha() for ch in tok)
+        ]
+        if (
+            len(alpha_toks) == 1
+            and alpha_toks[0].lower() in VIETNAMESE_CRM_SYNONYMS
+            and expanded_terms
+        ):
+            return expanded_terms[0].strip()
+        if len(alpha_toks) <= 2 and expanded_terms:
+            primary_exp = expanded_terms[0].strip()
+            if primary_exp and primary_exp.lower() not in base.lower():
+                return f"{base} {primary_exp}"
+        return base
 
     @staticmethod
     def _compute_local_dense_scores(
@@ -930,6 +986,10 @@ class RetrievalService:
                 if tok.isascii() and tok.isalpha() and len(tok) >= 3 and df_exact.get(tok, 0) == 0
             }
 
+        pas_query_ids = {
+            m.group(0).lower() for m in _EXACT_PAS_ID_RE.finditer(normalized_query)
+        }
+
         for idx, p in enumerate(prefiltered):
             pid = p.passage_id
             exact_tf, unaccent_tf, dl, hay_exact, hay_folded = doc_lex[idx]
@@ -974,7 +1034,13 @@ class RetrievalService:
                     phrase_boost += ph_w * idf_p * 0.35
 
             unaccent_weight = 0.70 if use_unaccent else 1.0
-            raw_bm25 = exact_score + (unaccent_weight * unaccent_score) + phrase_boost
+            exact_pid_boost = 25.0 if pid.lower() in pas_query_ids else 0.0
+            raw_bm25 = (
+                exact_score
+                + (unaccent_weight * unaccent_score)
+                + phrase_boost
+                + exact_pid_boost
+            )
             bm25_scores[pid] = raw_bm25
             soft_scope_scores[pid] = (
                 compute_soft_scope_overlap(
@@ -1135,14 +1201,16 @@ class RetrievalService:
             and bool(query_terms)
             and all(score <= 0.0 for score in bm25_scores.values())
         )
+        reranker_active = bool(settings.LOCAL_RERANKER_ENABLED and allow_rerank and neural_query)
         if all_bm25_zero:
-            if not vector_ranks:
+            if not vector_ranks and not reranker_active:
                 return []
             raw_toks = _tokenize_words(raw_query or neural_query, drop_stopwords=True)
             if len(raw_toks) <= 1 and (not raw_toks or len(raw_toks[0]) <= 3):
                 return []
             if (
-                dense_sims
+                not reranker_active
+                and dense_sims
                 and max(dense_sims.values(), default=0.0) < settings.LOCAL_EMBEDDING_MIN_COSINE
             ):
                 return []
@@ -1230,38 +1298,112 @@ class RetrievalService:
         rerank_n = min(len(stage1_ranked), max(limit, int(settings.RETRIEVAL_RERANK_CANDIDATES)))
         stage1_top = stage1_ranked[:rerank_n]
 
-        if settings.LOCAL_RERANKER_ENABLED and allow_rerank and neural_query and stage1_top:
+        if reranker_active and stage1_top:
             rerank_ranks, rerank_logits = self._rerank_with_cross_encoder(neural_query, stage1_top)
-            if (
-                all_bm25_zero
-                and rerank_logits
-                and max(rerank_logits.values()) < settings.LOCAL_RERANKER_MIN_LOGIT
-            ):
-                return []
-            if rerank_ranks:
+            if rerank_ranks and rerank_logits:
+                code_tokens = {
+                    m.group(0).lower()
+                    for m in _EXACT_CODE_TOKEN_RE.finditer(f"{raw_query} {neural_query}")
+                }
+                exact_pid_hits = {
+                    p.passage_id for p in stage1_top if p.passage_id.lower() in code_tokens
+                }
+                exact_code_hits = set(exact_pid_hits)
+                if code_tokens:
+                    code_patterns = [
+                        re.compile(rf"(?<!\w){re.escape(tok)}(?!\w)", re.IGNORECASE)
+                        for tok in code_tokens
+                    ]
+                    for p in stage1_top:
+                        if p.passage_id in exact_code_hits:
+                            continue
+                        haystack = f"{p.clause_ref} {p.source_ref} {p.title} {p.content}"
+                        if any(pat.search(haystack) for pat in code_patterns):
+                            exact_code_hits.add(p.passage_id)
+                has_exact_code_hit = bool(exact_code_hits)
+                max_rerank_logit = max(rerank_logits.values())
+                max_dense_sim = max(sim_map.values(), default=0.0)
+                dense_confirms_relevance = (
+                    not all_bm25_zero
+                    and bool(sim_map)
+                    and max_dense_sim >= settings.LOCAL_EMBEDDING_MIN_COSINE
+                )
+                lexical_confirms_relevance = (
+                    (_is_predominantly_unaccented_query(raw_query) and max_bm25 >= 15.0)
+                    or (max_bm25 >= 22.0)
+                )
+                zero_lexical_weak_neural = (
+                    all_bm25_zero
+                    and max_rerank_logit < 0.0
+                    and (not sim_map or max_dense_sim < 0.85)
+                )
+                if (
+                    not has_status_filter
+                    and not has_exact_code_hit
+                    and (
+                        zero_lexical_weak_neural
+                        or (
+                            max_rerank_logit < settings.LOCAL_RERANKER_MIN_LOGIT
+                            and not dense_confirms_relevance
+                            and not lexical_confirms_relevance
+                        )
+                    )
+                ):
+                    return []
+
+                max_stage1 = max((stage1_scores[p.passage_id] for p in stage1_top), default=0.0)
+                stage1_denom = max(max_stage1, 1e-6)
                 final_scores: dict[str, float] = {}
                 for p in stage1_top:
                     pid = p.passage_id
                     logit = rerank_logits[pid]
                     clamped = max(-20.0, min(20.0, logit))
-                    sig = 1.0 / (1.0 + math.exp(-clamped))
+                    rerank_prob = 1.0 / (1.0 + math.exp(-clamped))
+                    r_rank = max(1, int(rerank_ranks[pid]))
+                    rerank_rrf = 13.0 / (12.0 + r_rank)
+                    stage1_norm = stage1_scores[pid] / stage1_denom
+                    soft_scope = scope_map.get(pid, 0.0)
+                    exact_id_bonus = (
+                        0.50
+                        if (
+                            pid in exact_pid_hits
+                            or (pid in exact_code_hits and len(exact_code_hits) <= 5)
+                        )
+                        else 0.0
+                    )
+                    stage1_consensus_bonus = (
+                        0.22
+                        if (fts_ranks.get(pid) == 1 and eff_vector_ranks.get(pid) == 1)
+                        else 0.0
+                    )
                     final_scores[pid] = (
-                        stage1_scores[pid]
-                        + (0.65 / (20 + rerank_ranks[pid]))
-                        + (0.02 * sig)
+                        exact_id_bonus
+                        + stage1_consensus_bonus
+                        + (0.62 * rerank_prob)
+                        + (0.18 * rerank_rrf)
+                        + (0.16 * stage1_norm)
+                        + (0.04 * soft_scope)
                     )
                 reranked = sorted(
                     stage1_top,
                     key=lambda p: (
                         -final_scores[p.passage_id],
                         -rerank_logits[p.passage_id],
+                        -stage1_scores[p.passage_id],
                         -sim_map.get(p.passage_id, 0.0),
                         -bm25_scores.get(p.passage_id, 0.0),
-                        -trgm_scores.get(p.passage_id, 0.0),
                         p.passage_id,
                     ),
                 )
                 return reranked[:limit]
+            if all_bm25_zero and (
+                not eff_vector_ranks
+                or (
+                    dense_sims
+                    and max(dense_sims.values(), default=0.0) < settings.LOCAL_EMBEDDING_MIN_COSINE
+                )
+            ):
+                return []
 
         return stage1_ranked[:limit]
 
@@ -1306,7 +1448,7 @@ class RetrievalService:
                 allow_unaccent_folding=_is_predominantly_unaccented_query(spec.query),
             )
         )
-        neural_query = self._neural_query_text(spec.query, normalized)
+        neural_query = self._neural_query_text(spec.query, normalized, expanded)
         vector_ranks, dense_sims = self._compute_local_dense_scores(neural_query, eligible)
 
         ranked = self._fuse_and_sort_ranked(

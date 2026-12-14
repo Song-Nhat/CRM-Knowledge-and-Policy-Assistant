@@ -101,7 +101,7 @@ def _make_ort_session(onnx_path: Path, ort_module: Any) -> Any:
     opts.inter_op_num_threads = 1
     opts.enable_cpu_mem_arena = False
     opts.enable_mem_pattern = False
-    opts.graph_optimization_level = ort_module.GraphOptimizationLevel.ORT_ENABLE_BASIC
+    opts.graph_optimization_level = ort_module.GraphOptimizationLevel.ORT_ENABLE_ALL
     opts.log_severity_level = 3
     return ort_module.InferenceSession(
         str(onnx_path),
@@ -248,13 +248,14 @@ class LocalOnnxReranker:
         if not cleaned_q or not passages:
             return None
         np = self._np
-        pairs = [(cleaned_q, _clean_nfc(p)) for p in passages]
-        scores: list[float] = []
+        indexed = [(idx, cleaned_q, _clean_nfc(p)) for idx, p in enumerate(passages)]
+        indexed.sort(key=lambda item: len(item[2]))
+        scores = [0.0] * len(passages)
 
         with self._lock:
-            for offset in range(0, len(pairs), _RERANK_BATCH_SIZE):
-                chunk = pairs[offset : offset + _RERANK_BATCH_SIZE]
-                encodings = self._tokenizer.encode_batch(chunk)
+            for offset in range(0, len(indexed), _RERANK_BATCH_SIZE):
+                chunk = indexed[offset : offset + _RERANK_BATCH_SIZE]
+                encodings = self._tokenizer.encode_batch([(q, text) for _, q, text in chunk])
                 feed: dict[str, Any] = {}
                 if "input_ids" in self._input_names:
                     feed["input_ids"] = np.asarray([enc.ids for enc in encodings], dtype=np.int64)
@@ -273,7 +274,8 @@ class LocalOnnxReranker:
                     batch_scores = logits[:, 0]
                 else:
                     batch_scores = logits.reshape(-1)
-                scores.extend(float(val) for val in batch_scores.tolist())
+                for (orig_idx, _, _), val in zip(chunk, batch_scores.tolist(), strict=True):
+                    scores[orig_idx] = float(val)
         return scores
 
 
