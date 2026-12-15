@@ -185,8 +185,23 @@ def test_app_profile_resolves_all_seven_services_with_sec04_locks() -> None:
 
 
 @pytest.mark.skipif(shutil.which("docker") is None, reason="Docker CLI is not installed")
-def test_gpu_compose_overlay_contract_isolates_cuda_to_single_backend_worker() -> None:
-    config = _resolved_config("app", compose_files=GPU_COMPOSE_FILES)
+def test_gpu_compose_overlay_contract_isolates_cuda_to_single_backend_worker(
+    tmp_path: Path,
+) -> None:
+    no_env = tmp_path / "ci_reset_env_file.yml"
+    no_env.write_text(
+        "services:\n"
+        "  backend:\n"
+        "    env_file: !reset []\n"
+        "  worker:\n"
+        "    env_file: !reset []\n"
+        "  beat:\n"
+        "    env_file: !reset []\n"
+        "  frontend:\n"
+        "    env_file: !reset []\n",
+        encoding="utf-8",
+    )
+    config = _resolved_config("app", compose_files=(*GPU_COMPOSE_FILES, "-f", str(no_env)))
     services = config["services"]
     be = services["backend"]
     assert be["environment"]["LOCAL_RERANKER_ENABLED"] == "true"
