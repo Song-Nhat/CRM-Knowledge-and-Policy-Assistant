@@ -99,8 +99,8 @@ def _make_ort_session(onnx_path: Path, ort_module: Any) -> Any:
     cpu_count = os.cpu_count() or 2
     opts.intra_op_num_threads = max(1, min(int(settings.LOCAL_ONNX_INTRA_THREADS), cpu_count))
     opts.inter_op_num_threads = 1
-    opts.enable_cpu_mem_arena = False
-    opts.enable_mem_pattern = False
+    opts.enable_cpu_mem_arena = True
+    opts.enable_mem_pattern = True
     opts.graph_optimization_level = ort_module.GraphOptimizationLevel.ORT_ENABLE_ALL
     opts.log_severity_level = 3
     return ort_module.InferenceSession(
@@ -309,21 +309,24 @@ def get_local_onnx_embedder() -> LocalOnnxEmbedder | None:
             return None
         if _EMBEDDER_INIT_ATTEMPTED:
             return _EMBEDDER_INSTANCE
-        _EMBEDDER_INIT_ATTEMPTED = True
         deps = _import_onnx_runtime()
         if deps is None:
+            _EMBEDDER_INIT_ATTEMPTED = True
             return None
         model_dir = _resolve_model_dir(
             settings.LOCAL_EMBEDDING_MODEL_DIR, "multilingual-e5-small"
         )
         if model_dir is None:
             logger.debug("local_onnx_embedder_dir_not_found")
+            _EMBEDDER_INIT_ATTEMPTED = True
             return None
         try:
             _EMBEDDER_INSTANCE = LocalOnnxEmbedder(model_dir, *deps)
         except Exception as exc:
             logger.warning("local_onnx_embedder_init_failed error=%s", type(exc).__name__)
             _EMBEDDER_INSTANCE = None
+        finally:
+            _EMBEDDER_INIT_ATTEMPTED = True
         return _EMBEDDER_INSTANCE
 
 
@@ -339,19 +342,22 @@ def get_local_onnx_reranker() -> LocalOnnxReranker | None:
             return None
         if _RERANKER_INIT_ATTEMPTED:
             return _RERANKER_INSTANCE
-        _RERANKER_INIT_ATTEMPTED = True
         deps = _import_onnx_runtime()
         if deps is None:
+            _RERANKER_INIT_ATTEMPTED = True
             return None
         model_dir = _resolve_model_dir(
             settings.LOCAL_RERANKER_MODEL_DIR, "mmarco-minilm-reranker"
         )
         if model_dir is None:
             logger.debug("local_onnx_reranker_dir_not_found")
+            _RERANKER_INIT_ATTEMPTED = True
             return None
         try:
             _RERANKER_INSTANCE = LocalOnnxReranker(model_dir, *deps)
         except Exception as exc:
             logger.warning("local_onnx_reranker_init_failed error=%s", type(exc).__name__)
             _RERANKER_INSTANCE = None
+        finally:
+            _RERANKER_INIT_ATTEMPTED = True
         return _RERANKER_INSTANCE

@@ -1663,7 +1663,7 @@ async def test_sanitized_miss_breakdown_all_11_buckets_and_20_plus_1_preservatio
                 "ANSWER",
             ]
         )
-        # 5. gold_in_eligible_ranked_9_plus (zero lexical overlap nonsense query against PAS-004)
+        # 5. eligible_but_absent_from_top8 (zero lexical overlap nonsense query against PAS-004)
         writer.writerow(
             [
                 "MB-RANK9",
@@ -1696,7 +1696,7 @@ async def test_sanitized_miss_breakdown_all_11_buckets_and_20_plus_1_preservatio
     assert mb["gold_excluded_by_date_or_lifecycle"] == 0
     assert mb["gold_excluded_by_scope"] == 1
     assert mb["gold_in_eligible_ranked_6_to_8"] == 0
-    assert mb["gold_in_eligible_ranked_9_plus"] == 1
+    assert mb["eligible_but_absent_from_top8"] == 1
     # Verify all 6 buckets are integers and sum exactly to total_misses
     bucket_sum = (
         mb["gold_not_in_corpus"]
@@ -1704,7 +1704,7 @@ async def test_sanitized_miss_breakdown_all_11_buckets_and_20_plus_1_preservatio
         + mb["gold_excluded_by_date_or_lifecycle"]
         + mb["gold_excluded_by_scope"]
         + mb["gold_in_eligible_ranked_6_to_8"]
-        + mb["gold_in_eligible_ranked_9_plus"]
+        + mb["eligible_but_absent_from_top8"]
     )
     assert bucket_sum == mb["total_misses"]
 

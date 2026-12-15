@@ -391,8 +391,13 @@ async def _run_cli(
     corpus_by_id = {p.passage_id: p for p in corpus}
     retrieval = RetrievalService()
 
-    async def _retrieve(user: AuthenticatedUser, spec: HybridQuerySpec) -> list[PassageSummary]:
-        return retrieval.search_prefiltered_candidates(user, spec, corpus)
+    async def _retrieve(
+        user: AuthenticatedUser,
+        spec: HybridQuerySpec,
+        *,
+        trace_sink: dict[str, object] | None = None,
+    ) -> list[PassageSummary]:
+        return retrieval.search_prefiltered_candidates(user, spec, corpus, trace_sink=trace_sink)
 
     harness = RagEvaluationHarness()
     if mode == "end_to_end":
@@ -460,14 +465,24 @@ async def _run_cli(
         )
         e2e_evaluated = False
 
-    req = report.to_run_request(release_gate=ReleaseGate.G2)
-    failures = EvaluationService().check_section8_thresholds(req)
-    if report.usable_cases == 0:
-        failures.insert(0, "ZERO_USABLE_CASES: 0 usable evaluation cases were processed.")
+    if mode == "retrieval_only":
+        failures = EvaluationService().check_layer_a_thresholds(
+            recall_at_5=report.recall_at_5,
+            critical_control_errors=report.critical_control_errors,
+            usable_cases=report.usable_cases,
+        )
+    else:
+        req = report.to_run_request(release_gate=ReleaseGate.G2)
+        failures = EvaluationService().check_section8_thresholds(req)
+        if report.usable_cases == 0:
+            failures.insert(0, "ZERO_USABLE_CASES: 0 usable evaluation cases were processed.")
 
     cases_filename = f"{partition.value}_cases_v2_2_sanitized.jsonl"
     diagnostics_filename = f"{partition.value}_diagnostics_sanitized.jsonl"
     aggregate_filename = f"{partition.value}_aggregate_sanitized.json"
+
+    def _opt_round(val: float | None) -> float | None:
+        return round(val, 4) if val is not None else None
 
     aggregate: dict[str, object] = {
         "rubric_version": "RUBRIC-G2-SEALED-V2.2",
@@ -483,17 +498,30 @@ async def _run_cli(
         "total_rows_loaded": report.total_rows_loaded,
         "usable_cases": report.usable_cases,
         "skipped_locked_cases": report.skipped_locked_cases,
+        "recall_denominator": report.recall_denominator,
+        "denominator_exclusion_reasons": dict(report.denominator_exclusion_reasons),
         "critical_control_errors": report.critical_control_errors,
-        "applicability_rate": round(report.applicability_rate, 4),
-        "grounding_rate": round(report.grounding_rate, 4),
-        "completeness_rate": round(report.completeness_rate, 4),
+        "applicability_rate": _opt_round(report.applicability_rate),
+        "grounding_rate": _opt_round(report.grounding_rate),
+        "completeness_rate": _opt_round(report.completeness_rate),
         "recall_at_5": round(report.recall_at_5, 4),
         "hit_at_8": round(report.hit_at_8, 4),
         "mrr": round(report.mrr, 4),
-        "usefulness_rate": round(report.usefulness_rate, 4),
-        "fabrication_on_unanswerable_rate": round(report.fabrication_on_unanswerable_rate, 4),
+        "usefulness_rate": _opt_round(report.usefulness_rate),
+        "fabrication_on_unanswerable_rate": _opt_round(report.fabrication_on_unanswerable_rate),
         "p95_latency_ms": round(report.p95_latency_ms, 2),
         "miss_breakdown": dict(report.miss_breakdown),
+        "retrieval_telemetry": dict(report.retrieval_telemetry),
+        "runtime_config_sanitized": {
+            "local_onnx_retrieval_enabled": bool(settings.LOCAL_ONNX_RETRIEVAL_ENABLED),
+            "local_reranker_enabled": bool(settings.LOCAL_RERANKER_ENABLED),
+            "rerank_candidates": int(settings.RETRIEVAL_RERANK_CANDIDATES),
+            "local_embedding_min_cosine": float(settings.LOCAL_EMBEDDING_MIN_COSINE),
+            "local_reranker_min_logit": float(settings.LOCAL_RERANKER_MIN_LOGIT),
+            "local_onnx_intra_threads": int(settings.LOCAL_ONNX_INTRA_THREADS),
+            "hf_hub_offline": os.getenv("HF_HUB_OFFLINE", ""),
+            "transformers_offline": os.getenv("TRANSFORMERS_OFFLINE", ""),
+        },
         "passed_thresholds": len(failures) == 0,
         "failed_criteria": failures,
         "generated_at_vn": datetime.now(VN_TZ).isoformat(),

@@ -7,6 +7,7 @@ RFP Section 8 quantitative gates and Chinese Wall partition isolation.
 from __future__ import annotations
 
 import csv
+import inspect
 import json
 import math
 import re
@@ -15,9 +16,10 @@ from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import date, datetime
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 from zoneinfo import ZoneInfo
 
+from src.config import settings
 from src.modules.answer.schemas import AnswerPackage, AnswerQueryRequest
 from src.modules.audit.evaluation.schemas import (
     CriticalControlCode,
@@ -148,15 +150,18 @@ class EvaluationHarnessReport:
     recall_at_5: float
     hit_at_8: float
     mrr: float
-    applicability_rate: float
-    grounding_rate: float
-    completeness_rate: float
-    usefulness_rate: float
-    fabrication_on_unanswerable_rate: float
+    applicability_rate: float | None
+    grounding_rate: float | None
+    completeness_rate: float | None
+    usefulness_rate: float | None
+    fabrication_on_unanswerable_rate: float | None
     p95_latency_ms: float
     prompt_version: str
     cases: tuple[EvaluationCaseOutcome, ...]
     miss_breakdown: dict[str, int] = field(default_factory=dict)
+    recall_denominator: int = 0
+    denominator_exclusion_reasons: dict[str, int] = field(default_factory=dict)
+    retrieval_telemetry: dict[str, Any] = field(default_factory=dict)
 
     def to_run_request(
         self,
@@ -176,12 +181,18 @@ class EvaluationHarnessReport:
             partition=self.partition,
             total_cases=max(1, min(200, self.usable_cases)),
             critical_control_errors=self.critical_control_errors,
-            applicability_rate=self.applicability_rate,
-            grounding_rate=self.grounding_rate,
-            completeness_rate=self.completeness_rate,
+            applicability_rate=(
+                self.applicability_rate if self.applicability_rate is not None else 0.0
+            ),
+            grounding_rate=self.grounding_rate if self.grounding_rate is not None else 0.0,
+            completeness_rate=self.completeness_rate if self.completeness_rate is not None else 0.0,
             recall_at_5=self.recall_at_5,
-            usefulness_rate=self.usefulness_rate,
-            fabrication_on_unanswerable_rate=self.fabrication_on_unanswerable_rate,
+            usefulness_rate=self.usefulness_rate if self.usefulness_rate is not None else 0.0,
+            fabrication_on_unanswerable_rate=(
+                self.fabrication_on_unanswerable_rate
+                if self.fabrication_on_unanswerable_rate is not None
+                else 0.0
+            ),
             notes=merged_notes[:2000],
         )
 
@@ -558,6 +569,44 @@ def _passage_allowed_by_lifecycle_and_date(
     return False
 
 
+def _classify_recall_denominator(
+    case: EvalCaseSpec,
+    effective_gold_ids: tuple[str, ...],
+    user: AuthenticatedUser,
+    corpus_by_id: Mapping[str, PassageSummary] | None,
+    *,
+    allow_historical: bool,
+) -> tuple[bool, str | None]:
+    """Return (in_denominator, exclusion_reason) for RFP Section 8 Recall@5 subset."""
+    if not effective_gold_ids:
+        return False, "no_effective_gold_ids"
+    if case.in_recall_subset is False:
+        return False, "excluded_by_in_recall_subset"
+    if corpus_by_id:
+        known = [corpus_by_id[pid] for pid in effective_gold_ids if pid in corpus_by_id]
+        if known:
+            target_date = case.governing_date or datetime.now(VN_TZ).date()
+            rbac_ok = [
+                p
+                for p in known
+                if check_policy_audience(user, p.audience)
+                and p.has_essential_attachments
+                and not p.is_tombstoned
+            ]
+            if not rbac_ok:
+                return False, "no_servable_gold_rbac_or_attachment"
+            lifecycle_ok = [
+                p
+                for p in rbac_ok
+                if _passage_allowed_by_lifecycle_and_date(
+                    p, target_date, allow_historical=allow_historical
+                )
+            ]
+            if not lifecycle_ok:
+                return False, "no_servable_gold_date_or_lifecycle"
+    return True, None
+
+
 def _is_in_recall_denominator(
     case: EvalCaseSpec,
     effective_gold_ids: tuple[str, ...],
@@ -567,26 +616,23 @@ def _is_in_recall_denominator(
     allow_historical: bool,
 ) -> bool:
     """Return True iff the case belongs to the RFP Section 8 approved-evidence Recall@5 subset."""
-    if not effective_gold_ids:
-        return False
-    if case.in_recall_subset is False:
-        return False
-    if corpus_by_id:
-        known = [corpus_by_id[pid] for pid in effective_gold_ids if pid in corpus_by_id]
-        if known:
-            target_date = case.governing_date or datetime.now(VN_TZ).date()
-            any_servable = any(
-                check_policy_audience(user, p.audience)
-                and p.has_essential_attachments
-                and not p.is_tombstoned
-                and _passage_allowed_by_lifecycle_and_date(
-                    p, target_date, allow_historical=allow_historical
-                )
-                for p in known
-            )
-            if not any_servable:
-                return False
-    return True
+    in_denom, _ = _classify_recall_denominator(
+        case,
+        effective_gold_ids,
+        user,
+        corpus_by_id,
+        allow_historical=allow_historical,
+    )
+    return in_denom
+
+
+def _empty_exclusion_reasons() -> dict[str, int]:
+    return {
+        "no_effective_gold_ids": 0,
+        "excluded_by_in_recall_subset": 0,
+        "no_servable_gold_rbac_or_attachment": 0,
+        "no_servable_gold_date_or_lifecycle": 0,
+    }
 
 
 def _empty_miss_counts() -> dict[str, int]:
@@ -601,7 +647,7 @@ def _empty_miss_counts() -> dict[str, int]:
         "gold_excluded_by_date_or_lifecycle": 0,
         "gold_excluded_by_scope": 0,
         "gold_in_eligible_ranked_6_to_8": 0,
-        "gold_in_eligible_ranked_9_plus": 0,
+        "eligible_but_absent_from_top8": 0,
     }
 
 
@@ -631,7 +677,7 @@ def _record_miss_breakdown(
         miss_counts["gold_in_eligible_ranked_6_to_8"] += 1
         return
     if corpus_by_id is None:
-        miss_counts["gold_in_eligible_ranked_9_plus"] += 1
+        miss_counts["eligible_but_absent_from_top8"] += 1
         return
     known = [corpus_by_id[pid] for pid in effective_gold_ids if pid in corpus_by_id]
     if not known:
@@ -666,7 +712,7 @@ def _record_miss_breakdown(
     if not s3:
         miss_counts["gold_excluded_by_scope"] += 1
         return
-    miss_counts["gold_in_eligible_ranked_9_plus"] += 1
+    miss_counts["eligible_but_absent_from_top8"] += 1
 
 
 _NON_ANSWERABLE_ACTION_MARKERS: tuple[str, ...] = (
@@ -1217,6 +1263,66 @@ def _eval_user_for_role(role: UserRole) -> AuthenticatedUser:
     )
 
 
+def _empty_rank_buckets() -> dict[str, int]:
+    return {
+        "le_5": 0,
+        "le_8": 0,
+        "le_20": 0,
+        "le_40": 0,
+        "le_100": 0,
+        "gt_100": 0,
+        "absent": 0,
+    }
+
+
+def _record_rank_bucket(buckets: dict[str, int], rank: int | None) -> None:
+    if rank is None:
+        buckets["absent"] += 1
+        return
+    if rank <= 5:
+        buckets["le_5"] += 1
+    if rank <= 8:
+        buckets["le_8"] += 1
+    if rank <= 20:
+        buckets["le_20"] += 1
+    if rank <= 40:
+        buckets["le_40"] += 1
+    if rank <= 100:
+        buckets["le_100"] += 1
+    else:
+        buckets["gt_100"] += 1
+
+
+def _summarize_distribution(values: list[float]) -> dict[str, float] | None:
+    if not values:
+        return None
+    return {
+        "p10": round(_percentile(values, 0.10), 4),
+        "p50": round(_percentile(values, 0.50), 4),
+        "p90": round(_percentile(values, 0.90), 4),
+    }
+
+
+def _summarize_latency(values: list[float]) -> dict[str, float]:
+    if not values:
+        return {"p50": 0.0, "p95": 0.0, "max": 0.0}
+    return {
+        "p50": round(_percentile(values, 0.50), 2),
+        "p95": round(_percentile(values, 0.95), 2),
+        "max": round(max(values), 2),
+    }
+
+
+def _accepts_trace_sink(fn: object) -> bool:
+    try:
+        sig = inspect.signature(fn)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return False
+    if "trace_sink" in sig.parameters:
+        return True
+    return any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+
+
 class RagEvaluationHarness:
     """Executes Layer A (retrieval-only) and Layer B (end-to-end) RAG evaluation."""
 
@@ -1240,8 +1346,47 @@ class RagEvaluationHarness:
         mrr_scores: list[float] = []
         critical_errors = 0
         miss_counts = _empty_miss_counts()
+        exclusion_reasons = _empty_exclusion_reasons()
+        recall_denominator = 0
         code_index = _build_corpus_code_index(corpus_by_id)
         earliest_effective = _earliest_effective_vn_date(corpus_by_id)
+        supports_trace = _accepts_trace_sink(retrieval_fn)
+
+        queries_measured = 0
+        reranker_active_queries = 0
+        reranker_fallback_queries = 0
+        exact_id_bonus_queries = 0
+        consensus_bonus_queries = 0
+        pool_sizes: list[float] = []
+        rerank_ns: list[float] = []
+        lex_latencies: list[float] = []
+        dense_latencies: list[float] = []
+        ce_latencies: list[float] = []
+        coverage = {
+            "bm25": _empty_rank_buckets(),
+            "trgm": _empty_rank_buckets(),
+            "dense": _empty_rank_buckets(),
+            "stage1": _empty_rank_buckets(),
+            "rerank": _empty_rank_buckets(),
+            "final": _empty_rank_buckets(),
+        }
+        shift_counts = {
+            "s1_le5_to_final_le5": 0,
+            "s1_le5_to_final_gt5": 0,
+            "s1_6_to_k_to_final_le5": 0,
+            "s1_6_to_k_to_final_gt5": 0,
+            "s1_gt_k": 0,
+            "rerank_only_le5_vs_final_gt5": 0,
+        }
+        gold_cos_hit: list[float] = []
+        gold_cos_miss: list[float] = []
+        top1_cos_hit: list[float] = []
+        top1_cos_miss: list[float] = []
+        gold_logit_hit: list[float] = []
+        gold_logit_miss: list[float] = []
+        top1_logit_hit: list[float] = []
+        top1_logit_miss: list[float] = []
+        rerank_k = max(1, int(settings.RETRIEVAL_RERANK_CANDIDATES))
 
         for case in dataset.cases:
             user = _eval_user_for_role(case.role)
@@ -1256,10 +1401,30 @@ class RagEvaluationHarness:
                 allow_historical=allow_historical,
                 top_k=8,
             )
+            case_trace: dict[str, Any] = {}
             t0 = time.perf_counter()
-            retrieved = await retrieval_fn(user, spec)
+            if supports_trace:
+                retrieved = await retrieval_fn(user, spec, trace_sink=case_trace)  # type: ignore[call-arg]
+            else:
+                retrieved = await retrieval_fn(user, spec)
             elapsed_ms = (time.perf_counter() - t0) * 1000.0
             latencies.append(elapsed_ms)
+
+            if case_trace:
+                queries_measured += 1
+                if case_trace.get("reranker_active"):
+                    reranker_active_queries += 1
+                if case_trace.get("reranker_fallback"):
+                    reranker_fallback_queries += 1
+                if case_trace.get("exact_id_bonus_triggered"):
+                    exact_id_bonus_queries += 1
+                if case_trace.get("stage1_consensus_bonus_triggered"):
+                    consensus_bonus_queries += 1
+                pool_sizes.append(float(case_trace.get("eligible_pool_size", 0)))
+                rerank_ns.append(float(case_trace.get("rerank_n", 0)))
+                lex_latencies.append(float(case_trace.get("stage1_lexical_ms", 0.0)))
+                dense_latencies.append(float(case_trace.get("stage1_dense_ms", 0.0)))
+                ce_latencies.append(float(case_trace.get("stage2_cross_encoder_ms", 0.0)))
 
             retrieved_ids = [p.passage_id for p in retrieved]
             top5_ids = retrieved_ids[:5]
@@ -1290,7 +1455,7 @@ class RagEvaluationHarness:
             if has_critical:
                 critical_errors += 1
 
-            in_recall = _is_in_recall_denominator(
+            in_recall, excl_reason = _classify_recall_denominator(
                 case,
                 effective_gold_ids,
                 user,
@@ -1300,6 +1465,7 @@ class RagEvaluationHarness:
             recall_hit: bool | None = None
             rr = 0.0
             if in_recall:
+                recall_denominator += 1
                 gold_set = set(effective_gold_ids)
                 recall_hit = bool(gold_set & set(top5_ids))
                 hit8 = bool(gold_set & set(top8_ids))
@@ -1311,7 +1477,65 @@ class RagEvaluationHarness:
                         break
                 mrr_scores.append(rr)
                 case_passed = recall_hit and not has_critical
+
+                if case_trace:
+                    def _best_rank(rmap: Mapping[str, int] | None) -> int | None:
+                        if not rmap:
+                            return None
+                        vals = [rmap[g] for g in effective_gold_ids if g in rmap]
+                        return min(vals) if vals else None
+
+                    b_r = _best_rank(case_trace.get("bm25_ranks"))
+                    t_r = _best_rank(case_trace.get("trgm_ranks"))
+                    d_r = _best_rank(case_trace.get("dense_ranks"))
+                    s1_r = _best_rank(case_trace.get("stage1_ranks"))
+                    rr_r = _best_rank(case_trace.get("rerank_ranks"))
+                    fn_r = _best_rank(case_trace.get("final_ranks"))
+
+                    _record_rank_bucket(coverage["bm25"], b_r)
+                    _record_rank_bucket(coverage["trgm"], t_r)
+                    _record_rank_bucket(coverage["dense"], d_r)
+                    _record_rank_bucket(coverage["stage1"], s1_r)
+                    _record_rank_bucket(coverage["rerank"], rr_r)
+                    _record_rank_bucket(coverage["final"], fn_r)
+
+                    eff_final_hit = fn_r is not None and fn_r <= 5
+                    if s1_r is not None and s1_r <= 5:
+                        if eff_final_hit:
+                            shift_counts["s1_le5_to_final_le5"] += 1
+                        else:
+                            shift_counts["s1_le5_to_final_gt5"] += 1
+                    elif s1_r is not None and s1_r <= rerank_k:
+                        if eff_final_hit:
+                            shift_counts["s1_6_to_k_to_final_le5"] += 1
+                        else:
+                            shift_counts["s1_6_to_k_to_final_gt5"] += 1
+                    else:
+                        shift_counts["s1_gt_k"] += 1
+
+                    if rr_r is not None and rr_r <= 5 and not eff_final_hit:
+                        shift_counts["rerank_only_le5_vs_final_gt5"] += 1
+
+                    d_sims: Mapping[str, float] = case_trace.get("dense_sims") or {}
+                    gold_cos_vals = [d_sims[g] for g in effective_gold_ids if g in d_sims]
+                    if gold_cos_vals:
+                        val = max(gold_cos_vals)
+                        (gold_cos_hit if recall_hit else gold_cos_miss).append(val)
+                    if d_sims:
+                        top1_c = max(d_sims.values())
+                        (top1_cos_hit if recall_hit else top1_cos_miss).append(top1_c)
+
+                    r_logits: Mapping[str, float] = case_trace.get("rerank_logits") or {}
+                    gold_logit_vals = [r_logits[g] for g in effective_gold_ids if g in r_logits]
+                    if gold_logit_vals:
+                        val = max(gold_logit_vals)
+                        (gold_logit_hit if recall_hit else gold_logit_miss).append(val)
+                    if r_logits:
+                        top1_l = max(r_logits.values())
+                        (top1_logit_hit if recall_hit else top1_logit_miss).append(top1_l)
             else:
+                if excl_reason and excl_reason in exclusion_reasons:
+                    exclusion_reasons[excl_reason] += 1
                 case_passed = not has_critical
 
             if in_recall and not recall_hit:
@@ -1383,18 +1607,47 @@ class RagEvaluationHarness:
             recall5 = 0.0
             hit8_rate = 0.0
             mrr_rate = 0.0
-            applicability_rate = 0.0
-            grounding_rate = 0.0
-            completeness_rate = 0.0
-            usefulness_rate = 0.0
         else:
             recall5 = sum(recall5_hits) / len(recall5_hits) if recall5_hits else 1.0
             hit8_rate = sum(hit8_scores) / len(hit8_scores) if hit8_scores else 1.0
             mrr_rate = sum(mrr_scores) / len(mrr_scores) if mrr_scores else 1.0
-            applicability_rate = 1.0 if critical_errors == 0 else 0.0
-            grounding_rate = 1.0
-            completeness_rate = recall5
-            usefulness_rate = recall5
+
+        retrieval_telemetry: dict[str, Any] = {
+            "queries_measured": queries_measured,
+            "reranker_active_queries": reranker_active_queries,
+            "reranker_fallback_queries": reranker_fallback_queries,
+            "exact_id_bonus_triggered_queries": exact_id_bonus_queries,
+            "stage1_consensus_bonus_triggered_queries": consensus_bonus_queries,
+            "eligible_pool_size": {
+                "min": int(min(pool_sizes)) if pool_sizes else 0,
+                "p50": round(_percentile(pool_sizes, 0.50), 1) if pool_sizes else 0.0,
+                "p95": round(_percentile(pool_sizes, 0.95), 1) if pool_sizes else 0.0,
+                "max": int(max(pool_sizes)) if pool_sizes else 0,
+            },
+            "rerank_n": {
+                "min": int(min(rerank_ns)) if rerank_ns else 0,
+                "p50": round(_percentile(rerank_ns, 0.50), 1) if rerank_ns else 0.0,
+                "p95": round(_percentile(rerank_ns, 0.95), 1) if rerank_ns else 0.0,
+                "max": int(max(rerank_ns)) if rerank_ns else 0,
+            },
+            "phase_latency_ms": {
+                "stage1_lexical": _summarize_latency(lex_latencies),
+                "stage1_dense": _summarize_latency(dense_latencies),
+                "stage2_cross_encoder": _summarize_latency(ce_latencies),
+            },
+            "stage1_coverage": coverage,
+            "stage1_to_stage2_shift": shift_counts,
+            "score_distributions": {
+                "gold_dense_cos_hit": _summarize_distribution(gold_cos_hit),
+                "gold_dense_cos_miss": _summarize_distribution(gold_cos_miss),
+                "top1_dense_cos_hit": _summarize_distribution(top1_cos_hit),
+                "top1_dense_cos_miss": _summarize_distribution(top1_cos_miss),
+                "gold_rerank_logit_hit": _summarize_distribution(gold_logit_hit),
+                "gold_rerank_logit_miss": _summarize_distribution(gold_logit_miss),
+                "top1_rerank_logit_hit": _summarize_distribution(top1_logit_hit),
+                "top1_rerank_logit_miss": _summarize_distribution(top1_logit_miss),
+            },
+        }
 
         return EvaluationHarnessReport(
             partition=partition,
@@ -1406,15 +1659,18 @@ class RagEvaluationHarness:
             recall_at_5=recall5,
             hit_at_8=hit8_rate,
             mrr=mrr_rate,
-            applicability_rate=applicability_rate,
-            grounding_rate=grounding_rate,
-            completeness_rate=completeness_rate,
-            usefulness_rate=usefulness_rate,
-            fabrication_on_unanswerable_rate=0.0,
+            applicability_rate=None,
+            grounding_rate=None,
+            completeness_rate=None,
+            usefulness_rate=None,
+            fabrication_on_unanswerable_rate=None,
             p95_latency_ms=_percentile(latencies, 0.95),
             prompt_version=prompt_version,
             cases=tuple(outcomes),
             miss_breakdown=miss_counts,
+            recall_denominator=recall_denominator,
+            denominator_exclusion_reasons=exclusion_reasons,
+            retrieval_telemetry=retrieval_telemetry,
         )
 
     async def run_end_to_end(
