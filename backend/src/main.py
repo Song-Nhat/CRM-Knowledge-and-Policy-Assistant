@@ -31,6 +31,7 @@ from sqlalchemy.exc import (
 from sqlalchemy.exc import TimeoutError as SATimeoutError
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
+from src.ai_gateway.local_onnx import CudaProbeError, ModelIntegrityError
 from src.config import settings
 from src.db import AsyncSessionLocal
 from src.modules.answer.router import router as answer_router
@@ -43,6 +44,7 @@ from src.modules.collaboration.referral.router import router as referral_router
 from src.modules.identity.router import router as identity_router
 from src.modules.knowledge.ingestion.router import router as ingestion_router
 from src.modules.knowledge.retrieval.router import router as retrieval_router
+from src.modules.knowledge.retrieval.service import RetrievalService
 from src.modules.knowledge.router import router as knowledge_router
 from src.modules.policy.admin.router import router as admin_router
 from src.modules.policy.router import router as policy_router
@@ -69,11 +71,29 @@ from src.shared.exceptions import (
     StaleBatchRejected,
 )
 
+_ONNX_PREWARM_STATE: dict[str, object] = {"status": "not_started", "prewarmed": 0}
+
 
 @asynccontextmanager
 async def lifespan(_application: FastAPI) -> AsyncIterator[None]:
-    """Verify SEC 06 Test/Prod isolation and SEC 04 training locks at startup."""
+    """Verify SEC 06/04 locks and pre-warm offline ONNX retrieval before readiness."""
+    global _ONNX_PREWARM_STATE
     settings.verify_sec06_test_prod_isolation()
+    _ONNX_PREWARM_STATE = {"status": "disabled", "prewarmed": 0}
+    if settings.LOCAL_ONNX_RETRIEVAL_ENABLED:
+        svc = RetrievalService()
+        try:
+            async with AsyncSessionLocal() as session:
+                _ONNX_PREWARM_STATE = await svc.prewarm_corpus_embeddings(session)
+        except (ModelIntegrityError, CudaProbeError):
+            _ONNX_PREWARM_STATE = {"status": "error", "prewarmed": 0}
+            raise
+        except Exception as exc:
+            # DB may not be migrated/running in isolated unit tests; verify models without DB.
+            logging.getLogger(__name__).warning(
+                "onnx_prewarm_db_unavailable error=%s", type(exc).__name__
+            )
+            _ONNX_PREWARM_STATE = await svc.prewarm_corpus_embeddings(None)
     try:
         yield
     finally:
@@ -562,16 +582,26 @@ def create_app(app_env: str | None = None) -> FastAPI:
         )
 
     @application.get("/ready", tags=["Health"])
+    @application.get("/health/ready", tags=["Health"])
     async def ready(request: Request) -> JSONResponse:
-        """Readiness probe verifying live database (SELECT 1) and Redis (PING)."""
+        """Readiness probe verifying database (SELECT 1), Redis (PING), and strict ONNX prewarm."""
         dependencies = await _probe_runtime_dependencies()
-        all_ok = all(val == "ok" for val in dependencies.values())
+        onnx_status = str(_ONNX_PREWARM_STATE.get("status", "ok"))
+        strict_onnx_bad = settings.LOCAL_ONNX_STRICT_STARTUP and onnx_status not in {
+            "ok",
+            "disabled",
+        }
+        all_ok = all(val == "ok" for val in dependencies.values()) and not strict_onnx_bad
         content: dict[str, object] = {
             "status": "ready" if all_ok else "degraded",
             "dependencies": dependencies,
+            "onnx_prewarm": onnx_status,
         }
         if not all_ok:
-            unavailable = ", ".join(k for k, v in dependencies.items() if v != "ok") or "unknown"
+            bad = [k for k, v in dependencies.items() if v != "ok"]
+            if strict_onnx_bad:
+                bad.append("onnx_prewarm")
+            unavailable = ", ".join(bad) or "unknown"
             request.state.error_code = "AUTHORITY_UNAVAILABLE"
             content["error_code"] = "AUTHORITY_UNAVAILABLE"
             content["detail"] = f"Runtime dependencies unavailable: {unavailable}."

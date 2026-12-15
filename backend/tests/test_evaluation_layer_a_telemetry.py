@@ -193,6 +193,8 @@ async def test_layer_a_telemetry_null_layer_b_exclusion_reasons_and_zero_leakage
     assert "reranker_fallback_queries" in tel
     assert "runtime_config_sanitized" in agg
     assert "rerank_candidates" in agg["runtime_config_sanitized"]
+    assert "runtime_attestation" in agg
+    assert agg["runtime_attestation"]["manifest_schema_version"] == "2.0"
 
     # 5. Zero leakage of case_id, passage_id, or raw question text in aggregate JSON
     serialized = json.dumps(agg, ensure_ascii=False)
@@ -265,6 +267,7 @@ async def test_trace_sink_early_return_and_reranker_fallback_counters(
 
     # 2. When ONNX enabled but reranker dir missing, active_queries=0 and fallback_queries>=1
     monkeypatch.setattr(settings, "LOCAL_ONNX_RETRIEVAL_ENABLED", True)
+    monkeypatch.setattr(settings, "LOCAL_ONNX_STRICT_STARTUP", False)
     monkeypatch.setattr(settings, "LOCAL_RERANKER_ENABLED", True)
     monkeypatch.setattr(settings, "LOCAL_EMBEDDING_MODEL_DIR", "models/__missing_e5__")
     monkeypatch.setattr(settings, "LOCAL_RERANKER_MODEL_DIR", "models/__missing_reranker__")

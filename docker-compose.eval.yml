@@ -34,13 +34,16 @@ services:
       HF_HUB_DISABLE_TELEMETRY: "1"
       TOKENIZERS_PARALLELISM: "false"
       LOCAL_ONNX_RETRIEVAL_ENABLED: "true"
-      LOCAL_RERANKER_ENABLED: "true"
-      LOCAL_EMBEDDING_MODEL_DIR: /opt/ckpa/models/multilingual-e5-small
-      LOCAL_RERANKER_MODEL_DIR: /opt/ckpa/models/mmarco-minilm-reranker
-      RETRIEVAL_RERANK_CANDIDATES: "40"
+      LOCAL_ONNX_STRICT_STARTUP: "true"
+      LOCAL_RERANKER_ENABLED: "false"
+      LOCAL_ONNX_EXECUTION_PROVIDER: "cpu"
+      LOCAL_EMBEDDING_MODEL_DIR: /opt/ckpa/models/vietnamese-embedding
+      LOCAL_RERANKER_MODEL_DIR: /opt/ckpa/models/bge-reranker-v2-m3
+      RETRIEVAL_RERANK_CANDIDATES: "25"
     volumes: !override
       - ./data:/app/data:ro
       - ./prompts:/app/prompts:ro
+      - ${CKPA_MODELS_HOST_DIR:-./models_cache}:/opt/ckpa/models:ro
 
   worker:
     networks: !override [ckpa-strict-internal]
@@ -65,13 +68,16 @@ services:
       HF_HUB_DISABLE_TELEMETRY: "1"
       TOKENIZERS_PARALLELISM: "false"
       LOCAL_ONNX_RETRIEVAL_ENABLED: "true"
-      LOCAL_RERANKER_ENABLED: "true"
-      LOCAL_EMBEDDING_MODEL_DIR: /opt/ckpa/models/multilingual-e5-small
-      LOCAL_RERANKER_MODEL_DIR: /opt/ckpa/models/mmarco-minilm-reranker
-      RETRIEVAL_RERANK_CANDIDATES: "40"
+      LOCAL_ONNX_STRICT_STARTUP: "true"
+      LOCAL_RERANKER_ENABLED: "false"
+      LOCAL_ONNX_EXECUTION_PROVIDER: "cpu"
+      LOCAL_EMBEDDING_MODEL_DIR: /opt/ckpa/models/vietnamese-embedding
+      LOCAL_RERANKER_MODEL_DIR: /opt/ckpa/models/bge-reranker-v2-m3
+      RETRIEVAL_RERANK_CANDIDATES: "25"
     volumes: !override
       - ./data:/app/data:ro
       - ./backend:/backend:ro
+      - ${CKPA_MODELS_HOST_DIR:-./models_cache}:/opt/ckpa/models:ro
 
   beat:
     networks: !override [ckpa-strict-internal]

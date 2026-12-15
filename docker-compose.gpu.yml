@@ -1,0 +1,59 @@
+# Optional GPU Reranker Profile Overlay (Spec 021 - BAAI/bge-reranker-v2-m3 FP16)
+# Usage:
+#   docker compose -f docker-compose.yml -f docker-compose.gpu.yml --profile app up -d --build
+#
+# Host Driver & CUDA Compatibility Matrix:
+#   - CKPA_CUDA_MAJOR=13 (default): onnxruntime-gpu[cuda,cudnn]>=1.32 + nvidia-cublas>=13.0
+#     -> Requires Host NVIDIA Driver >= 580 and NVIDIA Container Toolkit (VRAM >= 4 GiB).
+#   - CKPA_CUDA_MAJOR=12 (override CKPA_CUDA_MAJOR=12): onnxruntime-gpu==1.20.* (CUDA 12 wheels)
+#     -> Requires Host NVIDIA Driver 525-575 and NVIDIA Container Toolkit (VRAM >= 4 GiB).
+#
+# Safety Guarantees:
+#   - Single-process CUDA session: ONLY `backend` (--workers 1) reserves 1 GPU and initializes CUDA.
+#   - `worker` and `beat` remain strictly CPU-only (LOCAL_RERANKER_ENABLED=false, no GPU devices).
+#   - Whole-query strict FIFO queue (`GpuRerankerFifoGuard`) prevents multi-batch thread starvation.
+
+services:
+  backend:
+    image: ckpa-backend:gpu
+    build:
+      context: ./backend
+      dockerfile: Dockerfile.gpu
+      args:
+        CUDA_MAJOR: "${CKPA_CUDA_MAJOR:-13}"
+    command: uvicorn src.main:app --host 0.0.0.0 --port 8000 --workers 1
+    environment:
+      UVICORN_WORKERS: "1"
+      LOCAL_ONNX_RETRIEVAL_ENABLED: "true"
+      LOCAL_ONNX_STRICT_STARTUP: "true"
+      LOCAL_RERANKER_ENABLED: "true"
+      LOCAL_ONNX_EXECUTION_PROVIDER: "cuda"
+      LOCAL_GPU_MEM_LIMIT_MB: "${LOCAL_GPU_MEM_LIMIT_MB:-2560}"
+      LOCAL_EMBEDDING_MODEL_DIR: /opt/ckpa/models/vietnamese-embedding
+      LOCAL_RERANKER_MODEL_DIR: /opt/ckpa/models/bge-reranker-v2-m3
+      RETRIEVAL_RERANK_CANDIDATES: "${RETRIEVAL_RERANK_CANDIDATES:-25}"
+      RETRIEVAL_RERANK_FUSION_MODE: "${RETRIEVAL_RERANK_FUSION_MODE:-pure_rerank}"
+      RETRIEVAL_RERANK_LOGIT_TEMP: "${RETRIEVAL_RERANK_LOGIT_TEMP:-2.0}"
+      LOCAL_RERANKER_QUEUE_TIMEOUT_SECONDS: "${LOCAL_RERANKER_QUEUE_TIMEOUT_SECONDS:-5.0}"
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]
+    volumes:
+      - ./backend:/app
+      - ./data:/app/data
+      - ./prompts:/app/prompts:ro
+      - ${CKPA_MODELS_HOST_DIR:-./models_cache}:/opt/ckpa/models:ro
+
+  worker:
+    environment:
+      LOCAL_RERANKER_ENABLED: "false"
+      LOCAL_ONNX_EXECUTION_PROVIDER: "cpu"
+
+  beat:
+    environment:
+      LOCAL_RERANKER_ENABLED: "false"
+      LOCAL_ONNX_EXECUTION_PROVIDER: "cpu"

@@ -16,7 +16,13 @@ from zoneinfo import ZoneInfo
 
 from sqlalchemy import func, select
 
-from src.ai_gateway.local_onnx import get_local_onnx_embedder, get_local_onnx_reranker
+from src.ai_gateway.local_onnx import (
+    effective_min_cosine,
+    effective_min_logit,
+    get_local_onnx_embedder,
+    get_local_onnx_reranker,
+    get_runtime_manifest_status,
+)
 from src.config import settings
 from src.modules.knowledge.models import DocumentVersion, Passage, PassageEmbedding
 from src.modules.knowledge.retrieval.cache import (
@@ -452,6 +458,45 @@ def _normalize_query_vi_cached(query: str) -> tuple[str, tuple[str, ...]]:
     return normalized, tuple(dict.fromkeys(expanded))
 
 
+_STAGE1_DENSE_RANK_WEIGHT = 1.45
+_STAGE1_DENSE_RANK_K = 16
+_STAGE1_DENSE_REL_SIM_WEIGHT = 0.035
+_STAGE1_BM25_RANK_WEIGHT = 1.15
+_STAGE1_BM25_RANK_K = 18
+_STAGE1_BM25_NORM_WEIGHT = 0.035
+_STAGE1_TRGM_RANK_WEIGHT = 0.30
+_STAGE1_TRGM_RANK_K = 20
+_STAGE1_SCOPE_WEIGHT = 0.025
+_STAGE1_EXACT_PID_BOOST = 0.35
+_STAGE1_EXACT_CODE_BOOST = 0.18
+
+
+def _find_exact_code_hits(
+    raw_query: str,
+    neural_query: str,
+    candidates: Sequence[PassageSummary],
+) -> tuple[set[str], set[str]]:
+    """Locate explicit PAS-NNN IDs and clause/CF/Ex-d structured codes in candidates."""
+    code_tokens = {
+        m.group(0).lower()
+        for m in _EXACT_CODE_TOKEN_RE.finditer(f"{raw_query} {neural_query}")
+    }
+    if not code_tokens:
+        return set(), set()
+    exact_pid_hits = {p.passage_id for p in candidates if p.passage_id.lower() in code_tokens}
+    exact_code_hits = set(exact_pid_hits)
+    code_patterns = [
+        re.compile(rf"(?<!\w){re.escape(tok)}(?!\w)", re.IGNORECASE) for tok in code_tokens
+    ]
+    for p in candidates:
+        if p.passage_id in exact_code_hits:
+            continue
+        haystack = f"{p.clause_ref} {p.source_ref} {p.title} {p.content}"
+        if any(pat.search(haystack) for pat in code_patterns):
+            exact_code_hits.add(p.passage_id)
+    return exact_pid_hits, exact_code_hits
+
+
 def _populate_empty_trace(
     trace_sink: dict[str, Any] | None,
     *,
@@ -488,6 +533,73 @@ class RetrievalService:
 
     def __init__(self, cache: PermissionScopedRetrievalCache | None = None) -> None:
         self._cache = cache
+
+    @staticmethod
+    def get_runtime_attestation() -> dict[str, Any]:
+        """Return sanitized RetrievalRuntimeAttestation telemetry (Spec 021)."""
+        return get_runtime_manifest_status()
+
+    @staticmethod
+    def prewarm_passages(passages: Sequence[PassageSummary]) -> int:
+        """Pre-encode contextual passages into bi-encoder RAM cache prior to queries."""
+        if (
+            not settings.LOCAL_ONNX_RETRIEVAL_ENABLED
+            or not settings.LOCAL_EMBEDDING_PREWARM_ENABLED
+        ):
+            return 0
+        embedder = get_local_onnx_embedder()
+        if embedder is None or not passages:
+            return 0
+        items = [
+            (p.passage_id, RetrievalService._contextual_passage_text(p)) for p in passages
+        ]
+        embedder.encode_passages(items)
+        return len(items)
+
+    async def prewarm_corpus_embeddings(self, db: object | None = None) -> dict[str, object]:
+        """Load active DB passages during startup lifespan and pre-warm ONNX caches."""
+        if not settings.LOCAL_ONNX_RETRIEVAL_ENABLED:
+            return {"status": "disabled", "prewarmed": 0}
+        embedder = await asyncio.to_thread(get_local_onnx_embedder)
+        if settings.LOCAL_RERANKER_ENABLED:
+            await asyncio.to_thread(get_local_onnx_reranker)
+        if embedder is None:
+            return {"status": "skipped_no_weights", "prewarmed": 0}
+        if not settings.LOCAL_EMBEDDING_PREWARM_ENABLED or db is None:
+            return {"status": "ok", "prewarmed": 0}
+
+        stmt = (
+            select(Passage, DocumentVersion)
+            .join(DocumentVersion, Passage.document_version_id == DocumentVersion.id)
+            .where(Passage.is_tombstoned.is_(False))
+            .order_by(DocumentVersion.effective_from.desc(), Passage.id.asc())
+            .limit(settings.CORPUS_MAX_PASSAGES)
+        )
+        rows = (await db.execute(stmt)).all()  # type: ignore[attr-defined]
+        summaries = [
+            PassageSummary(
+                passage_id=passage.id,
+                document_id=passage.document_id,
+                document_version_id=passage.document_version_id,
+                title=passage.title,
+                content=passage.content,
+                source_ref=passage.source_ref,
+                page_number=passage.page_number,
+                clause_ref=passage.clause_ref,
+                language=passage.language,
+                scope=passage.scope,
+                audience=[a.strip() for a in passage.audience.split(",") if a.strip()],
+                status=_effective_lifecycle_status(passage.status, version.status),
+                has_essential_attachments=passage.has_essential_attachments,
+                effective_from=version.effective_from,
+                effective_to=version.effective_to,
+                supersedes=version.supersedes_version_id,
+                is_tombstoned=passage.is_tombstoned,
+            )
+            for passage, version in rows
+        ]
+        count = await asyncio.to_thread(self.prewarm_passages, summaries)
+        return {"status": "ok", "prewarmed": count}
 
     def detect_preserved_negations(self, text: str) -> list[str]:
         """Detect and isolate all approved Vietnamese negation markers (ANS 02, ANS 07)."""
@@ -1243,6 +1355,8 @@ class RetrievalService:
             _populate_empty_trace(trace_sink, eligible_pool_size=len(pool))
             return []
 
+        min_cosine_floor = effective_min_cosine()
+        min_logit_floor = effective_min_logit()
         all_bm25_zero = (
             not has_status_filter
             and bool(query_terms)
@@ -1260,7 +1374,7 @@ class RetrievalService:
             if (
                 not reranker_active
                 and dense_sims
-                and max(dense_sims.values(), default=0.0) < settings.LOCAL_EMBEDDING_MIN_COSINE
+                and max(dense_sims.values(), default=0.0) < min_cosine_floor
             ):
                 _populate_empty_trace(trace_sink, eligible_pool_size=len(pool))
                 return []
@@ -1311,6 +1425,10 @@ class RetrievalService:
         else:
             med_sim = 0.0
             sim_span = 1.0
+        exact_pid_hits_pool, exact_code_hits_pool = _find_exact_code_hits(
+            raw_query, neural_query, pool
+        )
+        stage1_exact_triggered = False
         stage1_scores: dict[str, float] = {}
         for p in pool:
             pid = p.passage_id
@@ -1323,14 +1441,27 @@ class RetrievalService:
                 rel_sim = (
                     max(0.0, (sim_map.get(pid, 0.0) - med_sim) / sim_span) if sim_map else 0.0
                 )
-                score += (1.35 / (20 + v_rank)) + (0.025 * rel_sim)
+                score += (_STAGE1_DENSE_RANK_WEIGHT / (_STAGE1_DENSE_RANK_K + v_rank)) + (
+                    _STAGE1_DENSE_REL_SIM_WEIGHT * rel_sim
+                )
             if f_rank is not None:
                 bm25_norm = bm25_scores.get(pid, 0.0) / bm_scale
-                score += bm_strength * ((1.20 / (18 + f_rank)) + (0.040 * bm25_norm))
+                score += bm_strength * (
+                    (_STAGE1_BM25_RANK_WEIGHT / (_STAGE1_BM25_RANK_K + f_rank))
+                    + (_STAGE1_BM25_NORM_WEIGHT * bm25_norm)
+                )
             if t_rank is not None:
-                score += (bm_strength if max_bm25 > 0.0 else 1.0) * (0.35 / (20 + t_rank))
+                score += (bm_strength if max_bm25 > 0.0 else 1.0) * (
+                    _STAGE1_TRGM_RANK_WEIGHT / (_STAGE1_TRGM_RANK_K + t_rank)
+                )
             if has_signal:
-                score += 0.030 * scope_map.get(pid, 0.0)
+                score += _STAGE1_SCOPE_WEIGHT * scope_map.get(pid, 0.0)
+            if pid in exact_pid_hits_pool:
+                score += _STAGE1_EXACT_PID_BOOST
+                stage1_exact_triggered = True
+            elif pid in exact_code_hits_pool and len(exact_code_hits_pool) <= 5:
+                score += _STAGE1_EXACT_CODE_BOOST
+                stage1_exact_triggered = True
             stage1_scores[pid] = score
 
         stage1_ranked = sorted(
@@ -1391,32 +1522,16 @@ class RetrievalService:
             rerank_ranks, rerank_logits = self._rerank_with_cross_encoder(neural_query, stage1_top)
             ce_ms = (time.perf_counter() - t_ce0) * 1000.0
             if rerank_ranks and rerank_logits:
-                code_tokens = {
-                    m.group(0).lower()
-                    for m in _EXACT_CODE_TOKEN_RE.finditer(f"{raw_query} {neural_query}")
-                }
-                exact_pid_hits = {
-                    p.passage_id for p in stage1_top if p.passage_id.lower() in code_tokens
-                }
-                exact_code_hits = set(exact_pid_hits)
-                if code_tokens:
-                    code_patterns = [
-                        re.compile(rf"(?<!\w){re.escape(tok)}(?!\w)", re.IGNORECASE)
-                        for tok in code_tokens
-                    ]
-                    for p in stage1_top:
-                        if p.passage_id in exact_code_hits:
-                            continue
-                        haystack = f"{p.clause_ref} {p.source_ref} {p.title} {p.content}"
-                        if any(pat.search(haystack) for pat in code_patterns):
-                            exact_code_hits.add(p.passage_id)
+                exact_pid_hits, exact_code_hits = _find_exact_code_hits(
+                    raw_query, neural_query, stage1_top
+                )
                 has_exact_code_hit = bool(exact_code_hits)
                 max_rerank_logit = max(rerank_logits.values())
                 max_dense_sim = max(sim_map.values(), default=0.0)
                 dense_confirms_relevance = (
                     not all_bm25_zero
                     and bool(sim_map)
-                    and max_dense_sim >= settings.LOCAL_EMBEDDING_MIN_COSINE
+                    and max_dense_sim >= min_cosine_floor
                 )
                 lexical_confirms_relevance = (
                     (_is_predominantly_unaccented_query(raw_query) and max_bm25 >= 15.0)
@@ -1425,7 +1540,7 @@ class RetrievalService:
                 zero_lexical_weak_neural = (
                     all_bm25_zero
                     and max_rerank_logit < 0.0
-                    and (not sim_map or max_dense_sim < 0.85)
+                    and (not sim_map or max_dense_sim < min_cosine_floor)
                 )
                 if (
                     not has_status_filter
@@ -1433,7 +1548,7 @@ class RetrievalService:
                     and (
                         zero_lexical_weak_neural
                         or (
-                            max_rerank_logit < settings.LOCAL_RERANKER_MIN_LOGIT
+                            max_rerank_logit < min_logit_floor
                             and not dense_confirms_relevance
                             and not lexical_confirms_relevance
                         )
@@ -1450,45 +1565,43 @@ class RetrievalService:
                     )
                     return []
 
+                fusion_mode = str(
+                    getattr(settings, "RETRIEVAL_RERANK_FUSION_MODE", "pure_rerank")
+                ).strip().lower()
+                logit_temp = max(0.5, float(getattr(settings, "RETRIEVAL_RERANK_LOGIT_TEMP", 2.0)))
                 max_stage1 = max((stage1_scores[p.passage_id] for p in stage1_top), default=0.0)
                 stage1_denom = max(max_stage1, 1e-6)
                 final_scores: dict[str, float] = {}
                 exact_id_triggered = False
-                consensus_triggered = False
                 for p in stage1_top:
                     pid = p.passage_id
                     logit = rerank_logits[pid]
-                    clamped = max(-20.0, min(20.0, logit))
-                    rerank_prob = 1.0 / (1.0 + math.exp(-clamped))
-                    r_rank = max(1, int(rerank_ranks[pid]))
-                    rerank_rrf = 13.0 / (12.0 + r_rank)
-                    stage1_norm = stage1_scores[pid] / stage1_denom
-                    soft_scope = scope_map.get(pid, 0.0)
-                    exact_id_bonus = (
-                        0.50
-                        if (
-                            pid in exact_pid_hits
-                            or (pid in exact_code_hits and len(exact_code_hits) <= 5)
-                        )
-                        else 0.0
-                    )
-                    if exact_id_bonus > 0.0:
+                    is_rare_code = pid in exact_code_hits and len(exact_code_hits) <= 5
+                    if pid in exact_pid_hits or is_rare_code:
                         exact_id_triggered = True
-                    stage1_consensus_bonus = (
-                        0.22
-                        if (fts_ranks.get(pid) == 1 and eff_vector_ranks.get(pid) == 1)
-                        else 0.0
-                    )
-                    if stage1_consensus_bonus > 0.0:
-                        consensus_triggered = True
-                    final_scores[pid] = (
-                        exact_id_bonus
-                        + stage1_consensus_bonus
-                        + (0.62 * rerank_prob)
-                        + (0.18 * rerank_rrf)
-                        + (0.16 * stage1_norm)
-                        + (0.04 * soft_scope)
-                    )
+                    if fusion_mode == "hybrid_calibrated":
+                        scaled = max(-20.0, min(20.0, logit / logit_temp))
+                        rerank_prob = 1.0 / (1.0 + math.exp(-scaled))
+                        r_rank = max(1, int(rerank_ranks[pid]))
+                        rerank_rrf = 13.0 / (12.0 + r_rank)
+                        stage1_norm = stage1_scores[pid] / stage1_denom
+                        soft_scope = scope_map.get(pid, 0.0)
+                        exact_bonus = 0.50 if (pid in exact_pid_hits or is_rare_code) else 0.0
+                        final_scores[pid] = (
+                            exact_bonus
+                            + (0.72 * rerank_prob)
+                            + (0.14 * rerank_rrf)
+                            + (0.10 * stage1_norm)
+                            + (0.04 * soft_scope)
+                        )
+                    else:
+                        exact_bonus = (
+                            20.0
+                            if pid in exact_pid_hits
+                            else (4.0 if is_rare_code else 0.0)
+                        )
+                        final_scores[pid] = exact_bonus + logit
+
                 reranked = sorted(
                     stage1_top,
                     key=lambda p: (
@@ -1512,14 +1625,14 @@ class RetrievalService:
                     reranker_fallback=False,
                     stage2_ms=ce_ms,
                     exact_id_triggered=exact_id_triggered,
-                    consensus_triggered=consensus_triggered,
+                    consensus_triggered=False,
                 )
                 return reranked[:limit]
             if all_bm25_zero and (
                 not eff_vector_ranks
                 or (
                     dense_sims
-                    and max(dense_sims.values(), default=0.0) < settings.LOCAL_EMBEDDING_MIN_COSINE
+                    and max(dense_sims.values(), default=0.0) < min_cosine_floor
                 )
             ):
                 _populate_trace(
@@ -1538,7 +1651,7 @@ class RetrievalService:
                 final_ranks=stage1_ranks,
                 reranker_fallback=True,
                 stage2_ms=ce_ms,
-                exact_id_triggered=False,
+                exact_id_triggered=stage1_exact_triggered,
                 consensus_triggered=False,
             )
             return stage1_ranked[:limit]
@@ -1549,7 +1662,7 @@ class RetrievalService:
             final_ranks=stage1_ranks,
             reranker_fallback=False,
             stage2_ms=0.0,
-            exact_id_triggered=False,
+            exact_id_triggered=stage1_exact_triggered,
             consensus_triggered=False,
         )
         return stage1_ranked[:limit]

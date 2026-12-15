@@ -77,8 +77,10 @@ services:
       LLM_ZERO_DATA_RETENTION: "true"
       LLM_TELEMETRY_ENABLED: "false"
       LOCAL_ONNX_RETRIEVAL_ENABLED: "${LOCAL_ONNX_RETRIEVAL_ENABLED:-true}"
-      LOCAL_RERANKER_ENABLED: "${LOCAL_RERANKER_ENABLED:-true}"
-      RETRIEVAL_RERANK_CANDIDATES: "${RETRIEVAL_RERANK_CANDIDATES:-40}"
+      LOCAL_ONNX_STRICT_STARTUP: "${LOCAL_ONNX_STRICT_STARTUP:-true}"
+      LOCAL_RERANKER_ENABLED: "${LOCAL_RERANKER_ENABLED:-false}"
+      LOCAL_ONNX_EXECUTION_PROVIDER: "${LOCAL_ONNX_EXECUTION_PROVIDER:-cpu}"
+      RETRIEVAL_RERANK_CANDIDATES: "${RETRIEVAL_RERANK_CANDIDATES:-25}"
     security_opt:
       - no-new-privileges:true
     ports:
@@ -105,6 +107,7 @@ services:
       - ./backend:/app
       - ./data:/app/data
       - ./prompts:/app/prompts:ro
+      - ${CKPA_MODELS_HOST_DIR:-./models_cache}:/opt/ckpa/models:ro
 
   worker:
     image: ckpa-worker:latest
@@ -126,8 +129,10 @@ services:
       LLM_ZERO_DATA_RETENTION: "true"
       LLM_TELEMETRY_ENABLED: "false"
       LOCAL_ONNX_RETRIEVAL_ENABLED: "${LOCAL_ONNX_RETRIEVAL_ENABLED:-true}"
-      LOCAL_RERANKER_ENABLED: "${LOCAL_RERANKER_ENABLED:-true}"
-      RETRIEVAL_RERANK_CANDIDATES: "${RETRIEVAL_RERANK_CANDIDATES:-40}"
+      LOCAL_ONNX_STRICT_STARTUP: "${LOCAL_ONNX_STRICT_STARTUP:-true}"
+      LOCAL_RERANKER_ENABLED: "${LOCAL_RERANKER_ENABLED:-false}"
+      LOCAL_ONNX_EXECUTION_PROVIDER: "${LOCAL_ONNX_EXECUTION_PROVIDER:-cpu}"
+      RETRIEVAL_RERANK_CANDIDATES: "${RETRIEVAL_RERANK_CANDIDATES:-25}"
     security_opt:
       - no-new-privileges:true
     command: celery -A src.celery_app worker -l info
@@ -148,6 +153,7 @@ services:
       - ./worker:/app
       - ./data:/app/data
       - ./backend:/backend:ro
+      - ${CKPA_MODELS_HOST_DIR:-./models_cache}:/opt/ckpa/models:ro
 
   beat:
     image: ckpa-worker:latest
@@ -168,8 +174,10 @@ services:
       LLM_ZERO_DATA_RETENTION: "true"
       LLM_TELEMETRY_ENABLED: "false"
       LOCAL_ONNX_RETRIEVAL_ENABLED: "${LOCAL_ONNX_RETRIEVAL_ENABLED:-true}"
-      LOCAL_RERANKER_ENABLED: "${LOCAL_RERANKER_ENABLED:-true}"
-      RETRIEVAL_RERANK_CANDIDATES: "${RETRIEVAL_RERANK_CANDIDATES:-40}"
+      LOCAL_ONNX_STRICT_STARTUP: "${LOCAL_ONNX_STRICT_STARTUP:-true}"
+      LOCAL_RERANKER_ENABLED: "${LOCAL_RERANKER_ENABLED:-false}"
+      LOCAL_ONNX_EXECUTION_PROVIDER: "${LOCAL_ONNX_EXECUTION_PROVIDER:-cpu}"
+      RETRIEVAL_RERANK_CANDIDATES: "${RETRIEVAL_RERANK_CANDIDATES:-25}"
     security_opt:
       - no-new-privileges:true
     command: celery -A src.celery_app beat -l info -s /tmp/celerybeat-schedule

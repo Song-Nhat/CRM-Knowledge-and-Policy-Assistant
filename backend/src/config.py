@@ -1,3 +1,4 @@
+from typing import Literal
 from urllib.parse import urlparse
 
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -91,15 +92,24 @@ class Settings(BaseSettings):
     EMBEDDING_BASE_URL: str = ""
     EMBEDDING_TIMEOUT_SECONDS: float = 3.0
 
-    # --- Local Offline ONNX Hybrid Retrieval & Cross-Encoder Reranking ---
+    # --- Local Offline ONNX Hybrid Retrieval & Pluggable Cross-Encoder Reranking (Spec 021) ---
     LOCAL_ONNX_RETRIEVAL_ENABLED: bool = True
-    LOCAL_RERANKER_ENABLED: bool = True
-    LOCAL_EMBEDDING_MODEL_DIR: str = "models/multilingual-e5-small"
-    LOCAL_RERANKER_MODEL_DIR: str = "models/mmarco-minilm-reranker"
-    RETRIEVAL_RERANK_CANDIDATES: int = 40
+    LOCAL_RERANKER_ENABLED: bool = False
+    LOCAL_ONNX_STRICT_STARTUP: bool = False
+    LOCAL_ONNX_EXECUTION_PROVIDER: Literal["cpu", "cuda"] = "cpu"
+    LOCAL_MODEL_MANIFEST_PATH: str = "models/model_manifest.json"
+    LOCAL_MODELS_DIR: str = "/opt/ckpa/models"
+    LOCAL_EMBEDDING_MODEL_DIR: str = "models/vietnamese-embedding"
+    LOCAL_RERANKER_MODEL_DIR: str = "models/bge-reranker-v2-m3"
     LOCAL_ONNX_INTRA_THREADS: int = 4
-    LOCAL_EMBEDDING_MIN_COSINE: float = 0.825
-    LOCAL_RERANKER_MIN_LOGIT: float = -3.5
+    LOCAL_GPU_MEM_LIMIT_MB: int = 2560
+    LOCAL_EMBEDDING_MIN_COSINE: float | None = None
+    LOCAL_RERANKER_MIN_LOGIT: float | None = None
+    LOCAL_EMBEDDING_PREWARM_ENABLED: bool = True
+    LOCAL_RERANKER_QUEUE_TIMEOUT_SECONDS: float = 5.0
+    RETRIEVAL_RERANK_CANDIDATES: int = 25
+    RETRIEVAL_RERANK_FUSION_MODE: Literal["pure_rerank", "hybrid_calibrated"] = "pure_rerank"
+    RETRIEVAL_RERANK_LOGIT_TEMP: float = 2.0
 
     JWT_ALGORITHM: str = "HS256"
     JWT_ACCESS_TOKEN_EXPIRE_MINUTES: int = 60
