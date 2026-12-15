@@ -5,11 +5,13 @@ import logging
 import math
 import re
 import statistics
+import time
 import unicodedata
 from collections import Counter
 from collections.abc import Sequence
 from datetime import date, datetime
 from functools import lru_cache
+from typing import Any
 from zoneinfo import ZoneInfo
 
 from sqlalchemy import func, select
@@ -450,6 +452,37 @@ def _normalize_query_vi_cached(query: str) -> tuple[str, tuple[str, ...]]:
     return normalized, tuple(dict.fromkeys(expanded))
 
 
+def _populate_empty_trace(
+    trace_sink: dict[str, Any] | None,
+    *,
+    eligible_pool_size: int = 0,
+) -> None:
+    """Populate default numeric/boolean trace keys for early-return retrieval paths."""
+    if trace_sink is None:
+        return
+    trace_sink.setdefault("stage1_lexical_ms", 0.0)
+    trace_sink.setdefault("stage1_dense_ms", 0.0)
+    trace_sink.update(
+        {
+            "eligible_pool_size": eligible_pool_size,
+            "rerank_n": 0,
+            "reranker_active": False,
+            "reranker_fallback": False,
+            "stage2_cross_encoder_ms": 0.0,
+            "bm25_ranks": {},
+            "trgm_ranks": {},
+            "dense_ranks": {},
+            "stage1_ranks": {},
+            "rerank_ranks": {},
+            "final_ranks": {},
+            "dense_sims": {},
+            "rerank_logits": {},
+            "exact_id_bonus_triggered": False,
+            "stage1_consensus_bonus_triggered": False,
+        }
+    )
+
+
 class RetrievalService:
     """Filters by permission/lifecycle before ranking and preserves Vietnamese negations."""
 
@@ -640,6 +673,7 @@ class RetrievalService:
         db: object | None = None,
         query_embedding: Sequence[float] | None = None,
         status_filter: set[PolicyLifecycleStatus] | None = None,
+        trace_sink: dict[str, Any] | None = None,
     ) -> list[PassageSummary]:
         """Run pre-filtered Vietnamese hybrid retrieval (RBAC & lifecycle BEFORE ranking)."""
         normalized, expanded = self.normalize_query_vi(spec.query)
@@ -660,7 +694,7 @@ class RetrievalService:
             if status_filter
             else (self._cache if self._cache is not None else get_shared_retrieval_cache())
         )
-        if cache is not None:
+        if cache is not None and trace_sink is None:
             cached = await asyncio.to_thread(cache.get, user, spec)
             if cached is not None:
                 return cached
@@ -739,8 +773,10 @@ class RetrievalService:
             status_filter=status_filter,
         )
         if not prefiltered:
+            _populate_empty_trace(trace_sink, eligible_pool_size=0)
             return []
 
+        t_lex0 = time.perf_counter()
         bm25_scores, trgm_scores, soft_scope_scores, query_terms = (
             self._compute_bm25_and_header_trgm(
                 normalized_query=normalized,
@@ -750,15 +786,22 @@ class RetrievalService:
                 allow_unaccent_folding=_is_predominantly_unaccented_query(spec.query),
             )
         )
+        lex_ms = (time.perf_counter() - t_lex0) * 1000.0
         neural_query = self._neural_query_text(spec.query, normalized, expanded)
         dense_sims: dict[str, float] = {}
+        t_dense0 = time.perf_counter()
         if query_embedding is not None:
             vector_ranks = await self._compute_vector_ranks(db, prefiltered, query_embedding)
         else:
             vector_ranks, dense_sims = await asyncio.to_thread(
                 self._compute_local_dense_scores, neural_query, prefiltered
             )
+        dense_ms = (time.perf_counter() - t_dense0) * 1000.0
         pg_trgm_ranks = await self._compute_pg_trgm_ranks(db, prefiltered, normalized)
+
+        if trace_sink is not None:
+            trace_sink["stage1_lexical_ms"] = lex_ms
+            trace_sink["stage1_dense_ms"] = dense_ms
 
         result = await asyncio.to_thread(
             self._fuse_and_sort_ranked,
@@ -774,6 +817,7 @@ class RetrievalService:
             query_terms=query_terms,
             has_status_filter=status_filter is not None,
             top_k=spec.top_k,
+            trace_sink=trace_sink,
         )
         if cache is not None:
             await asyncio.to_thread(cache.put, user, spec, result)
@@ -1189,11 +1233,14 @@ class RetrievalService:
         allow_rerank: bool = True,
         has_status_filter: bool = False,
         top_k: int | None = None,
+        trace_sink: dict[str, Any] | None = None,
     ) -> list[PassageSummary]:
         pool = list(prefiltered)
         if not pool:
+            _populate_empty_trace(trace_sink, eligible_pool_size=0)
             return []
         if not has_status_filter and not query_terms:
+            _populate_empty_trace(trace_sink, eligible_pool_size=len(pool))
             return []
 
         all_bm25_zero = (
@@ -1204,15 +1251,18 @@ class RetrievalService:
         reranker_active = bool(settings.LOCAL_RERANKER_ENABLED and allow_rerank and neural_query)
         if all_bm25_zero:
             if not vector_ranks and not reranker_active:
+                _populate_empty_trace(trace_sink, eligible_pool_size=len(pool))
                 return []
             raw_toks = _tokenize_words(raw_query or neural_query, drop_stopwords=True)
             if len(raw_toks) <= 1 and (not raw_toks or len(raw_toks[0]) <= 3):
+                _populate_empty_trace(trace_sink, eligible_pool_size=len(pool))
                 return []
             if (
                 not reranker_active
                 and dense_sims
                 and max(dense_sims.values(), default=0.0) < settings.LOCAL_EMBEDDING_MIN_COSINE
             ):
+                _populate_empty_trace(trace_sink, eligible_pool_size=len(pool))
                 return []
 
         scope_map = soft_scope_scores or {}
@@ -1297,9 +1347,49 @@ class RetrievalService:
         limit = min(top_k or settings.ANSWER_MAX_PASSAGES, settings.ANSWER_MAX_PASSAGES)
         rerank_n = min(len(stage1_ranked), max(limit, int(settings.RETRIEVAL_RERANK_CANDIDATES)))
         stage1_top = stage1_ranked[:rerank_n]
+        stage1_ranks = (
+            {p.passage_id: idx for idx, p in enumerate(stage1_ranked, start=1)}
+            if trace_sink is not None
+            else {}
+        )
+
+        def _populate_trace(
+            *,
+            rerank_ranks: dict[str, int],
+            rerank_logits: dict[str, float],
+            final_ranks: dict[str, int],
+            reranker_fallback: bool,
+            stage2_ms: float,
+            exact_id_triggered: bool,
+            consensus_triggered: bool,
+        ) -> None:
+            if trace_sink is None:
+                return
+            reranker_succeeded = bool(rerank_logits) and not reranker_fallback
+            trace_sink.update(
+                {
+                    "eligible_pool_size": len(pool),
+                    "rerank_n": len(stage1_top) if reranker_succeeded else 0,
+                    "reranker_active": reranker_succeeded,
+                    "reranker_fallback": reranker_fallback,
+                    "stage2_cross_encoder_ms": stage2_ms,
+                    "bm25_ranks": fts_ranks,
+                    "trgm_ranks": trgm_ranks,
+                    "dense_ranks": eff_vector_ranks,
+                    "stage1_ranks": stage1_ranks,
+                    "rerank_ranks": rerank_ranks,
+                    "final_ranks": final_ranks,
+                    "dense_sims": sim_map,
+                    "rerank_logits": rerank_logits,
+                    "exact_id_bonus_triggered": exact_id_triggered,
+                    "stage1_consensus_bonus_triggered": consensus_triggered,
+                }
+            )
 
         if reranker_active and stage1_top:
+            t_ce0 = time.perf_counter()
             rerank_ranks, rerank_logits = self._rerank_with_cross_encoder(neural_query, stage1_top)
+            ce_ms = (time.perf_counter() - t_ce0) * 1000.0
             if rerank_ranks and rerank_logits:
                 code_tokens = {
                     m.group(0).lower()
@@ -1349,11 +1439,22 @@ class RetrievalService:
                         )
                     )
                 ):
+                    _populate_trace(
+                        rerank_ranks=rerank_ranks,
+                        rerank_logits=rerank_logits,
+                        final_ranks={},
+                        reranker_fallback=False,
+                        stage2_ms=ce_ms,
+                        exact_id_triggered=False,
+                        consensus_triggered=False,
+                    )
                     return []
 
                 max_stage1 = max((stage1_scores[p.passage_id] for p in stage1_top), default=0.0)
                 stage1_denom = max(max_stage1, 1e-6)
                 final_scores: dict[str, float] = {}
+                exact_id_triggered = False
+                consensus_triggered = False
                 for p in stage1_top:
                     pid = p.passage_id
                     logit = rerank_logits[pid]
@@ -1371,11 +1472,15 @@ class RetrievalService:
                         )
                         else 0.0
                     )
+                    if exact_id_bonus > 0.0:
+                        exact_id_triggered = True
                     stage1_consensus_bonus = (
                         0.22
                         if (fts_ranks.get(pid) == 1 and eff_vector_ranks.get(pid) == 1)
                         else 0.0
                     )
+                    if stage1_consensus_bonus > 0.0:
+                        consensus_triggered = True
                     final_scores[pid] = (
                         exact_id_bonus
                         + stage1_consensus_bonus
@@ -1395,6 +1500,20 @@ class RetrievalService:
                         p.passage_id,
                     ),
                 )
+                final_ranks = (
+                    {p.passage_id: idx for idx, p in enumerate(reranked, start=1)}
+                    if trace_sink is not None
+                    else {}
+                )
+                _populate_trace(
+                    rerank_ranks=rerank_ranks,
+                    rerank_logits=rerank_logits,
+                    final_ranks=final_ranks,
+                    reranker_fallback=False,
+                    stage2_ms=ce_ms,
+                    exact_id_triggered=exact_id_triggered,
+                    consensus_triggered=consensus_triggered,
+                )
                 return reranked[:limit]
             if all_bm25_zero and (
                 not eff_vector_ranks
@@ -1403,8 +1522,36 @@ class RetrievalService:
                     and max(dense_sims.values(), default=0.0) < settings.LOCAL_EMBEDDING_MIN_COSINE
                 )
             ):
+                _populate_trace(
+                    rerank_ranks={},
+                    rerank_logits={},
+                    final_ranks={},
+                    reranker_fallback=True,
+                    stage2_ms=ce_ms,
+                    exact_id_triggered=False,
+                    consensus_triggered=False,
+                )
                 return []
+            _populate_trace(
+                rerank_ranks={},
+                rerank_logits={},
+                final_ranks=stage1_ranks,
+                reranker_fallback=True,
+                stage2_ms=ce_ms,
+                exact_id_triggered=False,
+                consensus_triggered=False,
+            )
+            return stage1_ranked[:limit]
 
+        _populate_trace(
+            rerank_ranks={},
+            rerank_logits={},
+            final_ranks=stage1_ranks,
+            reranker_fallback=False,
+            stage2_ms=0.0,
+            exact_id_triggered=False,
+            consensus_triggered=False,
+        )
         return stage1_ranked[:limit]
 
     def search_prefiltered_candidates(
@@ -1412,9 +1559,11 @@ class RetrievalService:
         user: AuthenticatedUser,
         spec: HybridQuerySpec,
         candidates: list[PassageSummary],
+        *,
+        trace_sink: dict[str, Any] | None = None,
     ) -> list[PassageSummary]:
         """Pre-filter, rank via hybrid dense+BM25+trgm RRF, and cross-encoder rerank."""
-        if self._cache is not None:
+        if self._cache is not None and trace_sink is None:
             cached = self._cache.get(user, spec)
             if cached is not None:
                 return cached
@@ -1437,8 +1586,10 @@ class RetrievalService:
             enforce_limit=False,
         )
         if not eligible:
+            _populate_empty_trace(trace_sink, eligible_pool_size=0)
             return []
 
+        t_lex0 = time.perf_counter()
         bm25_scores, trgm_scores, soft_scope_scores, query_terms = (
             self._compute_bm25_and_header_trgm(
                 normalized_query=normalized,
@@ -1448,8 +1599,15 @@ class RetrievalService:
                 allow_unaccent_folding=_is_predominantly_unaccented_query(spec.query),
             )
         )
+        lex_ms = (time.perf_counter() - t_lex0) * 1000.0
         neural_query = self._neural_query_text(spec.query, normalized, expanded)
+        t_dense0 = time.perf_counter()
         vector_ranks, dense_sims = self._compute_local_dense_scores(neural_query, eligible)
+        dense_ms = (time.perf_counter() - t_dense0) * 1000.0
+
+        if trace_sink is not None:
+            trace_sink["stage1_lexical_ms"] = lex_ms
+            trace_sink["stage1_dense_ms"] = dense_ms
 
         ranked = self._fuse_and_sort_ranked(
             prefiltered=eligible,
@@ -1462,6 +1620,7 @@ class RetrievalService:
             raw_query=spec.query,
             query_terms=query_terms,
             top_k=spec.top_k,
+            trace_sink=trace_sink,
         )
 
         if self._cache is not None:

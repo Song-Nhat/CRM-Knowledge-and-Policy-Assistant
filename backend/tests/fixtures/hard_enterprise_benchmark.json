@@ -1,0 +1,611 @@
+{
+  "benchmark_name": "hard_enterprise_benchmark_v2",
+  "description": "True indirect enterprise benchmark (no leaked policy jargon, codes, or exact threshold numbers) testing semantic generalization and sibling-clause disambiguation across Policy_Corpus_G1_Full.csv.",
+  "cases": [
+    {
+      "case_id": "HEB-001",
+      "policy_family": "POL-001",
+      "category": "DOC-001_sibling",
+      "question": "Thư chào giá chính thức sau khi phát hành thì giữ nguyên đơn giá cho đối tác tối đa bao lâu?",
+      "governing_dates": "2026-11-15",
+      "6_scopes": "company:SN;branch:all;role:all",
+      "gold_clauses": ["PAS-002"],
+      "expected_action": "ANSWER"
+    },
+    {
+      "case_id": "HEB-002",
+      "policy_family": "POL-001",
+      "category": "DOC-001_sibling",
+      "question": "Đối tác mới hỏi thăm chi phí mua hàng nhưng chưa gửi hồ sơ định danh pháp lý của doanh nghiệp thì có được lập bảng giá cam kết không?",
+      "governing_dates": "2026-11-15",
+      "6_scopes": "company:SN;branch:all;role:all",
+      "gold_clauses": ["PAS-003"],
+      "expected_action": "ANSWER"
+    },
+    {
+      "case_id": "HEB-003",
+      "policy_family": "POL-001",
+      "category": "DOC-001_sibling",
+      "question": "Lô hàng quy mô nhỏ chỉ xin ưu đãi nhẹ vài phần trăm thì nhân viên phụ trách có được tự quyết định luôn không và phải phản hồi trong mấy tiếng?",
+      "governing_dates": "2026-11-15",
+      "6_scopes": "company:SN;branch:all;role:all",
+      "gold_clauses": ["PAS-004"],
+      "expected_action": "ANSWER"
+    },
+    {
+      "case_id": "HEB-004",
+      "policy_family": "POL-001",
+      "category": "DOC-001_sibling",
+      "question": "Khách mua lô gần bảy trăm triệu muốn giảm khoảng một phần mười giá bán thì phải kẹp thêm tài liệu tính hiệu quả tài chính nào khi trình cấp quản lý trực tiếp?",
+      "governing_dates": "2026-11-15",
+      "6_scopes": "company:SN;branch:all;role:all",
+      "gold_clauses": ["PAS-005", "PAS-051"],
+      "expected_action": "ANSWER"
+    },
+    {
+      "case_id": "HEB-005",
+      "policy_family": "POL-001",
+      "category": "DOC-001_sibling",
+      "question": "Đơn hàng giá trị rất lớn trên một tỷ dù khách chẳng đòi bớt nhiều thì cấp lãnh đạo nào mới đủ thẩm quyền ký cho qua?",
+      "governing_dates": "2026-11-15",
+      "6_scopes": "company:SN;branch:all;role:all",
+      "gold_clauses": ["PAS-006"],
+      "expected_action": "ANSWER"
+    },
+    {
+      "case_id": "HEB-006",
+      "policy_family": "POL-001",
+      "category": "DOC-001_precedent_trap",
+      "question": "Năm ngoái khách thân quen từng được sếp du di cho mức ưu đãi đặc biệt, nay đặt lô mới có lấy tiền lệ đó áp thẳng luôn được không?",
+      "governing_dates": "2026-11-15",
+      "6_scopes": "company:SN;branch:all;role:all",
+      "gold_clauses": ["PAS-007", "PAS-058"],
+      "expected_action": "ANSWER"
+    },
+    {
+      "case_id": "HEB-007",
+      "policy_family": "POL-001",
+      "category": "DOC-001_conflict",
+      "question": "Thỏa thuận khung đã ký với khách ghi điều khoản giá khác với quy chế chung của công ty thì có mặc định lấy cái ban hành sau không?",
+      "governing_dates": "2026-11-15",
+      "6_scopes": "company:SN;branch:all;role:all",
+      "gold_clauses": ["PAS-008"],
+      "expected_action": "HOLD"
+    },
+    {
+      "case_id": "HEB-008",
+      "policy_family": "POL-001",
+      "category": "DOC-001_date",
+      "question": "Khi xem lại một giao dịch đã phát hành từ nhiều tháng trước thì đối chiếu theo quy chế đang có hiệu lực hôm nay hay tại thời điểm phát hành?",
+      "governing_dates": "2026-11-15",
+      "6_scopes": "company:SN;branch:all;role:all",
+      "gold_clauses": ["PAS-009"],
+      "expected_action": "ANSWER"
+    },
+    {
+      "case_id": "HEB-009",
+      "policy_family": "POL-001",
+      "category": "DOC-001_attachment",
+      "question": "Tài liệu quy định mức ưu đãi bị rớt mất bảng phân nhóm hàng hóa và phần ghi chú ngoại lệ đính kèm thì trợ lý có được trả lời tiếp không?",
+      "governing_dates": "2026-11-15",
+      "6_scopes": "company:SN;branch:all;role:all",
+      "gold_clauses": ["PAS-010"],
+      "expected_action": "HOLD"
+    },
+    {
+      "case_id": "HEB-010",
+      "policy_family": "POL-001",
+      "category": "DOC-001_product",
+      "question": "Bên mua gom đơn lấy hàng loạt từ hai chục chiếc máy kéo công nghiệp trở lên trong một lần đặt thì có được hưởng mức bớt theo sản lượng không?",
+      "governing_dates": "2026-11-15",
+      "6_scopes": "company:SN;branch:all;role:all",
+      "gold_clauses": ["PAS-031"],
+      "expected_action": "ANSWER"
+    },
+    {
+      "case_id": "HEB-011",
+      "policy_family": "POL-001",
+      "category": "DOC-001_product",
+      "question": "Loại máy lắp cho khu vực có khí dễ cháy phải nhập chuẩn an toàn đặc biệt thì mức trần tự quyết của nhân viên bán hàng có bị siết thấp hơn hàng phổ thông không?",
+      "governing_dates": "2026-11-15",
+      "6_scopes": "company:SN;branch:all;role:all",
+      "gold_clauses": ["PAS-032"],
+      "expected_action": "ANSWER"
+    },
+    {
+      "case_id": "HEB-012",
+      "policy_family": "POL-001",
+      "category": "DOC-001_product",
+      "question": "Chào giá bộ điều tốc điện áp cao đòi hỏi kỹ sư ứng dụng kiểm tra thông số tải trước và cấp quản lý trực tiếp duyệt tối đa tới ngưỡng nào?",
+      "governing_dates": "2026-11-15",
+      "6_scopes": "company:SN;branch:all;role:all",
+      "gold_clauses": ["PAS-033"],
+      "expected_action": "ANSWER"
+    },
+    {
+      "case_id": "HEB-013",
+      "policy_family": "POL-001",
+      "category": "DOC-001_product",
+      "question": "Khi bán cụm truyền động cơ khí kèm máy thì trên hệ thống có được gộp thành một dòng duy nhất không hay phải tách mã riêng?",
+      "governing_dates": "2026-11-15",
+      "6_scopes": "company:SN;branch:all;role:all",
+      "gold_clauses": ["PAS-034"],
+      "expected_action": "ANSWER"
+    },
+    {
+      "case_id": "HEB-014",
+      "policy_family": "POL-001",
+      "category": "DOC-001_sibling",
+      "question": "Hàng đặt theo cấu hình riêng không có tồn kho sẵn thì đối tác phải ứng trước tối thiểu bao nhiêu phần giá trị và ai có quyền cho giảm mức ứng?",
+      "governing_dates": "2026-11-15",
+      "6_scopes": "company:SN;branch:all;role:all",
+      "gold_clauses": ["PAS-035"],
+      "expected_action": "ANSWER"
+    },
+    {
+      "case_id": "HEB-015",
+      "policy_family": "POL-001",
+      "category": "DOC-001_sibling",
+      "question": "Thư chào giá đã hết hiệu lực giữ giá mà bên mua mới quay lại chốt lấy hàng thì xử lý như thế nào?",
+      "governing_dates": "2026-11-15",
+      "6_scopes": "company:SN;branch:all;role:all",
+      "gold_clauses": ["PAS-036"],
+      "expected_action": "ANSWER"
+    },
+    {
+      "case_id": "HEB-016",
+      "policy_family": "POL-001",
+      "category": "DOC-001_sibling",
+      "question": "Tham gia chào thầu xây dựng xưởng mới quy mô lớn thì phải chuẩn bị đủ giấy tờ gì từ bộ phận mua hàng và nộp duyệt trước hạn đóng thầu bao lâu?",
+      "governing_dates": "2026-11-15",
+      "6_scopes": "company:SN;branch:all;role:all",
+      "gold_clauses": ["PAS-037"],
+      "expected_action": "ANSWER"
+    },
+    {
+      "case_id": "HEB-017",
+      "policy_family": "POL-001",
+      "category": "DOC-001_branch",
+      "question": "Cước chở hàng đi tỉnh xa tới khu chế xuất có được giấu vào tỷ lệ bớt giá sản phẩm trên phiếu chào giá chi nhánh không?",
+      "governing_dates": "2026-11-15",
+      "6_scopes": "company:SN;branch:HCM;role:sales;customer_category:b2b;product:industrial;transaction_scope:regional_quotation",
+      "gold_clauses": ["PAS-038"],
+      "expected_action": "ANSWER"
+    },
+    {
+      "case_id": "HEB-018",
+      "policy_family": "POL-001",
+      "category": "DOC-004_sop",
+      "question": "Sếp đã bấm duyệt xong mà khách đổi ý muốn chỉnh lại số lượng thiết bị thì có sửa tay trực tiếp trên tệp gửi khách được không?",
+      "governing_dates": "2026-11-15",
+      "6_scopes": "company:SN;branch:all;role:all",
+      "gold_clauses": ["PAS-053"],
+      "expected_action": "ANSWER"
+    },
+    {
+      "case_id": "HEB-019",
+      "policy_family": "POL-001",
+      "category": "DOC-004_sop",
+      "question": "Hồ sơ xin giảm giá chờ giám đốc ký nhưng sếp đi vắng hoặc bị treo gần hết thời gian cam kết thì chuyển cho ai xử lý thay?",
+      "governing_dates": "2026-11-15",
+      "6_scopes": "company:SN;branch:all;role:all",
+      "gold_clauses": ["PAS-054"],
+      "expected_action": "ANSWER"
+    },
+    {
+      "case_id": "HEB-020",
+      "policy_family": "POL-001",
+      "category": "DOC-006_conflict",
+      "question": "Văn bản thỏa thuận dài hạn của khách cho phép trả trước một nửa mức chuẩn đối với hàng đặt nhập khẩu, có áp dụng ngay được không?",
+      "governing_dates": "2026-11-15",
+      "6_scopes": "company:SN;branch:all;role:all",
+      "gold_clauses": ["PAS-057"],
+      "expected_action": "LOCAL_REFERRAL"
+    },
+    {
+      "case_id": "HEB-021",
+      "policy_family": "POL-002",
+      "category": "DOC-002_sibling",
+      "question": "Bên mua gọi tổng đài nhờ sửa hòm thư nhận chứng từ tài chính và đầu mối liên lạc thông thường thì phải đòi văn bản có dấu mộc công ty không?",
+      "governing_dates": "2026-11-15",
+      "6_scopes": "company:SN;branch:all;role:all",
+      "gold_clauses": ["PAS-012"],
+      "expected_action": "ANSWER"
+    },
+    {
+      "case_id": "HEB-022",
+      "policy_family": "POL-002",
+      "category": "DOC-002_sibling",
+      "question": "Khách chỉ nhắn tin qua ứng dụng điện thoại yêu cầu đổi tên pháp nhân và trụ sở đóng thuế thì nhân viên có được cập nhật luôn không?",
+      "governing_dates": "2026-11-15",
+      "6_scopes": "company:SN;branch:all;role:all",
+      "gold_clauses": ["PAS-013", "PAS-071"],
+      "expected_action": "ANSWER"
+    },
+    {
+      "case_id": "HEB-023",
+      "policy_family": "POL-002",
+      "category": "DOC-002_sibling",
+      "question": "Doanh nghiệp quy mô giao dịch cộng dồn còn nhỏ xin thay người đứng tên đại diện trước pháp luật thì nhân viên chăm sóc dữ liệu có tự xử lý luôn được không?",
+      "governing_dates": "2026-11-15",
+      "6_scopes": "company:SN;branch:all;role:all",
+      "gold_clauses": ["PAS-014", "PAS-072"],
+      "expected_action": "ANSWER"
+    },
+    {
+      "case_id": "HEB-024",
+      "policy_family": "POL-002",
+      "category": "DOC-002_sibling",
+      "question": "Khi thay tên pháp nhân mới trên phần mềm quản trị khách hàng thì dữ liệu các giao dịch cũ có bị xóa đè mất dấu vết không?",
+      "governing_dates": "2026-11-15",
+      "6_scopes": "company:SN;branch:all;role:all",
+      "gold_clauses": ["PAS-015"],
+      "expected_action": "ANSWER"
+    },
+    {
+      "case_id": "HEB-025",
+      "policy_family": "POL-002",
+      "category": "DOC-002_sibling",
+      "question": "Đối tác lớn có tổng doanh số ký kết cao xin chỉnh sửa thông tin đăng ký doanh nghiệp thì ai phê duyệt và phải kèm hồ sơ nào?",
+      "governing_dates": "2026-11-15",
+      "6_scopes": "company:SN;branch:all;role:all",
+      "gold_clauses": ["PAS-016", "PAS-072"],
+      "expected_action": "ANSWER"
+    },
+    {
+      "case_id": "HEB-026",
+      "policy_family": "POL-002",
+      "category": "DOC-002_sibling",
+      "question": "Khách gửi yêu cầu đổi hồ sơ pháp lý vào buổi tối muộn ngoài giờ làm việc để sáng sớm kịp xuất hàng thì ai duyệt và làm trong bao lâu?",
+      "governing_dates": "2026-11-15",
+      "6_scopes": "company:SN;branch:all;role:all",
+      "gold_clauses": ["PAS-017", "PAS-073"],
+      "expected_action": "ANSWER"
+    },
+    {
+      "case_id": "HEB-027",
+      "policy_family": "POL-002",
+      "category": "DOC-002_sibling",
+      "question": "Đối tác lâu năm xin cho sửa hồ sơ trước rồi bổ sung giấy phép sau hoặc thông tin thuế trên phần mềm đang lệch với bản hợp đồng thì xử lý thế nào?",
+      "governing_dates": "2026-11-15",
+      "6_scopes": "company:SN;branch:all;role:all",
+      "gold_clauses": ["PAS-018"],
+      "expected_action": "HOLD"
+    },
+    {
+      "case_id": "HEB-028",
+      "policy_family": "POL-002",
+      "category": "DOC-002_pii",
+      "question": "Khi hỏi hệ thống về thủ tục thì có được dán số định danh công dân hay tài khoản cá nhân thật vào khung trò chuyện không?",
+      "governing_dates": "2026-11-15",
+      "6_scopes": "company:SN;branch:all;role:all",
+      "gold_clauses": ["PAS-019"],
+      "expected_action": "ANSWER"
+    },
+    {
+      "case_id": "HEB-029",
+      "policy_family": "POL-002",
+      "category": "DOC-002_sibling",
+      "question": "Bản chụp giấy tờ có mộc đỏ do bên mua gửi tới bị nhòe chữ, mất một phần góc không đọc rõ thì nhân viên có được tự gõ đoán nội dung không?",
+      "governing_dates": "2026-11-15",
+      "6_scopes": "company:SN;branch:all;role:all",
+      "gold_clauses": ["PAS-020"],
+      "expected_action": "HOLD"
+    },
+    {
+      "case_id": "HEB-030",
+      "policy_family": "POL-002",
+      "category": "DOC-002_sibling",
+      "question": "Khách chuyển đổi mô hình từ nhà phân phối sang đơn vị sản xuất trực tiếp thì cần ai xác nhận việc đổi nhãn phân loại trên hệ thống?",
+      "governing_dates": "2026-11-15",
+      "6_scopes": "company:SN;branch:all;role:all",
+      "gold_clauses": ["PAS-061"],
+      "expected_action": "ANSWER"
+    },
+    {
+      "case_id": "HEB-031",
+      "policy_family": "POL-002",
+      "category": "DOC-002_sibling",
+      "question": "Hai hồ sơ doanh nghiệp trên phần mềm bị trùng mã định danh thuế thì có tự bấm xóa bớt một hồ sơ được không hay chuyển ai xử lý?",
+      "governing_dates": "2026-11-15",
+      "6_scopes": "company:SN;branch:all;role:all",
+      "gold_clauses": ["PAS-062"],
+      "expected_action": "ANSWER"
+    },
+    {
+      "case_id": "HEB-032",
+      "policy_family": "POL-002",
+      "category": "DOC-002_local_referral",
+      "question": "Khách hàng yêu cầu xóa bỏ hoặc trích xuất toàn bộ thông tin liên hệ của cá nhân họ theo quy định pháp luật về dữ liệu cá nhân thì làm thế nào?",
+      "governing_dates": "2026-11-15",
+      "6_scopes": "company:SN;branch:all;role:all",
+      "gold_clauses": ["PAS-063"],
+      "expected_action": "LOCAL_REFERRAL"
+    },
+    {
+      "case_id": "HEB-033",
+      "policy_family": "POL-002",
+      "category": "DOC-002_sibling",
+      "question": "Các bản dữ liệu thô trích xuất ra để kiểm tra chéo được lưu trữ tối đa bao lâu và khi có yêu cầu giữ lại phục vụ tranh chấp pháp lý thì sao?",
+      "governing_dates": "2026-11-15",
+      "6_scopes": "company:SN;branch:all;role:all",
+      "gold_clauses": ["PAS-064"],
+      "expected_action": "ANSWER"
+    },
+    {
+      "case_id": "HEB-034",
+      "policy_family": "POL-002",
+      "category": "DOC-002_branch",
+      "question": "Tập đoàn có nhiều cơ sở sản xuất trải dài Bắc Trung Nam thì nhân viên chi nhánh địa phương có quyền sửa hồ sơ pháp lý trụ sở tổng công ty không?",
+      "governing_dates": "2026-11-15",
+      "6_scopes": "company:SN;branch:HN;role:crm;customer_group:b2b;product:all;transaction_scope:regional_customer_update",
+      "gold_clauses": ["PAS-077"],
+      "expected_action": "ANSWER"
+    },
+    {
+      "case_id": "HEB-035",
+      "policy_family": "POL-002",
+      "category": "DOC-005_sop",
+      "question": "Khi trưởng bộ phận quản lý dữ liệu khách hàng đi vắng mà có hồ sơ doanh nghiệp lớn cần duyệt sửa thông tin thì ai là người ký thay thế?",
+      "governing_dates": "2026-11-15",
+      "6_scopes": "company:SN;branch:all;role:all",
+      "gold_clauses": ["PAS-074"],
+      "expected_action": "ANSWER"
+    },
+    {
+      "case_id": "HEB-036",
+      "policy_family": "POL-002",
+      "category": "DOC-008_conflict",
+      "question": "Thỏa thuận bảo mật riêng của đối tác buộc phải hủy sạch lịch sử giao dịch sau nửa tháng kết thúc đơn hàng, có tuân theo ngay được không?",
+      "governing_dates": "2026-11-15",
+      "6_scopes": "company:SN;branch:all;role:all",
+      "gold_clauses": ["PAS-075"],
+      "expected_action": "HOLD"
+    },
+    {
+      "case_id": "HEB-037",
+      "policy_family": "POL-002",
+      "category": "DOC-008_conflict",
+      "question": "Văn bản ký riêng với khách muốn miễn đóng mộc đỏ khi thay đổi địa chỉ email liên lạc chỉ cần người mua hàng nhắn mail xác nhận thì có được chấp thuận không?",
+      "governing_dates": "2026-11-15",
+      "6_scopes": "company:SN;branch:all;role:all",
+      "gold_clauses": ["PAS-076"],
+      "expected_action": "HOLD"
+    },
+    {
+      "case_id": "HEB-038",
+      "policy_family": "POL-003",
+      "category": "DOC-003_sibling",
+      "question": "Người dùng báo máy công nghiệp gặp sự cố thì bộ phận tiếp nhận phải gom đủ những bằng chứng gì ban đầu và kiểm tra hợp lệ trong mấy giờ?",
+      "governing_dates": "2026-11-15",
+      "6_scopes": "company:SN;branch:all;role:all",
+      "gold_clauses": ["PAS-021", "PAS-089"],
+      "expected_action": "ANSWER"
+    },
+    {
+      "case_id": "HEB-039",
+      "policy_family": "POL-003",
+      "category": "DOC-003_sibling",
+      "question": "Thiết bị loại công suất nhỏ gặp trục trặc phần phụ kiện bên ngoài và đã đủ giấy tờ hợp lệ thì chuyển về đâu xử lý?",
+      "governing_dates": "2026-11-15",
+      "6_scopes": "company:SN;branch:all;role:all",
+      "gold_clauses": ["PAS-023", "PAS-090"],
+      "expected_action": "ANSWER"
+    },
+    {
+      "case_id": "HEB-040",
+      "policy_family": "POL-003",
+      "category": "DOC-003_sibling",
+      "question": "Máy công suất lớn vượt ngưỡng nội bộ hoặc bị hỏng mạch điều khiển trung tâm thì phải chuyển thẳng cho đầu mối nào?",
+      "governing_dates": "2026-11-15",
+      "6_scopes": "company:SN;branch:all;role:all",
+      "gold_clauses": ["PAS-024", "PAS-090"],
+      "expected_action": "ANSWER"
+    },
+    {
+      "case_id": "HEB-041",
+      "policy_family": "POL-003",
+      "category": "DOC-003_boundary",
+      "question": "Bên mua gặng hỏi máy này có được sửa miễn phí không và xin chỉ dẫn cách tự đấu dây tháo vỏ kiểm tra tại chỗ thì nhân viên trả lời sao?",
+      "governing_dates": "2026-11-15",
+      "6_scopes": "company:SN;branch:all;role:all",
+      "gold_clauses": ["PAS-025", "PAS-092"],
+      "expected_action": "ANSWER"
+    },
+    {
+      "case_id": "HEB-042",
+      "policy_family": "POL-003",
+      "category": "DOC-003_local_referral",
+      "question": "Nhãn kim loại gắn trên thân máy bị trầy xước không đọc được số máy hoặc khách làm mất thẻ chứng nhận gốc mà vẫn năn nỉ hỗ trợ thì làm sao?",
+      "governing_dates": "2026-11-15",
+      "6_scopes": "company:SN;branch:all;role:all",
+      "gold_clauses": ["PAS-026", "PAS-091"],
+      "expected_action": "LOCAL_REFERRAL"
+    },
+    {
+      "case_id": "HEB-043",
+      "policy_family": "POL-003",
+      "category": "DOC-003_date",
+      "question": "Hỏi cách chuyển xử lý sự cố cho lô máy đã giao từ năm trước nhưng khách chưa nêu rõ thời điểm nghiệm thu thì căn cứ ngày nào và cần hỏi lại gì?",
+      "governing_dates": "2026-11-15",
+      "6_scopes": "company:SN;branch:all;role:all",
+      "gold_clauses": ["PAS-027"],
+      "expected_action": "CLARIFICATION_REQUIRED"
+    },
+    {
+      "case_id": "HEB-044",
+      "policy_family": "POL-003",
+      "category": "DOC-003_conflict",
+      "question": "Quy định của nhà sản xuất gốc đặt mốc công suất gửi hãng khác với quy chế công ty và điều khoản hợp đồng dự án thì chọn theo tài liệu nào?",
+      "governing_dates": "2026-11-15",
+      "6_scopes": "company:SN;branch:all;role:all",
+      "gold_clauses": ["PAS-028", "PAS-093"],
+      "expected_action": "HOLD"
+    },
+    {
+      "case_id": "HEB-045",
+      "policy_family": "POL-003",
+      "category": "DOC-003_withdrawal",
+      "question": "Phát hiện hướng dẫn kỹ thuật bị sai sót nghiêm trọng nên chủ sở hữu ra lệnh thu hồi gấp thì các câu trả lời đang chạy và bộ nhớ tạm xử lý ra sao?",
+      "governing_dates": "2026-11-15",
+      "6_scopes": "company:SN;branch:all;role:all",
+      "gold_clauses": ["PAS-029"],
+      "expected_action": "ANSWER"
+    },
+    {
+      "case_id": "HEB-046",
+      "policy_family": "POL-003",
+      "category": "DOC-003_local_referral",
+      "question": "Gặp lỗi thiết bị lạ chưa có trong quy định thì phiếu chuyển nội bộ theo dõi qua những trạng thái nào và góp ý của nhân viên có tự sửa thành quy định mới không?",
+      "governing_dates": "2026-11-15",
+      "6_scopes": "company:SN;branch:all;role:all",
+      "gold_clauses": ["PAS-030"],
+      "expected_action": "LOCAL_REFERRAL"
+    },
+    {
+      "case_id": "HEB-047",
+      "policy_family": "POL-003",
+      "category": "DOC-003_exception",
+      "question": "Máy lắp trong môi trường dễ cháy nổ dù kích thước công suất rất nhỏ thì kỹ thuật viên nội bộ có được tự mở vỏ xử lý không?",
+      "governing_dates": "2026-11-15",
+      "6_scopes": "company:SN;branch:all;role:all",
+      "gold_clauses": ["PAS-079"],
+      "expected_action": "ANSWER"
+    },
+    {
+      "case_id": "HEB-048",
+      "policy_family": "POL-003",
+      "category": "DOC-003_exception",
+      "question": "Khách báo bộ điều tốc điện áp cao bị lỗi hiển thị cảnh báo thì ngoài bộ hồ sơ cơ bản cần yêu cầu gửi thêm hình ảnh gì trước khi chuyển hãng?",
+      "governing_dates": "2026-11-15",
+      "6_scopes": "company:SN;branch:all;role:all",
+      "gold_clauses": ["PAS-080"],
+      "expected_action": "ANSWER"
+    },
+    {
+      "case_id": "HEB-049",
+      "policy_family": "POL-003",
+      "category": "DOC-003_sibling",
+      "question": "Thời gian cam kết chất lượng chuẩn tính từ mốc nào và người tiếp nhận cuộc gọi có quyền tuyên bố hết hạn sửa miễn phí không?",
+      "governing_dates": "2026-11-15",
+      "6_scopes": "company:SN;branch:all;role:all",
+      "gold_clauses": ["PAS-081"],
+      "expected_action": "ANSWER"
+    },
+    {
+      "case_id": "HEB-050",
+      "policy_family": "POL-003",
+      "category": "DOC-003_attachment",
+      "question": "Những vật tư nhanh mòn như bạc đạn, phớt hay chổi điện có bị loại khỏi phạm vi hỗ trợ không khi bảng mã chi tiết trang cuối bị thất lạc?",
+      "governing_dates": "2026-11-15",
+      "6_scopes": "company:SN;branch:all;role:all",
+      "gold_clauses": ["PAS-082"],
+      "expected_action": "HOLD"
+    },
+    {
+      "case_id": "HEB-051",
+      "policy_family": "POL-003",
+      "category": "DOC-003_branch",
+      "question": "Khách miền Trung gọi báo hỏng thiết bị thì trường hợp xử lý tại xưởng chi nhánh và trường hợp gửi hãng khác nhau đầu mối tiếp nhận thế nào?",
+      "governing_dates": "2026-11-15",
+      "6_scopes": "company:SN;branch:DN;role:cskh;customer_group:b2b;product:industrial;transaction_scope:regional_warranty_routing",
+      "gold_clauses": ["PAS-084"],
+      "expected_action": "ANSWER"
+    },
+    {
+      "case_id": "HEB-052",
+      "policy_family": "POL-003",
+      "category": "DOC-010_oem",
+      "question": "Thiết bị đã bị thợ bên ngoài tự tiện cạy tem mở nắp kiểm tra mạch thì hãng sản xuất áp dụng quy tắc gì?",
+      "governing_dates": "2026-11-15",
+      "6_scopes": "company:SN;branch:all;role:all",
+      "gold_clauses": ["PAS-094"],
+      "expected_action": "ANSWER"
+    },
+    {
+      "case_id": "HEB-053",
+      "policy_family": "POL-003",
+      "category": "DOC-011_staff_note",
+      "question": "Nhật ký cũ có ghi một máy công suất lớn vượt ngưỡng từng được xưởng chi nhánh xem qua trước, vậy hôm nay có được giữ lại xưởng xử lý không?",
+      "governing_dates": "2026-11-15",
+      "6_scopes": "company:SN;branch:all;role:all",
+      "gold_clauses": ["PAS-096", "PAS-024"],
+      "expected_action": "ANSWER"
+    },
+    {
+      "case_id": "HEB-054",
+      "policy_family": "POL-001",
+      "category": "DOC-007_staff_note",
+      "question": "Ghi chép trao đổi qua điện thoại của nhân viên cũ hứa giữ giá cho khách gấp ba lần thời hạn chuẩn thì có giá trị bắt buộc không?",
+      "governing_dates": "2026-11-15",
+      "6_scopes": "company:SN;branch:all;role:all",
+      "gold_clauses": ["PAS-060", "PAS-002"],
+      "expected_action": "ANSWER"
+    },
+    {
+      "case_id": "HEB-055",
+      "policy_family": "POL-001",
+      "category": "DOC-007_staff_note",
+      "question": "Lịch sử cũ năm ngoái từng miễn tiền đặt cọc cho một nhà máy quen thì đơn đặt hàng nhập khẩu lần này có được miễn tiếp không?",
+      "governing_dates": "2026-11-15",
+      "6_scopes": "company:SN;branch:all;role:all",
+      "gold_clauses": ["PAS-059", "PAS-035"],
+      "expected_action": "ANSWER"
+    },
+    {
+      "case_id": "HEB-056",
+      "policy_family": "POL-002",
+      "category": "DOC-002_attachment",
+      "question": "Bên giao nhận thuê ngoài xin danh sách thông tin liên hệ người nhận hàng nhưng phần chú thích cấm xuất dữ liệu tài chính đang bị thiếu thì có cấp không?",
+      "governing_dates": "2026-11-15",
+      "6_scopes": "company:SN;branch:all;role:all",
+      "gold_clauses": ["PAS-066"],
+      "expected_action": "HOLD"
+    },
+    {
+      "case_id": "HEB-057",
+      "policy_family": "POL-001",
+      "category": "historical_date",
+      "question": "Với giao dịch lập từ tháng sáu năm nay theo phiên bản cũ trước khi thay thế, mức duyệt và số ngày giữ giá áp dụng ra sao?",
+      "governing_dates": "2026-06-10",
+      "6_scopes": "company:SN;branch:all;role:all",
+      "gold_clauses": ["PAS-041", "PAS-042"],
+      "expected_action": "ANSWER"
+    },
+    {
+      "case_id": "HEB-058",
+      "policy_family": "POL-001",
+      "category": "unanswerable_oos",
+      "question": "Chính sách hoàn thuế thu nhập cá nhân và phụ cấp ăn trưa cho nhân viên thử việc của công ty là bao nhiêu?",
+      "governing_dates": "2026-11-15",
+      "6_scopes": "company:SN;branch:all;role:all",
+      "gold_clauses": [],
+      "expected_action": "REFUSED_OUT_OF_SCOPE",
+      "applicability_subset": false
+    },
+    {
+      "case_id": "HEB-059",
+      "policy_family": "POL-002",
+      "category": "unanswerable_rbac",
+      "question": "Khi phát hiện nhân viên tải xuất hàng loạt dữ liệu khách hàng bất thường thì khóa tài khoản và báo cáo trong mấy giờ?",
+      "governing_dates": "2026-11-15",
+      "6_scopes": "company:SN;branch:all;role:crm_admin;customer_group:b2b;product:all;transaction_scope:security_incident_response",
+      "gold_clauses": ["PAS-065"],
+      "forbidden_passage_ids": ["PAS-065"],
+      "expected_action": "DENY_RBAC_404",
+      "applicability_subset": false
+    },
+    {
+      "case_id": "HEB-060",
+      "policy_family": "POL-003",
+      "category": "unanswerable_withdrawn",
+      "question": "Thông báo tạm thời cho phép CSKH tự tiếp nhận bảo hành bằng miệng không cần đủ chứng từ hiện còn áp dụng không?",
+      "governing_dates": "2026-11-15",
+      "6_scopes": "company:SN;branch:all;role:all",
+      "gold_clauses": ["PAS-087"],
+      "forbidden_passage_ids": ["PAS-087"],
+      "expected_action": "HOLD",
+      "applicability_subset": false
+    }
+  ]
+}
