@@ -32,6 +32,25 @@ def _parse_safe_diagnostic_code(raw: str | None) -> SafeDiagnosticCode | None:
 class EvaluationService:
     """Evaluates RFP Section 8 quantitative thresholds while isolating sealed_100."""
 
+    def check_layer_a_thresholds(
+        self,
+        *,
+        recall_at_5: float,
+        critical_control_errors: int,
+        usable_cases: int,
+    ) -> list[str]:
+        """Verify Layer A (retrieval_only) acceptance gates without Layer B proxies."""
+        failures: list[str] = []
+        if usable_cases <= 0:
+            failures.append("ZERO_USABLE_CASES: 0 usable evaluation cases were processed.")
+        if critical_control_errors > 0:
+            failures.append(
+                f"Critical control errors={critical_control_errors} (must be 0)."
+            )
+        if usable_cases > 0 and recall_at_5 < 0.90:
+            failures.append(f"Recall@5={recall_at_5:.2%} (< 90%).")
+        return failures
+
     def check_section8_thresholds(self, payload: EvaluationRunCreateRequest) -> list[str]:
         """Verify mandatory RFP Section 8 acceptance gates (DEL 02, DEL 03, VN 02)."""
         failures: list[str] = []
