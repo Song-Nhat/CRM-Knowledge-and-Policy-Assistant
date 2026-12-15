@@ -1,4 +1,4 @@
-"""Contract tests for the isolated evaluation Compose overlay."""
+"""Contract tests for the isolated evaluation Compose overlay and GPU/RO-volume specs."""
 
 from __future__ import annotations
 
@@ -17,6 +17,12 @@ COMPOSE_FILES = (
     "-f",
     str(REPO_ROOT / "docker-compose.eval.yml"),
 )
+GPU_COMPOSE_FILES = (
+    "-f",
+    str(REPO_ROOT / "docker-compose.yml"),
+    "-f",
+    str(REPO_ROOT / "docker-compose.gpu.yml"),
+)
 APP_SERVICES = {"db", "redis", "backend", "worker", "beat", "frontend", "nginx"}
 EVAL_SERVICES = {"db", "redis", "backend", "worker"}
 LOCKED_LLM_ENV = {
@@ -34,12 +40,14 @@ LOCKED_LLM_ENV = {
 }
 
 
-def _resolved_config(profile: str) -> dict[str, Any]:
+def _resolved_config(
+    profile: str, *, compose_files: tuple[str, ...] = COMPOSE_FILES
+) -> dict[str, Any]:
     result = subprocess.run(
         [
             "docker",
             "compose",
-            *COMPOSE_FILES,
+            *compose_files,
             "--profile",
             profile,
             "config",
@@ -86,7 +94,7 @@ def _volume_mounts(service: dict[str, Any]) -> list[tuple[str, str, bool]]:
     ]
 
 
-def test_eval_compose_declares_isolation_overrides_and_no_ollama() -> None:
+def test_eval_compose_declares_isolation_overrides_and_no_legacy_models() -> None:
     overlay_path = REPO_ROOT / "docker-compose.eval.yml"
     source = overlay_path.read_text(encoding="utf-8")
     assert source.count("networks: !override") == len(APP_SERVICES) + 1
@@ -107,6 +115,41 @@ def test_eval_compose_declares_isolation_overrides_and_no_ollama() -> None:
     if source.count('NEXT_TELEMETRY_DISABLED: "1"') != 1:
         pytest.fail("frontend must explicitly set NEXT_TELEMETRY_DISABLED")
 
+    # Verify zero legacy models / downloader & clean /var/lib/ckpa/sealed-eval-output ownership
+    infra_files = [
+        REPO_ROOT / "docker-compose.yml",
+        REPO_ROOT / "docker-compose.eval.yml",
+        REPO_ROOT / "docker-compose.gpu.yml",
+        REPO_ROOT / "backend" / "Dockerfile",
+        REPO_ROOT / "backend" / "Dockerfile.gpu",
+        REPO_ROOT / "worker" / "Dockerfile",
+    ]
+    for path in infra_files:
+        text = path.read_text(encoding="utf-8")
+        for forbidden in (
+            "multilingual-e5-small",
+            "mmarco-minilm-reranker",
+            "mmarco-mMiniLMv2",
+            "download_onnx_models",
+        ):
+            assert forbidden not in text, f"{forbidden} must be removed from {path}"
+
+    for dockerfile in (
+        REPO_ROOT / "backend" / "Dockerfile",
+        REPO_ROOT / "backend" / "Dockerfile.gpu",
+        REPO_ROOT / "worker" / "Dockerfile",
+    ):
+        dtxt = dockerfile.read_text(encoding="utf-8")
+        assert "/var/lib/ckpa/sealed-eval-output" in dtxt
+        assert "/opt/ckpa/models" in dtxt
+        assert "chown -R appuser:appuser" in dtxt
+        assert "LOCAL_RERANKER_ENABLED=" in dtxt
+
+    gpu_df = (REPO_ROOT / "backend" / "Dockerfile.gpu").read_text(encoding="utf-8")
+    assert "ARG CUDA_MAJOR=13" in gpu_df
+    assert 'CUDA_MAJOR}" = "12"' in gpu_df
+    assert "--workers" in gpu_df
+
 
 @pytest.mark.skipif(shutil.which("docker") is None, reason="Docker CLI is not installed")
 def test_eval_profile_resolves_to_four_isolated_services() -> None:
@@ -115,13 +158,19 @@ def test_eval_profile_resolves_to_four_isolated_services() -> None:
     services = config["services"]
     assert services["backend"]["profiles"] == ["app", "eval"]
     assert services["worker"]["profiles"] == ["app", "eval"]
+    assert services["backend"]["environment"]["LOCAL_RERANKER_ENABLED"] == "false"
+    assert services["worker"]["environment"]["LOCAL_RERANKER_ENABLED"] == "false"
+    assert services["backend"]["environment"]["LOCAL_ONNX_STRICT_STARTUP"] == "true"
+    assert services["backend"]["environment"]["RETRIEVAL_RERANK_CANDIDATES"] == "25"
     assert _volume_mounts(services["backend"]) == [
         (str(REPO_ROOT / "data"), "/app/data", True),
         (str(REPO_ROOT / "prompts"), "/app/prompts", True),
+        (str(REPO_ROOT / "models_cache"), "/opt/ckpa/models", True),
     ]
     assert _volume_mounts(services["worker"]) == [
         (str(REPO_ROOT / "data"), "/app/data", True),
         (str(REPO_ROOT / "backend"), "/backend", True),
+        (str(REPO_ROOT / "models_cache"), "/opt/ckpa/models", True),
     ]
 
 
@@ -133,3 +182,25 @@ def test_app_profile_resolves_all_seven_services_with_sec04_locks() -> None:
     assert services["frontend"]["environment"]["NEXT_TELEMETRY_DISABLED"] == "1"
     assert services["frontend"]["environment"]["DO_NOT_TRACK"] == "1"
     assert _volume_mounts(services["beat"]) == []
+
+
+@pytest.mark.skipif(shutil.which("docker") is None, reason="Docker CLI is not installed")
+def test_gpu_compose_overlay_contract_isolates_cuda_to_single_backend_worker() -> None:
+    config = _resolved_config("app", compose_files=GPU_COMPOSE_FILES)
+    services = config["services"]
+    be = services["backend"]
+    assert be["environment"]["LOCAL_RERANKER_ENABLED"] == "true"
+    assert be["environment"]["LOCAL_ONNX_EXECUTION_PROVIDER"] == "cuda"
+    assert be["environment"]["UVICORN_WORKERS"] == "1"
+    assert be["environment"]["RETRIEVAL_RERANK_CANDIDATES"] == "25"
+    assert be["environment"]["RETRIEVAL_RERANK_FUSION_MODE"] == "pure_rerank"
+    assert "--workers" in " ".join(str(x) for x in be["command"])
+    assert (str(REPO_ROOT / "models_cache"), "/opt/ckpa/models", True) in _volume_mounts(be)
+    devices = be["deploy"]["resources"]["reservations"]["devices"]
+    assert len(devices) == 1 and "gpu" in devices[0]["capabilities"]
+
+    for cpu_only_svc in ("worker", "beat"):
+        env = services[cpu_only_svc]["environment"]
+        assert env["LOCAL_RERANKER_ENABLED"] == "false"
+        assert env["LOCAL_ONNX_EXECUTION_PROVIDER"] == "cpu"
+        assert "deploy" not in services[cpu_only_svc]

@@ -1,59 +1,144 @@
 {
-  "schema_version": "1.0",
+  "schema_version": "2.0",
   "models": [
     {
-      "name": "multilingual-e5-small",
+      "name": "vietnamese-embedding",
       "required": true,
       "role": "bi_encoder",
-      "repo_id": "Xenova/multilingual-e5-small",
-      "revision": "main",
-      "license": "MIT",
+      "repo_id": "AITeamVN/Vietnamese_Embedding",
+      "revision": "dea33aa1ab339f38d66ae0a40e6c40e0a9249568",
+      "license": "apache-2.0",
+      "pooling_mode": "cls",
+      "embedding_dim": 1024,
+      "normalize_embeddings": true,
+      "query_prefix": "",
+      "passage_prefix": "",
+      "max_length": 512,
+      "min_cosine": 0.28,
+      "min_logit": null,
+      "provider_files": {
+        "cpu": "model_int8.onnx",
+        "cuda": "model_fp16.onnx"
+      },
+      "quantization": {
+        "method": "dynamic",
+        "weight_type": "QInt8",
+        "per_channel": true,
+        "reduce_range": false,
+        "strategy": "exclude_gelu_down",
+        "excluded_node_count": 24,
+        "total_const_linear_nodes": 144,
+        "int8_size_mb": 1589.97
+      },
+      "parity": {
+        "fp16": {
+          "mean_cosine": 0.999999,
+          "min_cosine": 0.999999
+        },
+        "int8": {
+          "mean_cosine": 0.987764,
+          "min_cosine": 0.984491
+        }
+      },
       "files": [
         {
-          "remote_path": "onnx/model_quantized.onnx",
-          "local_name": "model_quantized.onnx",
-          "size_bytes": 118308185,
-          "sha256": "f80102d3f2a1229f387d3c81909990d8945513e347b0eab049f7de3c6f98c193"
+          "local_name": "1_Pooling/config.json",
+          "size_bytes": 297,
+          "sha256": "13e69897522ee8255104483ed9f219465d1be3936654a54a318758738052789e"
         },
         {
-          "remote_path": "tokenizer.json",
-          "local_name": "tokenizer.json",
-          "size_bytes": 17082730,
-          "sha256": "0b44a9d7b51c3c62626640cda0e2c2f70fdacdc25bbbd68038369d14ebdf4c39"
-        },
-        {
-          "remote_path": "config.json",
           "local_name": "config.json",
-          "size_bytes": 658,
-          "sha256": "cb99455288675345e1a4f411438d5d0adbba5fbd3a67ea4fb03c015433b996c1"
+          "size_bytes": 774,
+          "sha256": "2e42333751a4fd986ed7865dddcc5e5af985dda481a96a7a6a95f9440fefd31e"
+        },
+        {
+          "local_name": "model_fp16.onnx",
+          "size_bytes": 1137166905,
+          "sha256": "4d7b6f253632c49c7ef9957845615484152271adb38f380a662783798148721e"
+        },
+        {
+          "local_name": "model_int8.onnx",
+          "size_bytes": 1667201398,
+          "sha256": "bdaca4ffe4f42fece6c86a675476aa605e935d091b11757ca9215123d7efc666"
+        },
+        {
+          "local_name": "tokenizer.json",
+          "size_bytes": 17098085,
+          "sha256": "5df1f55d60c9705a501ab9a75550728625740741fe4be308dac4806c16b7d51d"
+        },
+        {
+          "local_name": "tokenizer_config.json",
+          "size_bytes": 426,
+          "sha256": "607e5bd9c09d224907c6e44d9992b4de9d3711e0853c156299565d8dbd9d3c5f"
         }
       ]
     },
     {
-      "name": "mmarco-minilm-reranker",
-      "required": true,
+      "name": "bge-reranker-v2-m3",
+      "required": false,
       "role": "cross_encoder",
-      "repo_id": "cross-encoder/mmarco-mMiniLMv2-L12-H384-v1",
-      "revision": "main",
-      "license": "Apache-2.0",
+      "repo_id": "BAAI/bge-reranker-v2-m3",
+      "revision": "953dc6f6f85a1b2dbfca4c34a2796e7dde08d41e",
+      "license": "apache-2.0",
+      "pooling_mode": null,
+      "embedding_dim": null,
+      "normalize_embeddings": false,
+      "query_prefix": "",
+      "passage_prefix": "",
+      "max_length": 512,
+      "min_cosine": null,
+      "min_logit": -4.0,
+      "provider_files": {
+        "cuda": "model_fp16.onnx",
+        "cpu": "model_int8.onnx"
+      },
+      "quantization": {
+        "method": "dynamic",
+        "weight_type": "QInt8",
+        "per_channel": true,
+        "reduce_range": false,
+        "strategy": "full_per_channel",
+        "excluded_node_count": 0,
+        "total_const_linear_nodes": 146,
+        "int8_size_mb": 1303.55
+      },
+      "parity": {
+        "fp16": {
+          "logit_mae": 0.001528,
+          "logit_max_abs_err": 0.003434,
+          "spearman": 1.0
+        },
+        "int8": {
+          "logit_mae": 0.183499,
+          "logit_max_abs_err": 0.33196,
+          "spearman": 1.0
+        }
+      },
       "files": [
         {
-          "remote_path": "onnx/model_quint8_avx2.onnx",
-          "local_name": "model_quint8_avx2.onnx",
-          "size_bytes": 118620016,
-          "sha256": "6c2513767fb63d008a4377bef7a7a3555433d9436342bb53e35a3a72ffc52d4b"
-        },
-        {
-          "remote_path": "tokenizer.json",
-          "local_name": "tokenizer.json",
-          "size_bytes": 17082660,
-          "sha256": "62c24cdc13d4c9952d63718d6c9fa4c287974249e16b7ade6d5a85e7bbb75626"
-        },
-        {
-          "remote_path": "config.json",
           "local_name": "config.json",
-          "size_bytes": 891,
-          "sha256": "cc2cfe51aa3fd759d21d21acf5dfd6994aa67a3c9210636d22e143699d336c77"
+          "size_bytes": 878,
+          "sha256": "4a55730078b01beb8ebec899b6409ec10f4db5bc56ee7a80462d193784fd993e"
+        },
+        {
+          "local_name": "model_fp16.onnx",
+          "size_bytes": 1139879246,
+          "sha256": "22438df99acf85ff456c8733c1cbc34abf4091b5d126b922589a80f4ccc41ec9"
+        },
+        {
+          "local_name": "model_int8.onnx",
+          "size_bytes": 1366873156,
+          "sha256": "d485a96e95748fbe36b9f3f7ac4f6d8c967fce2b3888cf5deabf3a9bf5b18915"
+        },
+        {
+          "local_name": "tokenizer.json",
+          "size_bytes": 17098085,
+          "sha256": "5df1f55d60c9705a501ab9a75550728625740741fe4be308dac4806c16b7d51d"
+        },
+        {
+          "local_name": "tokenizer_config.json",
+          "size_bytes": 426,
+          "sha256": "607e5bd9c09d224907c6e44d9992b4de9d3711e0853c156299565d8dbd9d3c5f"
         }
       ]
     }

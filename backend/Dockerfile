@@ -6,10 +6,14 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONPATH=/app \
     TZ=Asia/Ho_Chi_Minh \
     LOCAL_ONNX_RETRIEVAL_ENABLED=true \
-    LOCAL_EMBEDDING_MODEL_DIR=/opt/ckpa/models/multilingual-e5-small \
-    LOCAL_RERANKER_ENABLED=true \
-    LOCAL_RERANKER_MODEL_DIR=/opt/ckpa/models/mmarco-minilm-reranker \
-    RETRIEVAL_RERANK_CANDIDATES=40 \
+    LOCAL_ONNX_STRICT_STARTUP=true \
+    LOCAL_ONNX_EXECUTION_PROVIDER=cpu \
+    LOCAL_MODEL_MANIFEST_PATH=/app/models/model_manifest.json \
+    LOCAL_MODELS_DIR=/opt/ckpa/models \
+    LOCAL_EMBEDDING_MODEL_DIR=/opt/ckpa/models/vietnamese-embedding \
+    LOCAL_RERANKER_ENABLED=false \
+    LOCAL_RERANKER_MODEL_DIR=/opt/ckpa/models/bge-reranker-v2-m3 \
+    RETRIEVAL_RERANK_CANDIDATES=25 \
     HF_HUB_OFFLINE=1 \
     TRANSFORMERS_OFFLINE=1 \
     HF_HUB_DISABLE_TELEMETRY=1 \
@@ -18,15 +22,13 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 COPY pyproject.toml .
 RUN pip install --no-cache-dir -e ".[prod]"
 
-COPY models/model_manifest.json ./models/model_manifest.json
-COPY scripts/download_onnx_models.py ./scripts/download_onnx_models.py
-RUN python scripts/download_onnx_models.py --output-dir /opt/ckpa/models --manifest models/model_manifest.json
-
+# Zero model weights baked into image: mount pre-verified host volume at /opt/ckpa/models:ro
 COPY . .
 
 RUN groupadd --system appuser \
     && useradd --system --gid appuser --home-dir /app --shell /sbin/nologin appuser \
-    && chown -R appuser:appuser /app /opt/ckpa/models
+    && mkdir -p /opt/ckpa/models /var/lib/ckpa/sealed-eval-output \
+    && chown -R appuser:appuser /app /opt/ckpa/models /var/lib/ckpa/sealed-eval-output
 
 USER appuser
 EXPOSE 8000

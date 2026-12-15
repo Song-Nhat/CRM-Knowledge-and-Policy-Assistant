@@ -934,6 +934,7 @@ def test_local_onnx_graceful_fallback_when_disabled_or_missing(
         assert "PAS-002" in [p.passage_id for p in res]
 
         monkeypatch.setattr(settings, "LOCAL_ONNX_RETRIEVAL_ENABLED", True)
+        monkeypatch.setattr(settings, "LOCAL_ONNX_STRICT_STARTUP", False)
         monkeypatch.setattr(settings, "LOCAL_RERANKER_ENABLED", True)
         monkeypatch.setattr(settings, "LOCAL_EMBEDDING_MODEL_DIR", "models/nonexistent-dir-xyz")
         monkeypatch.setattr(settings, "LOCAL_RERANKER_MODEL_DIR", "models/nonexistent-rerank-xyz")
@@ -968,7 +969,7 @@ def test_local_onnx_semantic_retrieval_and_nonsense_guard() -> None:
 
     reset_local_onnx_engines()
     if get_local_onnx_embedder() is None:
-        pytest.skip("Local multilingual-e5-small ONNX artifact not present")
+        pytest.skip("Local vietnamese-embedding ONNX artifact not present")
 
     corpus = load_corpus_passages_csv(G1_CORPUS_CSV)
     svc = RetrievalService()
@@ -990,14 +991,34 @@ def test_local_onnx_semantic_retrieval_and_nonsense_guard() -> None:
     ]
     assert "PAS-094" in en_top5 or "PAS-025" in en_top5
 
+    colloq_trace: dict[str, object] = {}
+    svc.search_prefiltered_candidates(
+        reader,
+        HybridQuerySpec(
+            query=(
+                "Văn bản mới sang năm mới chạy thì hôm nay mang ra hứa trước "
+                "với khách được chưa?"
+            ),
+            scope_filter=(
+                "company:SN;branch:all;role:sales;customer_category:b2b;"
+                "product:industrial;transaction_scope:dated_or_future_quotation"
+            ),
+            top_k=20,
+        ),
+        corpus,
+        trace_sink=colloq_trace,
+    )
+    stage1_ranks = colloq_trace.get("stage1_ranks")
+    assert isinstance(stage1_ranks, dict) and stage1_ranks.get("PAS-009", 999) <= 20
+
     zero_overlap_top5 = [
         p.passage_id
         for p in svc.search_prefiltered_candidates(
             reader,
             HybridQuerySpec(
                 query=(
-                    "Văn bản mới sang năm mới chạy thì hôm nay mang ra hứa trước "
-                    "với khách được chưa?"
+                    "Quy định sắp mở bán sang năm tới mà chưa tới mốc áp dụng "
+                    "thì có được hứa trước với khách không?"
                 ),
                 scope_filter=(
                     "company:SN;branch:all;role:sales;customer_category:b2b;"
@@ -1047,6 +1068,7 @@ def test_local_onnx_opt_in_reranker_and_min_logit_guard(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Opt-in cross-encoder reranking reorders candidates & enforces LOCAL_RERANKER_MIN_LOGIT."""
+    from src.ai_gateway.local_onnx import effective_min_logit
     from src.config import settings
 
     svc = RetrievalService()
@@ -1081,11 +1103,13 @@ def test_local_onnx_opt_in_reranker_and_min_logit_guard(
     )
     assert [p.passage_id for p in ranked_closed] == ["PAS-R2", "PAS-R1"]
 
+    min_logit_val = effective_min_logit()
+
     def _low_logit_rerank(query: str, candidates):
         _ = query, candidates
         return {"PAS-R1": 1, "PAS-R2": 2}, {
-            "PAS-R1": settings.LOCAL_RERANKER_MIN_LOGIT - 1.0,
-            "PAS-R2": settings.LOCAL_RERANKER_MIN_LOGIT - 2.0,
+            "PAS-R1": min_logit_val - 1.0,
+            "PAS-R2": min_logit_val - 2.0,
         }
 
     monkeypatch.setattr(svc, "_rerank_with_cross_encoder", _low_logit_rerank)
@@ -1103,6 +1127,35 @@ def test_local_onnx_opt_in_reranker_and_min_logit_guard(
         )
         == []
     )
+
+    # Verify legacy E5 0.85 trap is removed in Stage-1 Only mode (cosine 0.65 < 0.85 passes)
+    # and pluggable pure_rerank vs hybrid_calibrated mode works cleanly.
+    monkeypatch.setattr(settings, "LOCAL_RERANKER_ENABLED", False)
+    stage1_ok = svc._fuse_and_sort_ranked(
+        prefiltered=[p1, p2],
+        bm25_scores={"PAS-R1": 0.0, "PAS-R2": 0.0},
+        trgm_scores={"PAS-R1": 0.0, "PAS-R2": 0.0},
+        vector_ranks={"PAS-R1": 2, "PAS-R2": 1},
+        dense_sims={"PAS-R1": 0.52, "PAS-R2": 0.65},
+        neural_query="valid vietnamese paraphrase",
+        raw_query="valid vietnamese paraphrase",
+        query_terms={"valid", "vietnamese", "paraphrase"},
+        top_k=5,
+    )
+    assert [p.passage_id for p in stage1_ok] == ["PAS-R2", "PAS-R1"]
+
+    monkeypatch.setattr(settings, "LOCAL_RERANKER_ENABLED", True)
+    monkeypatch.setattr(svc, "_rerank_with_cross_encoder", _fake_rerank)
+    monkeypatch.setattr(settings, "RETRIEVAL_RERANK_FUSION_MODE", "hybrid_calibrated")
+    hybrid_res = svc.search_prefiltered_candidates(
+        reader, HybridQuerySpec(query="Chiết khấu đại lý", top_k=5), [p1, p2]
+    )
+    assert [p.passage_id for p in hybrid_res[:2]] == ["PAS-R2", "PAS-R1"]
+    monkeypatch.setattr(settings, "RETRIEVAL_RERANK_FUSION_MODE", "pure_rerank")
+    pure_res = svc.search_prefiltered_candidates(
+        reader, HybridQuerySpec(query="Chiết khấu đại lý", top_k=5), [p1, p2]
+    )
+    assert [p.passage_id for p in pure_res[:2]] == ["PAS-R2", "PAS-R1"]
 
 
 @pytest.mark.asyncio
@@ -1122,7 +1175,7 @@ async def test_search_hybrid_invokes_local_onnx_when_query_embedding_none() -> N
         pytest.skip("LOCAL_ONNX_RETRIEVAL_ENABLED is false in environment")
     reset_local_onnx_engines()
     if get_local_onnx_embedder() is None:
-        pytest.skip("Local multilingual-e5-small ONNX artifact not present")
+        pytest.skip("Local vietnamese-embedding ONNX artifact not present")
 
     eff = datetime(2026, 1, 1, tzinfo=UTC)
     engine = create_engine("sqlite+pysqlite:///:memory:")
@@ -1418,7 +1471,8 @@ def test_stage2_reranker_promotes_rank25_and_enforces_universal_floor_and_code_s
     )
     assert [p.passage_id for p in unaccented_high_bm25] == ["PAS-025", "PAS-012"]
 
-    # Zero-lexical off-topic with weak neural confirmation (dense < 0.85 & logit < 0) fails closed
+    # Zero-lexical off-topic below calibrated dense floor + negative logit fails closed,
+    # whereas candidates above LOCAL_EMBEDDING_MIN_COSINE (0.825) pass Stage-1 cleanly.
     def _weak_negative_rerank(query: str, candidates):
         _ = query
         return (
@@ -1433,7 +1487,7 @@ def test_stage2_reranker_promotes_rank25_and_enforces_universal_floor_and_code_s
             bm25_scores={"PAS-025": 0.0, "PAS-012": 0.0},
             trgm_scores=trgm_zero,
             vector_ranks={"PAS-025": 1, "PAS-012": 2},
-            dense_sims={"PAS-025": 0.838, "PAS-012": 0.810},
+            dense_sims={"PAS-025": 0.790, "PAS-012": 0.780},
             neural_query="quy định hoàn thuế xuất nhập khẩu châu âu",
             raw_query="quy định hoàn thuế xuất nhập khẩu châu âu",
             query_terms={"thuế", "châu"},
@@ -1441,6 +1495,18 @@ def test_stage2_reranker_promotes_rank25_and_enforces_universal_floor_and_code_s
         )
         == []
     )
+    retained_below_legacy_085 = svc._fuse_and_sort_ranked(
+        prefiltered=[gold, gold_cf],
+        bm25_scores={"PAS-025": 0.0, "PAS-012": 0.0},
+        trgm_scores=trgm_zero,
+        vector_ranks={"PAS-025": 1, "PAS-012": 2},
+        dense_sims={"PAS-025": 0.838, "PAS-012": 0.810},
+        neural_query="khi khách tự bóc tem niêm phong bảo hành",
+        raw_query="khi khách tự bóc tem niêm phong bảo hành",
+        query_terms={"tem", "niêm", "phong"},
+        top_k=5,
+    )
+    assert [p.passage_id for p in retained_below_legacy_085] == ["PAS-025", "PAS-012"]
     monkeypatch.setattr(svc, "_rerank_with_cross_encoder", _all_low_logits)
 
     # Specific non-PAS structured code (QBG-01-08) receives +0.50 boost even against high logits

@@ -1,0 +1,55 @@
+# Optional GPU Backend Image (Spec 021 - CUDA 13 default / CUDA 12 compatible)
+# CUDA_MAJOR=13 (default): requires Host NVIDIA Driver >= 580 and NVIDIA Container Toolkit.
+# CUDA_MAJOR=12 (build-arg override): requires Host NVIDIA Driver 525-575 and NVIDIA Container Toolkit.
+
+FROM python:3.12-slim
+
+ARG CUDA_MAJOR=13
+WORKDIR /app
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    PYTHONPATH=/app \
+    TZ=Asia/Ho_Chi_Minh \
+    UVICORN_WORKERS=1 \
+    LOCAL_ONNX_RETRIEVAL_ENABLED=true \
+    LOCAL_ONNX_STRICT_STARTUP=true \
+    LOCAL_ONNX_EXECUTION_PROVIDER=cuda \
+    LOCAL_GPU_MEM_LIMIT_MB=2560 \
+    LOCAL_MODEL_MANIFEST_PATH=/app/models/model_manifest.json \
+    LOCAL_MODELS_DIR=/opt/ckpa/models \
+    LOCAL_EMBEDDING_MODEL_DIR=/opt/ckpa/models/vietnamese-embedding \
+    LOCAL_RERANKER_ENABLED=true \
+    LOCAL_RERANKER_MODEL_DIR=/opt/ckpa/models/bge-reranker-v2-m3 \
+    RETRIEVAL_RERANK_CANDIDATES=25 \
+    RETRIEVAL_RERANK_FUSION_MODE=pure_rerank \
+    LOCAL_RERANKER_QUEUE_TIMEOUT_SECONDS=5.0 \
+    HF_HUB_OFFLINE=1 \
+    TRANSFORMERS_OFFLINE=1 \
+    HF_HUB_DISABLE_TELEMETRY=1 \
+    TOKENIZERS_PARALLELISM=false
+
+COPY pyproject.toml .
+RUN pip install --no-cache-dir -e ".[prod]" \
+    && pip uninstall -y onnxruntime \
+    && if [ "${CUDA_MAJOR}" = "13" ]; then \
+        pip install --no-cache-dir "onnxruntime-gpu[cuda,cudnn]>=1.32" "nvidia-cublas>=13.0"; \
+    elif [ "${CUDA_MAJOR}" = "12" ]; then \
+        pip install --no-cache-dir "onnxruntime-gpu==1.20.*" "nvidia-cublas-cu12" "nvidia-cudnn-cu12"; \
+    else \
+        echo "Unsupported CUDA_MAJOR=${CUDA_MAJOR}; expected 12 or 13" >&2 && exit 1; \
+    fi \
+    && python -c "import glob; dirs=sorted(glob.glob('/usr/local/lib/python3.12/site-packages/nvidia/*/lib')); open('/etc/ld.so.conf.d/nvidia-wheels.conf','w').write('\n'.join(dirs)+'\n')" \
+    && ldconfig
+
+# Zero model weights baked into image: mount /opt/ckpa/models:ro at runtime
+COPY . .
+
+RUN groupadd --system appuser \
+    && useradd --system --gid appuser --home-dir /app --shell /sbin/nologin appuser \
+    && mkdir -p /opt/ckpa/models /var/lib/ckpa/sealed-eval-output \
+    && chown -R appuser:appuser /app /opt/ckpa/models /var/lib/ckpa/sealed-eval-output
+
+USER appuser
+EXPOSE 8000
+# Single-worker uvicorn guarantees only 1 process initializes a CUDA session
+CMD ["uvicorn", "src.main:app", "--host", "0.0.0.0", "--port", "8000", "--workers", "1"]

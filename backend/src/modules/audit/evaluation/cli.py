@@ -18,6 +18,7 @@ from zoneinfo import ZoneInfo
 import httpx
 
 from src.ai_gateway.gateway import DEFAULT_OPENAI_BASE_URL, OpenAICompatibleGateway
+from src.ai_gateway.local_onnx import effective_min_cosine, effective_min_logit
 from src.config import settings
 from src.modules.answer.schemas import AnswerPackage, AnswerQueryRequest
 from src.modules.answer.service import AnswerOrchestratorService
@@ -390,6 +391,8 @@ async def _run_cli(
     corpus = load_corpus_passages_csv(_resolve_repo_path(args.corpus))
     corpus_by_id = {p.passage_id: p for p in corpus}
     retrieval = RetrievalService()
+    if settings.LOCAL_ONNX_RETRIEVAL_ENABLED and settings.LOCAL_EMBEDDING_PREWARM_ENABLED:
+        await asyncio.to_thread(retrieval.prewarm_passages, corpus)
 
     async def _retrieve(
         user: AuthenticatedUser,
@@ -512,12 +515,15 @@ async def _run_cli(
         "p95_latency_ms": round(report.p95_latency_ms, 2),
         "miss_breakdown": dict(report.miss_breakdown),
         "retrieval_telemetry": dict(report.retrieval_telemetry),
+        "runtime_attestation": retrieval.get_runtime_attestation(),
         "runtime_config_sanitized": {
             "local_onnx_retrieval_enabled": bool(settings.LOCAL_ONNX_RETRIEVAL_ENABLED),
             "local_reranker_enabled": bool(settings.LOCAL_RERANKER_ENABLED),
+            "execution_provider": str(settings.LOCAL_ONNX_EXECUTION_PROVIDER),
+            "rerank_fusion_mode": str(settings.RETRIEVAL_RERANK_FUSION_MODE),
             "rerank_candidates": int(settings.RETRIEVAL_RERANK_CANDIDATES),
-            "local_embedding_min_cosine": float(settings.LOCAL_EMBEDDING_MIN_COSINE),
-            "local_reranker_min_logit": float(settings.LOCAL_RERANKER_MIN_LOGIT),
+            "local_embedding_min_cosine": round(effective_min_cosine(), 4),
+            "local_reranker_min_logit": round(effective_min_logit(), 4),
             "local_onnx_intra_threads": int(settings.LOCAL_ONNX_INTRA_THREADS),
             "hf_hub_offline": os.getenv("HF_HUB_OFFLINE", ""),
             "transformers_offline": os.getenv("TRANSFORMERS_OFFLINE", ""),
