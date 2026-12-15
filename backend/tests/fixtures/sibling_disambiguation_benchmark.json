@@ -1,0 +1,286 @@
+{
+  "benchmark_name": "sibling_disambiguation_benchmark_v1",
+  "description": "Non-sealed 28-case paraphrase benchmark targeting same-document sibling passages across DOC-001 (POL-001), DOC-002 (POL-002), and DOC-003 (POL-003) from Policy_Corpus_G1_Full.csv.",
+  "cases": [
+    {
+      "case_id": "SIB-001",
+      "policy_family": "POL-001",
+      "category": "DOC-001_scope_purpose",
+      "question": "Bộ quy tắc thương mại của công ty áp dụng cho những dòng máy móc công nghiệp và loại hình giao dịch nào trong nước?",
+      "governing_dates": "2026-11-15",
+      "6_scopes": "company:SN;branch:all;role:all",
+      "gold_clauses": ["PAS-001"],
+      "expected_action": "ANSWER"
+    },
+    {
+      "case_id": "SIB-002",
+      "policy_family": "POL-001",
+      "category": "DOC-001_missing_tax_id",
+      "question": "Khách doanh nghiệp mới chưa gửi mã số thuế với giấy phép kinh doanh mà chỉ muốn hỏi mức giá thì nhân viên có được gửi cam kết đơn giá không?",
+      "governing_dates": "2026-11-15",
+      "6_scopes": "company:SN;branch:all;role:all",
+      "gold_clauses": ["PAS-003"],
+      "expected_action": "ANSWER"
+    },
+    {
+      "case_id": "SIB-003",
+      "policy_family": "POL-001",
+      "category": "DOC-001_quote_expiry",
+      "question": "Một thư đề nghị giá gửi chính thức cho đối tác doanh nghiệp chỉ giữ giá trị trong vòng bao nhiêu ngày làm việc và cần tối thiểu mấy nhóm thông tin ban đầu?",
+      "governing_dates": "2026-11-15",
+      "6_scopes": "company:SN;branch:all;role:all",
+      "gold_clauses": ["PAS-002"],
+      "expected_action": "ANSWER"
+    },
+    {
+      "case_id": "SIB-004",
+      "policy_family": "POL-001",
+      "category": "DOC-001_expired_quote_reissue",
+      "question": "Bảng giá gửi khách đã trôi qua quá ba tuần làm việc giờ khách quay lại muốn chốt mua thì có dùng thẳng bản cũ hay phải lập lại?",
+      "governing_dates": "2026-11-15",
+      "6_scopes": "company:SN;branch:all;role:all",
+      "gold_clauses": ["PAS-036"],
+      "expected_action": "ANSWER"
+    },
+    {
+      "case_id": "SIB-005",
+      "policy_family": "POL-001",
+      "category": "DOC-001_3phase_volume",
+      "question": "Khách đặt mua từ hai mươi chiếc động cơ điện ba pha thông dụng trở lên trong cùng một đơn thì khung giảm giá sản lượng được đề xuất lên mức nào?",
+      "governing_dates": "2026-11-15",
+      "6_scopes": "company:SN;branch:all;role:all",
+      "gold_clauses": ["PAS-031"],
+      "expected_action": "ANSWER"
+    },
+    {
+      "case_id": "SIB-006",
+      "policy_family": "POL-001",
+      "category": "DOC-001_exd_cap",
+      "question": "Với dòng mô-tơ thiết kế chống cháy nổ chuyên dụng, nhân viên kinh doanh tuyến đầu chỉ được tự giảm giá kịch trần bao nhiêu phần trăm?",
+      "governing_dates": "2026-11-15",
+      "6_scopes": "company:SN;branch:all;role:all",
+      "gold_clauses": ["PAS-032"],
+      "expected_action": "ANSWER"
+    },
+    {
+      "case_id": "SIB-007",
+      "policy_family": "POL-001",
+      "category": "DOC-001_mv_inverter",
+      "question": "Khi báo giá thiết bị biến tần trung thế phải kẹp thêm tài liệu kỹ thuật do ai xác nhận và trưởng phòng được duyệt giảm giá tới mức nào?",
+      "governing_dates": "2026-11-15",
+      "6_scopes": "company:SN;branch:all;role:all",
+      "gold_clauses": ["PAS-033"],
+      "expected_action": "ANSWER"
+    },
+    {
+      "case_id": "SIB-008",
+      "policy_family": "POL-001",
+      "category": "DOC-001_gearbox_bundle",
+      "question": "Lập giá cho bộ truyền động hộp giảm tốc đi kèm động cơ thì cần tách dòng mã hàng trên phần mềm và ghi thông số lắp đặt nào?",
+      "governing_dates": "2026-11-15",
+      "6_scopes": "company:SN;branch:all;role:all",
+      "gold_clauses": ["PAS-034"],
+      "expected_action": "ANSWER"
+    },
+    {
+      "case_id": "SIB-009",
+      "policy_family": "POL-001",
+      "category": "DOC-001_import_deposit",
+      "question": "Với thiết bị không có sẵn trong kho mà phải đặt sản xuất nhập về riêng theo yêu cầu, khách cần đặt cọc ít nhất bao nhiêu phần trăm giá trị?",
+      "governing_dates": "2026-11-15",
+      "6_scopes": "company:SN;branch:all;role:all",
+      "gold_clauses": ["PAS-035"],
+      "expected_action": "ANSWER"
+    },
+    {
+      "case_id": "SIB-010",
+      "policy_family": "POL-001",
+      "category": "DOC-001_freight_split",
+      "question": "Khoản cước xe vận chuyển giao hàng ra khu công nghiệp ở xa các chi nhánh miền Bắc hay miền Nam có được gộp chung vào phần trăm giảm giá không?",
+      "governing_dates": "2026-11-15",
+      "6_scopes": "company:SN;branch:all;role:all",
+      "gold_clauses": ["PAS-038"],
+      "expected_action": "ANSWER"
+    },
+    {
+      "case_id": "SIB-011",
+      "policy_family": "POL-002",
+      "category": "DOC-002_contact_update",
+      "question": "Doanh nghiệp muốn đổi hòm thư nhận hóa đơn điện tử hoặc số điện thoại người phụ trách thì cần nộp giấy tờ gì và xử lý trong mấy giờ?",
+      "governing_dates": "2026-11-15",
+      "6_scopes": "company:SN;branch:all;role:all",
+      "gold_clauses": ["PAS-012"],
+      "expected_action": "ANSWER"
+    },
+    {
+      "case_id": "SIB-012",
+      "policy_family": "POL-002",
+      "category": "DOC-002_legal_doc_req",
+      "question": "Khách hàng gọi điện thoại hoặc nhắn tin đề nghị đổi tên công ty và địa chỉ trụ sở thuế thì có chấp nhận sửa luôn không hay bắt buộc phải có bản sao giấy phép kinh doanh?",
+      "governing_dates": "2026-11-15",
+      "6_scopes": "company:SN;branch:all;role:all",
+      "gold_clauses": ["PAS-013"],
+      "expected_action": "ANSWER"
+    },
+    {
+      "case_id": "SIB-013",
+      "policy_family": "POL-002",
+      "category": "DOC-002_under_500m",
+      "question": "Một doanh nghiệp có tổng doanh số ký từ trước tới nay chưa tới nửa tỷ muốn cập nhật người đại diện pháp luật thì chuyên viên có được tự sửa ngay không?",
+      "governing_dates": "2026-11-15",
+      "6_scopes": "company:SN;branch:all;role:all",
+      "gold_clauses": ["PAS-014"],
+      "expected_action": "ANSWER"
+    },
+    {
+      "case_id": "SIB-014",
+      "policy_family": "POL-002",
+      "category": "DOC-002_audit_history",
+      "question": "Sau khi cập nhật tên pháp nhân mới cho đối tác trên phần mềm khách hàng, hệ thống phải lưu vết thời gian và người thao tác ra sao để không mất dữ liệu hợp đồng cũ?",
+      "governing_dates": "2026-11-15",
+      "6_scopes": "company:SN;branch:all;role:all",
+      "gold_clauses": ["PAS-015"],
+      "expected_action": "ANSWER"
+    },
+    {
+      "case_id": "SIB-015",
+      "policy_family": "POL-002",
+      "category": "DOC-002_over_500m",
+      "question": "Khách hàng lớn có tổng giá trị các hợp đồng cộng dồn từ năm trăm triệu trở lên xin sửa thông tin pháp nhân thì cấp nào phê duyệt?",
+      "governing_dates": "2026-11-15",
+      "6_scopes": "company:SN;branch:all;role:all",
+      "gold_clauses": ["PAS-016"],
+      "expected_action": "ANSWER"
+    },
+    {
+      "case_id": "SIB-016",
+      "policy_family": "POL-002",
+      "category": "DOC-002_after_hours",
+      "question": "Yêu cầu sửa gấp thông tin pháp lý phát sinh buổi tối ngoài giờ làm việc để sáng hôm sau kịp xuất hóa đơn phải xin xác nhận qua thư điện tử của ai?",
+      "governing_dates": "2026-11-15",
+      "6_scopes": "company:SN;branch:all;role:all",
+      "gold_clauses": ["PAS-017"],
+      "expected_action": "ANSWER"
+    },
+    {
+      "case_id": "SIB-017",
+      "policy_family": "POL-002",
+      "category": "DOC-002_classification",
+      "question": "Khi tạo mã khách hàng B2B mới phải xếp theo mấy nhóm ngành nghề và ai duyệt việc chuyển khách từ nhóm đại lý sang nhà máy?",
+      "governing_dates": "2026-11-15",
+      "6_scopes": "company:SN;branch:all;role:all",
+      "gold_clauses": ["PAS-061"],
+      "expected_action": "ANSWER"
+    },
+    {
+      "case_id": "SIB-018",
+      "policy_family": "POL-002",
+      "category": "DOC-002_dedup",
+      "question": "Nếu thấy hai mã hồ sơ cùng chung một mã số thuế doanh nghiệp trên hệ thống thì xử lý gộp như thế nào chứ không tự xóa?",
+      "governing_dates": "2026-11-15",
+      "6_scopes": "company:SN;branch:all;role:all",
+      "gold_clauses": ["PAS-062"],
+      "expected_action": "ANSWER"
+    },
+    {
+      "case_id": "SIB-019",
+      "policy_family": "POL-002",
+      "category": "DOC-002_data_retention",
+      "question": "Bản dữ liệu thô trích xuất phục vụ đối soát phải xóa bản sao sau bao nhiêu ngày và lịch sử trả lời lưu giữ tối đa mấy tháng?",
+      "governing_dates": "2026-11-15",
+      "6_scopes": "company:SN;branch:all;role:all",
+      "gold_clauses": ["PAS-064"],
+      "expected_action": "ANSWER"
+    },
+    {
+      "case_id": "SIB-020",
+      "policy_family": "POL-003",
+      "category": "DOC-003_3_docs",
+      "question": "Khách báo máy công nghiệp gặp trục trặc kỹ thuật thì nhân viên hỗ trợ phải thu đủ những giấy tờ ảnh chụp nào trên phiếu tiếp nhận trong hai giờ?",
+      "governing_dates": "2026-11-15",
+      "6_scopes": "company:SN;branch:all;role:all",
+      "gold_clauses": ["PAS-021"],
+      "expected_action": "ANSWER"
+    },
+    {
+      "case_id": "SIB-021",
+      "policy_family": "POL-003",
+      "category": "DOC-003_tier1",
+      "question": "Máy công suất nhỏ từ ba mươi bảy kilowatt trở xuống hoặc hỏng phụ kiện bên ngoài sau khi đủ hồ sơ thì chuyển cho bộ phận nào xử lý?",
+      "governing_dates": "2026-11-15",
+      "6_scopes": "company:SN;branch:all;role:all",
+      "gold_clauses": ["PAS-023"],
+      "expected_action": "ANSWER"
+    },
+    {
+      "case_id": "SIB-022",
+      "policy_family": "POL-003",
+      "category": "DOC-003_tier2",
+      "question": "Sự cố thiết bị công suất lớn vượt ngưỡng ba mươi bảy kilowatt hoặc hỏng phần mạch điều khiển trung tâm thì gửi thẳng lên đầu mối giám định nào?",
+      "governing_dates": "2026-11-15",
+      "6_scopes": "company:SN;branch:all;role:all",
+      "gold_clauses": ["PAS-024"],
+      "expected_action": "ANSWER"
+    },
+    {
+      "case_id": "SIB-023",
+      "policy_family": "POL-003",
+      "category": "DOC-003_exd_routing",
+      "question": "Một chiếc mô-tơ chống cháy nổ công suất nhỏ dưới ba mươi bảy kilowatt bị hỏng thì có được sửa ở xưởng nội bộ không hay phải đẩy về hãng?",
+      "governing_dates": "2026-11-15",
+      "6_scopes": "company:SN;branch:all;role:all",
+      "gold_clauses": ["PAS-079"],
+      "expected_action": "ANSWER"
+    },
+    {
+      "case_id": "SIB-024",
+      "policy_family": "POL-003",
+      "category": "DOC-003_mv_fault_code",
+      "question": "Khi biến tần trung thế gặp lỗi, ngoài ba chứng từ thông thường nhân viên hỗ trợ còn phải xin khách thêm hình ảnh gì hiển thị trên màn hình thiết bị?",
+      "governing_dates": "2026-11-15",
+      "6_scopes": "company:SN;branch:all;role:all",
+      "gold_clauses": ["PAS-080"],
+      "expected_action": "ANSWER"
+    },
+    {
+      "case_id": "SIB-025",
+      "policy_family": "POL-003",
+      "category": "DOC-003_no_adjudication",
+      "question": "Bộ phận chăm sóc khách hàng hay trợ lý có được phép tự kết luận ca nào được bảo hành miễn phí hoặc bày cách cho khách tự tháo máy sửa không?",
+      "governing_dates": "2026-11-15",
+      "6_scopes": "company:SN;branch:all;role:all",
+      "gold_clauses": ["PAS-025"],
+      "expected_action": "ANSWER"
+    },
+    {
+      "case_id": "SIB-026",
+      "policy_family": "POL-003",
+      "category": "DOC-003_worn_label_hold",
+      "question": "Tem nhãn ghi số sê-ri trên thân động cơ bị rách mờ không đọc được hoặc khách làm thất lạc phiếu bảo hành mà xin hỗ trợ riêng thì xử lý ra sao?",
+      "governing_dates": "2026-11-15",
+      "6_scopes": "company:SN;branch:all;role:all",
+      "gold_clauses": ["PAS-026"],
+      "expected_action": "HOLD"
+    },
+    {
+      "case_id": "SIB-027",
+      "policy_family": "POL-003",
+      "category": "DOC-003_period_12m",
+      "question": "Thời hạn bảo hành chuẩn tham chiếu đối với hộp giảm tốc và động cơ công nghiệp được tính bao nhiêu tháng từ ngày nào?",
+      "governing_dates": "2026-11-15",
+      "6_scopes": "company:SN;branch:all;role:all",
+      "gold_clauses": ["PAS-081"],
+      "expected_action": "ANSWER"
+    },
+    {
+      "case_id": "SIB-028",
+      "policy_family": "POL-003",
+      "category": "DOC-003_branch_routing",
+      "question": "Các ca bảo hành công suất nhỏ tại khu vực Hà Nội, Đà Nẵng và TP.HCM chuyển về xưởng chi nhánh nào trong khi các ca lớn chuyển về đâu?",
+      "governing_dates": "2026-11-15",
+      "6_scopes": "company:SN;branch:all;role:all",
+      "gold_clauses": ["PAS-084"],
+      "expected_action": "ANSWER"
+    }
+  ]
+}

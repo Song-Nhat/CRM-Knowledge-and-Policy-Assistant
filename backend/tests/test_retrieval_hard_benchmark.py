@@ -26,6 +26,9 @@ G1_CORPUS_CSV = REPO_ROOT / "data" / "g1" / "full" / "Policy_Corpus_G1_Full.csv"
 HARD_BENCHMARK_JSON = (
     REPO_ROOT / "backend" / "tests" / "fixtures" / "hard_enterprise_benchmark.json"
 )
+SIBLING_BENCHMARK_JSON = (
+    REPO_ROOT / "backend" / "tests" / "fixtures" / "sibling_disambiguation_benchmark.json"
+)
 
 
 def _reader_user() -> AuthenticatedUser:
@@ -132,6 +135,7 @@ def test_local_onnx_missing_model_dir_fails_closed_and_architecture_boundary(
         if isinstance(node, ast.ImportFrom) and node.module:
             assert not node.module.startswith("src.modules")
 
+    monkeypatch.setattr(settings, "LOCAL_ONNX_STRICT_STARTUP", False)
     monkeypatch.setattr(settings, "LOCAL_EMBEDDING_MODEL_DIR", "models/__missing_e5__")
     monkeypatch.setattr(settings, "LOCAL_RERANKER_MODEL_DIR", "models/__missing_reranker__")
     local_onnx.reset_local_onnx_engines()
@@ -180,3 +184,107 @@ def test_concurrent_5_users_retrieval_thread_safe() -> None:
     assert len(results) == 5
     assert all("PAS-002" in r for r in results)
     assert len(set(results)) == 1
+
+
+@pytest.mark.asyncio
+async def test_sibling_disambiguation_benchmark_recall_and_zero_cc_errors() -> None:
+    corpus = load_corpus_passages_csv(G1_CORPUS_CSV)
+    corpus_by_id = {p.passage_id: p for p in corpus}
+    dataset = load_eval_cases_from_json(SIBLING_BENCHMARK_JSON)
+    svc = RetrievalService()
+
+    async def _ret(
+        user: AuthenticatedUser,
+        spec: HybridQuerySpec,
+        *,
+        trace_sink: dict[str, object] | None = None,
+    ):
+        return svc.search_prefiltered_candidates(user, spec, corpus, trace_sink=trace_sink)
+
+    report = await RagEvaluationHarness().run_retrieval_only(
+        evaluator=_admin_user(),
+        partition=EvalPartition.DEV_60,
+        dataset=dataset,
+        retrieval_fn=_ret,
+        corpus_by_id=corpus_by_id,
+    )
+    assert report.usable_cases == 28
+    assert report.critical_control_errors == 0
+    onnx_active = (
+        settings.LOCAL_ONNX_RETRIEVAL_ENABLED and local_onnx.get_local_onnx_embedder() is not None
+    )
+    if onnx_active:
+        assert report.recall_at_5 >= 0.92, (
+            f"Sibling benchmark ONNX R@5={report.recall_at_5:.4f} < 0.92"
+        )
+    else:
+        assert report.recall_at_5 >= 0.70, (
+            f"Sibling benchmark lexical R@5={report.recall_at_5:.4f} < 0.70"
+        )
+
+
+def test_prewarm_passages_populates_cache_and_attestation() -> None:
+    corpus = load_corpus_passages_csv(G1_CORPUS_CSV)
+    svc = RetrievalService()
+    prewarmed = svc.prewarm_passages(corpus)
+    att = svc.get_runtime_attestation()
+
+    for key in (
+        "manifest_schema_version",
+        "active_bi_encoder",
+        "reranker_enabled",
+        "active_reranker",
+        "checksum_verified",
+        "max_length",
+        "sliding_window_enabled",
+    ):
+        assert key in att
+
+    assert att["manifest_schema_version"] == "2.0"
+    assert att["reranker_enabled"] is settings.LOCAL_RERANKER_ENABLED
+    if local_onnx.get_local_onnx_embedder() is not None:
+        assert prewarmed == len(corpus)
+        assert att["checksum_verified"] is True
+        assert att["active_bi_encoder"] == "vietnamese-embedding"
+    else:
+        assert prewarmed == 0
+        assert att["checksum_verified"] is False
+
+
+def test_health_ready_endpoint_parity_and_strict_startup_503(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from fastapi.testclient import TestClient
+
+    from src import main as main_mod
+
+    async def _healthy_deps() -> dict[str, str]:
+        return {"database": "ok", "redis": "ok"}
+
+    monkeypatch.setattr(main_mod, "_probe_runtime_dependencies", _healthy_deps)
+    orig_state = dict(main_mod._ONNX_PREWARM_STATE)
+    client = TestClient(main_mod.create_app(app_env="development"))
+    try:
+        main_mod._ONNX_PREWARM_STATE.clear()
+        main_mod._ONNX_PREWARM_STATE.update({"status": "ok", "prewarmed": 96})
+        monkeypatch.setattr(settings, "LOCAL_ONNX_STRICT_STARTUP", True)
+        for path in ("/ready", "/health/ready"):
+            resp = client.get(path)
+            assert resp.status_code == 200
+            body = resp.json()
+            assert body["status"] == "ready"
+            assert body["dependencies"] == {"database": "ok", "redis": "ok"}
+            assert body["onnx_prewarm"] == "ok"
+
+        main_mod._ONNX_PREWARM_STATE.clear()
+        main_mod._ONNX_PREWARM_STATE.update({"status": "failed", "prewarmed": 0})
+        for path in ("/ready", "/health/ready"):
+            resp = client.get(path)
+            assert resp.status_code == 503
+            body = resp.json()
+            assert body["status"] == "degraded"
+            assert body["error_code"] == "AUTHORITY_UNAVAILABLE"
+            assert body["onnx_prewarm"] == "failed"
+    finally:
+        main_mod._ONNX_PREWARM_STATE.clear()
+        main_mod._ONNX_PREWARM_STATE.update(orig_state)

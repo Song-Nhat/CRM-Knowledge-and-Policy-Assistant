@@ -2283,10 +2283,12 @@ async def test_worker_eval_task_lazy_loads_onnx_and_preserves_019_config(
     # Importing eval_task & Celery app must NOT eagerly load bi-encoder or reranker weights
     assert local_onnx._EMBEDDER_INSTANCE is None
     assert local_onnx._RERANKER_INSTANCE is None
-    assert settings.LOCAL_RERANKER_ENABLED is True
-    assert settings.RETRIEVAL_RERANK_CANDIDATES == 40
-    assert settings.LOCAL_EMBEDDING_MIN_COSINE == 0.825
-    assert settings.LOCAL_RERANKER_MIN_LOGIT == -3.5
+    assert settings.LOCAL_RERANKER_ENABLED is False
+    assert settings.RETRIEVAL_RERANK_CANDIDATES == 25
+    assert settings.LOCAL_EMBEDDING_MIN_COSINE is None
+    assert settings.LOCAL_RERANKER_MIN_LOGIT is None
+    assert settings.LOCAL_ONNX_EXECUTION_PROVIDER == "cpu"
+    assert settings.RETRIEVAL_RERANK_FUSION_MODE == "pure_rerank"
 
     # Mini worker retrieval_only eval parity check
     mini_path = tmp_path / "worker_parity_mini.json"
@@ -2322,3 +2324,5 @@ async def test_worker_eval_task_lazy_loads_onnx_and_preserves_019_config(
     assert report["usable_cases"] == 1
     assert report["recall_at_5"] == 1.0
     assert report["critical_control_errors"] == 0
+    assert "runtime_attestation" in report
+    assert "manifest_schema_version" in report["runtime_attestation"]
