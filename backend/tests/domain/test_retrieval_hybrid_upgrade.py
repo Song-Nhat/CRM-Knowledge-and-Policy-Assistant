@@ -1741,6 +1741,541 @@ def test_t011_boilerplate_stripping_rsplit_title_immutability_and_no_prefix_leak
     assert local_onnx._RERANKER_INSTANCE is None
 
 
+def test_ret02_numeric_unit_normalization_and_threshold_disambiguation() -> None:
+    """RET-02: VND scales, %, kW, and leading-zero ints rank exact thresholds accurately."""
+    svc = RetrievalService()
+    p_under_500 = _passage(
+        "PAS-NUM-U500",
+        "Quy định hạn mức công nợ dưới 500 triệu",
+        "Khách hàng B2B có tổng giá trị hợp đồng dưới 500.000.000 VND do Trưởng nhóm duyệt.",
+        clause_ref="Điều 2.1",
+    )
+    p_over_500 = _passage(
+        "PAS-NUM-O500",
+        "Phê duyệt hợp đồng từ 500 triệu trở lên",
+        (
+            "Hợp đồng có giá trị từ 500.000.000 VND trở lên "
+            "phải trình Giám đốc kinh doanh phê duyệt."
+        ),
+        clause_ref="Điều 2.2",
+    )
+    p_kw_small = _passage(
+        "PAS-KW-LE37",
+        "Bảo hành máy nén khí công suất nhỏ",
+        "Máy nén khí có công suất <= 37 kW áp dụng quy trình bảo hành tại trạm khu vực.",
+        clause_ref="Điều 3.1",
+    )
+    p_kw_large = _passage(
+        "PAS-KW-GT37",
+        "Bảo hành máy nén khí công suất lớn",
+        "Máy nén khí có công suất > 37 kW được cử kỹ sư hỗ trợ kiểm tra trực tiếp tại nhà máy.",
+        clause_ref="Điều 3.2",
+    )
+    p_two_hours = _passage(
+        "PAS-SLA-02H",
+        "Thời hạn phản hồi sự cố khẩn cấp",
+        "Kỹ thuật viên phải phản hồi xác nhận tiếp nhận sự cố trong vòng 02 giờ làm việc.",
+        clause_ref="Điều 4.1",
+    )
+
+    trace_half_bil: dict[str, object] = {}
+    res_half_bil = svc.search_prefiltered_candidates(
+        _reader(),
+        HybridQuerySpec(query="hợp đồng nửa tỷ cần ai phê duyệt?", top_k=5),
+        [p_under_500, p_over_500, p_kw_small],
+        trace_sink=trace_half_bil,
+    )
+    assert res_half_bil[0].passage_id == "PAS-NUM-O500"
+    assert "numeric_cf_scores" in trace_half_bil
+
+    res_420m = svc.search_prefiltered_candidates(
+        _reader(),
+        HybridQuerySpec(query="đơn hàng 420tr phê duyệt thế nào?", top_k=5),
+        [p_under_500, p_over_500],
+    )
+    assert res_420m[0].passage_id == "PAS-NUM-U500"
+
+    res_50kw = svc.search_prefiltered_candidates(
+        _reader(),
+        HybridQuerySpec(query="máy công suất 50 kW xử lý bảo hành sao?", top_k=5),
+        [p_kw_small, p_kw_large],
+    )
+    assert res_50kw[0].passage_id == "PAS-KW-GT37"
+
+    res_2h = svc.search_prefiltered_candidates(
+        _reader(),
+        HybridQuerySpec(query="thời hạn phản hồi 2 giờ làm việc", top_k=5),
+        [p_kw_small, p_two_hours],
+    )
+    assert res_2h[0].passage_id == "PAS-SLA-02H"
+
+
+def test_ret02_critical_field_linkage_and_governance_isolation() -> None:
+    """RET-02: Linked EFFECTIVE CriticalFields boost retrieval; RBAC & withdrawn stay blocked."""
+    from src.modules.policy.schemas import CriticalFieldItem
+    from src.shared.enums import ComparisonOperator, CriticalFieldType
+
+    svc = RetrievalService()
+    p_generic_effective = _passage(
+        "PAS-CF-EFF",
+        "Thẩm quyền duyệt công nợ đại lý",
+        "Đơn hàng vượt hạn mức tín dụng thông thường phải xin ý kiến cấp quản lý phù hợp.",
+        clause_ref="Điều 5.2",
+    )
+    p_distractor = _passage(
+        "PAS-CF-DIS",
+        "Thẩm quyền duyệt công nợ bán lẻ",
+        "Đơn hàng bán lẻ vượt hạn mức tín dụng thông thường xử lý tại quầy giao dịch.",
+        clause_ref="Điều 5.1",
+    )
+    p_owner_only = PassageSummary(
+        passage_id="PAS-CF-RBAC",
+        document_id="DOC-RBAC",
+        document_version_id="VER-RBAC",
+        title="Biên lợi nhuận tối thiểu nội bộ",
+        content="Biên lợi nhuận gộp tối thiểu 18% chỉ dành cho Policy Owner xem xét.",
+        source_ref="docs/rbac.md",
+        page_number=1,
+        clause_ref="Điều 9.1",
+        language="vi",
+        scope="company:SN;branch:all",
+        audience=["policy_owner"],
+        status=PolicyLifecycleStatus.EFFECTIVE,
+        has_essential_attachments=True,
+        effective_from=datetime(2026, 1, 1, tzinfo=UTC),
+    )
+
+    cf_effective = CriticalFieldItem(
+        field_id="CF-RET-1",
+        policy_id="POL-001",
+        policy_version_id="VER-TEST",
+        document_version_id="VER-TEST",
+        field_name="Hạn mức duyệt công nợ đại lý",
+        field_type=CriticalFieldType.CURRENCY,
+        operator=ComparisonOperator.GE,
+        value="500000000",
+        unit="VND",
+        currency="VND",
+        approval_role="Giám đốc kinh doanh",
+        source_clause="Điều 5.2",
+        status=PolicyLifecycleStatus.EFFECTIVE,
+    )
+    cf_withdrawn = CriticalFieldItem(
+        field_id="CF-RET-WDR",
+        policy_id="POL-001",
+        policy_version_id="VER-TEST",
+        document_version_id="VER-TEST",
+        field_name="Hạn mức cũ",
+        field_type=CriticalFieldType.CURRENCY,
+        operator=ComparisonOperator.GE,
+        value="500000000",
+        unit="VND",
+        currency="VND",
+        approval_role="Quản lý cũ",
+        source_clause="Điều 5.1",
+        status=PolicyLifecycleStatus.WITHDRAWN,
+    )
+    cf_rbac = CriticalFieldItem(
+        field_id="CF-RET-RBAC",
+        policy_id="POL-001",
+        policy_version_id="VER-RBAC",
+        document_version_id="VER-RBAC",
+        field_name="Biên lợi nhuận tối thiểu",
+        field_type=CriticalFieldType.NUMBER,
+        operator=ComparisonOperator.GE,
+        value="18%",
+        unit="%",
+        approval_role="Policy Owner",
+        source_clause="Điều 9.1 (PAS-CF-RBAC)",
+        status=PolicyLifecycleStatus.EFFECTIVE,
+    )
+    p_rbac_sibling = PassageSummary(
+        passage_id="PAS-RBAC-SIBLING",
+        document_id="DOC-RBAC",
+        document_version_id="VER-RBAC",
+        title="Quy trình báo giá chuẩn cùng tài liệu",
+        content="Mức giá áp dụng theo bảng giá tiêu chuẩn do bộ phận kinh doanh ban hành.",
+        source_ref="docs/rbac.md",
+        page_number=1,
+        clause_ref="Điều 9.2",
+        language="vi",
+        scope="company:SN;branch:all",
+        audience=["reader"],
+        status=PolicyLifecycleStatus.EFFECTIVE,
+        has_essential_attachments=True,
+        effective_from=datetime(2026, 1, 1, tzinfo=UTC),
+    )
+
+    trace: dict[str, object] = {}
+    ranked = svc.search_prefiltered_candidates(
+        _reader(),
+        HybridQuerySpec(query="đơn hàng 600 triệu công nợ đại lý duyệt thế nào?", top_k=5),
+        [p_distractor, p_generic_effective, p_owner_only, p_rbac_sibling],
+        critical_fields=[cf_effective, cf_withdrawn, cf_rbac],
+        trace_sink=trace,
+    )
+    ids = [p.passage_id for p in ranked]
+    assert "PAS-CF-RBAC" not in ids
+    assert ranked[0].passage_id == "PAS-CF-EFF"
+    cf_scores = trace["numeric_cf_scores"]
+    assert isinstance(cf_scores, dict)
+    assert cf_scores.get("PAS-CF-EFF", 0.0) > 0.0
+    assert cf_scores.get("PAS-CF-DIS", 0.0) == 0.0
+
+    # Filtering out PAS-CF-RBAC leaves PAS-RBAC-SIBLING alone in VER-RBAC; CF must not leak.
+    sib_trace: dict[str, object] = {}
+    svc.search_prefiltered_candidates(
+        _reader(),
+        HybridQuerySpec(query="bảng giá tiêu chuẩn chiết khấu 20% áp dụng sao?", top_k=5),
+        [p_owner_only, p_rbac_sibling],
+        critical_fields=[cf_rbac],
+        trace_sink=sib_trace,
+    )
+    sib_scores = sib_trace["numeric_cf_scores"]
+    assert isinstance(sib_scores, dict)
+    assert sib_scores.get("PAS-RBAC-SIBLING", 0.0) == 0.0
+
+
+def test_ret02_unrelated_numbers_remain_fail_closed(monkeypatch: pytest.MonkeyPatch) -> None:
+    """RET-02: Unrelated numeric OOS queries stay fail-closed even with recognized scale units."""
+    from src.config import settings
+
+    monkeypatch.setattr(settings, "LOCAL_RERANKER_ENABLED", False)
+    svc = RetrievalService()
+    p_discount = _passage(
+        "PAS-NUM-SAFE",
+        "Chính sách chiết khấu đại lý",
+        "Chiết khấu tối đa 15% cho hợp đồng từ 500 triệu VND.",
+    )
+    p_range = _passage(
+        "PAS-NUM-RANGE",
+        "Hạn mức tín dụng đại lý khu vực",
+        "Hạn mức phê duyệt áp dụng từ 100 triệu đến 500 triệu VND cho đại lý cấp 1.",
+    )
+    res_oos = svc.search_prefiltered_candidates(
+        _reader(),
+        HybridQuerySpec(query="nhiệt độ phòng họp hôm nay 35 độ", top_k=5),
+        [p_discount],
+    )
+    assert res_oos == []
+
+    # Query containing recognized '0.4 tỷ' (= 400 triệu in [100M, 500M]) must still return []
+    # when all_bm25_zero is True and dense/reranker evidence is absent or below min_cosine_floor.
+    res_oos_unit = svc.search_prefiltered_candidates(
+        _reader(),
+        HybridQuerySpec(query="nhiệt độ phòng hôm nay 0.4 tỷ", top_k=5),
+        [p_range],
+    )
+    assert res_oos_unit == []
+
+    sub_floor = svc._fuse_and_sort_ranked(
+        prefiltered=[p_range],
+        bm25_scores={"PAS-NUM-RANGE": 0.0},
+        trgm_scores={"PAS-NUM-RANGE": 0.0},
+        vector_ranks={"PAS-NUM-RANGE": 1},
+        dense_sims={"PAS-NUM-RANGE": 0.05},
+        numeric_cf_scores={"PAS-NUM-RANGE": 0.85},
+        neural_query="nhiệt độ phòng hôm nay 0.4 tỷ",
+        raw_query="nhiệt độ phòng hôm nay 0.4 tỷ",
+        query_terms=["nhiệt", "độ", "phòng", "hôm", "nay", "0.4", "tỷ"],
+        top_k=5,
+    )
+    assert sub_floor == []
+
+
+@pytest.mark.asyncio
+async def test_ret02_search_hybrid_loads_eligible_critical_fields_from_sqlite() -> None:
+    """RET-02: Real SQLite session loads active CFs and excludes withdrawn/tombstoned CFs."""
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import Session
+
+    from src.db import Base
+    from src.modules.knowledge.models import Document, DocumentVersion, Passage
+    from src.modules.policy.models import CriticalField as CriticalFieldModel
+    from src.modules.policy.models import Policy, PolicyVersion
+    from src.shared.enums import CriticalFieldType
+
+    eff = datetime(2026, 1, 1, tzinfo=UTC)
+    engine = create_engine("sqlite+pysqlite:///:memory:")
+    Base.metadata.create_all(engine)
+
+    class _SyncAsAsyncDB:
+        def __init__(self, sess: Session) -> None:
+            self.session = sess
+            self.bind = sess.get_bind()
+
+        async def execute(self, stmt):
+            return self.session.execute(stmt)
+
+    with Session(engine) as session:
+        session.add_all(
+            [
+                Document(
+                    id="DOC-CF-1",
+                    title="Chính sách công nợ",
+                    policy_family="POL-002",
+                    authority_tier="policy",
+                    owner="P2",
+                    source_ref="POL-002",
+                ),
+                DocumentVersion(
+                    id="DOC-CF-1:V1",
+                    document_id="DOC-CF-1",
+                    recorded_at=eff,
+                    effective_from=eff,
+                    status=PolicyLifecycleStatus.EFFECTIVE.value,
+                ),
+                Policy(
+                    id="POL-CF-1",
+                    title="Chính sách công nợ",
+                    policy_family="POL-002",
+                ),
+                PolicyVersion(
+                    id="PV-CF-1",
+                    policy_id="POL-CF-1",
+                    document_version_id="DOC-CF-1:V1",
+                    scope="company:SN;branch:all",
+                    audience="reader",
+                    status=PolicyLifecycleStatus.EFFECTIVE.value,
+                    effective_from=eff,
+                    recorded_at=eff,
+                    owner="P2",
+                ),
+                Passage(
+                    id="PAS-SQL-EFF",
+                    document_id="DOC-CF-1",
+                    document_version_id="DOC-CF-1:V1",
+                    title="Thẩm quyền duyệt công nợ đại lý",
+                    content="Giao dịch vượt mức chuẩn cần trình cấp quản lý thẩm quyền.",
+                    source_ref="POL-002",
+                    page_number=1,
+                    clause_ref="Điều 6.2",
+                    language="vi",
+                    scope="company:SN;branch:all",
+                    audience="reader",
+                    status=PolicyLifecycleStatus.EFFECTIVE.value,
+                    has_essential_attachments=True,
+                    is_tombstoned=False,
+                ),
+                Passage(
+                    id="PAS-SQL-DIS",
+                    document_id="DOC-CF-1",
+                    document_version_id="DOC-CF-1:V1",
+                    title="Thẩm quyền duyệt công nợ cũ",
+                    content="Giao dịch vượt mức chuẩn xử lý theo quy định cũ.",
+                    source_ref="POL-002",
+                    page_number=1,
+                    clause_ref="Điều 6.1",
+                    language="vi",
+                    scope="company:SN;branch:all",
+                    audience="reader",
+                    status=PolicyLifecycleStatus.EFFECTIVE.value,
+                    has_essential_attachments=True,
+                    is_tombstoned=False,
+                ),
+                CriticalFieldModel(
+                    id="CF-SQL-1",
+                    policy_id="POL-CF-1",
+                    policy_version_id="PV-CF-1",
+                    document_version_id="DOC-CF-1:V1",
+                    field_name="Hạn mức duyệt công nợ",
+                    field_type=CriticalFieldType.CURRENCY.value,
+                    operator=">=",
+                    value="700000000",
+                    unit="VND",
+                    currency="VND",
+                    approval_role="Giám đốc tài chính",
+                    source_clause="Điều 6.2",
+                    scope="company:SN;branch:all",
+                    audience="reader",
+                    status=PolicyLifecycleStatus.EFFECTIVE.value,
+                    is_tombstoned=False,
+                ),
+                CriticalFieldModel(
+                    id="CF-SQL-2",
+                    policy_id="POL-CF-1",
+                    policy_version_id="PV-CF-1",
+                    document_version_id="DOC-CF-1:V1",
+                    field_name="Hạn mức đã thu hồi",
+                    field_type="amount",
+                    operator=">=",
+                    value="700000000",
+                    unit="VND",
+                    currency="VND",
+                    approval_role="Cũ",
+                    source_clause="Điều 6.1",
+                    scope="company:SN;branch:all",
+                    audience="reader",
+                    status=PolicyLifecycleStatus.EFFECTIVE.value,
+                    is_tombstoned=True,
+                ),
+            ]
+        )
+        session.commit()
+
+        svc = RetrievalService()
+        trace: dict[str, object] = {}
+        results = await svc.search_hybrid(
+            _reader(),
+            HybridQuerySpec(query="duyệt giao dịch 800 triệu theo thẩm quyền nào?", top_k=5),
+            db=_SyncAsAsyncDB(session),
+            query_embedding=[0.1, 0.2],
+            trace_sink=trace,
+        )
+        assert results[0].passage_id == "PAS-SQL-EFF"
+        cf_scores = trace["numeric_cf_scores"]
+        assert isinstance(cf_scores, dict)
+        assert cf_scores.get("PAS-SQL-EFF", 0.0) > 0.0
+        assert cf_scores.get("PAS-SQL-DIS", 0.0) == 0.0
+
+
+def test_ret03_wildcard_all_denominator_normalization_in_scope_scoring() -> None:
+    """RET-03: Wildcard 'all' neither deflates explicit matches nor outranks explicit dims."""
+    from src.shared.scope import compute_soft_scope_overlap
+
+    dims = frozenset({"branch", "transaction_scope"})
+
+    # Request-side wildcard on branch does not deflate an explicit candidate match on target dim.
+    req_wild_branch = compute_soft_scope_overlap(
+        "company:SN;branch:HN;transaction_scope:discount_approval",
+        "company:SN;branch:all;transaction_scope:discount_approval",
+        dimensions=dims,
+    )
+    req_explicit_branch = compute_soft_scope_overlap(
+        "company:SN;branch:HN;transaction_scope:discount_approval",
+        "company:SN;branch:HN;transaction_scope:discount_approval",
+        dimensions=dims,
+    )
+    assert req_wild_branch == pytest.approx(1.0)
+    assert req_explicit_branch == pytest.approx(1.0)
+
+    # Candidate-side wildcard gets bounded 0.25 partial score instead of denominator shrink.
+    cand_explicit = compute_soft_scope_overlap(
+        "company:SN;branch:HN;transaction_scope:discount_approval",
+        "company:SN;branch:HN;transaction_scope:discount_approval",
+        dimensions=dims,
+    )
+    cand_wild_branch = compute_soft_scope_overlap(
+        "company:SN;branch:all;transaction_scope:discount_approval",
+        "company:SN;branch:HN;transaction_scope:discount_approval",
+        dimensions=dims,
+    )
+    cand_all_wild = compute_soft_scope_overlap(
+        "company:SN;branch:all;transaction_scope:all",
+        "company:SN;branch:HN;transaction_scope:discount_approval",
+        dimensions=dims,
+    )
+    assert cand_explicit > cand_wild_branch > cand_all_wild > 0.0
+    assert cand_wild_branch == pytest.approx(0.625)
+    assert cand_all_wild == pytest.approx(0.25)
+
+    # Canonical Vietnamese/English aliases behave identically to 'all'.
+    cand_vn_wild = compute_soft_scope_overlap(
+        "company:SN;branch:Toàn quốc;transaction_scope:all_products",
+        "company:SN;branch:HN;transaction_scope:discount_approval",
+        dimensions=dims,
+    )
+    assert cand_vn_wild == pytest.approx(cand_all_wild)
+
+    # Strict hard exclusions remain intact.
+    assert not scope_matches_filter(
+        "company:SN;customer_category:b2c;branch:HN",
+        "company:SN;customer_category:b2b;branch:HN",
+    )
+    assert not scope_matches_filter(
+        "company:SN;branch:HCM",
+        "company:SN;branch:HN",
+    )
+
+    # RetrievalService prefers explicit transaction_scope match over wildcard 'all' sibling.
+    svc = RetrievalService()
+    p_wild = _passage(
+        "PAS-SCOPE-ALL",
+        "Quy trình chiết khấu chung",
+        "Quy trình áp dụng mức chiết khấu tiêu chuẩn theo phê duyệt.",
+        scope="company:SN;branch:all;transaction_scope:all",
+    )
+    p_specific = _passage(
+        "PAS-SCOPE-SPEC",
+        "Quy trình chiết khấu phê duyệt ngoại lệ",
+        "Quy trình áp dụng mức chiết khấu tiêu chuẩn theo phê duyệt.",
+        scope="company:SN;branch:all;transaction_scope:discount_approval",
+    )
+    ranked = svc.search_prefiltered_candidates(
+        _reader(),
+        HybridQuerySpec(
+            query="quy trình chiết khấu tiêu chuẩn theo phê duyệt",
+            scope_filter="company:SN;branch:HN;transaction_scope:discount_approval",
+            top_k=5,
+        ),
+        [p_wild, p_specific],
+    )
+    assert ranked[0].passage_id == "PAS-SCOPE-SPEC"
+
+
+@pytest.mark.asyncio
+async def test_ret04_numeric_paraphrase_regression_suite_no_cf_and_with_cf() -> None:
+    """RET-04: 24-case non-sealed numeric & scope paraphrase regression gate passes with 0 CC."""
+    from src.modules.audit.evaluation.harness import (
+        RagEvaluationHarness,
+        load_critical_fields_csv,
+    )
+    from src.shared.enums import EvalPartition
+
+    fixture_path = (
+        REPO_ROOT / "backend" / "tests" / "fixtures" / "numeric_paraphrase_regression.json"
+    )
+    cf_csv = REPO_ROOT / "data" / "g1" / "full" / "Critical_Fields_G1_Full.csv"
+    corpus = load_corpus_passages_csv(G1_CORPUS_CSV)
+    corpus_by_id = {p.passage_id: p for p in corpus}
+    critical_fields = load_critical_fields_csv(cf_csv)
+    dataset = load_eval_cases_from_json(fixture_path)
+    evaluator = AuthenticatedUser(
+        user_id="ret04-eval",
+        email="eval@songnhat.vn",
+        roles=frozenset({UserRole.INDEPENDENT_EVALUATOR}),
+        allowed_audiences=frozenset({"reader", "independent_evaluator"}),
+    )
+    svc = RetrievalService()
+
+    for cf_arg in (None, critical_fields):
+        async def _ret(user: AuthenticatedUser, spec: HybridQuerySpec, _cfs=cf_arg):
+            return svc.search_prefiltered_candidates(
+                user, spec, corpus, critical_fields=_cfs
+            )
+
+        report = await RagEvaluationHarness().run_retrieval_only(
+            evaluator=evaluator,
+            partition=EvalPartition.DEV_60,
+            dataset=dataset,
+            retrieval_fn=_ret,
+            corpus_by_id=corpus_by_id,
+        )
+        assert report.usable_cases == 24
+        assert report.critical_control_errors == 0
+        assert report.miss_breakdown["total_misses"] == 0
+        assert report.recall_at_5 == pytest.approx(1.0)
+        assert report.hit_at_8 == pytest.approx(1.0)
+        assert report.mrr >= 0.85
+
+    # Explicitly confirm RBAC-restricted PAS-039 and withdrawn PAS-049 never leak to reader.
+    reader = _reader()
+    rbac_hits = svc.search_prefiltered_candidates(
+        reader,
+        HybridQuerySpec(query="biên lợi nhuận gộp tối thiểu 18% điều chỉnh giá", top_k=8),
+        corpus,
+        critical_fields=critical_fields,
+    )
+    assert all(p.passage_id != "PAS-039" for p in rbac_hits)
+    withdrawn_hits = svc.search_prefiltered_candidates(
+        reader,
+        HybridQuerySpec(query="chương trình khuyến mãi chiết khấu 8% năm 2025", top_k=8),
+        corpus,
+        critical_fields=critical_fields,
+    )
+    assert all(p.passage_id != "PAS-049" for p in withdrawn_hits)
+
+
 @pytest.mark.asyncio
 async def test_full_snapshot_first_import_dispatches_indexing_without_spurious_change_impact() -> (
     None

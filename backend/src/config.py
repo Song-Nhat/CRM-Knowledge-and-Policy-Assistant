@@ -183,6 +183,7 @@ class Settings(BaseSettings):
     LOCAL_GPU_MEM_LIMIT_MB: int = 2560
     LOCAL_EMBEDDING_MIN_COSINE: float | None = None
     LOCAL_RERANKER_MIN_LOGIT: float | None = None
+    LOCAL_RERANKER_MAX_LENGTH: int | None = None
     LOCAL_EMBEDDING_PREWARM_ENABLED: bool = True
     LOCAL_RERANKER_QUEUE_TIMEOUT_SECONDS: float = 5.0
     RETRIEVAL_RERANK_CANDIDATES: int = 25

@@ -372,15 +372,20 @@ def _parse_scope_6dim_cached(raw_scope: str) -> dict[str, frozenset[str]]:
         if not key:
             continue
         vals: set[str] = set()
+        has_wildcard = False
         for raw_item in _SCOPE_VAL_SPLIT_RE.split(raw_val):
             item = raw_item.strip().lower()
-            if item in SCOPE_WILDCARDS:
+            if not item:
                 continue
+            if item in SCOPE_WILDCARDS:
+                has_wildcard = True
+                break
             item = normalize_scope_value(key, item)
             if item in SCOPE_WILDCARDS:
-                continue
+                has_wildcard = True
+                break
             vals.add(item)
-        if vals:
+        if not has_wildcard and vals:
             dims.setdefault(key, set()).update(vals)
     return {k: frozenset(v) for k, v in dims.items()}
 
@@ -461,61 +466,86 @@ def scope_matches_filter(
     return True
 
 
+_WILDCARD_SOFT_SCORE = 0.25
+
+
+def _score_soft_dimension(
+    dim: str,
+    req_vals: frozenset[str],
+    cand_vals: frozenset[str] | None,
+) -> float:
+    """Score one requested soft 6D dimension against candidate values (or wildcard)."""
+    if not cand_vals:
+        return _WILDCARD_SOFT_SCORE
+    if req_vals & cand_vals:
+        return 1.0
+    if dim == "role":
+        cand_depts = {d for cv in cand_vals if (d := _role_department_family(cv))}
+        req_depts = {d for rv in req_vals if (d := _role_department_family(rv))}
+        return 0.85 if (cand_depts and req_depts and (cand_depts & req_depts)) else 0.0
+    if dim == "product" and any(
+        _product_parent_covers(cv, rv) or _product_parent_covers(rv, cv)
+        for cv in cand_vals
+        for rv in req_vals
+    ):
+        return 0.65
+    if dim == "customer_group":
+        cand_fams = {f for cv in cand_vals if (f := _customer_segment_family(cv))}
+        req_fams = {f for rv in req_vals if (f := _customer_segment_family(rv))}
+        if cand_fams and req_fams and (cand_fams & req_fams):
+            return 0.65
+    req_toks = {
+        tok
+        for val in req_vals
+        for tok in _SCOPE_TOKEN_SPLIT_RE.split(val)
+        if tok and tok not in _SOFT_SCOPE_STOPWORDS
+    }
+    cand_toks = {
+        tok
+        for val in cand_vals
+        for tok in _SCOPE_TOKEN_SPLIT_RE.split(val)
+        if tok and tok not in _SOFT_SCOPE_STOPWORDS
+    }
+    if req_toks and cand_toks:
+        return (len(req_toks & cand_toks) / len(req_toks)) * 0.8
+    return 0.0
+
+
 def compute_soft_scope_overlap(
     candidate_scope: str,
     scope_filter: str,
     *,
     dimensions: frozenset[str] = frozenset({"transaction_scope"}),
 ) -> float:
-    """Compute bounded [0.0, 1.0] hierarchical + lexical overlap across soft scope dimensions."""
-    req_dims = _parse_scope_6dim_cached(scope_filter)
-    cand_dims = _parse_scope_6dim_cached(candidate_scope)
-    if not req_dims or not cand_dims:
+    """Compute bounded [0.0, 1.0] hierarchical + lexical overlap across soft scope dimensions.
+
+    The denominator spans only requested non-wildcard dimensions in ``dimensions`` so
+    request-side wildcards (``all``) never deflate explicit matches, and candidate-side
+    wildcards receive bounded partial credit (0.25) over the full active denominator
+    instead of shrinking the denominator and inflating wildcard scores above explicit matches.
+    """
+    clean_cand = (candidate_scope or "").strip().lower()
+    clean_req = (scope_filter or "").strip().lower()
+    if not clean_cand or not clean_req:
         return 0.0
-    scores: list[float] = []
-    for dim in dimensions:
-        req_vals = req_dims.get(dim)
-        cand_vals = cand_dims.get(dim)
-        if not req_vals or not cand_vals:
-            continue
-        if req_vals & cand_vals:
-            scores.append(1.0)
-            continue
-        if dim == "role":
-            cand_depts = {d for cv in cand_vals if (d := _role_department_family(cv))}
-            req_depts = {d for rv in req_vals if (d := _role_department_family(rv))}
-            scores.append(
-                0.85 if (cand_depts and req_depts and (cand_depts & req_depts)) else 0.0
-            )
-            continue
-        if dim == "product" and any(
-            _product_parent_covers(cv, rv) or _product_parent_covers(rv, cv)
-            for cv in cand_vals
-            for rv in req_vals
-        ):
-            scores.append(0.65)
-            continue
-        if dim == "customer_group":
-            cand_fams = {f for cv in cand_vals if (f := _customer_segment_family(cv))}
-            req_fams = {f for rv in req_vals if (f := _customer_segment_family(rv))}
-            if cand_fams and req_fams and (cand_fams & req_fams):
-                scores.append(0.65)
-                continue
-        req_toks = {
-            tok
-            for val in req_vals
-            for tok in _SCOPE_TOKEN_SPLIT_RE.split(val)
-            if tok and tok not in _SOFT_SCOPE_STOPWORDS
-        }
-        cand_toks = {
-            tok
-            for val in cand_vals
-            for tok in _SCOPE_TOKEN_SPLIT_RE.split(val)
-            if tok and tok not in _SOFT_SCOPE_STOPWORDS
-        }
-        if req_toks and cand_toks:
-            scores.append((len(req_toks & cand_toks) / len(req_toks)) * 0.8)
-    return (sum(scores) / len(scores)) if scores else 0.0
+    req_dims = _parse_scope_6dim_cached(scope_filter)
+    active_req_dims = [dim for dim in dimensions if req_dims.get(dim)]
+    if not active_req_dims:
+        return 0.0
+    cand_dims = _parse_scope_6dim_cached(candidate_scope)
+    cand_valid = (
+        bool(cand_dims)
+        or clean_cand in SCOPE_WILDCARDS
+        or ":" in clean_cand
+        or "=" in clean_cand
+    )
+    if not cand_valid:
+        return 0.0
+    total = sum(
+        _score_soft_dimension(dim, req_dims[dim], cand_dims.get(dim))
+        for dim in active_req_dims
+    )
+    return total / len(active_req_dims)
 
 
 def scopes_overlap_6dim(scope_a: str, scope_b: str) -> bool:

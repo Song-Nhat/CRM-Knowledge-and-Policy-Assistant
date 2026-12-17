@@ -10,6 +10,7 @@ import unicodedata
 from collections import Counter
 from collections.abc import Sequence
 from datetime import date, datetime
+from decimal import Decimal, InvalidOperation
 from functools import lru_cache
 from typing import Any
 from zoneinfo import ZoneInfo
@@ -30,9 +31,16 @@ from src.modules.knowledge.retrieval.cache import (
     get_shared_retrieval_cache,
 )
 from src.modules.knowledge.schemas import PassageSummary
+from src.modules.policy.models import CriticalField
+from src.modules.policy.schemas import CriticalFieldItem
 from src.shared.auth import AuthenticatedUser, check_policy_audience
 from src.shared.contracts import HybridQuerySpec
-from src.shared.enums import PolicyLifecycleStatus, UserRole
+from src.shared.enums import (
+    ComparisonOperator,
+    CriticalFieldType,
+    PolicyLifecycleStatus,
+    UserRole,
+)
 from src.shared.scope import (
     SCOPE_LABELS_VI,
     compute_soft_scope_overlap,
@@ -126,6 +134,116 @@ _SYNTHETIC_BOILERPLATE_RE = re.compile(
     r"\s*\[Dữ liệu giả lập phục vụ đồ án\]\s*",
     re.IGNORECASE,
 )
+
+_VN_SCALE_FACTORS: dict[str, Decimal] = {
+    "tỷ": Decimal("1000000000"),
+    "tỉ": Decimal("1000000000"),
+    "ty": Decimal("1000000000"),
+    "triệu": Decimal("1000000"),
+    "trieu": Decimal("1000000"),
+    "trđ": Decimal("1000000"),
+    "tr": Decimal("1000000"),
+    "nghìn": Decimal("1000"),
+    "nghin": Decimal("1000"),
+    "ngàn": Decimal("1000"),
+    "ngan": Decimal("1000"),
+    "k": Decimal("1000"),
+}
+_NUM_CORE_PAT = r"(?:\d{1,3}(?:[.,]\d{3})+|\d+(?:[.,]\d{1,2})?)"
+_LEADING_ZERO_INT_RE = re.compile(r"(?<![-\d./:])0+([1-9]\d{0,4})(?![-\d./:])")
+_NUM_UNIT_RE = re.compile(
+    rf"(?<![-\w.:/])({_NUM_CORE_PAT})\s*"
+    r"(%|phần\s*trăm|phan\s*tram|pct|"
+    r"kilowatt|kw|"
+    r"(?:tỷ|tỉ|ty|triệu|trieu|trđ|tr|nghìn|nghin|ngàn|ngan|k(?![a-zA-Z0-9]))"
+    r"(?:\s*(?:vnd|vnđ|đồng|dong|đ))?|"
+    r"vnd|vnđ|đồng|dong|đ(?![a-zA-ZÀ-ỹ])|"
+    r"giờ(?:\s+làm\s+việc|\s+liên\s+tục)?|gio|tiếng|tieng|h(?![a-zA-Z0-9])|"
+    r"ngày(?:\s+làm\s+việc)?|ngay|"
+    r"tháng|thang|"
+    r"bộ|bo|chiếc|chiec|cái|cai|chứng\s+từ|chung\s+tu)"
+    r"(?![\w:/])",
+    re.IGNORECASE | re.UNICODE,
+)
+_BARE_LARGE_VND_RE = re.compile(
+    r"(?<![-\d.,:/])([1-9]\d{0,2}(?:[.,]\d{3}){2,}|[1-9]\d{6,})(?![-\d.,:/])"
+)
+_VN_WORD_NUM_PHRASES: tuple[tuple[re.Pattern[str], str, Decimal, str | None], ...] = (
+    (re.compile(r"\b(?:nửa|nua)\s*(?:tỷ|tỉ|ty)\b", re.I), "vnd", Decimal("500000000"), None),
+    (re.compile(r"\b(?:một|mot)\s*(?:tỷ|tỉ|ty)\b", re.I), "vnd", Decimal("1000000000"), None),
+    (
+        re.compile(r"\b(?:năm\s+trăm|nam\s+tram)\s*(?:triệu|trieu)\b", re.I),
+        "vnd",
+        Decimal("500000000"),
+        None,
+    ),
+    (
+        re.compile(r"\b(?:một|mot)\s*(?:phần|phan)\s*(?:mười|muoi)\b", re.I),
+        "pct",
+        Decimal("10"),
+        None,
+    ),
+    (
+        re.compile(r"\b(?:hai\s+mươi|hai\s+chục|hai\s+muoi|hai\s+chuc)\s*(?:chiếc|bộ|cái)\b", re.I),
+        "qty",
+        Decimal("20"),
+        None,
+    ),
+    (
+        re.compile(r"\b(?:ba\s+mươi\s+bảy|ba\s+muoi\s+bay)\s*(?:kilowatt|kw)\b", re.I),
+        "kw",
+        Decimal("37"),
+        None,
+    ),
+    (re.compile(r"\b(?:hai)\s*(?:giờ|gio|tiếng|tieng)\b", re.I), "hour", Decimal("2"), None),
+    (re.compile(r"\b(?:bốn|bon)\s*(?:giờ|gio|tiếng|tieng)\b", re.I), "hour", Decimal("4"), None),
+    (re.compile(r"\b(?:tám|tam)\s*(?:giờ|gio|tiếng|tieng)\b", re.I), "hour", Decimal("8"), None),
+)
+_RANGE_SYMBOLIC_PCT_RE = re.compile(
+    rf"(?<![-\d.])({_NUM_CORE_PAT})\s*%\s*<\s*[^<>=;\n]{{1,32}}?\s*<=\s*({_NUM_CORE_PAT})\s*%",
+    re.IGNORECASE,
+)
+_RANGE_VI_RE = re.compile(
+    r"(?:(từ\s+(?:trên\s+)?|>)\s*)?"
+    rf"({_NUM_CORE_PAT})\s*(%|phần\s*trăm|triệu|trieu|tr|tỷ|tỉ|ty|kw)?\s*"
+    r"(?:đến|tới|[-–])\s*"
+    r"(?:tối\s+đa\s+|<=?\s*)?"
+    rf"({_NUM_CORE_PAT})\s*(%|phần\s*trăm|triệu|trieu|tr|tỷ|tỉ|ty|kw|vnd|vnđ)",
+    re.IGNORECASE | re.UNICODE,
+)
+_UNARY_PREFIX_OP_PAT = (
+    r"(<=|>=|<|>|==|=|"
+    r"dưới|duoi|nhỏ\s+hơn|nho\s+hon|chưa\s+tới|chua\s+toi|ít\s+hơn|it\s+hon|thấp\s+hơn|thap\s+hon|"
+    r"tối\s+đa|toi\s+da|không\s+quá|khong\s+qua|không\s+vượt\s+quá|kịch\s+trần|"
+    r"trên|tren|vượt\s+quá|vuot\s+qua|vượt\s+ngưỡng|lớn\s+hơn|lon\s+hon|"
+    r"quá|qua|cao\s+hơn|cao\s+hon|"
+    r"ít\s+nhất|it\s+nhat|tối\s+thiểu|toi\s+thieu)"
+)
+_UNARY_UNIT_PAT = (
+    r"(%|phần\s*trăm|phan\s*tram|pct|"
+    r"kilowatt|kw|"
+    r"(?:tỷ|tỉ|ty|triệu|trieu|trđ|tr|nghìn|nghin|ngàn|ngan|k(?![a-zA-Z0-9]))"
+    r"(?:\s*(?:vnd|vnđ|đồng|dong|đ))?|"
+    r"vnd|vnđ|đồng|dong|"
+    r"giờ(?:\s+làm\s+việc|\s+liên\s+tục)?|gio|tiếng|tieng|h(?![a-zA-Z0-9])|"
+    r"ngày(?:\s+làm\s+việc)?|ngay|tháng|thang|bộ|bo|chiếc|chiec|cái|cai)"
+)
+_UNARY_PREFIX_RE = re.compile(
+    rf"(?<!\w){_UNARY_PREFIX_OP_PAT}\s*({_NUM_CORE_PAT})\s*{_UNARY_UNIT_PAT}(?!\w)",
+    re.IGNORECASE | re.UNICODE,
+)
+_UNARY_WORD_PREFIX_RE = re.compile(
+    r"(?<!\w)(dưới|duoi|chưa\s+tới|chua\s+toi|trên|tren|vượt\s+quá|vuot\s+qua)\s+"
+    r"((?:nửa|nua|một|mot)\s*(?:tỷ|tỉ|ty)|(?:năm\s+trăm|nam\s+tram)\s*(?:triệu|trieu))",
+    re.IGNORECASE | re.UNICODE,
+)
+_UNARY_POSTFIX_RE = re.compile(
+    rf"(?<![-\w.])({_NUM_CORE_PAT})\s*{_UNARY_UNIT_PAT}\s*(trở\s+lên|tro\s+len|trở\s+xuống|tro\s+xuong)(?!\w)",
+    re.IGNORECASE | re.UNICODE,
+)
+_OR_MARKER_RE = re.compile(r"\b(?:hoặc|or)\b", re.IGNORECASE)
+_PAS_RANGE_RE = re.compile(r"\bPAS-(\d+)\s*\.\.\s*(?:PAS-)?(\d+)\b", re.IGNORECASE)
+_CLAUSE_CODE_TOKEN_RE = re.compile(r"[A-Z]{2,}-\d+-[A-Z0-9]+", re.IGNORECASE)
 
 
 def _strip_synthetic_boilerplate(text: str) -> str:
@@ -275,6 +393,8 @@ def _index_passage_lexical(
         prefix_toks = []
         subtitle_toks = _tokenize_words(title)
     body_toks = _tokenize_words(clean_content)
+    numeric_title_toks = _extract_canonical_numeric_tokens(title)
+    numeric_body_toks = _extract_canonical_numeric_tokens(clean_content)
 
     exact_tf: dict[str, float] = {}
     for field_toks, field_w in (
@@ -283,6 +403,8 @@ def _index_passage_lexical(
         (prefix_toks, 1.0),
         (subtitle_toks, 3.0),
         (body_toks, 1.0),
+        (numeric_title_toks, 1.5),
+        (numeric_body_toks, 1.0),
     ):
         for tok in field_toks:
             exact_tf[tok] = exact_tf.get(tok, 0.0) + field_w
@@ -467,8 +589,635 @@ _STAGE1_BM25_NORM_WEIGHT = 0.035
 _STAGE1_TRGM_RANK_WEIGHT = 0.30
 _STAGE1_TRGM_RANK_K = 20
 _STAGE1_SCOPE_WEIGHT = 0.025
+_STAGE1_NUMERIC_CF_WEIGHT = 0.038
+_STAGE1_NUMERIC_CONTRADICTION_PENALTY = 0.025
 _STAGE1_EXACT_PID_BOOST = 0.35
 _STAGE1_EXACT_CODE_BOOST = 0.18
+
+_ThresholdSpec = tuple[str, str, Decimal, Decimal | None]
+_NumericProfile = tuple[
+    dict[str, tuple[Decimal, ...]],
+    dict[str, tuple[_ThresholdSpec, ...]],
+    tuple[str, ...],
+    bool,
+]
+
+
+def _parse_vn_decimal(raw: str) -> Decimal | None:
+    """Parse Vietnamese/US formatted decimal or integer string into finite Decimal."""
+    cleaned = raw.strip()
+    if not cleaned:
+        return None
+    if "," in cleaned and "." in cleaned:
+        cleaned = (
+            cleaned.replace(".", "").replace(",", ".")
+            if cleaned.rfind(",") > cleaned.rfind(".")
+            else cleaned.replace(",", "")
+        )
+    elif "," in cleaned:
+        parts = cleaned.split(",")
+        if (
+            len(parts) > 1
+            and 1 <= len(parts[0]) <= 3
+            and parts[0] != "0"
+            and all(len(p) == 3 for p in parts[1:])
+        ):
+            cleaned = cleaned.replace(",", "")
+        else:
+            cleaned = cleaned.replace(",", ".")
+    elif "." in cleaned:
+        parts = cleaned.split(".")
+        if (
+            len(parts) > 1
+            and 1 <= len(parts[0]) <= 3
+            and parts[0] != "0"
+            and all(len(p) == 3 for p in parts[1:])
+        ):
+            cleaned = cleaned.replace(".", "")
+    try:
+        val = Decimal(cleaned)
+    except InvalidOperation:
+        return None
+    return val if val.is_finite() else None
+
+
+def _fmt_canonical_num(val: Decimal) -> str:
+    """Format Decimal to alphanumeric-safe canonical string (e.g. 500000000, 5p5)."""
+    if val == val.to_integral_value():
+        return str(int(val))
+    txt = format(val.normalize(), "f").rstrip("0").rstrip(".")
+    return txt.replace(".", "p")
+
+
+def _classify_numeric_unit(raw_unit: str) -> tuple[str, Decimal] | None:
+    """Map raw Vietnamese/symbolic unit string to (canonical_dim, scale_factor)."""
+    unit = re.sub(r"\s+", " ", (raw_unit or "").strip().lower())
+    if not unit:
+        return None
+    # Check scale prefix with optional currency suffix (e.g. "triệu vnd", "tỷ đồng")
+    first_tok = unit.split(" ", maxsplit=1)[0]
+    if first_tok in _VN_SCALE_FACTORS:
+        return "vnd", _VN_SCALE_FACTORS[first_tok]
+    if unit in {"vnd", "vnđ", "đồng", "dong", "đ"}:
+        return "vnd", Decimal("1")
+    if unit in {"%", "phần trăm", "phan tram", "pct"}:
+        return "pct", Decimal("1")
+    if unit in {"kw", "kilowatt"}:
+        return "kw", Decimal("1")
+    if unit in {"giờ làm việc", "giờ liên tục", "giờ", "gio", "tiếng", "tieng", "h"}:
+        return "hour", Decimal("1")
+    if unit in {"ngày làm việc", "ngày", "ngay"}:
+        return "day", Decimal("1")
+    if unit in {"tháng", "thang"}:
+        return "month", Decimal("1")
+    if unit in {"bộ", "bo", "chiếc", "chiec", "cái", "cai", "chứng từ", "chung tu"}:
+        return "qty", Decimal("1")
+    return None
+
+
+def _map_prefix_op(raw_op: str) -> str:
+    op = re.sub(r"\s+", " ", raw_op.strip().lower())
+    if op in {"<=", "tối đa", "toi da", "không quá", "khong qua", "không vượt quá", "kịch trần"}:
+        return "le"
+    if op in {
+        "<", "dưới", "duoi", "nhỏ hơn", "nho hon",
+        "chưa tới", "chua toi", "ít hơn", "it hon", "thấp hơn", "thap hon",
+    }:
+        return "lt"
+    if op in {">=", "ít nhất", "it nhat", "tối thiểu", "toi thieu"}:
+        return "ge"
+    if op in {
+        ">", "trên", "tren", "vượt quá", "vuot qua", "vượt ngưỡng",
+        "lớn hơn", "lon hon", "quá", "qua", "cao hơn", "cao hon",
+    }:
+        return "gt"
+    return "eq"
+
+
+def _mask_span(chars: list[str], start: int, end: int) -> None:
+    for idx in range(start, end):
+        chars[idx] = " "
+
+
+def _extract_thresholds_and_mask(text: str) -> tuple[list[_ThresholdSpec], str]:
+    """Extract numeric range and unary threshold specs while masking matched spans."""
+    thresholds: list[_ThresholdSpec] = []
+    masked = list(text)
+
+    for m in _RANGE_SYMBOLIC_PCT_RE.finditer(text):
+        low = _parse_vn_decimal(m.group(1))
+        high = _parse_vn_decimal(m.group(2))
+        if low is not None and high is not None and low <= high:
+            thresholds.append(("pct", "gt_le", low, high))
+            _mask_span(masked, m.start(), m.end())
+
+    text_step1 = "".join(masked)
+    for m in _RANGE_VI_RE.finditer(text_step1):
+        prefix = (m.group(1) or "").lower()
+        low = _parse_vn_decimal(m.group(2))
+        low_unit = m.group(3)
+        high = _parse_vn_decimal(m.group(4))
+        high_unit = m.group(5)
+        if low is None or high is None:
+            continue
+        high_cls = _classify_numeric_unit(high_unit)
+        if high_cls is None:
+            continue
+        low_cls = _classify_numeric_unit(low_unit) if low_unit else high_cls
+        if low_cls is None or low_cls[0] != high_cls[0]:
+            continue
+        low_val = low * low_cls[1]
+        high_val = high * high_cls[1]
+        if low_val > high_val:
+            continue
+        op = "gt_le" if ("trên" in prefix or ">" in prefix) else "between"
+        thresholds.append((high_cls[0], op, low_val, high_val))
+        _mask_span(masked, m.start(), m.end())
+
+    text_step2 = "".join(masked)
+    for m in _UNARY_PREFIX_RE.finditer(text_step2):
+        num_val = _parse_vn_decimal(m.group(2))
+        unit_cls = _classify_numeric_unit(m.group(3))
+        if num_val is None or unit_cls is None:
+            continue
+        thresholds.append((unit_cls[0], _map_prefix_op(m.group(1)), num_val * unit_cls[1], None))
+        _mask_span(masked, m.start(), m.end())
+
+    text_step3 = "".join(masked)
+    for m in _UNARY_WORD_PREFIX_RE.finditer(text_step3):
+        phrase = m.group(2).lower()
+        op = _map_prefix_op(m.group(1))
+        for pat, dim, val, _ in _VN_WORD_NUM_PHRASES:
+            if pat.search(phrase):
+                thresholds.append((dim, op, val, None))
+                _mask_span(masked, m.start(), m.end())
+                break
+
+    text_step4 = "".join(masked)
+    for m in _UNARY_POSTFIX_RE.finditer(text_step4):
+        num_val = _parse_vn_decimal(m.group(1))
+        unit_cls = _classify_numeric_unit(m.group(2))
+        if num_val is None or unit_cls is None:
+            continue
+        post = m.group(3).lower()
+        op = "ge" if ("lên" in post or "len" in post) else "le"
+        thresholds.append((unit_cls[0], op, num_val * unit_cls[1], None))
+        _mask_span(masked, m.start(), m.end())
+
+    return thresholds, "".join(masked)
+
+
+def _extract_quantities_from_text(text: str) -> dict[str, list[Decimal]]:
+    """Extract canonical unit-normalized numeric values grouped by dimension."""
+    by_dim: dict[str, list[Decimal]] = {}
+    for m in _NUM_UNIT_RE.finditer(text):
+        num_val = _parse_vn_decimal(m.group(1))
+        unit_cls = _classify_numeric_unit(m.group(2))
+        if num_val is None or unit_cls is None:
+            continue
+        dim, factor = unit_cls
+        scaled = num_val * factor
+        bucket = by_dim.setdefault(dim, [])
+        if scaled not in bucket:
+            bucket.append(scaled)
+    for m in _BARE_LARGE_VND_RE.finditer(text):
+        num_val = _parse_vn_decimal(m.group(1))
+        if num_val is not None and num_val >= Decimal("1000000"):
+            bucket = by_dim.setdefault("vnd", [])
+            if num_val not in bucket:
+                bucket.append(num_val)
+    for pat, dim, val, _ in _VN_WORD_NUM_PHRASES:
+        if pat.search(text):
+            bucket = by_dim.setdefault(dim, [])
+            if val not in bucket:
+                bucket.append(val)
+    return by_dim
+
+
+@lru_cache(maxsize=1024)
+def _extract_canonical_numeric_tokens(text: str) -> tuple[str, ...]:
+    """Extract canonical numeric-unit tokens and stripped leading-zero integers for BM25."""
+    nfc = unicodedata.normalize("NFC", text or "").lower()
+    if not nfc:
+        return ()
+    tokens: list[str] = []
+    by_dim = _extract_quantities_from_text(nfc)
+    for dim, vals in by_dim.items():
+        for val in vals:
+            tokens.append(f"num{dim}{_fmt_canonical_num(val)}")
+    for m in _LEADING_ZERO_INT_RE.finditer(nfc):
+        tokens.append(m.group(1))
+    return tuple(dict.fromkeys(tokens))
+
+
+@lru_cache(maxsize=1024)
+def _extract_numeric_profile(text: str) -> _NumericProfile:
+    """Extract cached concrete quantities, thresholds, canonical tokens, and OR flag."""
+    nfc = unicodedata.normalize("NFC", text or "").lower()
+    if not nfc:
+        return {}, {}, (), False
+    all_quantities = _extract_quantities_from_text(nfc)
+    thresholds, unmasked_remainder = _extract_thresholds_and_mask(nfc)
+    concrete_quantities = _extract_quantities_from_text(unmasked_remainder)
+    thresh_by_dim: dict[str, list[_ThresholdSpec]] = {}
+    for spec in thresholds:
+        thresh_by_dim.setdefault(spec[0], []).append(spec)
+    # Include all extracted quantities in canonical token bag; concrete vs threshold separation
+    # prevents query inequalities (e.g. "dưới 500 triệu") from acting as concrete == 500M.
+    canon = _extract_canonical_numeric_tokens(nfc)
+    quant_frozen = {d: tuple(v) for d, v in concrete_quantities.items()}
+    # Keep full quantities for passage matching when text also carries concrete targets.
+    for d, vals in all_quantities.items():
+        if d not in quant_frozen and d not in thresh_by_dim:
+            quant_frozen[d] = tuple(vals)
+    is_or = bool(_OR_MARKER_RE.search(nfc))
+    return (
+        quant_frozen,
+        {d: tuple(v) for d, v in thresh_by_dim.items()},
+        canon,
+        is_or,
+    )
+
+
+@lru_cache(maxsize=1024)
+def _extract_passage_numeric_profile(clause_ref: str, title: str, content: str) -> _NumericProfile:
+    """Extract cached numeric/threshold profile from passage header and cleaned body."""
+    clean_body = _strip_synthetic_boilerplate(content)
+    combined = f"{clause_ref} {title} {clean_body}"
+    nfc = unicodedata.normalize("NFC", combined).lower()
+    all_quantities = _extract_quantities_from_text(nfc)
+    thresholds, _ = _extract_thresholds_and_mask(nfc)
+    thresh_by_dim: dict[str, list[_ThresholdSpec]] = {}
+    for spec in thresholds:
+        thresh_by_dim.setdefault(spec[0], []).append(spec)
+    canon = _extract_canonical_numeric_tokens(nfc)
+    return (
+        {d: tuple(v) for d, v in all_quantities.items()},
+        {d: tuple(v) for d, v in thresh_by_dim.items()},
+        canon,
+        bool(_OR_MARKER_RE.search(nfc)),
+    )
+
+
+def _eval_threshold(spec: _ThresholdSpec, actual: Decimal) -> bool:
+    """Evaluate a deterministic numeric threshold comparison without LLM."""
+    _, op, low, high = spec
+    if op == "le":
+        return actual <= low
+    if op == "lt":
+        return actual < low
+    if op == "ge":
+        return actual >= low
+    if op == "gt":
+        return actual > low
+    if op == "eq":
+        return actual == low
+    if op == "between" and high is not None:
+        return low <= actual <= high
+    if op == "gt_le" and high is not None:
+        return low < actual <= high
+    return False
+
+
+def _thresholds_compatible(q_spec: _ThresholdSpec, c_spec: _ThresholdSpec) -> float:
+    """Score alignment [0.0, 1.0] between a query inequality and a target threshold."""
+    _, q_op, q_low, q_high = q_spec
+    _, c_op, c_low, c_high = c_spec
+    if q_op == c_op and q_low == c_low and q_high == c_high:
+        return 1.0
+    if q_op in {"lt", "le"} and c_op in {"lt", "le"}:
+        if q_low == c_low:
+            return 0.90
+        return 0.70 if q_low <= c_low else 0.0
+    if q_op in {"gt", "ge"} and c_op in {"gt", "ge"}:
+        if q_low == c_low:
+            return 0.90
+        return 0.75 if q_low >= c_low else 0.0
+    if q_op in {"between", "gt_le"} and c_op in {"between", "gt_le"}:
+        if q_high is not None and c_high is not None:
+            if q_low == c_low and q_high == c_high:
+                return 0.95
+            if max(q_low, c_low) < min(q_high, c_high):
+                return 0.75
+    if q_op in {"lt", "le"} and c_op in {"between", "gt_le"} and c_high is not None:
+        return 0.75 if q_low == c_high else 0.0
+    if q_op in {"gt", "ge"} and c_op in {"between", "gt_le"} and c_high is not None:
+        return 0.65 if c_low <= q_low < c_high else 0.0
+    return 0.0
+
+
+def _cf_primary_dimension(cf: CriticalFieldItem) -> tuple[str, Decimal] | None:
+    """Resolve canonical dimension and scale factor for a CriticalFieldItem."""
+    unit_norm = (cf.unit or "").strip().lower()
+    curr_norm = (cf.currency or "").strip().lower()
+    if curr_norm == "vnd" or "vnd" in unit_norm or "triệu" in unit_norm or "tỷ" in unit_norm:
+        cls = _classify_numeric_unit(unit_norm or "vnd")
+        return ("vnd", cls[1]) if cls else ("vnd", Decimal("1"))
+    cls = _classify_numeric_unit(unit_norm)
+    if cls is not None:
+        return cls
+    if cf.field_type == CriticalFieldType.CURRENCY:
+        return "vnd", Decimal("1")
+    return None
+
+
+_CF_OP_MAP: dict[ComparisonOperator, str] = {
+    ComparisonOperator.LE: "le",
+    ComparisonOperator.LT: "lt",
+    ComparisonOperator.GE: "ge",
+    ComparisonOperator.GT: "gt",
+    ComparisonOperator.EQ: "eq",
+}
+
+
+def _cf_thresholds(
+    cf: CriticalFieldItem,
+) -> tuple[list[_ThresholdSpec], dict[str, list[Decimal]], bool]:
+    """Extract deterministic primary + field_name thresholds and time_limit values from a CF."""
+    specs: list[_ThresholdSpec] = []
+    quantities: dict[str, list[Decimal]] = {}
+    dim_info = _cf_primary_dimension(cf)
+    if dim_info is not None and cf.field_type in {
+        CriticalFieldType.NUMBER,
+        CriticalFieldType.CURRENCY,
+        CriticalFieldType.DURATION,
+    }:
+        dim, factor = dim_info
+        raw_val = cf.value.strip()
+        if cf.operator == ComparisonOperator.BETWEEN and ";" in raw_val:
+            low_s, high_s = [p.strip() for p in raw_val.split(";", maxsplit=1)]
+            low = _parse_vn_decimal(low_s)
+            high = _parse_vn_decimal(high_s)
+            if low is not None and high is not None:
+                # Respect strict lower bound when field_name explicitly says "5% < ..."
+                fn_low = cf.field_name.lower()
+                low_pct = _fmt_canonical_num(low)
+                strict_low = f"{low_pct}%" in fn_low and (
+                    f"{low_pct}% <" in fn_low or f"trên {low_pct}" in fn_low
+                )
+                specs.append(
+                    (dim, "gt_le" if strict_low else "between", low * factor, high * factor)
+                )
+        elif cf.operator == ComparisonOperator.IN:
+            sep = ";" if ";" in raw_val else ","
+            for item in raw_val.split(sep):
+                num = _parse_vn_decimal(item)
+                if num is not None:
+                    scaled = num * factor
+                    specs.append((dim, "eq", scaled, None))
+                    quantities.setdefault(dim, []).append(scaled)
+        elif cf.operator in _CF_OP_MAP:
+            num = _parse_vn_decimal(raw_val)
+            if num is not None:
+                scaled = num * factor
+                specs.append((dim, _CF_OP_MAP[cf.operator], scaled, None))
+                quantities.setdefault(dim, []).append(scaled)
+
+    # Also inspect field_name (NOT exception_condition, which holds escalation-out bounds)
+    fn_thresholds, _ = _extract_thresholds_and_mask(cf.field_name.lower())
+    for spec in fn_thresholds:
+        if spec not in specs:
+            specs.append(spec)
+    if cf.time_limit:
+        for t_dim, t_vals in _extract_quantities_from_text(cf.time_limit.lower()).items():
+            for t_val in t_vals:
+                if t_val not in quantities.setdefault(t_dim, []):
+                    quantities[t_dim].append(t_val)
+    return specs, quantities, bool(_OR_MARKER_RE.search(cf.field_name.lower()))
+
+
+def _is_cf_status_eligible(
+    status: PolicyLifecycleStatus,
+    *,
+    allow_historical: bool,
+    allow_future_preview: bool,
+    status_filter: set[PolicyLifecycleStatus] | None,
+    is_privileged: bool,
+) -> bool:
+    """Enforce strict KNW 03 lifecycle status filtering on CriticalField items before scoring."""
+    if status_filter and is_privileged:
+        return status in status_filter
+    if status in {
+        PolicyLifecycleStatus.WITHDRAWN,
+        PolicyLifecycleStatus.DRAFT,
+        PolicyLifecycleStatus.OWNER_REVIEWED,
+        PolicyLifecycleStatus.APPROVED,
+        PolicyLifecycleStatus.QUARANTINED,
+        PolicyLifecycleStatus.FEEDBACK_CANDIDATE,
+    }:
+        return False
+    if status == PolicyLifecycleStatus.SCHEDULED and not allow_future_preview:
+        return False
+    if status == PolicyLifecycleStatus.SUPERSEDED and not allow_historical:
+        return False
+    if status_filter and status not in status_filter:
+        return False
+    return True
+
+
+def _source_clause_passage_refs(source_clause: str) -> set[str]:
+    """Expand explicit PAS-NNN tokens and PAS-NNN..MMM ranges in source_clause."""
+    refs = {m.group(0).upper() for m in _EXACT_PAS_ID_RE.finditer(source_clause)}
+    for m in _PAS_RANGE_RE.finditer(source_clause):
+        start_s, end_s = m.group(1), m.group(2)
+        start_n, end_n = int(start_s), int(end_s)
+        width = max(len(start_s), len(end_s), 3)
+        if 0 <= end_n - start_n <= 20:
+            for num in range(start_n, end_n + 1):
+                refs.add(f"PAS-{num:0{width}d}")
+    return refs
+
+
+def _cf_matches_passage_clause(cf: CriticalFieldItem, passage: PassageSummary) -> bool:
+    """Return True when a CriticalFieldItem explicitly or structurally maps to passage."""
+    src_refs = _source_clause_passage_refs(cf.source_clause)
+    if src_refs:
+        return passage.passage_id.upper() in src_refs
+    fid_upper = cf.field_id.strip().upper()
+    if fid_upper and re.search(
+        rf"(?<!\w){re.escape(fid_upper)}(?!\w)",
+        f"{passage.clause_ref} {passage.title} {passage.content}",
+        re.IGNORECASE,
+    ):
+        return True
+    norm_src = cf.source_clause.strip().lower()
+    norm_ref = passage.clause_ref.strip().lower()
+    if not norm_src or not norm_ref:
+        return False
+    src_codes = {m.group(0).upper() for m in _CLAUSE_CODE_TOKEN_RE.finditer(cf.source_clause)}
+    ref_codes = {m.group(0).upper() for m in _CLAUSE_CODE_TOKEN_RE.finditer(passage.clause_ref)}
+    if src_codes and ref_codes and (src_codes & ref_codes):
+        return True
+    src_prefix = re.split(r"[,(–-]", norm_src, maxsplit=1)[0].strip()
+    ref_prefix = re.split(r"[,(–-]", norm_ref, maxsplit=1)[0].strip()
+    return (
+        len(ref_prefix) >= 3
+        and (
+            ref_prefix == src_prefix
+            or bool(re.search(rf"(?<!\w){re.escape(ref_prefix)}(?!\w)", norm_src))
+            or bool(re.search(rf"(?<!\w){re.escape(src_prefix)}(?!\w)", norm_ref))
+        )
+    )
+
+
+def _link_critical_fields_to_passages(
+    critical_fields: Sequence[CriticalFieldItem] | None,
+    eligible_passages: Sequence[PassageSummary],
+    *,
+    allow_historical: bool = False,
+    allow_future_preview: bool = False,
+    status_filter: set[PolicyLifecycleStatus] | None = None,
+    is_privileged: bool = False,
+) -> dict[str, tuple[CriticalFieldItem, ...]]:
+    """Filter eligible CriticalFields by lifecycle/version and bind them to eligible passages."""
+    if not critical_fields or not eligible_passages:
+        return {}
+    by_dv: dict[str, list[PassageSummary]] = {}
+    for p in eligible_passages:
+        by_dv.setdefault(p.document_version_id, []).append(p)
+
+    linked: dict[str, list[CriticalFieldItem]] = {}
+    for cf in critical_fields:
+        if not _is_cf_status_eligible(
+            cf.status,
+            allow_historical=allow_historical,
+            allow_future_preview=allow_future_preview,
+            status_filter=status_filter,
+            is_privileged=is_privileged,
+        ):
+            continue
+        candidates = by_dv.get(cf.document_version_id) or by_dv.get(cf.policy_version_id) or []
+        if not candidates:
+            continue
+        matched = [p for p in candidates if _cf_matches_passage_clause(cf, p)]
+        if (
+            not matched
+            and len(candidates) == 1
+            and not _source_clause_passage_refs(cf.source_clause)
+            and not _CLAUSE_CODE_TOKEN_RE.search(cf.source_clause)
+            and not _STRUCTURED_CODE_RE.search(cf.source_clause)
+        ):
+            matched = candidates
+        for p in matched:
+            linked.setdefault(p.passage_id, []).append(cf)
+    return {pid: tuple(items) for pid, items in linked.items()}
+
+
+def _has_db_bind(db: object | None) -> bool:
+    """Return True only for real SQLAlchemy sessions (excludes test _FakeDB / MagicMock stubs)."""
+    if db is None:
+        return False
+    bind = getattr(db, "bind", None)
+    if bind is None:
+        get_bind = getattr(db, "get_bind", None)
+        if callable(get_bind):
+            try:
+                bind = get_bind()
+            except Exception:
+                bind = None
+    dialect = getattr(bind, "dialect", None)
+    return isinstance(getattr(dialect, "name", None), str)
+
+
+def _compute_numeric_cf_profile_scores(
+    normalized_query: str,
+    raw_query: str,
+    prefiltered: Sequence[PassageSummary],
+    cf_by_pid: dict[str, tuple[CriticalFieldItem, ...]],
+) -> tuple[dict[str, float], dict[str, float]]:
+    """Compute bounded [0.0, 1.0] numeric/CF match scores and threshold contradictions."""
+    q_quant, q_thresh, _, _ = _extract_numeric_profile(f"{raw_query} {normalized_query}")
+    total_q_signals = sum(len(v) for v in q_quant.values()) + sum(len(v) for v in q_thresh.values())
+    if total_q_signals == 0:
+        return {}, {}
+
+    scores: dict[str, float] = {}
+    contradictions: dict[str, float] = {}
+    for p in prefiltered:
+        p_quant, p_thresh, _, p_is_or = _extract_passage_numeric_profile(
+            p.clause_ref, p.title, p.content
+        )
+        cf_items = cf_by_pid.get(p.passage_id, ())
+        cf_thresh_by_dim: dict[str, list[_ThresholdSpec]] = {}
+        cf_quant_by_dim: dict[str, list[Decimal]] = {}
+        cf_is_or = False
+        for cf in cf_items:
+            c_specs, c_quants, c_or = _cf_thresholds(cf)
+            cf_is_or = cf_is_or or c_or
+            for spec in c_specs:
+                cf_thresh_by_dim.setdefault(spec[0], []).append(spec)
+            for dim, vals in c_quants.items():
+                for val in vals:
+                    cf_quant_by_dim.setdefault(dim, []).append(val)
+
+        is_or_rule = p_is_or or cf_is_or
+        matched_sum = 0.0
+        contradicted_count = 0
+
+        for dim, q_vals in q_quant.items():
+            cf_specs = cf_thresh_by_dim.get(dim, [])
+            p_specs = p_thresh.get(dim, ())
+            cf_vals = cf_quant_by_dim.get(dim, [])
+            p_vals = p_quant.get(dim, ())
+            for q_val in q_vals:
+                best = 0.0
+                failed_thresh = False
+                if cf_specs:
+                    if any(_eval_threshold(spec, q_val) for spec in cf_specs):
+                        best = 1.0
+                        if any(q_val == spec[2] for spec in cf_specs):
+                            best = 1.05
+                    else:
+                        failed_thresh = True
+                if p_specs:
+                    if any(_eval_threshold(spec, q_val) for spec in p_specs):
+                        best = max(best, 0.85)
+                    elif not cf_specs:
+                        failed_thresh = True
+                if q_val in cf_vals:
+                    best = max(best, 0.90)
+                if q_val in p_vals:
+                    best = max(best, 0.80)
+                if best > 0.0:
+                    matched_sum += min(1.0, best)
+                elif failed_thresh and not is_or_rule:
+                    contradicted_count += 1
+
+        for dim, q_specs in q_thresh.items():
+            cf_specs = cf_thresh_by_dim.get(dim, [])
+            p_specs = p_thresh.get(dim, ())
+            for q_spec in q_specs:
+                best = 0.0
+                for c_spec in cf_specs:
+                    best = max(best, _thresholds_compatible(q_spec, c_spec))
+                for p_spec in p_specs:
+                    best = max(best, 0.90 * _thresholds_compatible(q_spec, p_spec))
+                if best > 0.0:
+                    matched_sum += best
+                elif (cf_specs or p_specs) and not is_or_rule:
+                    contradicted_count += 1
+
+        if matched_sum <= 0.0:
+            scores[p.passage_id] = 0.0
+            if contradicted_count > 0 and not is_or_rule:
+                contradictions[p.passage_id] = min(1.0, contradicted_count / total_q_signals)
+        else:
+            net = matched_sum - (0.35 * contradicted_count if not is_or_rule else 0.0)
+            scores[p.passage_id] = max(0.0, min(1.0, net / total_q_signals))
+    return scores, contradictions
+
+
+def _compute_numeric_cf_scores(
+    normalized_query: str,
+    raw_query: str,
+    prefiltered: Sequence[PassageSummary],
+    cf_by_pid: dict[str, tuple[CriticalFieldItem, ...]],
+) -> dict[str, float]:
+    """Compute bounded [0.0, 1.0] deterministic numeric & CriticalField match score per passage."""
+    scores, _ = _compute_numeric_cf_profile_scores(
+        normalized_query, raw_query, prefiltered, cf_by_pid
+    )
+    return scores
 
 
 def _find_exact_code_hits(
@@ -522,6 +1271,7 @@ def _populate_empty_trace(
             "final_ranks": {},
             "dense_sims": {},
             "rerank_logits": {},
+            "numeric_cf_scores": {},
             "exact_id_bonus_triggered": False,
             "stage1_consensus_bonus_triggered": False,
         }
@@ -786,6 +1536,7 @@ class RetrievalService:
         query_embedding: Sequence[float] | None = None,
         status_filter: set[PolicyLifecycleStatus] | None = None,
         trace_sink: dict[str, Any] | None = None,
+        critical_fields: Sequence[CriticalFieldItem] | None = None,
     ) -> list[PassageSummary]:
         """Run pre-filtered Vietnamese hybrid retrieval (RBAC & lifecycle BEFORE ranking)."""
         normalized, expanded = self.normalize_query_vi(spec.query)
@@ -803,7 +1554,7 @@ class RetrievalService:
 
         cache: PermissionScopedRetrievalCache | None = (
             None
-            if status_filter
+            if (status_filter or critical_fields is not None)
             else (self._cache if self._cache is not None else get_shared_retrieval_cache())
         )
         if cache is not None and trace_sink is None:
@@ -888,6 +1639,30 @@ class RetrievalService:
             _populate_empty_trace(trace_sink, eligible_pool_size=0)
             return []
 
+        resolved_cfs: Sequence[CriticalFieldItem] | None = critical_fields
+        if (
+            resolved_cfs is None
+            and _has_db_bind(db)
+            and _extract_canonical_numeric_tokens(f"{spec.query} {normalized}")
+        ):
+            resolved_cfs = await self._load_eligible_critical_fields_from_db(
+                db,
+                user,
+                prefiltered,
+                scope_filter=spec.scope_filter,
+                allow_historical=spec.allow_historical,
+                allow_future_preview=spec.allow_future_preview,
+                status_filter=status_filter,
+            )
+        cf_by_pid = _link_critical_fields_to_passages(
+            resolved_cfs,
+            prefiltered,
+            allow_historical=spec.allow_historical,
+            allow_future_preview=spec.allow_future_preview,
+            status_filter=status_filter,
+            is_privileged=is_privileged,
+        )
+
         t_lex0 = time.perf_counter()
         bm25_scores, trgm_scores, soft_scope_scores, query_terms = (
             self._compute_bm25_and_header_trgm(
@@ -897,6 +1672,9 @@ class RetrievalService:
                 scope_filter=spec.scope_filter,
                 allow_unaccent_folding=_is_predominantly_unaccented_query(spec.query),
             )
+        )
+        numeric_cf_scores, numeric_contradictions = _compute_numeric_cf_profile_scores(
+            normalized, spec.query, prefiltered, cf_by_pid
         )
         lex_ms = (time.perf_counter() - t_lex0) * 1000.0
         neural_query = self._neural_query_text(spec.query, normalized, expanded)
@@ -923,6 +1701,8 @@ class RetrievalService:
             vector_ranks=vector_ranks,
             dense_sims=dense_sims,
             soft_scope_scores=soft_scope_scores,
+            numeric_cf_scores=numeric_cf_scores,
+            numeric_contradictions=numeric_contradictions,
             trgm_ranks_override=pg_trgm_ranks or None,
             neural_query=neural_query,
             raw_query=spec.query,
@@ -1042,6 +1822,8 @@ class RetrievalService:
             query_term_weights[tok] = max(query_term_weights.get(tok, 0.0), 1.0)
         for tok in expanded_tokens:
             query_term_weights[tok] = max(query_term_weights.get(tok, 0.0), 0.55)
+        for tok in _extract_canonical_numeric_tokens(normalized_query):
+            query_term_weights[tok] = max(query_term_weights.get(tok, 0.0), 0.85)
 
         unaccent_query_weights: dict[str, float] = {}
         if use_unaccent:
@@ -1329,6 +2111,92 @@ class RetrievalService:
             )
             return {}
 
+    async def _load_eligible_critical_fields_from_db(
+        self,
+        db: object,
+        user: AuthenticatedUser,
+        prefiltered: Sequence[PassageSummary],
+        *,
+        scope_filter: str | None,
+        allow_historical: bool,
+        allow_future_preview: bool,
+        status_filter: set[PolicyLifecycleStatus] | None,
+    ) -> list[CriticalFieldItem]:
+        """Fetch RBAC, scope, and lifecycle prefiltered CriticalFields for eligible passages."""
+        if not prefiltered or not _has_db_bind(db):
+            return []
+        dv_ids = list(dict.fromkeys(p.document_version_id for p in prefiltered))
+        is_privileged = bool(user.roles & _PRIVILEGED_LIFECYCLE_ROLES)
+        include_withdrawn = (
+            is_privileged
+            and bool(status_filter)
+            and PolicyLifecycleStatus.WITHDRAWN in (status_filter or set())
+        )
+        try:
+            stmt = select(CriticalField).where(
+                CriticalField.document_version_id.in_(dv_ids),
+                CriticalField.is_tombstoned.is_(False),
+            )
+            if not include_withdrawn:
+                stmt = stmt.where(CriticalField.status != PolicyLifecycleStatus.WITHDRAWN.value)
+            if hasattr(db, "begin_nested"):
+                async with db.begin_nested():  # type: ignore[attr-defined]
+                    rows = (await db.execute(stmt)).scalars().all()  # type: ignore[attr-defined]
+            else:
+                rows = (await db.execute(stmt)).scalars().all()  # type: ignore[attr-defined]
+        except Exception as exc:
+            logger.debug("critical_field_retrieval_load_skipped error_type=%s", type(exc).__name__)
+            return []
+
+        items: list[CriticalFieldItem] = []
+        for row in rows:
+            if not isinstance(row, CriticalField):
+                continue
+            audiences = [a.strip() for a in (row.audience or "").split(",") if a.strip()]
+            if not check_policy_audience(user, audiences):
+                continue
+            if scope_filter and row.scope and not self._scope_matches(row.scope, scope_filter):
+                continue
+            try:
+                cf_status = PolicyLifecycleStatus(row.status)
+                cf_type = CriticalFieldType(row.field_type)
+                cf_op = ComparisonOperator(row.operator)
+            except ValueError:
+                continue
+            if not _is_cf_status_eligible(
+                cf_status,
+                allow_historical=allow_historical,
+                allow_future_preview=allow_future_preview,
+                status_filter=status_filter,
+                is_privileged=is_privileged,
+            ):
+                continue
+            items.append(
+                CriticalFieldItem(
+                    field_id=row.id,
+                    policy_id=row.policy_id,
+                    policy_version_id=row.policy_version_id,
+                    document_version_id=row.document_version_id,
+                    field_name=row.field_name,
+                    field_type=cf_type,
+                    operator=cf_op,
+                    value=row.value,
+                    unit=row.unit,
+                    currency=row.currency,
+                    approval_role=row.approval_role,
+                    time_limit=row.time_limit,
+                    exception_condition=row.exception_condition,
+                    required_documents=(
+                        [d.strip() for d in row.required_documents.split(";") if d.strip()]
+                        if row.required_documents
+                        else []
+                    ),
+                    source_clause=row.source_clause,
+                    status=cf_status,
+                )
+            )
+        return items
+
     def _fuse_and_sort_ranked(
         self,
         *,
@@ -1338,6 +2206,8 @@ class RetrievalService:
         vector_ranks: dict[str, int],
         dense_sims: dict[str, float] | None = None,
         soft_scope_scores: dict[str, float] | None = None,
+        numeric_cf_scores: dict[str, float] | None = None,
+        numeric_contradictions: dict[str, float] | None = None,
         trgm_ranks_override: dict[str, int] | None = None,
         neural_query: str = "",
         raw_query: str = "",
@@ -1355,6 +2225,8 @@ class RetrievalService:
             _populate_empty_trace(trace_sink, eligible_pool_size=len(pool))
             return []
 
+        numeric_map = numeric_cf_scores or {}
+        contradiction_map = numeric_contradictions or {}
         min_cosine_floor = effective_min_cosine()
         min_logit_floor = effective_min_logit()
         all_bm25_zero = (
@@ -1436,6 +2308,8 @@ class RetrievalService:
             v_rank = eff_vector_ranks.get(pid)
             f_rank = fts_ranks.get(pid)
             t_rank = trgm_ranks.get(pid)
+            num_score = numeric_map.get(pid, 0.0)
+            contra_score = contradiction_map.get(pid, 0.0)
             has_signal = (v_rank is not None) or (f_rank is not None) or (t_rank is not None)
             if v_rank is not None:
                 rel_sim = (
@@ -1454,6 +2328,10 @@ class RetrievalService:
                 score += (bm_strength if max_bm25 > 0.0 else 1.0) * (
                     _STAGE1_TRGM_RANK_WEIGHT / (_STAGE1_TRGM_RANK_K + t_rank)
                 )
+            if num_score > 0.0 and has_signal:
+                score += _STAGE1_NUMERIC_CF_WEIGHT * num_score
+            elif contra_score > 0.0 and has_signal:
+                score = max(0.0, score - (_STAGE1_NUMERIC_CONTRADICTION_PENALTY * contra_score))
             if has_signal:
                 score += _STAGE1_SCOPE_WEIGHT * scope_map.get(pid, 0.0)
             if pid in exact_pid_hits_pool:
@@ -1468,6 +2346,7 @@ class RetrievalService:
             pool,
             key=lambda p: (
                 -stage1_scores[p.passage_id],
+                -round(numeric_map.get(p.passage_id, 0.0), 6),
                 -round(sim_map.get(p.passage_id, 0.0), 6),
                 -round(bm25_scores.get(p.passage_id, 0.0), 9),
                 -round(trgm_scores.get(p.passage_id, 0.0), 9),
@@ -1512,6 +2391,7 @@ class RetrievalService:
                     "final_ranks": final_ranks,
                     "dense_sims": sim_map,
                     "rerank_logits": rerank_logits,
+                    "numeric_cf_scores": numeric_map,
                     "exact_id_bonus_triggered": exact_id_triggered,
                     "stage1_consensus_bonus_triggered": consensus_triggered,
                 }
@@ -1674,9 +2554,10 @@ class RetrievalService:
         candidates: list[PassageSummary],
         *,
         trace_sink: dict[str, Any] | None = None,
+        critical_fields: Sequence[CriticalFieldItem] | None = None,
     ) -> list[PassageSummary]:
         """Pre-filter, rank via hybrid dense+BM25+trgm RRF, and cross-encoder rerank."""
-        if self._cache is not None and trace_sink is None:
+        if self._cache is not None and trace_sink is None and critical_fields is None:
             cached = self._cache.get(user, spec)
             if cached is not None:
                 return cached
@@ -1702,6 +2583,14 @@ class RetrievalService:
             _populate_empty_trace(trace_sink, eligible_pool_size=0)
             return []
 
+        cf_by_pid = _link_critical_fields_to_passages(
+            critical_fields,
+            eligible,
+            allow_historical=spec.allow_historical,
+            allow_future_preview=spec.allow_future_preview,
+            is_privileged=bool(user.roles & _PRIVILEGED_LIFECYCLE_ROLES),
+        )
+
         t_lex0 = time.perf_counter()
         bm25_scores, trgm_scores, soft_scope_scores, query_terms = (
             self._compute_bm25_and_header_trgm(
@@ -1711,6 +2600,9 @@ class RetrievalService:
                 scope_filter=spec.scope_filter,
                 allow_unaccent_folding=_is_predominantly_unaccented_query(spec.query),
             )
+        )
+        numeric_cf_scores, numeric_contradictions = _compute_numeric_cf_profile_scores(
+            normalized, spec.query, eligible, cf_by_pid
         )
         lex_ms = (time.perf_counter() - t_lex0) * 1000.0
         neural_query = self._neural_query_text(spec.query, normalized, expanded)
@@ -1729,6 +2621,8 @@ class RetrievalService:
             vector_ranks=vector_ranks,
             dense_sims=dense_sims,
             soft_scope_scores=soft_scope_scores,
+            numeric_cf_scores=numeric_cf_scores,
+            numeric_contradictions=numeric_contradictions,
             neural_query=neural_query,
             raw_query=spec.query,
             query_terms=query_terms,
@@ -1736,7 +2630,7 @@ class RetrievalService:
             trace_sink=trace_sink,
         )
 
-        if self._cache is not None:
+        if self._cache is not None and critical_fields is None:
             self._cache.put(user, spec, ranked)
         return ranked
 
