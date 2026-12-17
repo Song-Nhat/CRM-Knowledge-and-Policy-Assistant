@@ -68,6 +68,7 @@ def test_production_manifest_matches_schema_v2_and_excludes_legacy_models() -> N
     assert by_name["vietnamese-embedding"]["embedding_dim"] == 1024
     assert by_name["vietnamese-embedding"]["max_length"] == 512
     assert by_name["bge-reranker-v2-m3"]["required"] is False
+    assert by_name["bge-reranker-v2-m3"]["max_length"] == 256
     serialized = json.dumps(manifest).lower()
     assert "multilingual-e5" not in serialized
     assert "mmarco-mminilm" not in serialized
@@ -183,3 +184,29 @@ def test_verify_model_checksums_fail_closed_on_tamper_missing_or_bad_revision(
         assert local_onnx.get_local_onnx_embedder() is None
     finally:
         local_onnx.reset_local_onnx_engines()
+
+
+def test_reranker_max_length_256_default_and_override_with_option_a_ram_safety(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """RET-01: Reranker defaults to max_length=256 and LOCAL_RERANKER_ENABLED=False."""
+    assert settings.LOCAL_RERANKER_ENABLED is False
+    assert settings.LOCAL_RERANKER_MAX_LENGTH is None
+
+    local_onnx.reset_local_onnx_engines()
+    assert local_onnx.effective_reranker_max_length() == 256
+    status = local_onnx.get_runtime_manifest_status()
+    assert status["max_length"] == 512
+    assert status["reranker_max_length"] == 256
+    assert status["reranker_enabled"] is False
+
+    monkeypatch.setattr(settings, "LOCAL_RERANKER_MAX_LENGTH", 192)
+    assert local_onnx.effective_reranker_max_length() == 192
+    assert local_onnx.get_runtime_manifest_status()["reranker_max_length"] == 192
+
+    # Bounds clamp safely into [128, 512]
+    monkeypatch.setattr(settings, "LOCAL_RERANKER_MAX_LENGTH", 64)
+    assert local_onnx.effective_reranker_max_length() == 128
+    monkeypatch.setattr(settings, "LOCAL_RERANKER_MAX_LENGTH", 1024)
+    assert local_onnx.effective_reranker_max_length() == 512
+
