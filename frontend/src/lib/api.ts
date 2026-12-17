@@ -852,9 +852,95 @@ export async function getMonthlyCostMeter(): Promise<CostMeterSummary> {
   return requestJson<CostMeterSummary>("/audit/cost-meter");
 }
 
+async function requestBlobResponse(
+  path: string,
+  timeoutMs = UPLOAD_REQUEST_TIMEOUT_MS
+): Promise<Response> {
+  const token = getStoredAccessToken();
+  const response = await fetchWithTimeout(
+    `${API_BASE}/api/v1${path}`,
+    {
+      method: "GET",
+      headers: token ? { Authorization: `Bearer ${token}` } : undefined,
+    },
+    timeoutMs
+  );
+  if (response.status === 401 && (!token || token === getStoredAccessToken())) {
+    clearStoredAuth("expired");
+  }
+  if (!response.ok) {
+    const text = await response.text();
+    const meta = extractErrorMeta(text, response);
+    throw new ApiError(response.status, `API ${response.status}: ${text}`, meta);
+  }
+  return response;
+}
+
+function parseContentDispositionFilename(
+  headerValue: string | null,
+  fallback: string
+): string {
+  if (!headerValue) return fallback;
+  const utf8Match = /filename\*\s*=\s*UTF-8''([^;\s]+)/i.exec(headerValue);
+  if (utf8Match?.[1]) {
+    try {
+      const decoded = decodeURIComponent(utf8Match[1]).replace(/["']/g, "").trim();
+      const base = decoded.split(/[\\/]/).pop()?.trim();
+      if (base) return base;
+    } catch {
+      // fall through to ASCII filename=
+    }
+  }
+  const plainMatch = /filename\s*=\s*"?([^";]+)"?/i.exec(headerValue);
+  if (plainMatch?.[1]) {
+    const base = plainMatch[1].trim().split(/[\\/]/).pop()?.trim();
+    if (base) return base;
+  }
+  return fallback;
+}
+
+async function computeBlobSha256Hex(blob: Blob): Promise<string | null> {
+  try {
+    if (typeof globalThis.crypto?.subtle?.digest !== "function") {
+      return null;
+    }
+    const buf = await blob.arrayBuffer();
+    const hashBuffer = await globalThis.crypto.subtle.digest("SHA-256", buf);
+    return Array.from(new Uint8Array(hashBuffer), (b) => b.toString(16).padStart(2, "0")).join("");
+  } catch {
+    return null;
+  }
+}
+
+export interface OpenExportBundleDownload {
+  blob: Blob;
+  filename: string;
+  sha256: string | null;
+  sizeBytes: number;
+}
+
 /** Open non-proprietary exit/handover bundle metadata (OPS 08). */
 export async function exportOpenHandover(): Promise<OpenExportBundle> {
   return requestJson<OpenExportBundle>("/audit/export-open");
+}
+
+/** Download OPS 08 open-format ZIP v2.0 handover bundle with SHA-256 verification metadata. */
+export async function downloadOpenExportBundle(): Promise<OpenExportBundleDownload> {
+  const response = await requestBlobResponse("/audit/export-open/bundle");
+  const blob = await response.blob();
+  const contentDisposition = response.headers?.get?.("Content-Disposition") ?? null;
+  const filename = parseContentDispositionFilename(
+    contentDisposition,
+    "ckpa-open-exit-bundle.zip"
+  );
+  const headerSha256 = response.headers?.get?.("X-CKPA-Export-SHA256")?.trim() || null;
+  const sha256 = headerSha256 ?? (await computeBlobSha256Hex(blob));
+  return {
+    blob,
+    filename,
+    sha256,
+    sizeBytes: blob.size,
+  };
 }
 
 /** Quarantined CSV rows awaiting steward remediation. */
@@ -943,23 +1029,7 @@ export async function downloadPilotEffortCsv(
   params?: Omit<PilotEffortFilterParams, "limit">
 ): Promise<Blob> {
   const qs = buildEffortQueryString(params);
-  const token = getStoredAccessToken();
-  const response = await fetchWithTimeout(
-    `${API_BASE}/api/v1/audit/effort-logs/export.csv${qs}`,
-    {
-      method: "GET",
-      headers: token ? { Authorization: `Bearer ${token}` } : undefined,
-    },
-    UPLOAD_REQUEST_TIMEOUT_MS
-  );
-  if (response.status === 401 && (!token || token === getStoredAccessToken())) {
-    clearStoredAuth("expired");
-  }
-  if (!response.ok) {
-    const text = await response.text();
-    const meta = extractErrorMeta(text, response);
-    throw new ApiError(response.status, `API ${response.status}: ${text}`, meta);
-  }
+  const response = await requestBlobResponse(`/audit/effort-logs/export.csv${qs}`);
   return await response.blob();
 }
 
