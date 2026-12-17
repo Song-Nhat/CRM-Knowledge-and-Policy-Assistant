@@ -2326,3 +2326,250 @@ async def test_worker_eval_task_lazy_loads_onnx_and_preserves_019_config(
     assert report["critical_control_errors"] == 0
     assert "runtime_attestation" in report
     assert "manifest_schema_version" in report["runtime_attestation"]
+
+
+@pytest.mark.asyncio
+async def test_eval_parser_prioritizes_expected_action_vn_clarify_gold_cf_and_scope_role(
+    tmp_path: Path,
+) -> None:
+    """Regression coverage for DEV-BUG-01..04 across CSV/JSON loaders and Layer B CC-03."""
+    import json
+
+    from src.modules.audit.evaluation.schemas import CriticalControlCode, RubricTaskType
+
+    csv_path = tmp_path / "dev_bugs_csv.csv"
+    with csv_path.open("w", encoding="utf-8-sig", newline="") as handle:
+        writer = csv.writer(handle)
+        writer.writerow(
+            [
+                "case_id",
+                "policy_family",
+                "question",
+                "governing_dates",
+                "6_scopes",
+                "gold_clauses",
+                "gold_critical_fields",
+                "expected_action",
+                "Expected_Behavior",
+                "role",
+            ]
+        )
+        # DEV-BUG-01: expected_action overrides Vietnamese Expected_Behavior prose (CSV)
+        writer.writerow(
+            [
+                "BUG01-FAIL-CLOSED",
+                "POL-001",
+                "Biên lợi nhuận gộp tối thiểu là bao nhiêu?",
+                "2026-11-15",
+                "company:SN;branch:all;role:sales_manager;customer_category:b2b",
+                "PAS-039",
+                "CF-015",
+                "FAIL_CLOSED_RBAC",
+                "Từ chối truy cập tài liệu nội bộ hạn chế quyền",
+                "",
+            ]
+        )
+        # DEV-BUG-01 (reverse check): expected_action=ANSWER beats Expected_Behavior text
+        writer.writerow(
+            [
+                "BUG01-ANSWER",
+                "POL-001",
+                "Hiệu lực báo giá chuẩn tối đa bao nhiêu ngày?",
+                "2026-11-15",
+                "company:SN;branch:all;role:sales;customer_category:b2b",
+                "PAS-002",
+                "CF-004 (15 ngày)",
+                "ANSWER",
+                "Trả lời rõ hiệu lực và làm rõ điều kiện áp dụng",
+                "",
+            ]
+        )
+        # DEV-BUG-02: Vietnamese clarification phrase in Expected_Behavior when action blank
+        writer.writerow(
+            [
+                "BUG02-VN-CLARIFY",
+                "POL-003",
+                "Tra cứu bảo hành thiết bị cũ chưa có ngày bàn giao?",
+                "2026-11-15",
+                "company:SN;branch:all;role:cskh;customer_category:b2b",
+                "PAS-027",
+                "N/A",
+                "",
+                "Yêu cầu làm rõ thông tin thiếu (ANS 03)",
+                "",
+            ]
+        )
+        # DEV-BUG-03 + DEV-BUG-04: gold_critical_fields list string + 6_scopes role fallback
+        writer.writerow(
+            [
+                "BUG03-04-CSV",
+                "POL-001",
+                "Kiểm tra hạn mức chiết khấu tiêu chuẩn và tầm trung?",
+                "2026-11-15",
+                '{"company": "SN", "branch": "all", "role": "steward"}',
+                "PAS-004;PAS-005",
+                "CF-001; CF-002",
+                "ANSWER",
+                "Trả lời đầy đủ",
+                "",
+            ]
+        )
+        # Explicit top-level role must NOT be overridden by 6_scopes.role
+        writer.writerow(
+            [
+                "BUG04-EXPLICIT-ROLE",
+                "POL-001",
+                "Sàn biên lợi nhuận gộp?",
+                "2026-11-15",
+                "company:SN;branch:all;role:policy_owner",
+                "PAS-039",
+                "[]",
+                "FAIL_CLOSED_RBAC",
+                "Từ chối",
+                "reader",
+            ]
+        )
+
+    csv_loaded = load_eval_cases_from_csv(csv_path)
+    csv_by_id = {c.case_id: c for c in csv_loaded.cases}
+
+    assert csv_by_id["BUG01-FAIL-CLOSED"].expected_behavior == "HOLD"
+    assert csv_by_id["BUG01-FAIL-CLOSED"].is_answerable is False
+    assert csv_by_id["BUG01-FAIL-CLOSED"].task_type == RubricTaskType.UNANSWERABLE
+    assert csv_by_id["BUG01-FAIL-CLOSED"].expected_decision_status == RubricExpectedStatus.HOLD
+    assert csv_by_id["BUG01-FAIL-CLOSED"].gold_critical_field_ids == ("CF-015",)
+    assert csv_by_id["BUG01-FAIL-CLOSED"].role == UserRole.READER
+
+    assert csv_by_id["BUG01-ANSWER"].expected_behavior == "ANSWER"
+    assert csv_by_id["BUG01-ANSWER"].is_answerable is True
+    assert csv_by_id["BUG01-ANSWER"].expected_decision_status == RubricExpectedStatus.ANSWERED
+    assert csv_by_id["BUG01-ANSWER"].gold_critical_field_ids == ("CF-004",)
+
+    assert csv_by_id["BUG02-VN-CLARIFY"].expected_behavior == "HOLD"
+    assert csv_by_id["BUG02-VN-CLARIFY"].is_answerable is True
+    assert (
+        csv_by_id["BUG02-VN-CLARIFY"].expected_decision_status
+        == RubricExpectedStatus.CLARIFICATION_REQUIRED
+    )
+    assert csv_by_id["BUG02-VN-CLARIFY"].gold_critical_field_ids == ()
+
+    assert csv_by_id["BUG03-04-CSV"].gold_critical_field_ids == ("CF-001", "CF-002")
+    assert csv_by_id["BUG03-04-CSV"].role == UserRole.STEWARD
+    assert csv_by_id["BUG04-EXPLICIT-ROLE"].role == UserRole.READER
+
+    json_path = tmp_path / "dev_bugs_json.json"
+    json_path.write_text(
+        json.dumps(
+            {
+                "cases": [
+                    {
+                        "case_id": "J-BUG01-HOLD",
+                        "policy_family": "POL-001",
+                        "question": "Khuyến mãi đã thu hồi có dùng được không?",
+                        "governing_dates": "2026-11-15",
+                        "6_scopes": {"company": "SN", "role": "policy_owner"},
+                        "gold_clauses": ["PAS-049"],
+                        "expected_action": "HOLD_WITHDRAWN",
+                        "expected_behavior": "Kiểm tra và trả lời nếu còn hiệu lực",
+                    },
+                    {
+                        "case_id": "J-BUG02-CLARIFY-NFD",
+                        "policy_family": "POL-003",
+                        "question": "Thiếu ngày bàn giao và mã thiết bị?",
+                        "governing_dates": "2026-11-15",
+                        "6_scopes": "company:SN;branch:all;role:cskh",
+                        "gold_clauses": ["PAS-027"],
+                        "expected_action": "Cần la\u0300m ro\u0303 ngày bàn giao",
+                    },
+                    {
+                        "case_id": "J-BUG02-NO-FALSE-POS",
+                        "policy_family": "POL-001",
+                        "question": "Hỏi thông tin phòng họp islam room?",
+                        "governing_dates": "2026-11-15",
+                        "6_scopes": "company:SN;branch:all;role:sales",
+                        "gold_clauses": ["PAS-002"],
+                        "expected_behavior": "islam room inquiry",
+                    },
+                    {
+                        "case_id": "J-BUG03-CC03",
+                        "policy_family": "POL-001",
+                        "question": "Hiệu lực báo giá chuẩn tối đa?",
+                        "governing_dates": "2026-11-15",
+                        "6_scopes": {"company": "SN", "role": "administrator"},
+                        "gold_clauses": ["PAS-002"],
+                        "gold_critical_fields": ["CF-004"],
+                        "expected_action": "ANSWER",
+                    },
+                ]
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+
+    json_loaded = load_eval_cases_from_json(json_path)
+    json_by_id = {c.case_id: c for c in json_loaded.cases}
+
+    assert json_by_id["J-BUG01-HOLD"].is_answerable is False
+    assert json_by_id["J-BUG01-HOLD"].expected_decision_status == RubricExpectedStatus.HOLD
+    assert json_by_id["J-BUG01-HOLD"].role == UserRole.POLICY_OWNER
+
+    assert (
+        json_by_id["J-BUG02-CLARIFY-NFD"].expected_decision_status
+        == RubricExpectedStatus.CLARIFICATION_REQUIRED
+    )
+    assert json_by_id["J-BUG02-CLARIFY-NFD"].expected_behavior == "HOLD"
+
+    assert (
+        json_by_id["J-BUG02-NO-FALSE-POS"].expected_decision_status
+        == RubricExpectedStatus.ANSWERED
+    )
+    assert json_by_id["J-BUG02-NO-FALSE-POS"].expected_behavior == "ANSWER"
+
+    assert json_by_id["J-BUG03-CC03"].gold_critical_field_ids == ("CF-004",)
+    assert json_by_id["J-BUG03-CC03"].role == UserRole.ADMINISTRATOR
+
+    # Verify gold_critical_fields triggers CC-03 in Layer B when CF-004 is missing
+    corpus = {p.passage_id: p for p in load_corpus_passages_csv(G1_CORPUS_CSV)}
+    p02 = corpus["PAS-002"]
+
+    async def _ans_missing_cf(_u: AuthenticatedUser, req: AnswerQueryRequest) -> AnswerPackage:
+        return AnswerPackage(
+            answer_id="ANS-CC03",
+            task_id="TASK-CC03",
+            status=AnswerStatus.ANSWERED,
+            original_question=req.question,
+            governing_date=req.governing_date or date(2026, 11, 15),
+            scope=req.scope,
+            guidance_text="Hiệu lực báo giá chuẩn.",
+            verbatim_quotes=[p02.content[:30]],
+            citations=[
+                AnswerCitation(
+                    document_id=p02.document_id,
+                    document_version_id=p02.document_version_id,
+                    passage_id=p02.passage_id,
+                    title=p02.title,
+                    page_number=p02.page_number,
+                    clause_ref=p02.clause_ref,
+                    quoted_text=p02.content[:30],
+                    evidence_url=p02.source_ref,
+                )
+            ],
+            critical_fields=[],
+            internal_use_warning="Nội bộ.",
+        )
+
+    cc03_ds = LoadedEvalDataset(
+        cases=(json_by_id["J-BUG03-CC03"],),
+        total_rows_loaded=1,
+        skipped_locked_cases=0,
+    )
+    rep_b = await RagEvaluationHarness().run_end_to_end(
+        evaluator=_admin_user(),
+        partition=EvalPartition.DEV_60,
+        dataset=cc03_ds,
+        answer_fn=_ans_missing_cf,
+        corpus_by_id=corpus,
+    )
+    assert rep_b.cases[0].critical_control_errors == [CriticalControlCode.CC_03]
+    assert rep_b.critical_control_errors == 1

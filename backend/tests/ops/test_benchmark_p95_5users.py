@@ -334,3 +334,51 @@ def test_ckpa99_ops02_benchmark_http_mode_fails_on_401_and_404_responses(tmp_pat
         assert summary["outcomes"]["failures"] == 100
         assert summary["section2_limits"]["all_limits_passed"] is False
         assert summary["ops02_passed"] is False
+
+
+def test_ckpa99_ops02_benchmark_http_mode_fails_when_zero_answered_and_zero_llm_calls(
+    tmp_path: Path,
+) -> None:
+    """Verify HTTP mode fails closed when 90 holds + 10 refusals leave 0 answered & 0 LLM calls."""
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/v1/identity/token":
+            body = json.loads(request.content.decode("utf-8"))
+            return httpx.Response(200, json={"access_token": f"jwt-for-{body['id_token']}"})
+        if request.url.path == "/api/v1/identity/logout":
+            return httpx.Response(200, json={"status": "logged_out"})
+        if request.url.path == "/api/v1/answer":
+            body = json.loads(request.content.decode("utf-8"))
+            tid = str(body.get("task_id", ""))
+            idx = int(tid.split("-")[1]) - 1
+            status_val = "refused_out_of_scope" if 80 <= idx < 90 else "hold"
+            return httpx.Response(
+                200,
+                json={"status": status_val, "llm_calls_used": 0, "citations": []},
+                headers={
+                    "X-CKPA-Input-Tokens": "0",
+                    "X-CKPA-Output-Tokens": "0",
+                    "X-CKPA-Silent-Truncation": "false",
+                },
+            )
+        return httpx.Response(404)
+
+    md_out = tmp_path / "ckpa99_zero_llm.md"
+    summary = run_benchmark(
+        mode="http",
+        base_url="http://isolated-test.local:8000",
+        json_out=tmp_path / "ckpa99_zero_llm.json",
+        md_out=md_out,
+        transport=httpx.MockTransport(_handler),
+    )
+
+    assert summary["latency_s"]["p95"] < 1.0
+    assert summary["latency_s"]["p95_passed"] is True
+    assert summary["outcomes"]["answered"] == 0
+    assert summary["outcomes"]["holds"] == 90
+    assert summary["outcomes"]["refused_out_of_scope"] == 10
+    assert summary["cost"]["total_llm_calls"] == 0
+    assert summary["section2_limits"]["live_llm_exercised"] is False
+    assert summary["section2_limits"]["all_limits_passed"] is False
+    assert summary["ops02_passed"] is False
+    assert "Live LLM exercised: `False`" in md_out.read_text(encoding="utf-8")
