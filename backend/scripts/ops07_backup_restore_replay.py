@@ -485,6 +485,7 @@ async def run_drill_sqlite(
                 report = await replay_protection_ledger(
                     adapter,  # type: ignore[arg-type]
                     ledger,
+                    allow_no_redis=True,
                     rpo_hours=rpo_hours,
                     rto_started_monotonic=started,
                 )
@@ -524,6 +525,12 @@ async def run_postgres_restore_replay(
     if not verify_ledger_integrity(ledger):
         raise ValueError("ProtectionLedger SHA-256 verification failed before pg_restore.")
 
+    cleaned_redis_url = (redis_url or "").strip()
+    if redis_client is None and not cleaned_redis_url:
+        raise ValueError(
+            "--mode postgres requires a non-empty --redis-url (fail-closed SEC MED-01)."
+        )
+
     started = time.monotonic()
     run_pg_restore(database_url, backup_file)
 
@@ -532,18 +539,22 @@ async def run_postgres_restore_replay(
     session_factory = async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
     owned_redis_client: Any | None = None
     active_redis_client = redis_client
-    if active_redis_client is None and redis_url:
-        owned_redis_client = aioredis.from_url(
-            redis_url, socket_connect_timeout=5, socket_timeout=5
-        )
-        active_redis_client = owned_redis_client
-
     try:
+        if active_redis_client is None:
+            owned_redis_client = aioredis.from_url(
+                cleaned_redis_url,
+                decode_responses=True,
+                socket_connect_timeout=5,
+                socket_timeout=5,
+            )
+            active_redis_client = owned_redis_client
+
         async with session_factory() as db:
             report = await replay_protection_ledger(
                 db,
                 ledger,
                 redis_client=active_redis_client,
+                allow_no_redis=False,
                 rpo_hours=rpo_hours,
                 rto_started_monotonic=started,
             )
@@ -591,9 +602,17 @@ def main(argv: list[str] | None = None) -> int:
                 )
             )
         else:
-            if not args.database_url or not args.backup_file or not args.ledger_file:
+            if (
+                not args.database_url
+                or not args.database_url.strip()
+                or not args.backup_file
+                or not args.ledger_file
+                or not args.redis_url
+                or not args.redis_url.strip()
+            ):
                 raise ValueError(
-                    "--mode postgres requires --database-url, --backup-file, and --ledger-file."
+                    "--mode postgres requires --database-url, --backup-file, "
+                    "--ledger-file, and non-empty --redis-url."
                 )
             _, report = asyncio.run(
                 run_postgres_restore_replay(
@@ -601,7 +620,7 @@ def main(argv: list[str] | None = None) -> int:
                     backup_file=args.backup_file,
                     ledger_file=args.ledger_file,
                     rpo_hours=args.rpo_hours,
-                    redis_url=args.redis_url or None,
+                    redis_url=args.redis_url.strip(),
                     json_out=args.json_out,
                     md_out=args.md_out,
                 )
