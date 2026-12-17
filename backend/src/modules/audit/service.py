@@ -1,10 +1,13 @@
 """Restricted audit logging, OPS 06/08 atomic usage metering, and open exit export service."""
 
 import csv
+import hashlib
 import io
+import json
 import uuid
+import zipfile
 from datetime import UTC, date, datetime
-from typing import cast
+from typing import Any, Literal, cast
 from zlib import crc32
 from zoneinfo import ZoneInfo
 
@@ -17,6 +20,8 @@ from src.modules.audit.models import AuditLog, PilotEffortLog, UsageCostMeter
 from src.modules.audit.schemas import (
     AuditLogResponse,
     CostMeterSummaryResponse,
+    OpenExportBundleManifest,
+    OpenExportFileEntry,
     OpenExportResponse,
     PilotArm,
     PilotEffortCreateRequest,
@@ -26,14 +31,16 @@ from src.modules.audit.schemas import (
     PilotEffortSummary,
     TokenBudgetCheckResponse,
 )
+from src.modules.collaboration.feedback.models import FeedbackCandidate
 from src.modules.collaboration.referral.models import LocalReferral
 from src.modules.knowledge.models import Passage
-from src.modules.policy.models import CriticalField
-from src.shared.auth import AuthenticatedUser
+from src.modules.policy.models import CriticalField, PolicyLifecycleEvent, PolicyVersion
+from src.shared.auth import AuthenticatedUser, check_policy_audience
 from src.shared.contracts import QuotaStatus
 from src.shared.enums import UserRole
 from src.shared.exceptions import QuotaExceeded
 from src.shared.pii_guard import scan_query_for_pii
+from src.shared.token_budget_guard import evaluate_token_budget
 
 EFFORT_LOG_PRIVILEGED_ROLES: frozenset[UserRole] = frozenset(
     {
@@ -68,10 +75,91 @@ _EFFORT_CSV_HEADERS: tuple[str, ...] = (
 )
 
 
+_PASSAGE_CSV_HEADERS: tuple[str, ...] = (
+    "id",
+    "document_id",
+    "document_version_id",
+    "title",
+    "content",
+    "source_ref",
+    "page_number",
+    "clause_ref",
+    "language",
+    "scope",
+    "audience",
+    "status",
+    "is_tombstoned",
+)
+_CRITICAL_FIELD_CSV_HEADERS: tuple[str, ...] = (
+    "id",
+    "policy_id",
+    "policy_version_id",
+    "document_version_id",
+    "field_name",
+    "field_type",
+    "operator",
+    "value",
+    "unit",
+    "currency",
+    "approval_role",
+    "time_limit",
+    "exception_condition",
+    "required_documents",
+    "source_clause",
+    "scope",
+    "audience",
+    "status",
+    "is_tombstoned",
+)
+_OPEN_EXIT_FULL_ROLES: frozenset[UserRole] = frozenset(
+    {UserRole.ADMINISTRATOR, UserRole.PRIVACY_SECURITY_OWNER}
+)
+_DETERMINISTIC_ZIP_DT: tuple[int, int, int, int, int, int] = (2026, 1, 1, 0, 0, 0)
+
+
 def _to_app_tz(dt: datetime) -> datetime:
     """Convert naive (assumed UTC) or aware DB timestamps to configured VN timezone."""
     aware = dt.replace(tzinfo=UTC) if dt.tzinfo is None else dt
     return aware.astimezone(ZoneInfo(settings.APP_TIMEZONE))
+
+
+def _dt_iso(dt: datetime | None) -> str | None:
+    """Format optional datetime into Asia/Ho_Chi_Minh ISO-8601 string."""
+    return _to_app_tz(dt).isoformat() if dt is not None else None
+
+
+def _encode_csv_rows(headers: tuple[str, ...], rows: list[list[Any]]) -> bytes:
+    """Serialize rows to UTF-8 RFC 4180 CSV bytes."""
+    buf = io.StringIO(newline="")
+    writer = csv.writer(buf, lineterminator="\n")
+    writer.writerow(headers)
+    writer.writerows(rows)
+    return buf.getvalue().encode("utf-8")
+
+
+def _encode_jsonl_rows(records: list[dict[str, Any]]) -> bytes:
+    """Serialize records to deterministic UTF-8 JSONL bytes."""
+    if not records:
+        return b""
+    lines = [json.dumps(rec, ensure_ascii=False, sort_keys=True) for rec in records]
+    return ("\n".join(lines) + "\n").encode("utf-8")
+
+
+def _primary_role_value(user: AuthenticatedUser) -> str:
+    """Return a deterministic primary role string for audit/manifest attribution."""
+    priority = (
+        UserRole.ADMINISTRATOR,
+        UserRole.PRIVACY_SECURITY_OWNER,
+        UserRole.POLICY_OWNER,
+        UserRole.STEWARD,
+        UserRole.REFERRAL_HANDLER,
+        UserRole.INDEPENDENT_EVALUATOR,
+        UserRole.READER,
+    )
+    for role in priority:
+        if role in user.roles:
+            return role.value
+    return sorted(r.value for r in user.roles)[0] if user.roles else "unknown"
 
 
 def _sanitize_csv_cell(value: str | None) -> str:
@@ -83,6 +171,25 @@ def _sanitize_csv_cell(value: str | None) -> str:
         stripped and stripped[0] in ("=", "+", "-", "@")
     ):
         return f"'{value}"
+    return value
+
+
+def _redact_pii_text(value: str | None) -> str | None:
+    """Defensively redact suspected PII from free-text OPS 08 export fields (SEC 02)."""
+    if not value:
+        return value
+    scan = scan_query_for_pii(value)
+    return scan.redacted_preview if scan.has_suspected_pii else value
+
+
+def _redact_pii_value(value: Any) -> Any:
+    """Recursively redact suspected PII from nested JSON structures in OPS 08 export."""
+    if isinstance(value, str):
+        return _redact_pii_text(value)
+    if isinstance(value, list):
+        return [_redact_pii_value(item) for item in value]
+    if isinstance(value, dict):
+        return {str(_redact_pii_text(str(k)) or k): _redact_pii_value(v) for k, v in value.items()}
     return value
 
 
@@ -151,13 +258,33 @@ class AuditService:
         )
 
     async def build_open_export_manifest_async(
-        self, db: AsyncSession | None = None
+        self,
+        db: AsyncSession | None = None,
+        current_user: AuthenticatedUser | None = None,
     ) -> OpenExportResponse:
         """Describe open non-proprietary export bundle with live DB record counts (OPS 08 / G4)."""
         if db is None:
             return self.build_open_export_manifest()
-        passage_count = int((await db.execute(select(func.count(Passage.id)))).scalar_one() or 0)
-        cf_count = int((await db.execute(select(func.count(CriticalField.id)))).scalar_one() or 0)
+        is_full_exit_role = (
+            current_user is None or bool(current_user.roles & _OPEN_EXIT_FULL_ROLES)
+        )
+        if is_full_exit_role:
+            passage_count = int(
+                (await db.execute(select(func.count(Passage.id)))).scalar_one() or 0
+            )
+            cf_count = int(
+                (await db.execute(select(func.count(CriticalField.id)))).scalar_one() or 0
+            )
+        else:
+            assert current_user is not None
+            passage_audiences = (await db.execute(select(Passage.audience))).scalars().all()
+            passage_count = sum(
+                1 for aud in passage_audiences if check_policy_audience(current_user, [aud])
+            )
+            cf_audiences = (await db.execute(select(CriticalField.audience))).scalars().all()
+            cf_count = sum(
+                1 for aud in cf_audiences if check_policy_audience(current_user, [aud])
+            )
         referral_count = int(
             (await db.execute(select(func.count(LocalReferral.id)))).scalar_one() or 0
         )
@@ -254,42 +381,23 @@ class AuditService:
         raise_on_exceed: bool = True,
     ) -> TokenBudgetCheckResponse:
         """Enforce <=6000 in (incl. instructions) / <=900 out tokens; never truncate."""
-        if input_tokens < 0 or output_tokens < 0 or instruction_tokens < 0:
-            raise ValueError("Token counts must be non-negative.")
-
-        total_input = input_tokens + instruction_tokens
-        max_in = settings.LLM_MAX_INPUT_TOKENS
-        max_out = settings.LLM_MAX_OUTPUT_TOKENS
-        reason: str | None = None
-        allowed = True
-
-        if total_input > max_in:
-            allowed = False
-            reason = (
-                f"OPS 08 input token cap exceeded ({total_input}/{max_in}, "
-                "including instructions); silent truncation is forbidden."
-            )
-        elif output_tokens > max_out:
-            allowed = False
-            reason = (
-                f"OPS 08 output token cap exceeded ({output_tokens}/{max_out}); "
-                "silent truncation is forbidden."
-            )
-
-        result = TokenBudgetCheckResponse(
-            allowed=allowed,
+        verdict = evaluate_token_budget(
             input_tokens=input_tokens,
-            instruction_tokens=instruction_tokens,
-            total_input_tokens=total_input,
-            max_input_tokens=max_in,
             output_tokens=output_tokens,
-            max_output_tokens=max_out,
-            silent_truncation_permitted=False,
-            reason=reason,
+            instruction_tokens=instruction_tokens,
+            raise_on_exceed=raise_on_exceed,
         )
-        if not allowed and raise_on_exceed:
-            raise QuotaExceeded(reason or "OPS 08 token budget exceeded.")
-        return result
+        return TokenBudgetCheckResponse(
+            allowed=verdict.allowed,
+            input_tokens=verdict.input_tokens,
+            instruction_tokens=verdict.instruction_tokens,
+            total_input_tokens=verdict.total_input_tokens,
+            max_input_tokens=verdict.max_input_tokens,
+            output_tokens=verdict.output_tokens,
+            max_output_tokens=verdict.max_output_tokens,
+            silent_truncation_permitted=verdict.silent_truncation_permitted,
+            reason=verdict.reason,
+        )
 
     @staticmethod
     def build_monthly_lock_query(target_month: str) -> object:
@@ -888,3 +996,295 @@ class AuditService:
                 ]
             )
         return buf.getvalue().encode("utf-8")
+
+    async def export_open_handover_bundle_async(
+        self,
+        db: AsyncSession,
+        current_user: AuthenticatedUser,
+    ) -> tuple[bytes, OpenExportBundleManifest]:
+        """Export deterministic UTF-8 CSV/JSONL ZIP exit bundle with SHA-256 manifest (OPS 08)."""
+        is_full_exit_role = bool(current_user.roles & _OPEN_EXIT_FULL_ROLES)
+
+        passages = list(
+            (await db.execute(select(Passage).order_by(Passage.id.asc()))).scalars().all()
+        )
+        critical_fields = list(
+            (await db.execute(select(CriticalField).order_by(CriticalField.id.asc())))
+            .scalars()
+            .all()
+        )
+        if not is_full_exit_role:
+            passages = [
+                p for p in passages if check_policy_audience(current_user, [p.audience])
+            ]
+            critical_fields = [
+                cf for cf in critical_fields if check_policy_audience(current_user, [cf.audience])
+            ]
+
+        policy_versions = list(
+            (await db.execute(select(PolicyVersion).order_by(PolicyVersion.id.asc())))
+            .scalars()
+            .all()
+        )
+        lifecycle_events = list(
+            (
+                await db.execute(
+                    select(PolicyLifecycleEvent).order_by(PolicyLifecycleEvent.id.asc())
+                )
+            )
+            .scalars()
+            .all()
+        )
+        if not is_full_exit_role:
+            policy_versions = [
+                pv for pv in policy_versions if check_policy_audience(current_user, [pv.audience])
+            ]
+            visible_pv_ids = {pv.id for pv in policy_versions}
+            lifecycle_events = [
+                ev for ev in lifecycle_events if ev.policy_version_id in visible_pv_ids
+            ]
+        referrals = list(
+            (await db.execute(select(LocalReferral).order_by(LocalReferral.id.asc())))
+            .scalars()
+            .all()
+        )
+        feedbacks = list(
+            (await db.execute(select(FeedbackCandidate).order_by(FeedbackCandidate.id.asc())))
+            .scalars()
+            .all()
+        )
+
+        passage_rows = [
+            [
+                _sanitize_csv_cell(p.id),
+                _sanitize_csv_cell(p.document_id),
+                _sanitize_csv_cell(p.document_version_id),
+                _sanitize_csv_cell(p.title),
+                _sanitize_csv_cell(p.content),
+                _sanitize_csv_cell(p.source_ref),
+                p.page_number,
+                _sanitize_csv_cell(p.clause_ref),
+                _sanitize_csv_cell(p.language),
+                _sanitize_csv_cell(p.scope),
+                _sanitize_csv_cell(p.audience),
+                _sanitize_csv_cell(p.status),
+                str(bool(p.is_tombstoned)).lower(),
+            ]
+            for p in passages
+        ]
+        cf_rows = [
+            [
+                _sanitize_csv_cell(cf.id),
+                _sanitize_csv_cell(cf.policy_id),
+                _sanitize_csv_cell(cf.policy_version_id),
+                _sanitize_csv_cell(cf.document_version_id),
+                _sanitize_csv_cell(cf.field_name),
+                _sanitize_csv_cell(cf.field_type),
+                _sanitize_csv_cell(cf.operator),
+                _sanitize_csv_cell(cf.value),
+                _sanitize_csv_cell(cf.unit),
+                _sanitize_csv_cell(cf.currency),
+                _sanitize_csv_cell(cf.approval_role),
+                _sanitize_csv_cell(cf.time_limit),
+                _sanitize_csv_cell(cf.exception_condition),
+                _sanitize_csv_cell(cf.required_documents),
+                _sanitize_csv_cell(cf.source_clause),
+                _sanitize_csv_cell(cf.scope),
+                _sanitize_csv_cell(cf.audience),
+                _sanitize_csv_cell(cf.status),
+                str(bool(cf.is_tombstoned)).lower(),
+            ]
+            for cf in critical_fields
+        ]
+        pv_records = [
+            {
+                "id": pv.id,
+                "policy_id": pv.policy_id,
+                "document_version_id": pv.document_version_id,
+                "scope": pv.scope,
+                "audience": pv.audience,
+                "status": pv.status,
+                "effective_from": _dt_iso(pv.effective_from),
+                "effective_to": _dt_iso(pv.effective_to),
+                "recorded_at": _dt_iso(pv.recorded_at),
+                "supersedes_version_id": pv.supersedes_version_id,
+                "owner": pv.owner,
+                "approver": pv.approver,
+            }
+            for pv in policy_versions
+        ]
+        ple_records = [
+            {
+                "id": ev.id,
+                "policy_version_id": ev.policy_version_id,
+                "from_status": ev.from_status,
+                "to_status": ev.to_status,
+                "actor_id": ev.actor_id,
+                "actor_role": ev.actor_role,
+                "reason": ev.reason,
+                "created_at": _dt_iso(ev.created_at),
+            }
+            for ev in lifecycle_events
+        ]
+        referral_records = [
+            {
+                "id": r.id,
+                "task_id": r.task_id,
+                "answer_package_id": r.answer_package_id,
+                "requester_id": r.requester_id,
+                "owner_role": r.owner_role,
+                "target_owner": r.target_owner,
+                "policy_family": r.policy_family,
+                "question_summary": _redact_pii_text(r.question_summary),
+                "minimal_context": _redact_pii_value(dict(r.minimal_context or {})),
+                "hold_reason": _redact_pii_text(r.hold_reason),
+                "status": r.status,
+                "owner_response": _redact_pii_text(r.owner_response),
+                "owner_responded_at": _dt_iso(r.owner_responded_at),
+                "responded_by": r.responded_by,
+                "resolution_note": _redact_pii_text(r.resolution_note),
+                "closed_at": _dt_iso(r.closed_at),
+                "closed_by": r.closed_by,
+                "created_at": _dt_iso(r.created_at),
+            }
+            for r in referrals
+        ]
+        feedback_records = [
+            {
+                "id": fb.id,
+                "task_id": fb.task_id,
+                "answer_package_id": fb.answer_package_id,
+                "reporter_id": fb.reporter_id,
+                "reason": _redact_pii_text(fb.reason),
+                "unanswered_topic": _redact_pii_text(fb.unanswered_topic),
+                "comment": _redact_pii_text(fb.comment),
+                "candidate_status": fb.candidate_status,
+                "auto_applied": bool(fb.auto_applied),
+                "created_at": _dt_iso(fb.created_at),
+            }
+            for fb in feedbacks
+        ]
+
+        datasets: list[tuple[str, Literal["csv", "jsonl"], int, bytes]] = [
+            (
+                "passages.csv",
+                "csv",
+                len(passage_rows),
+                _encode_csv_rows(_PASSAGE_CSV_HEADERS, passage_rows),
+            ),
+            (
+                "critical_fields.csv",
+                "csv",
+                len(cf_rows),
+                _encode_csv_rows(_CRITICAL_FIELD_CSV_HEADERS, cf_rows),
+            ),
+            (
+                "policy_versions.jsonl",
+                "jsonl",
+                len(pv_records),
+                _encode_jsonl_rows(pv_records),
+            ),
+            (
+                "policy_lifecycle_events.jsonl",
+                "jsonl",
+                len(ple_records),
+                _encode_jsonl_rows(ple_records),
+            ),
+            (
+                "referrals.jsonl",
+                "jsonl",
+                len(referral_records),
+                _encode_jsonl_rows(referral_records),
+            ),
+            (
+                "feedback_candidates.jsonl",
+                "jsonl",
+                len(feedback_records),
+                _encode_jsonl_rows(feedback_records),
+            ),
+        ]
+
+        if is_full_exit_role:
+            audit_rows = list(
+                (await db.execute(select(AuditLog).order_by(AuditLog.id.asc()))).scalars().all()
+            )
+            audit_records = [
+                {
+                    "id": a.id,
+                    "actor_id": a.actor_id,
+                    "actor_role": a.actor_role,
+                    "action": a.action,
+                    "resource_type": a.resource_type,
+                    "resource_id": a.resource_id,
+                    "outcome": a.outcome,
+                    "detail": a.detail,
+                    "metadata": dict(a.metadata_json or {}),
+                    "created_at": _dt_iso(a.created_at),
+                }
+                for a in audit_rows
+            ]
+            datasets.append(
+                (
+                    "audit_logs.jsonl",
+                    "jsonl",
+                    len(audit_records),
+                    _encode_jsonl_rows(audit_records),
+                )
+            )
+
+        entries = [
+            OpenExportFileEntry(
+                path=path,
+                format=fmt,
+                rows=row_count,
+                bytes=len(payload_bytes),
+                sha256=hashlib.sha256(payload_bytes).hexdigest(),
+            )
+            for path, fmt, row_count, payload_bytes in datasets
+        ]
+        exported_by_role = _primary_role_value(current_user)
+        manifest = OpenExportBundleManifest(
+            timezone=settings.APP_TIMEZONE,
+            exported_at_vn=datetime.now(ZoneInfo(settings.APP_TIMEZONE)),
+            exported_by_role=exported_by_role,
+            o1_customer_records_excluded=True,
+            audit_logs_included=is_full_exit_role,
+            files=entries,
+        )
+        manifest_bytes = (manifest.model_dump_json(indent=2) + "\n").encode("utf-8")
+
+        zip_buf = io.BytesIO()
+        with zipfile.ZipFile(zip_buf, mode="w", compression=zipfile.ZIP_DEFLATED) as zf:
+            for path, _fmt, _row_count, payload_bytes in datasets:
+                info = zipfile.ZipInfo(filename=path, date_time=_DETERMINISTIC_ZIP_DT)
+                info.compress_type = zipfile.ZIP_DEFLATED
+                info.external_attr = 0o644 << 16
+                zf.writestr(info, payload_bytes)
+            manifest_info = zipfile.ZipInfo(
+                filename="manifest.json", date_time=_DETERMINISTIC_ZIP_DT
+            )
+            manifest_info.compress_type = zipfile.ZIP_DEFLATED
+            manifest_info.external_attr = 0o644 << 16
+            zf.writestr(manifest_info, manifest_bytes)
+
+        zip_bytes = zip_buf.getvalue()
+        await self.record_audit_event(
+            db,
+            actor_id=current_user.user_id,
+            actor_role=exported_by_role,
+            action="export_open_bundle",
+            resource_type="open_exit_bundle",
+            resource_id="ckpa-open-exit-bundle.zip",
+            outcome="success",
+            detail=(
+                f"Exported {len(entries)} open-format handover files "
+                f"(audit_logs_included={is_full_exit_role})."
+            ),
+            metadata={
+                "bundle_sha256": hashlib.sha256(zip_bytes).hexdigest(),
+                "audit_logs_included": is_full_exit_role,
+                "o1_customer_records_excluded": True,
+                "file_counts": {entry.path: entry.rows for entry in entries},
+            },
+        )
+        return zip_bytes, manifest

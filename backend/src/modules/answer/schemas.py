@@ -6,24 +6,14 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from src.modules.policy.schemas import CriticalFieldItem
 from src.modules.policy.selection.o1_context import CustomerContextO1
+from src.shared.dto import AnswerCitation
 from src.shared.enums import AnswerStatus
 
-
-class AnswerCitation(BaseModel):
-    """Verified clickable citation anchored to a curated document passage."""
-
-    model_config = ConfigDict(extra="forbid")
-
-    document_id: str
-    document_version_id: str
-    passage_id: str
-    title: str
-    page_number: int = Field(..., ge=1)
-    clause_ref: str
-    quoted_text: str
-    evidence_url: str
-    effective_date: date | None = None
-    owner: str | None = None
+__all__ = [
+    "AnswerCitation",
+    "AnswerPackage",
+    "AnswerQueryRequest",
+]
 
 
 class AnswerQueryRequest(BaseModel):

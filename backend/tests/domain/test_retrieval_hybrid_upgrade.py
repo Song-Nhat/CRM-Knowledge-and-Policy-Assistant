@@ -8,18 +8,30 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
+from sqlalchemy import create_engine, func, select
+from sqlalchemy.orm import Session
 
+from src.db import Base
+from src.modules.answer.models import AnswerCitationRecord, AnswerPackageRecord
 from src.modules.audit.evaluation.harness import (
     load_corpus_passages_csv,
     load_eval_cases_from_json,
 )
+from src.modules.knowledge.ingestion.models import (
+    ImportBatch,
+    ImportManifest,
+    ImportRecord,
+    QuarantineRow,
+)
 from src.modules.knowledge.ingestion.service import IngestionService
+from src.modules.knowledge.models import ChangeImpactReport, Document, DocumentVersion, Passage
 from src.modules.knowledge.retrieval.service import RetrievalService
 from src.modules.knowledge.schemas import PassageSummary
+from src.modules.policy.models import CriticalField, Policy, PolicyVersion
 from src.shared.auth import AuthenticatedUser
 from src.shared.callbacks import CallbackManager, MetricsCollectorCallback
 from src.shared.contracts import HybridQuerySpec
-from src.shared.enums import PolicyLifecycleStatus, UserRole
+from src.shared.enums import BatchType, PolicyLifecycleStatus, UserRole
 from src.shared.scope import scope_matches_filter
 from src.shared.text_utils import (
     build_contextual_passage_text,
@@ -1729,3 +1741,84 @@ def test_t011_boilerplate_stripping_rsplit_title_immutability_and_no_prefix_leak
     assert local_onnx._RERANKER_INSTANCE is None
 
 
+@pytest.mark.asyncio
+async def test_full_snapshot_first_import_dispatches_indexing_without_spurious_change_impact() -> (
+    None
+):
+    """First-time full_snapshot passage ingest dispatches indexing with 0 source_updated reports."""
+    family1 = REPO_ROOT / "data" / "g1" / "family1"
+    raw_bytes = (family1 / "Policy_Corpus_Family1.csv").read_bytes()
+    manifest_bytes = (family1 / "Source_URI_And_Checksum_Manifest_Family1.csv").read_bytes()
+
+    dispatched: list[list[str]] = []
+
+    class _FakeDispatcher:
+        def enqueue_document_versions(self, document_version_ids):
+            batch = list(document_version_ids)
+            dispatched.append(batch)
+            return len(batch)
+
+    class _AsyncSessionAdapter:
+        def __init__(self, session: Session) -> None:
+            self.session = session
+
+        async def execute(self, statement):
+            return self.session.execute(statement)
+
+        async def get(self, entity, identity):
+            return self.session.get(entity, identity)
+
+        def add(self, entity) -> None:
+            self.session.add(entity)
+
+        def add_all(self, entities) -> None:
+            self.session.add_all(entities)
+
+        async def commit(self) -> None:
+            self.session.commit()
+
+    engine = create_engine("sqlite+pysqlite:///:memory:")
+    Base.metadata.create_all(
+        engine,
+        tables=[
+            ImportBatch.__table__,
+            ImportManifest.__table__,
+            ImportRecord.__table__,
+            QuarantineRow.__table__,
+            Policy.__table__,
+            PolicyVersion.__table__,
+            CriticalField.__table__,
+            Document.__table__,
+            DocumentVersion.__table__,
+            Passage.__table__,
+            AnswerPackageRecord.__table__,
+            AnswerCitationRecord.__table__,
+            ChangeImpactReport.__table__,
+        ],
+    )
+    svc = IngestionService(indexing_dispatcher=_FakeDispatcher())
+    with Session(engine) as session:
+        report = await svc.import_csv_bytes(
+            _AsyncSessionAdapter(session),
+            raw_bytes,
+            source_type="passages",
+            batch_type=BatchType.FULL_SNAPSHOT,
+            expected_rows=40,
+            manifest_bytes=manifest_bytes,
+            idempotency_key="first-full-snapshot-index-test",
+            submitted_by="steward-1",
+        )
+        assert report.imported_rows == 39
+        expected_versions = set(session.scalars(select(Passage.document_version_id)).all())
+        assert expected_versions
+        assert len(dispatched) == 1
+        assert set(dispatched[0]) == expected_versions
+        assert len(dispatched[0]) == len(expected_versions)
+        assert (
+            session.scalar(
+                select(func.count())
+                .select_from(ChangeImpactReport)
+                .where(ChangeImpactReport.event_type == "source_updated")
+            )
+            == 0
+        )

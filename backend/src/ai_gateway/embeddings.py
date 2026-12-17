@@ -5,16 +5,15 @@ from __future__ import annotations
 import asyncio
 import logging
 import math
-import os
 
 import httpx
 
 from src.ai_gateway.resilience import CircuitBreaker, is_transient_http_error
 from src.config import settings
+from src.shared.embedding_config import resolve_embedding_config
 
 logger = logging.getLogger(__name__)
 
-DEFAULT_EMBEDDING_BASE_URL = "https://api.openai.com/v1"
 MAX_EMBEDDING_TIMEOUT_SECONDS = 10.0
 
 _EMBEDDING_CIRCUIT_BREAKER = CircuitBreaker(
@@ -27,26 +26,6 @@ _EMBEDDING_CIRCUIT_BREAKER = CircuitBreaker(
 def get_embedding_circuit_breaker() -> CircuitBreaker:
     """Expose the shared runtime embedding circuit breaker for observability and tests."""
     return _EMBEDDING_CIRCUIT_BREAKER
-
-
-def _resolve_embedding_api_key() -> str:
-    return (
-        settings.EMBEDDING_API_KEY.strip()
-        or os.getenv("EMBEDDING_API_KEY", "").strip()
-        or os.getenv("OPENAI_API_KEY", "").strip()
-        or settings.LLM_API_KEY.strip()
-    )
-
-
-def _resolve_embedding_base_url() -> str:
-    raw = (
-        settings.EMBEDDING_BASE_URL.strip()
-        or os.getenv("EMBEDDING_BASE_URL", "").strip()
-        or os.getenv("OPENAI_BASE_URL", "").strip()
-        or settings.LLM_BASE_URL.strip()
-        or DEFAULT_EMBEDDING_BASE_URL
-    )
-    return raw.rstrip("/")
 
 
 def validate_embedding_vector(
@@ -83,8 +62,8 @@ async def embed_query_safe(
     if not cleaned or not settings.EMBEDDING_RUNTIME_ENABLED:
         return None
 
-    api_key = _resolve_embedding_api_key()
-    if not api_key:
+    emb_cfg = resolve_embedding_config(settings)
+    if not emb_cfg.api_key:
         return None
 
     breaker = circuit_breaker if circuit_breaker is not None else _EMBEDDING_CIRCUIT_BREAKER
@@ -97,13 +76,13 @@ async def embed_query_safe(
         MAX_EMBEDDING_TIMEOUT_SECONDS,
     )
     attempts = max(1, min(2, max_attempts))
-    endpoint = f"{_resolve_embedding_base_url()}/embeddings"
+    endpoint = f"{emb_cfg.base_url}/embeddings"
     payload = {
         "model": settings.EMBEDDING_MODEL,
         "input": cleaned,
     }
     headers = {
-        "Authorization": f"Bearer {api_key}",
+        "Authorization": f"Bearer {emb_cfg.api_key}",
         "Content-Type": "application/json",
     }
 
