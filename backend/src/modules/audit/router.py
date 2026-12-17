@@ -1,5 +1,6 @@
 """Audit, Cost Meter, and Open Export HTTP router (/api/v1/audit/*)."""
 
+import hashlib
 from datetime import date
 
 from fastapi import APIRouter, Depends, Query, Response, status
@@ -54,12 +55,40 @@ async def get_monthly_cost_meter(
 async def export_open_handover_manifest(
     db: AsyncSession = Depends(get_db),
     current_user: AuthenticatedUser = Depends(
-        require_roles(UserRole.ADMINISTRATOR, UserRole.POLICY_OWNER, UserRole.STEWARD)
+        require_roles(
+            UserRole.ADMINISTRATOR,
+            UserRole.POLICY_OWNER,
+            UserRole.STEWARD,
+            UserRole.PRIVACY_SECURITY_OWNER,
+        )
     ),
 ) -> OpenExportResponse:
     """Export open non-proprietary dataset metadata supporting exit without lock-in (OPS 08)."""
-    _ = current_user
-    return await service.build_open_export_manifest_async(db)
+    return await service.build_open_export_manifest_async(db, current_user=current_user)
+
+
+@router.get("/export-open/bundle")
+async def export_open_handover_bundle(
+    db: AsyncSession = Depends(get_db),
+    current_user: AuthenticatedUser = Depends(
+        require_roles(
+            UserRole.ADMINISTRATOR,
+            UserRole.POLICY_OWNER,
+            UserRole.STEWARD,
+            UserRole.PRIVACY_SECURITY_OWNER,
+        )
+    ),
+) -> Response:
+    """Export full deterministic UTF-8 CSV/JSONL ZIP exit bundle with SHA-256 manifest (OPS 08)."""
+    zip_bytes, _manifest = await service.export_open_handover_bundle_async(db, current_user)
+    return Response(
+        content=zip_bytes,
+        media_type="application/zip",
+        headers={
+            "Content-Disposition": 'attachment; filename="ckpa-open-exit-bundle.zip"',
+            "X-CKPA-Export-SHA256": hashlib.sha256(zip_bytes).hexdigest(),
+        },
+    )
 
 
 @router.post(

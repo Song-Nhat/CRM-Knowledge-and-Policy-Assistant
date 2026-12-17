@@ -29,11 +29,10 @@ from src.ai_gateway.prompts import compute_prompt_version
 from src.ai_gateway.resilience import CircuitBreaker, is_transient_http_error
 from src.ai_gateway.token_budget import count_tokens_vi
 from src.config import settings
-from src.modules.answer.citation_ux import extract_citation_excerpt
-from src.modules.answer.schemas import AnswerCitation
-from src.modules.audit.service import AuditService
-from src.modules.knowledge.schemas import PassageSummary
+from src.shared.citation_text import extract_citation_excerpt
 from src.shared.contracts import LLMGenerationRequest, LLMGenerationResult
+from src.shared.dto import AnswerCitation, PassageSummary
+from src.shared.token_budget_guard import evaluate_token_budget
 
 DEFAULT_OPENAI_BASE_URL = "https://api.openai.com/v1"
 MAX_INPUT_TOKENS_CEILING = 6000
@@ -238,7 +237,6 @@ class OpenAICompatibleGateway:
                 "Trả về duy nhất một đối tượng JSON hợp lệ (valid JSON object)."
             )
 
-        audit_service = AuditService()
         bounded_envelope = request.user_prompt_envelope
         dropped_ids: list[str] = []
 
@@ -248,10 +246,12 @@ class OpenAICompatibleGateway:
             )
             if total_toks > effective_max_input:
                 return False, total_toks
-            check = audit_service.validate_token_budget(
+            check = evaluate_token_budget(
                 input_tokens=env_toks,
                 instruction_tokens=inst_toks,
                 output_tokens=effective_max_output,
+                max_input_tokens=settings.LLM_MAX_INPUT_TOKENS,
+                max_output_tokens=settings.LLM_MAX_OUTPUT_TOKENS,
                 raise_on_exceed=False,
             )
             return check.allowed, total_toks

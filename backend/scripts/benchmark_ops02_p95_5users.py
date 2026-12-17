@@ -11,6 +11,7 @@ import math
 import statistics
 import sys
 import time
+from collections.abc import Sequence
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -128,18 +129,75 @@ class RequestTelemetry:
 
 
 def build_100_representative_cases() -> list[WorkloadCase]:
-    """Build 100 non-Sealed representative CRM requests across 3 policy families."""
+    """Build 100 non-Sealed representative CRM requests across 3 G1 policy families."""
     families = (
-        ("quotation", "company:SN;branch:HCM;role:reader;customer_category:enterprise"),
-        ("customer_info", "company:SN;branch:HN;role:reader;customer_category:retail"),
-        ("warranty", "company:SN;branch:DN;role:reader;customer_category:vip"),
+        ("quotation", "company:SN;branch:all;role:sales;customer_group:b2b;product:industrial"),
+        ("customer_info", "company:SN;branch:all;role:crm;customer_group:b2b;product:all"),
+        ("warranty", "company:SN;branch:all;role:cskh;customer_group:b2b;product:industrial"),
     )
+    answered_templates: dict[str, tuple[str, ...]] = {
+        "quotation": (
+            (
+                "Theo chính sách báo giá POL-CRM-01, đơn hàng B2B có mức chiết khấu <= 5% "
+                "và tổng giá trị dưới 500 triệu VND do ai phê duyệt và SLA là bao lâu?"
+            ),
+            (
+                "Theo POL-CRM-01, báo giá động cơ công nghiệp cho khách hàng mới cần đủ "
+                "những trường CRM bắt buộc nào và hiệu lực tối đa bao nhiêu ngày?"
+            ),
+            (
+                "Đơn hàng đề xuất chiết khấu từ trên 5% đến 15% theo POL-CRM-01 cần chứng "
+                "từ gì và thẩm quyền phê duyệt thuộc cấp nào?"
+            ),
+            (
+                "Đơn hàng B2B từ 1 tỷ VND trở lên hoặc chiết khấu vượt 15% theo "
+                "POL-CRM-01 bắt buộc trình ai duyệt và SLA xử lý bao lâu?"
+            ),
+        ),
+        "customer_info": (
+            (
+                "Theo chính sách dữ liệu CRM POL-CRM-03, khi khách hàng doanh nghiệp đổi "
+                "email nhận hóa đơn GTGT cần thu thập chứng từ gì và SLA bao lâu?"
+            ),
+            (
+                "Khách hàng có tổng hợp đồng lũy kế dưới 500 triệu VND yêu cầu đổi tên "
+                "công ty theo POL-CRM-03 được xử lý ở cấp nào?"
+            ),
+            (
+                "Theo POL-CRM-03, hồ sơ khách hàng trọng yếu có hợp đồng lũy kế từ "
+                "500 triệu VND trở lên khi sửa thông tin pháp lý cần ai phê duyệt?"
+            ),
+            (
+                "Yêu cầu cập nhật thông tin pháp lý khách hàng khẩn cấp ngoài giờ hành "
+                "chính theo POL-CRM-03 cần xác nhận từ ai và SLA bao lâu?"
+            ),
+        ),
+        "warranty": (
+            (
+                "Theo chính sách bảo hành POL-CRM-02, khi tiếp nhận sự cố thiết bị công "
+                "nghiệp trên CRM cần đủ 03 chứng từ bắt buộc nào?"
+            ),
+            (
+                "Thiết bị động cơ hoặc hộp giảm tốc công suất <= 37 kW gặp sự cố theo "
+                "POL-CRM-02 được định tuyến về Tuyến 1 nào và SLA bao lâu?"
+            ),
+            (
+                "Biến tần hoặc động cơ công suất > 37 kW hoặc lỗi bo mạch chính theo "
+                "POL-CRM-02 được định tuyến về Tuyến 2 nào?"
+            ),
+            (
+                "Giới hạn trách nhiệm của nhân viên CSKH khi tiếp nhận yêu cầu bảo hành "
+                "theo POL-CRM-02 là gì?"
+            ),
+        ),
+    }
     cases: list[WorkloadCase] = []
     for idx in range(100):
         family, scope = families[idx % 3]
         if idx < 65:
             scenario = "answered"
-            question = f"[{family}] Muc ap dung chinh sach nghiep vu CRM dot {idx + 1} la gi?"
+            variants = answered_templates[family]
+            question = f"{variants[(idx // 3) % len(variants)]} (Mã tra cứu #{idx + 1:03d})"
             expected_calls = 2 if idx % 5 == 0 else 1
             expected_psgs = 8 if idx == 64 else (1 + (idx % 4))
             in_tok = 4800 if idx == 64 else 1400 + (idx % 10) * 180
@@ -274,8 +332,11 @@ class _BenchRetrievalPort:
         self,
         user: AuthenticatedUser,
         spec: HybridQuerySpec,
+        *,
+        db: object | None = None,
+        query_embedding: Sequence[float] | None = None,
     ) -> list[PassageSummary]:
-        _ = user
+        _ = (user, db, query_embedding)
         t0 = time.perf_counter()
         try:
             await asyncio.sleep(0.002)
@@ -644,6 +705,28 @@ def _parse_stage_timings_header(headers: httpx.Headers | None) -> dict[str, floa
     return timings
 
 
+_THROTTLING_GATEWAY_MARKERS: tuple[str, ...] = (
+    "429",
+    "rate_limit",
+    "rate limit",
+    "too many requests",
+)
+
+
+def _is_fail_closed_throttling_hold(status_val: str, hold_reason: object) -> bool:
+    """Return True when an HTTP 200 hold stems from LLM throttling or a tripped breaker."""
+    if status_val not in {AnswerStatus.HOLD.value, AnswerStatus.HOLD_AND_REFER.value}:
+        return False
+    if not isinstance(hold_reason, str) or not hold_reason.strip():
+        return False
+    lowered = hold_reason.lower()
+    if "llm_circuit_open" in lowered:
+        return True
+    return "llm_gateway_error" in lowered and any(
+        marker in lowered for marker in _THROTTLING_GATEWAY_MARKERS
+    )
+
+
 async def _run_http_benchmark(
     cases: list[WorkloadCase],
     *,
@@ -695,6 +778,9 @@ async def _run_http_benchmark(
 
             latency_s = time.perf_counter() - req_start
             status_val = str(body.get("status", AnswerStatus.HOLD.value))
+            throttled = throttled or _is_fail_closed_throttling_hold(
+                status_val, body.get("hold_reason")
+            )
             calls = int(body.get("llm_calls_used", 0) or 0)
             citations = body.get("citations") or []
             max_chars = max(
@@ -818,7 +904,9 @@ def _summarize_results(
     telemetry_complete = not (
         mode == "http" and total_calls > 0 and total_in_tok == 0 and total_out_tok == 0
     )
+    live_llm_exercised = (mode != "http") or (answered_cnt > 0 and total_calls > 0)
     http_failures_ok = mode != "http" or failed_cnt == 0
+    http_throttling_ok = mode != "http" or throttled_cnt == 0
     p95_passed = p95_s <= float(settings.OPS_LATENCY_P95_SECONDS)
 
     limits_ok = (
@@ -829,7 +917,9 @@ def _summarize_results(
         and max_out_tok <= settings.LLM_MAX_OUTPUT_TOKENS
         and truncation_cnt == 0
         and telemetry_complete
+        and live_llm_exercised
         and http_failures_ok
+        and http_throttling_ok
     )
     ops02_passed = p95_passed and limits_ok
 
@@ -882,6 +972,9 @@ def _summarize_results(
             "max_output_tokens_limit": settings.LLM_MAX_OUTPUT_TOKENS,
             "silent_truncation_count": truncation_cnt,
             "telemetry_complete": telemetry_complete,
+            "http_failures_ok": http_failures_ok,
+            "http_throttling_ok": http_throttling_ok,
+            "live_llm_exercised": live_llm_exercised,
             "all_limits_passed": limits_ok,
         },
         "cost": {
@@ -943,7 +1036,10 @@ def render_markdown_report(summary: dict[str, Any]) -> str:
             f"- Output tokens: `{lim['max_output_tokens_observed']} <= "
             f"{lim['max_output_tokens_limit']}`",
             f"- Silent truncation: `{lim['silent_truncation_count']}` | "
-            f"Telemetry complete: `{lim['telemetry_complete']}` -> "
+            f"Telemetry complete: `{lim['telemetry_complete']}` | "
+            f"Live LLM exercised: `{lim.get('live_llm_exercised', True)}` | "
+            f"HTTP failures OK: `{lim.get('http_failures_ok', True)}` | "
+            f"HTTP throttling OK: `{lim.get('http_throttling_ok', True)}` -> "
             f"**{'PASS' if lim['all_limits_passed'] else 'FAIL'}**",
             "",
             "## 5. Chi Phí & Hạn Mức Tháng (`OPS 02` / `OPS 08`)",

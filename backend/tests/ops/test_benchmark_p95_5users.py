@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import json
 import sys
+from collections.abc import Callable
 from pathlib import Path
 
 import httpx
+import pytest
 
 from src.config import settings
 
@@ -16,6 +18,7 @@ if str(_BACKEND_DIR) not in sys.path:
 
 from scripts.benchmark_ops02_p95_5users import (  # noqa: E402
     P4_CONCURRENT_USER_IDS,
+    _is_fail_closed_throttling_hold,
     build_100_representative_cases,
     run_benchmark,
 )
@@ -334,3 +337,248 @@ def test_ckpa99_ops02_benchmark_http_mode_fails_on_401_and_404_responses(tmp_pat
         assert summary["outcomes"]["failures"] == 100
         assert summary["section2_limits"]["all_limits_passed"] is False
         assert summary["ops02_passed"] is False
+
+
+def _make_http_answer_transport(
+    response_for_index: Callable[[int], httpx.Response],
+) -> httpx.MockTransport:
+    """Build an isolated MockTransport serving auth endpoints and custom /answer responses."""
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/v1/identity/token":
+            body = json.loads(request.content.decode("utf-8"))
+            return httpx.Response(200, json={"access_token": f"jwt-for-{body['id_token']}"})
+        if request.url.path == "/api/v1/identity/logout":
+            return httpx.Response(200, json={"status": "logged_out"})
+        if request.url.path == "/api/v1/answer":
+            body = json.loads(request.content.decode("utf-8"))
+            tid = str(body.get("task_id", ""))
+            idx = int(tid.split("-")[1]) - 1
+            return response_for_index(idx)
+        return httpx.Response(404)
+
+    return httpx.MockTransport(_handler)
+
+
+def _clean_answered_http_response() -> httpx.Response:
+    return httpx.Response(
+        200,
+        json={
+            "status": "answered",
+            "llm_calls_used": 1,
+            "citations": [{"quoted_text": "Chiet khau toi da 10%."}],
+        },
+        headers={
+            "X-CKPA-Input-Tokens": "1600",
+            "X-CKPA-Output-Tokens": "280",
+            "X-CKPA-Stage-Timings-Ms": json.dumps(
+                {
+                    "layer1_guard_quota_ms": 1.1,
+                    "layer4_llm_ms": 12.0,
+                    "total_ms": 18.5,
+                }
+            ),
+            "X-CKPA-Silent-Truncation": "false",
+        },
+    )
+
+
+@pytest.mark.parametrize(
+    ("status_val", "hold_reason", "expected"),
+    [
+        (
+            "hold",
+            "LLM_GATEWAY_ERROR: rate_limited HTTP 429 "
+            "(rate_limit_exceeded, model=qwen/qwen3.8-27b).",
+            True,
+        ),
+        (
+            "hold_and_refer",
+            "llm_gateway_error: Too Many Requests from upstream",
+            True,
+        ),
+        (
+            "hold",
+            "LLM_CIRCUIT_OPEN: upstream provider temporarily paused "
+            "after repeated transient errors.",
+            True,
+        ),
+        (
+            "hold_and_refer",
+            "llm_circuit_open: paused",
+            True,
+        ),
+        ("hold", "DAT 04: thiếu tài liệu", False),
+        ("hold", "LLM_GATEWAY_ERROR: upstream_unavailable HTTP 503 (ConnectError).", False),
+        ("hold", None, False),
+        ("answered", "LLM_CIRCUIT_OPEN: upstream provider temporarily paused...", False),
+    ],
+)
+def test_is_fail_closed_throttling_hold_classification(
+    status_val: str, hold_reason: object, expected: bool
+) -> None:
+    """Verify helper detects gateway 429/circuit-open holds without misclassifying normal holds."""
+    assert _is_fail_closed_throttling_hold(status_val, hold_reason) is expected
+
+
+@pytest.mark.parametrize(
+    ("hold_reason", "llm_calls_used"),
+    [
+        (
+            "LLM_GATEWAY_ERROR: rate_limited HTTP 429 "
+            "(rate_limit_exceeded, model=qwen/qwen3.8-27b).",
+            1,
+        ),
+        (
+            "LLM_CIRCUIT_OPEN: upstream provider temporarily paused...",
+            0,
+        ),
+    ],
+)
+def test_ckpa99_ops02_http_mode_fails_on_fail_closed_throttling_hold(
+    tmp_path: Path,
+    hold_reason: str,
+    llm_calls_used: int,
+) -> None:
+    """HTTP 200 fail-closed throttling holds must increment provider_throttling and fail OPS 02."""
+
+    def _resp_for_idx(idx: int) -> httpx.Response:
+        if idx >= 95:
+            return httpx.Response(
+                200,
+                json={
+                    "status": "hold",
+                    "hold_reason": hold_reason,
+                    "llm_calls_used": llm_calls_used,
+                    "citations": [],
+                },
+                headers={
+                    "X-CKPA-Input-Tokens": "0",
+                    "X-CKPA-Output-Tokens": "0",
+                    "X-CKPA-Silent-Truncation": "false",
+                },
+            )
+        return _clean_answered_http_response()
+
+    md_out = tmp_path / "ckpa99_throttled_hold.md"
+    summary = run_benchmark(
+        mode="http",
+        base_url="http://isolated-test.local:8000",
+        json_out=tmp_path / "ckpa99_throttled_hold.json",
+        md_out=md_out,
+        transport=_make_http_answer_transport(_resp_for_idx),
+    )
+
+    assert summary["outcomes"]["answered"] == 95
+    assert summary["outcomes"]["holds"] == 5
+    assert summary["outcomes"]["failures"] == 0
+    assert summary["outcomes"]["provider_throttling"] == 5
+    assert summary["section2_limits"]["telemetry_complete"] is True
+    assert summary["section2_limits"]["http_failures_ok"] is True
+    assert summary["section2_limits"]["http_throttling_ok"] is False
+    assert summary["section2_limits"]["all_limits_passed"] is False
+    assert summary["ops02_passed"] is False
+    assert "HTTP throttling OK: `False` -> **FAIL**" in md_out.read_text(encoding="utf-8")
+
+
+def test_ckpa99_ops02_http_mode_fails_on_direct_429_without_503(tmp_path: Path) -> None:
+    """Direct HTTP 429 responses alone (without 503 failures) must fail OPS 02 in HTTP mode."""
+
+    def _resp_for_idx(idx: int) -> httpx.Response:
+        if idx >= 95:
+            return httpx.Response(429, text="rate limited")
+        return _clean_answered_http_response()
+
+    summary = run_benchmark(
+        mode="http",
+        base_url="http://isolated-test.local:8000",
+        json_out=tmp_path / "ckpa99_http_429.json",
+        md_out=tmp_path / "ckpa99_http_429.md",
+        transport=_make_http_answer_transport(_resp_for_idx),
+    )
+
+    assert summary["outcomes"]["answered"] == 95
+    assert summary["outcomes"]["failures"] == 0
+    assert summary["outcomes"]["provider_throttling"] == 5
+    assert summary["section2_limits"]["telemetry_complete"] is True
+    assert summary["section2_limits"]["http_failures_ok"] is True
+    assert summary["section2_limits"]["http_throttling_ok"] is False
+    assert summary["section2_limits"]["all_limits_passed"] is False
+    assert summary["ops02_passed"] is False
+
+
+def test_ckpa99_ops02_http_mode_normal_hold_not_counted_as_throttling(tmp_path: Path) -> None:
+    """Normal non-throttled hold reasons (e.g. DAT 04) must not increment provider_throttling."""
+
+    def _resp_for_idx(idx: int) -> httpx.Response:
+        if idx >= 95:
+            return httpx.Response(
+                200,
+                json={
+                    "status": "hold",
+                    "hold_reason": "DAT 04: thiếu tài liệu",
+                    "llm_calls_used": 0,
+                    "citations": [],
+                },
+                headers={
+                    "X-CKPA-Input-Tokens": "0",
+                    "X-CKPA-Output-Tokens": "0",
+                    "X-CKPA-Silent-Truncation": "false",
+                },
+            )
+        return _clean_answered_http_response()
+
+    summary = run_benchmark(
+        mode="http",
+        base_url="http://isolated-test.local:8000",
+        json_out=tmp_path / "ckpa99_normal_hold.json",
+        md_out=tmp_path / "ckpa99_normal_hold.md",
+        transport=_make_http_answer_transport(_resp_for_idx),
+    )
+
+    assert summary["outcomes"]["answered"] == 95
+    assert summary["outcomes"]["holds"] == 5
+    assert summary["outcomes"]["failures"] == 0
+    assert summary["outcomes"]["provider_throttling"] == 0
+    assert summary["section2_limits"]["telemetry_complete"] is True
+    assert summary["section2_limits"]["http_throttling_ok"] is True
+    assert summary["section2_limits"]["all_limits_passed"] is True
+    assert summary["ops02_passed"] is True
+
+
+def test_ckpa99_ops02_benchmark_http_mode_fails_when_zero_answered_and_zero_llm_calls(
+    tmp_path: Path,
+) -> None:
+    """Verify HTTP mode fails closed when 90 holds + 10 refusals leave 0 answered & 0 LLM calls."""
+
+    def _resp_for_zero_llm_idx(idx: int) -> httpx.Response:
+        status_val = "refused_out_of_scope" if 80 <= idx < 90 else "hold"
+        return httpx.Response(
+            200,
+            json={"status": status_val, "llm_calls_used": 0, "citations": []},
+            headers={
+                "X-CKPA-Input-Tokens": "0",
+                "X-CKPA-Output-Tokens": "0",
+                "X-CKPA-Silent-Truncation": "false",
+            },
+        )
+
+    md_out = tmp_path / "ckpa99_zero_llm.md"
+    summary = run_benchmark(
+        mode="http",
+        base_url="http://isolated-test.local:8000",
+        json_out=tmp_path / "ckpa99_zero_llm.json",
+        md_out=md_out,
+        transport=_make_http_answer_transport(_resp_for_zero_llm_idx),
+    )
+
+    assert summary["latency_s"]["p95"] < 1.0
+    assert summary["latency_s"]["p95_passed"] is True
+    assert summary["outcomes"]["answered"] == 0
+    assert summary["outcomes"]["holds"] == 90
+    assert summary["outcomes"]["refused_out_of_scope"] == 10
+    assert summary["cost"]["total_llm_calls"] == 0
+    assert summary["section2_limits"]["live_llm_exercised"] is False
+    assert summary["section2_limits"]["all_limits_passed"] is False
+    assert summary["ops02_passed"] is False
+    assert "Live LLM exercised: `False`" in md_out.read_text(encoding="utf-8")

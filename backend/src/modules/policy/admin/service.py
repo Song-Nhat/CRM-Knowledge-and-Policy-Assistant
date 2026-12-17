@@ -5,7 +5,6 @@ import csv
 import io
 import json
 import logging
-import os
 import threading
 import time
 from datetime import UTC, datetime
@@ -45,6 +44,7 @@ from src.modules.policy.admin.schemas import (
 from src.modules.policy.models import CriticalField, PolicyLifecycleEvent, PolicyVersion
 from src.shared.auth import AuthenticatedUser
 from src.shared.contracts import CachePurgePort
+from src.shared.embedding_config import resolve_embedding_config
 from src.shared.enums import PolicyLifecycleStatus, UserRole
 from src.shared.exceptions import (
     AccessDenied,
@@ -836,18 +836,7 @@ class AdminService:
     @staticmethod
     def is_embedding_provider_configured() -> bool:
         """Return True when embedding credentials or non-prod local provider are configured."""
-        if (
-            (settings.EMBEDDING_API_KEY or "").strip()
-            or os.getenv("EMBEDDING_API_KEY", "").strip()
-            or os.getenv("OPENAI_API_KEY", "").strip()
-            or (settings.LLM_API_KEY or "").strip()
-        ):
-            return True
-        provider = os.getenv("EMBEDDING_PROVIDER", "").strip().lower()
-        return (
-            provider == "local"
-            and settings.APP_ENV.strip().lower() not in {"staging", "production"}
-        )
+        return resolve_embedding_config(settings).is_configured
 
     def get_ops_summary(self) -> AdminOpsSummaryResponse:
         """Expose active RFP/SRS boundaries and Base Scope pilot telemetry limits."""

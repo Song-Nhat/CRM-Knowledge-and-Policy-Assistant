@@ -135,7 +135,7 @@ services:
       RETRIEVAL_RERANK_CANDIDATES: "${RETRIEVAL_RERANK_CANDIDATES:-25}"
     security_opt:
       - no-new-privileges:true
-    command: celery -A src.celery_app worker -l info
+    command: celery -A src.celery_app worker -l info --concurrency=${CELERY_WORKER_CONCURRENCY:-2}
     depends_on:
       db:
         condition: service_healthy

@@ -67,6 +67,29 @@ class OpenExportResponse(BaseModel):
     record_counts: dict[str, int] = Field(default_factory=dict)
 
 
+class OpenExportFileEntry(BaseModel):
+    """Per-file integrity metadata inside an OPS 08 open-format ZIP bundle."""
+
+    path: str = Field(..., min_length=1)
+    format: Literal["csv", "jsonl"]
+    rows: int = Field(..., ge=0)
+    bytes: int = Field(..., ge=0)
+    sha256: str = Field(..., min_length=64, max_length=64)
+
+
+class OpenExportBundleManifest(BaseModel):
+    """Open non-proprietary handover archive metadata (OPS 08, DEL 04)."""
+
+    schema_version: str = "2.0"
+    format: str = "open_zip_utf8_csv_jsonl"
+    timezone: str = "Asia/Ho_Chi_Minh"
+    exported_at_vn: datetime
+    exported_by_role: str
+    o1_customer_records_excluded: bool = True
+    audit_logs_included: bool = False
+    files: list[OpenExportFileEntry] = Field(default_factory=list)
+
+
 PilotEffortOutcome = Literal[
     "resolved",
     "needs_referral",
