@@ -87,6 +87,9 @@ class ReferralService:
             else payload.question_summary
         )
         safe_context = _sanitize_context_value(payload.minimal_context)
+        safe_hold_reason = _sanitize_optional_text(payload.hold_reason)
+        if safe_hold_reason and len(safe_hold_reason) > 512:
+            safe_hold_reason = safe_hold_reason[:512]
 
         ref = LocalReferral(
             id=f"REF-{uuid.uuid4().hex[:10].upper()}",
@@ -98,7 +101,7 @@ class ReferralService:
             policy_family=payload.policy_family.value,
             question_summary=safe_question,
             minimal_context=safe_context if isinstance(safe_context, dict) else {},
-            hold_reason=payload.hold_reason,
+            hold_reason=safe_hold_reason,
             status=ReferralStatus.REFERRED.value,
         )
         db.add(ref)

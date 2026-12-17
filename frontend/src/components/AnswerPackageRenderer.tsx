@@ -485,13 +485,44 @@ function Layer1GuidanceSummary({
 // ---------------------------------------------------------------------------
 // Layer 2: Thông số trọng yếu (Deterministic Critical Fields — ONLY <table> on /chat)
 // ---------------------------------------------------------------------------
+function formatCriticalFieldValue(cf: CriticalFieldItem): string {
+  const operator = normalizeVi(cf.operator).trim();
+  const value = normalizeVi(cf.value).trim();
+  const unit = normalizeVi(cf.unit ?? "").trim();
+  const currency = normalizeVi(cf.currency ?? "").trim();
+
+  const dedupedSuffixes: string[] = [];
+  for (const candidate of [unit, currency]) {
+    if (!candidate) continue;
+    const lower = candidate.toLocaleLowerCase("vi-VN");
+    const existingIdx = dedupedSuffixes.findIndex(
+      (item) => item.toLocaleLowerCase("vi-VN") === lower
+    );
+    if (existingIdx >= 0) {
+      if (
+        candidate === candidate.toUpperCase() &&
+        dedupedSuffixes[existingIdx] !== dedupedSuffixes[existingIdx].toUpperCase()
+      ) {
+        dedupedSuffixes[existingIdx] = candidate;
+      }
+      continue;
+    }
+    dedupedSuffixes.push(candidate);
+  }
+
+  const valueLower = value.toLocaleLowerCase("vi-VN");
+  const finalSuffixes = dedupedSuffixes.filter((suffix) => {
+    const suffixLower = suffix.toLocaleLowerCase("vi-VN");
+    return valueLower !== suffixLower && !valueLower.endsWith(` ${suffixLower}`);
+  });
+
+  return [operator, value, ...finalSuffixes].filter(Boolean).join(" ") || "—";
+}
+
 function CriticalFieldRow({ cf }: { cf: CriticalFieldItem }) {
   const charCount = criticalFieldUnicodeLength(cf);
   const exceedsLimit = charCount > MAX_FIELD_CHARS;
-  const valueParts = [cf.operator, cf.value, cf.unit ?? "", cf.currency ?? ""]
-    .map((part) => normalizeVi(part).trim())
-    .filter(Boolean)
-    .join(" ");
+  const valueParts = formatCriticalFieldValue(cf);
 
   return (
     <TableRow>

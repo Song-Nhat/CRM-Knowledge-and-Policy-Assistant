@@ -544,3 +544,41 @@ def test_ckpa99_ops02_http_mode_normal_hold_not_counted_as_throttling(tmp_path: 
     assert summary["section2_limits"]["http_throttling_ok"] is True
     assert summary["section2_limits"]["all_limits_passed"] is True
     assert summary["ops02_passed"] is True
+
+
+def test_ckpa99_ops02_benchmark_http_mode_fails_when_zero_answered_and_zero_llm_calls(
+    tmp_path: Path,
+) -> None:
+    """Verify HTTP mode fails closed when 90 holds + 10 refusals leave 0 answered & 0 LLM calls."""
+
+    def _resp_for_zero_llm_idx(idx: int) -> httpx.Response:
+        status_val = "refused_out_of_scope" if 80 <= idx < 90 else "hold"
+        return httpx.Response(
+            200,
+            json={"status": status_val, "llm_calls_used": 0, "citations": []},
+            headers={
+                "X-CKPA-Input-Tokens": "0",
+                "X-CKPA-Output-Tokens": "0",
+                "X-CKPA-Silent-Truncation": "false",
+            },
+        )
+
+    md_out = tmp_path / "ckpa99_zero_llm.md"
+    summary = run_benchmark(
+        mode="http",
+        base_url="http://isolated-test.local:8000",
+        json_out=tmp_path / "ckpa99_zero_llm.json",
+        md_out=md_out,
+        transport=_make_http_answer_transport(_resp_for_zero_llm_idx),
+    )
+
+    assert summary["latency_s"]["p95"] < 1.0
+    assert summary["latency_s"]["p95_passed"] is True
+    assert summary["outcomes"]["answered"] == 0
+    assert summary["outcomes"]["holds"] == 90
+    assert summary["outcomes"]["refused_out_of_scope"] == 10
+    assert summary["cost"]["total_llm_calls"] == 0
+    assert summary["section2_limits"]["live_llm_exercised"] is False
+    assert summary["section2_limits"]["all_limits_passed"] is False
+    assert summary["ops02_passed"] is False
+    assert "Live LLM exercised: `False`" in md_out.read_text(encoding="utf-8")

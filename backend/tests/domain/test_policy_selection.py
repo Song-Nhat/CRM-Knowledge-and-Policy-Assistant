@@ -1286,3 +1286,166 @@ class TestG1BlockerRemediations:
         assert "0912345678" not in captured[0].user_prompt_envelope
         assert "[REDACTED_PHONE]" in captured[0].question
         assert "[REDACTED_EMAIL]" in captured[0].question
+
+
+class TestRet02Ret03NumericAndWildcardSelection:
+    """RET-02 / RET-03 / RET-04: Wildcard scope parity and deterministic CF boundaries."""
+
+    def test_ret03_wildcard_aliases_match_symmetrically_while_blocking_mismatches(
+        self, svc: SelectionService
+    ) -> None:
+        from src.shared.scope import compute_soft_scope_overlap, scope_matches_filter
+
+        cand = _make_candidate(
+            version_id="VER-WILD",
+            scope=(
+                "company=SONGNHAT_HN;branch=Toàn quốc;role=reader;"
+                "customer_category=b2b;product=all_products;transaction_scope=nationwide"
+            ),
+        )
+        req_hn = ScopeDimensions(
+            company="SONGNHAT_HN",
+            branch="HN01",
+            role="sales_executive",
+            customer_category="b2b",
+            product="may-nen-khi",
+            transaction_scope="discount_approval",
+        )
+        res_ok = svc.match_scope_6dim(cand, req_hn)
+        assert res_ok.matched is True
+        assert res_ok.unmatched_dimensions == []
+
+        # Strict exclusion between b2b policy and b2c customer_category remains intact.
+        req_b2c = ScopeDimensions(
+            company="SONGNHAT_HN",
+            branch="HN01",
+            role="sales_executive",
+            customer_category="b2c",
+            product="may-nen-khi",
+            transaction_scope="discount_approval",
+        )
+        res_b2c = svc.match_scope_6dim(cand, req_b2c)
+        assert res_b2c.matched is False
+        assert "customer_category" in res_b2c.unmatched_dimensions
+
+        # Verify soft overlap denominator parity between request wildcard and explicit match.
+        dims = frozenset({"branch", "transaction_scope"})
+        explicit_str = (
+            "company:SONGNHAT_HN;branch:HN01;customer_category:b2b;"
+            "transaction_scope:discount_approval"
+        )
+        req_wild_str = (
+            "company:SONGNHAT_HN;branch:Toàn quốc;customer_category:b2b;"
+            "transaction_scope:discount_approval"
+        )
+        assert scope_matches_filter(explicit_str, req_wild_str) is True
+        assert compute_soft_scope_overlap(
+            explicit_str, req_wild_str, dimensions=dims
+        ) == pytest.approx(1.0)
+        assert compute_soft_scope_overlap(
+            "company:SONGNHAT_HN;branch:all;transaction_scope:all",
+            "company:SONGNHAT_HN;branch:HN01;transaction_scope:discount_approval",
+            dimensions=dims,
+        ) == pytest.approx(0.25)
+
+    def test_ret02_selection_and_cf_threshold_boundaries_with_lifecycle_filters(
+        self, svc: SelectionService, default_dimensions: ScopeDimensions
+    ) -> None:
+        from decimal import Decimal
+
+        vid = "VER-RET02-BOUNDARY"
+        cand = _make_candidate(version_id=vid)
+        cf_under_500 = CriticalFieldItem(
+            field_id="CF-U500",
+            policy_id="POL-001",
+            policy_version_id=vid,
+            document_version_id="DOC-V1",
+            field_name="Hạn mức duyệt Trưởng nhóm",
+            field_type=CriticalFieldType.CURRENCY,
+            operator=ComparisonOperator.LT,
+            value="500000000",
+            unit="VND",
+            currency="VND",
+            approval_role="team_lead",
+            time_limit="24h",
+            source_clause="Điều 2.1",
+            status=PolicyLifecycleStatus.EFFECTIVE,
+        )
+        cf_over_500 = CriticalFieldItem(
+            field_id="CF-O500",
+            policy_id="POL-001",
+            policy_version_id=vid,
+            document_version_id="DOC-V1",
+            field_name="Hạn mức duyệt Giám đốc",
+            field_type=CriticalFieldType.CURRENCY,
+            operator=ComparisonOperator.GE,
+            value="500000000",
+            unit="VND",
+            currency="VND",
+            approval_role="sales_director",
+            time_limit="24h",
+            source_clause="Điều 2.2",
+            status=PolicyLifecycleStatus.EFFECTIVE,
+        )
+        cf_kw = CriticalFieldItem(
+            field_id="CF-KW37",
+            policy_id="POL-003",
+            policy_version_id=vid,
+            document_version_id="DOC-V1",
+            field_name="Công suất máy nén khí bảo hành tại trạm",
+            field_type=CriticalFieldType.NUMBER,
+            operator=ComparisonOperator.LE,
+            value="37",
+            unit="kW",
+            approval_role="service_lead",
+            time_limit="02 giờ",
+            source_clause="Điều 3.1",
+            status=PolicyLifecycleStatus.EFFECTIVE,
+        )
+        cf_withdrawn = CriticalFieldItem(
+            field_id="CF-WDR-OLD",
+            policy_id="POL-001",
+            policy_version_id=vid,
+            document_version_id="DOC-V1",
+            field_name="Chiết khấu đã thu hồi",
+            field_type=CriticalFieldType.NUMBER,
+            operator=ComparisonOperator.EQ,
+            value="8",
+            unit="%",
+            approval_role="sales_director",
+            source_clause="Điều 9.9",
+            status=PolicyLifecycleStatus.WITHDRAWN,
+        )
+
+        result = svc.run_selection(
+            candidates=[cand],
+            dimensions=default_dimensions,
+            all_critical_fields=[cf_under_500, cf_over_500, cf_kw, cf_withdrawn],
+            gate_decision=_make_gate_ok([vid]),
+        )
+        assert result.llm_used is False
+        assert result.hold_decision.must_hold is False
+        returned_ids = {
+            str(item["field_id"])
+            for lookup in result.critical_field_lookups
+            for item in lookup.fields
+        }
+        assert returned_ids == {"CF-U500", "CF-O500", "CF-KW37"}
+
+        # Deterministic boundary evaluations for 499,999,999 vs 500,000,000 and 37 vs 50 kW.
+        assert svc.evaluate_numeric_threshold(
+            ComparisonOperator.LT, Decimal("499999999"), cf_under_500.value
+        )
+        assert not svc.evaluate_numeric_threshold(
+            ComparisonOperator.LT, Decimal("500000000"), cf_under_500.value
+        )
+        assert svc.evaluate_numeric_threshold(
+            ComparisonOperator.GE, Decimal("500000000"), cf_over_500.value
+        )
+        assert svc.evaluate_numeric_threshold(
+            ComparisonOperator.LE, Decimal("37"), cf_kw.value
+        )
+        assert not svc.evaluate_numeric_threshold(
+            ComparisonOperator.LE, Decimal("50"), cf_kw.value
+        )
+
