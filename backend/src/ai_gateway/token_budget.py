@@ -11,7 +11,7 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from functools import lru_cache
 
-from src.modules.knowledge.schemas import PassageSummary
+from src.shared.dto import PassageSummary
 
 _TOKEN_CHUNK_RE = re.compile(r"[A-Za-z0-9_]+|[^\W\d_]+|\S", re.UNICODE)
 

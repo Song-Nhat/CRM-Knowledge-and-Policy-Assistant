@@ -8,6 +8,7 @@ import json
 import re
 from pathlib import Path
 
+import jsonschema
 import pytest
 from tokenizers import Tokenizer
 from tokenizers.models import WordLevel
@@ -40,14 +41,9 @@ def _sha256(path: Path) -> str:
 
 def test_production_manifest_matches_schema_v2_and_excludes_legacy_models() -> None:
     manifest = json.loads(MANIFEST_PATH.read_text(encoding="utf-8"))
-    try:
-        import jsonschema
-
-        if SCHEMA_PATH.is_file():
-            schema = json.loads(SCHEMA_PATH.read_text(encoding="utf-8"))
-            jsonschema.validate(instance=manifest, schema=schema)
-    except ImportError:
-        pass
+    if SCHEMA_PATH.is_file():
+        schema = json.loads(SCHEMA_PATH.read_text(encoding="utf-8"))
+        jsonschema.validate(instance=manifest, schema=schema)
 
     assert set(manifest.keys()) == {"schema_version", "models"}
     assert manifest["schema_version"] == "2.0"
@@ -183,3 +179,68 @@ def test_verify_model_checksums_fail_closed_on_tamper_missing_or_bad_revision(
         assert local_onnx.get_local_onnx_embedder() is None
     finally:
         local_onnx.reset_local_onnx_engines()
+
+
+def test_settings_local_model_fallback_prefers_models_then_models_cache_and_keeps_env_overrides(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import src.config as config_mod
+
+    backend_dir = tmp_path / "repo" / "backend"
+    repo_dir = tmp_path / "repo"
+    (backend_dir / "models").mkdir(parents=True)
+    cache_emb = repo_dir / "models_cache" / "vietnamese-embedding"
+    cache_rer = repo_dir / "models_cache" / "bge-reranker-v2-m3"
+    cache_emb.mkdir(parents=True)
+    cache_rer.mkdir(parents=True)
+    (cache_emb / "tokenizer.json").write_text("{}", encoding="utf-8")
+    (cache_emb / "model_int8.onnx").write_bytes(b"onnx")
+    (cache_rer / "tokenizer.json").write_text("{}", encoding="utf-8")
+    (cache_rer / "model_int8.onnx").write_bytes(b"onnx")
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(config_mod, "_BACKEND_ROOT", backend_dir)
+    monkeypatch.setattr(config_mod, "_REPO_ROOT", repo_dir)
+    monkeypatch.setattr(config_mod, "_DEFAULT_OPT_MODELS_DIR", tmp_path / "missing-opt-models")
+    for env_key in (
+        "LOCAL_MODEL_MANIFEST_PATH",
+        "LOCAL_MODELS_DIR",
+        "LOCAL_EMBEDDING_MODEL_DIR",
+        "LOCAL_RERANKER_MODEL_DIR",
+    ):
+        monkeypatch.delenv(env_key, raising=False)
+
+    cfg_cache = config_mod.Settings(_env_file=None)
+    assert Path(cfg_cache.LOCAL_MODELS_DIR) == (repo_dir / "models_cache").resolve()
+    assert Path(cfg_cache.LOCAL_EMBEDDING_MODEL_DIR) == cache_emb.resolve()
+    assert Path(cfg_cache.LOCAL_RERANKER_MODEL_DIR) == cache_rer.resolve()
+
+    # Explicit Docker / env overrides remain intact even when models_cache exists
+    monkeypatch.setenv("LOCAL_MODELS_DIR", "/opt/ckpa/models")
+    monkeypatch.setenv("LOCAL_EMBEDDING_MODEL_DIR", "/opt/ckpa/models/vietnamese-embedding")
+    monkeypatch.setenv("LOCAL_RERANKER_MODEL_DIR", "/opt/ckpa/models/bge-reranker-v2-m3")
+    cfg_env = config_mod.Settings(_env_file=None)
+    assert cfg_env.LOCAL_MODELS_DIR == "/opt/ckpa/models"
+    assert cfg_env.LOCAL_EMBEDDING_MODEL_DIR == "/opt/ckpa/models/vietnamese-embedding"
+    assert cfg_env.LOCAL_RERANKER_MODEL_DIR == "/opt/ckpa/models/bge-reranker-v2-m3"
+
+    # Explicit LOCAL_MODELS_DIR alone keeps models/<subdir> so local_onnx uses LOCAL_MODELS_DIR
+    monkeypatch.delenv("LOCAL_EMBEDDING_MODEL_DIR", raising=False)
+    monkeypatch.delenv("LOCAL_RERANKER_MODEL_DIR", raising=False)
+    cfg_root_only = config_mod.Settings(_env_file=None)
+    assert cfg_root_only.LOCAL_MODELS_DIR == "/opt/ckpa/models"
+    assert cfg_root_only.LOCAL_EMBEDDING_MODEL_DIR == "models/vietnamese-embedding"
+    assert cfg_root_only.LOCAL_RERANKER_MODEL_DIR == "models/bge-reranker-v2-m3"
+
+    # Explicit models/ weights take precedence over models_cache/
+    for env_key in ("LOCAL_MODELS_DIR", "LOCAL_EMBEDDING_MODEL_DIR", "LOCAL_RERANKER_MODEL_DIR"):
+        monkeypatch.delenv(env_key, raising=False)
+    models_emb = backend_dir / "models" / "vietnamese-embedding"
+    models_emb.mkdir(parents=True)
+    (models_emb / "tokenizer.json").write_text("{}", encoding="utf-8")
+    (models_emb / "model_int8.onnx").write_bytes(b"onnx")
+    cfg_models = config_mod.Settings(_env_file=None)
+    assert Path(cfg_models.LOCAL_MODELS_DIR) == (backend_dir / "models").resolve()
+    assert cfg_models.LOCAL_EMBEDDING_MODEL_DIR == "models/vietnamese-embedding"
+

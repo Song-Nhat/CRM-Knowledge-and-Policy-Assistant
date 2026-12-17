@@ -20,8 +20,6 @@ import { Banner } from "@astryxdesign/core/Banner";
 import { Button } from "@astryxdesign/core/Button";
 import { Card } from "@astryxdesign/core/Card";
 import { Code } from "@astryxdesign/core/Code";
-import { CodeBlock } from "@astryxdesign/core/CodeBlock";
-import { Collapsible } from "@astryxdesign/core/Collapsible";
 import { DateInput } from "@astryxdesign/core/DateInput";
 import { FileInput } from "@astryxdesign/core/FileInput";
 import { Grid } from "@astryxdesign/core/Grid";
@@ -50,8 +48,8 @@ import { SkeletonCard } from "../../components/ui/Skeleton";
 import { StatusBadge, type StatusTone } from "../../components/ui/StatusBadge";
 import { useToast } from "../../components/ui/ToastProvider";
 import {
+  downloadOpenExportBundle,
   downloadPilotEffortCsv,
-  exportOpenHandover,
   formatApiError,
   getAdminOpsSummary,
   getEmergencyDisableState,
@@ -67,6 +65,7 @@ import {
   subscribeAuthChange,
   transitionPolicyLifecycle,
   withdrawPolicyImmediately,
+  type OpenExportBundleDownload,
   type PilotEffortFilterParams,
   type UserProfile,
 } from "../../lib/api";
@@ -77,7 +76,6 @@ import type {
   CostMeterSummary,
   CsvValidationReport,
   EmergencyDisableState,
-  OpenExportBundle,
   PilotArm,
   PilotEffortListResponse,
   PilotEffortOutcome,
@@ -164,6 +162,27 @@ function progressVariant(percent: number): "error" | "warning" | "accent" {
   return "accent";
 }
 
+function triggerBlobDownload(blob: Blob, filename: string): void {
+  const url = URL.createObjectURL(blob);
+  const anchor = document.createElement("a");
+  anchor.href = url;
+  anchor.download = filename;
+  document.body.appendChild(anchor);
+  anchor.click();
+  anchor.remove();
+  URL.revokeObjectURL(url);
+}
+
+function formatByteSize(bytes: number): string {
+  if (bytes >= 1024 * 1024) {
+    return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+  }
+  if (bytes >= 1024) {
+    return `${(bytes / 1024).toFixed(1)} KB`;
+  }
+  return `${bytes} B`;
+}
+
 function KpiCard({
   label,
   value,
@@ -242,7 +261,7 @@ export default function AdminConsolePage() {
   // Tab 2: Cost Meter & Open Handover Export
   const [costMeter, setCostMeter] = useState<CostMeterSummary | null>(null);
   const [costLoading, setCostLoading] = useState(false);
-  const [handoverBundle, setHandoverBundle] = useState<OpenExportBundle | null>(null);
+  const [handoverDownload, setHandoverDownload] = useState<OpenExportBundleDownload | null>(null);
   const [handoverLoading, setHandoverLoading] = useState(false);
 
   // Tab 3: Emergency Disable
@@ -580,9 +599,10 @@ export default function AdminConsolePage() {
     setError(null);
     setHandoverLoading(true);
     try {
-      const bundle = await exportOpenHandover();
-      setHandoverBundle(bundle);
-      reportSuccess("Đã xuất gói dữ liệu bàn giao thành công.");
+      const result = await downloadOpenExportBundle();
+      triggerBlobDownload(result.blob, result.filename);
+      setHandoverDownload(result);
+      reportSuccess(`Đã xuất gói bàn giao ZIP v2.0 (${result.filename}).`);
     } catch (err) {
       reportError(formatApiError(err, "Không thể xuất dữ liệu bàn giao."));
     } finally {
@@ -754,17 +774,10 @@ export default function AdminConsolePage() {
     setExportingCsv(true);
     try {
       const blob = await downloadPilotEffortCsv(buildEffortFilters());
-      const url = URL.createObjectURL(blob);
-      const anchor = document.createElement("a");
-      anchor.href = url;
       const dateStamp = new Intl.DateTimeFormat("en-CA", {
         timeZone: "Asia/Ho_Chi_Minh",
       }).format(new Date());
-      anchor.download = `ckpa-pilot-effort-${dateStamp}.csv`;
-      document.body.appendChild(anchor);
-      anchor.click();
-      anchor.remove();
-      URL.revokeObjectURL(url);
+      triggerBlobDownload(blob, `ckpa-pilot-effort-${dateStamp}.csv`);
       reportSuccess("Đã xuất tệp CSV nhật ký nỗ lực Pilot (UTF-8).");
     } catch (err) {
       reportError(formatApiError(err, "Không thể xuất CSV nhật ký nỗ lực Pilot."));
@@ -803,9 +816,19 @@ export default function AdminConsolePage() {
   const nextEmergencyDisabled = !(emergencyState?.disabled ?? false);
   const pkgPercent = costMeter ? calcPercent(costMeter.total_packages, costMeter.package_quota) : 0;
   const llmPercent = costMeter ? calcPercent(costMeter.total_llm_calls, costMeter.llm_call_quota) : 0;
-  const handoverTotalRecords = handoverBundle
-    ? Object.values(handoverBundle.record_counts).reduce((acc, n) => acc + n, 0)
-    : 0;
+  const includesAuditLogs = Boolean(
+    profile?.roles.some((r) => r === "administrator" || r === "privacy_security_owner")
+  );
+  const handoverDatasetFiles = [
+    "passages.csv",
+    "critical_fields.csv",
+    "policy_versions.jsonl",
+    "policy_lifecycle_events.jsonl",
+    "referrals.jsonl",
+    "feedback_candidates.jsonl",
+    ...(includesAuditLogs ? ["audit_logs.jsonl"] : []),
+    "manifest.json",
+  ];
 
   return (
     <VStack gap={4}>
@@ -1459,28 +1482,29 @@ export default function AdminConsolePage() {
                 <VStack gap={1}>
                   <Heading level={2}>Xuất dữ liệu bàn giao (Open Handover)</Heading>
                   <Text size="sm" color="secondary">
-                    Xuất siêu dữ liệu kiểm kê theo định dạng mở không khóa công nghệ để bàn giao vận
-                    hành.
+                    Xuất gói lưu trữ định dạng mở ZIP v2.0 (CSV UTF-8 &amp; JSONL kèm manifest
+                    SHA-256) không khóa công nghệ để bàn giao vận hành.
                   </Text>
                 </VStack>
                 <Button
                   label={handoverLoading ? "Đang xuất..." : "Xuất dữ liệu bàn giao"}
                   variant="secondary"
                   size="sm"
+                  data-testid="export-open-handover"
                   isDisabled={handoverLoading}
                   isLoading={handoverLoading}
                   onClick={() => void handleExportHandover()}
                 />
               </HStack>
 
-              {handoverBundle ? (
-                <VStack gap={3}>
+              {handoverDownload ? (
+                <VStack gap={3} data-testid="handover-export-summary">
                   <Grid columns={{ minWidth: 200 }} gap={3}>
                     <KpiCard
                       label="Phiên bản lược đồ"
                       value={
                         <Text size="lg" weight="bold">
-                          {handoverBundle.schema_version}
+                          2.0
                         </Text>
                       }
                     />
@@ -1488,67 +1512,48 @@ export default function AdminConsolePage() {
                       label="Định dạng chuẩn"
                       value={
                         <Text size="lg" weight="bold">
-                          {handoverBundle.format}
+                          ZIP (CSV + JSONL)
                         </Text>
                       }
+                      sub="open_zip_utf8_csv_jsonl"
                     />
                     <KpiCard
-                      label="Tập dữ liệu bao gồm"
-                      value={
-                        <Text size="lg" weight="bold">
-                          {handoverBundle.included_datasets.length}
-                        </Text>
-                      }
+                      label="Tệp đã tải xuống"
+                      value={<Code>{handoverDownload.filename}</Code>}
                     />
                     <KpiCard
-                      label="Tổng số bản ghi"
+                      label="Dung lượng gói"
                       value={
                         <Text size="lg" weight="bold">
-                          {handoverTotalRecords.toLocaleString("vi-VN")}
+                          {formatByteSize(handoverDownload.sizeBytes)}
                         </Text>
                       }
+                      sub="Đã loại trừ hồ sơ CRM O1"
                     />
                   </Grid>
 
+                  <Card variant="muted" padding={3}>
+                    <VStack gap={1}>
+                      <Text size="xsm" weight="semibold" color="secondary">
+                        Mã kiểm toàn vẹn SHA-256 (X-CKPA-Export-SHA256)
+                      </Text>
+                      <Code data-testid="handover-export-sha256">
+                        {handoverDownload.sha256 ?? "Không có trong header phản hồi"}
+                      </Code>
+                    </VStack>
+                  </Card>
+
                   <HStack wrap="wrap" gap={2}>
-                    {Object.entries(handoverBundle.record_counts).map(([dataset, count]) => (
-                      <Token
-                        key={dataset}
-                        label={`${dataset}: ${count.toLocaleString("vi-VN")}`}
-                        size="sm"
-                      />
+                    {handoverDatasetFiles.map((file) => (
+                      <Token key={file} label={file} size="sm" />
                     ))}
                   </HStack>
-
-                  <Collapsible
-                    defaultIsOpen={false}
-                    trigger={
-                      <Text size="sm" weight="semibold">
-                        Xem dữ liệu JSON gốc
-                      </Text>
-                    }
-                  >
-                    <CodeBlock
-                      language="json"
-                      width="100%"
-                      code={JSON.stringify(
-                        {
-                          schema_version: handoverBundle.schema_version,
-                          format: handoverBundle.format,
-                          included_datasets: handoverBundle.included_datasets,
-                          record_counts: handoverBundle.record_counts,
-                        },
-                        null,
-                        2
-                      )}
-                    />
-                  </Collapsible>
                 </VStack>
               ) : (
                 <EmptyState
                   icon="document"
                   title="Chưa tạo gói bàn giao"
-                  description="Bấm Xuất dữ liệu bàn giao để kiểm kê danh sách tập dữ liệu và số lượng bản ghi hiện hành."
+                  description="Bấm Xuất dữ liệu bàn giao để tải xuống gói ZIP v2.0 gồm CSV UTF-8, JSONL và manifest kiểm toàn vẹn SHA-256."
                 />
               )}
             </VStack>

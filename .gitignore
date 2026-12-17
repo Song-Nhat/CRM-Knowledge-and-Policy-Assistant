@@ -88,4 +88,5 @@ backend/models/*/
 !backend/models/model_manifest.json
 models_cache/
 
-graphify-out
+# Local knowledge graph output
+graphify-out/

@@ -52,6 +52,42 @@ except ModuleNotFoundError:
     WorkerTransientError = _eh_mod.WorkerTransientError
     handle_task_exception = _eh_mod.handle_task_exception
 
+
+def _load_embedding_config_module() -> Any:
+    """Lazy-load canonical embedding config helper so beat startup never requires backend/."""
+    try:
+        from src.shared import embedding_config
+
+        return embedding_config
+    except ModuleNotFoundError as exc:
+        if exc.name not in {"src.shared", "src.shared.embedding_config"}:
+            raise
+        import importlib.util
+        import sys
+        from pathlib import Path
+
+        cached = sys.modules.get("shared_embedding_config")
+        if cached is not None:
+            return cached
+
+        resolved = Path(__file__).resolve()
+        default_backend = (
+            resolved.parents[3] / "backend" if len(resolved.parents) > 3 else Path("/backend")
+        )
+        backend_root = Path(os.getenv("CKPA_BACKEND_ROOT") or str(default_backend))
+        cfg_path = backend_root / "src" / "shared" / "embedding_config.py"
+        if not cfg_path.is_file():
+            raise RuntimeError(
+                "The backend shared embedding_config module is unavailable in this worker. "
+                "Set CKPA_BACKEND_ROOT to a mounted backend checkout."
+            ) from exc
+        spec = importlib.util.spec_from_file_location("shared_embedding_config", cfg_path)
+        assert spec is not None and spec.loader is not None
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = mod
+        spec.loader.exec_module(mod)
+        return mod
+
 VN_TZ = ZoneInfo("Asia/Ho_Chi_Minh")
 logger = structlog.get_logger(__name__)
 
@@ -153,33 +189,30 @@ def _generate_embeddings(
     text_values: list[str], *, dim: int = 1536
 ) -> tuple[list[list[float]], str]:
     """Generate semantic embeddings in bounded batches; local vectors require explicit opt-in."""
-    provider = os.getenv("EMBEDDING_PROVIDER", "").strip().lower()
-    if provider == "local":
-        allowed_local_envs = {"test", "local", "development", "isolated-test"}
-        app_env = os.getenv("APP_ENV", "development").strip().lower()
-        if app_env not in allowed_local_envs:
+    embedding_config_mod = _load_embedding_config_module()
+    emb_cfg = embedding_config_mod.resolve_embedding_config()
+    if emb_cfg.provider == "local":
+        if not emb_cfg.local_allowed:
+            app_env = os.getenv("APP_ENV", "development").strip().lower()
+            allowed_envs = ", ".join(sorted(embedding_config_mod.ALLOWED_LOCAL_EMBEDDING_ENVS))
             raise RuntimeError(
                 "The deterministic local embedding provider is allowed only in "
-                f"{', '.join(sorted(allowed_local_envs))}; APP_ENV={app_env!r}."
+                f"{allowed_envs}; APP_ENV={app_env!r}."
             )
         return (
             [_local_embedding(text_value, dim=dim) for text_value in text_values],
             f"local-deterministic-sha256-{dim}",
         )
 
-    api_key = (
-        os.getenv("EMBEDDING_API_KEY")
-        or os.getenv("OPENAI_API_KEY")
-        or os.getenv("LLM_API_KEY")
-        or ""
-    ).strip()
-    if not api_key:
-        raise RuntimeError(
-            "Embedding indexing requires EMBEDDING_API_KEY, OPENAI_API_KEY, "
-            "LLM_API_KEY, or explicit EMBEDDING_PROVIDER=local in non-production."
+    if not emb_cfg.api_key:
+        raise WorkerPermanentError(
+            "Embedding indexing requires EMBEDDING_API_KEY, OPENAI_API_KEY, or LLM_API_KEY "
+            "with an OpenAI-compatible EMBEDDING_BASE_URL (or explicit EMBEDDING_PROVIDER=local "
+            "in non-production)."
         )
 
-    api_base = (os.getenv("EMBEDDING_API_BASE") or "https://api.openai.com/v1").rstrip("/")
+    api_key = emb_cfg.api_key
+    api_base = emb_cfg.base_url
     model = os.getenv("EMBEDDING_MODEL", "text-embedding-3-small")
     batch_size = int(os.getenv("EMBEDDING_BATCH_SIZE", "64"))
     if batch_size < 1:
@@ -299,8 +332,7 @@ def _compute_content_sha256(contextual_text: str, *, model_name: str, dim: int) 
 
 
 def _resolve_target_embedding_model(*, dim: int) -> str:
-    provider = os.getenv("EMBEDDING_PROVIDER", "").strip().lower()
-    if provider == "local":
+    if _load_embedding_config_module().resolve_embedding_config().provider == "local":
         return f"local-deterministic-sha256-{dim}"
     return os.getenv("EMBEDDING_MODEL", "text-embedding-3-small")
 
