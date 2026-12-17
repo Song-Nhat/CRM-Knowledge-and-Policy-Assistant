@@ -8,6 +8,7 @@ import json
 import re
 from pathlib import Path
 
+import jsonschema
 import pytest
 from tokenizers import Tokenizer
 from tokenizers.models import WordLevel
@@ -40,14 +41,9 @@ def _sha256(path: Path) -> str:
 
 def test_production_manifest_matches_schema_v2_and_excludes_legacy_models() -> None:
     manifest = json.loads(MANIFEST_PATH.read_text(encoding="utf-8"))
-    try:
-        import jsonschema
-
-        if SCHEMA_PATH.is_file():
-            schema = json.loads(SCHEMA_PATH.read_text(encoding="utf-8"))
-            jsonschema.validate(instance=manifest, schema=schema)
-    except ImportError:
-        pass
+    if SCHEMA_PATH.is_file():
+        schema = json.loads(SCHEMA_PATH.read_text(encoding="utf-8"))
+        jsonschema.validate(instance=manifest, schema=schema)
 
     assert set(manifest.keys()) == {"schema_version", "models"}
     assert manifest["schema_version"] == "2.0"
