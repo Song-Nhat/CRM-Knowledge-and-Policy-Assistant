@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+import builtins
 import importlib.util
 from collections.abc import Sequence
 from datetime import UTC, date, datetime
@@ -72,7 +73,7 @@ class _SessionAdapter:
         return self.session.get(entity, identity)
 
     async def execute(self, statement: object) -> object:
-        return self.session.execute(statement)  # type: ignore[arg-type]
+        return self.session.execute(statement)  # type: ignore[call-overload]
 
     def add(self, entity: object) -> None:
         self.session.add(entity)
@@ -117,6 +118,22 @@ def test_policy_module_has_zero_retrieval_models_imports() -> None:
         for mod in _collect_imports(py_file):
             if mod == "src.modules.knowledge.retrieval.models":
                 violations.append(f"{py_file.relative_to(BACKEND_ROOT)} -> {mod}")
+    assert violations == []
+
+
+def test_ai_gateway_has_no_audit_or_citation_ux_module_imports() -> None:
+    """US4: ai_gateway must not import from any src.modules.* package."""
+    violations: list[str] = []
+    for py_file in (SRC_ROOT / "ai_gateway").rglob("*.py"):
+        for mod in _collect_imports(py_file):
+            if mod == "src.modules" or mod.startswith("src.modules."):
+                violations.append(f"{py_file.relative_to(BACKEND_ROOT)} -> {mod}")
+        tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ImportFrom) and node.module == "src":
+                for alias in node.names:
+                    if alias.name == "modules":
+                        violations.append(f"{py_file.relative_to(BACKEND_ROOT)} -> src.modules")
     assert violations == []
 
 
@@ -328,7 +345,7 @@ class _FakeRedis:
         self.sets.setdefault(key, set()).update(values)
         return len(values)
 
-    def smembers(self, key: str) -> set[str]:
+    def smembers(self, key: str) -> builtins.set[str]:
         return set(self.sets.get(key, set()))
 
     def expire(self, _key: str, _ttl: int) -> bool:
@@ -641,7 +658,6 @@ async def test_validation_service_verify_stored_answer_state_direct_call() -> No
         document_id="DOC-1",
         document_version_id="DV-1",
         passage_id="PAS-1",
-        clause_ref="Điều 1",
         quoted_text="Bảo hành 12 tháng.",
     )
 
@@ -736,7 +752,7 @@ async def test_answer_pipeline_propagates_snapshot_age_and_non_empty_hold_guidan
                     audience=["sales"],
                     status=PolicyLifecycleStatus.EFFECTIVE,
                     has_essential_attachments=False,
-                    effective_from=date(2026, 1, 1),
+                    effective_from=datetime(2026, 1, 1, tzinfo=UTC),
                     effective_to=None,
                     is_tombstoned=False,
                 )

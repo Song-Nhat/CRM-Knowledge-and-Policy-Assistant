@@ -62,14 +62,27 @@ _VN_SCALE_RE = re.compile(
 _THOUSANDS_GROUP_RE = re.compile(r"(?<![\d.,_])[1-9]\d{0,2}(?:([.,_])\d{3}(?:\1\d{3})*)(?!\d)")
 _DECIMAL_COMMA_RE = re.compile(r"(?<=\d),(?=\d{1,2}(?!\d))")
 _LEADING_ZERO_DECIMAL_COMMA_RE = re.compile(r"(?<![\d.,])0,(?=\d+)")
+_LEADING_ZERO_INT_RE = re.compile(
+    r"(?<![\w.,/:+\-#])0([1-9])(?![\w/:+\-])(?![.,]\d)(?!\)?\s+\d{3,})"
+)
 _CLAUSE_CODE_RE = re.compile(r"[A-Z]{2,}-\d+-[A-Z0-9]+", re.IGNORECASE)
 
 
+def _normalize_leading_zero_integers(text: str) -> str:
+    """Normalize standalone 2-digit leading-zero integers (01..09 -> 1..9).
+
+    Preserves decimals (0.5, 1.05), dates/times (01/05/2026, 08:00),
+    codes (DOC-001, QBG-01-06, R02), and phone-like digit sequences.
+    """
+    return _LEADING_ZERO_INT_RE.sub(r"\1", text)
+
+
 def _normalize_verbatim_text(text: str) -> str:
-    """Normalize NFC, typographic quotes, and whitespace runs for strict verbatim matching."""
+    """Normalize NFC, quotes, whitespace, and leading-zero integers for quote matching."""
     normalized = unicodedata.normalize("NFC", text or "")
     normalized = normalized.translate(str.maketrans("“”‘’", "\"\"''"))
-    return re.sub(r"\s+", " ", normalized).strip()
+    collapsed = re.sub(r"\s+", " ", normalized).strip()
+    return _normalize_leading_zero_integers(collapsed)
 
 
 def _format_scaled_decimal(value: Decimal) -> str:
@@ -79,7 +92,7 @@ def _format_scaled_decimal(value: Decimal) -> str:
 
 
 def _normalize_numeric_text(text: str) -> str:
-    """Normalize Vietnamese scale units and grouped separators while preserving word boundaries."""
+    """Normalize Vietnamese scale units, separators, and leading-zero integers."""
     lowered = text.lower()
     ungrouped = _THOUSANDS_GROUP_RE.sub(
         lambda m: re.sub(r"[.,_]", "", m.group(0)),
@@ -98,7 +111,8 @@ def _normalize_numeric_text(text: str) -> str:
     expanded = _VN_SCALE_RE.sub(_replace_scale, ungrouped)
     decimal_norm = _LEADING_ZERO_DECIMAL_COMMA_RE.sub("0.", expanded)
     decimal_norm = _DECIMAL_COMMA_RE.sub(".", decimal_norm)
-    return re.sub(r"\s+", " ", decimal_norm).strip()
+    leading_zero_norm = _normalize_leading_zero_integers(decimal_norm)
+    return re.sub(r"\s+", " ", leading_zero_norm).strip()
 
 
 def _normalize_numeric_token(text: str) -> str:

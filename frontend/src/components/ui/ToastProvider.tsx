@@ -6,10 +6,11 @@ import {
   useContext,
   useMemo,
   useRef,
+  useSyncExternalStore,
   type ReactNode,
 } from "react";
 
-import { useToast as useAstryxToast } from "@astryxdesign/core/Toast";
+import { ToastViewport, useToast as useAstryxToast } from "@astryxdesign/core/Toast";
 
 export type ToastTone = "success" | "error" | "info" | "warning";
 
@@ -25,14 +26,15 @@ export interface ToastContextValue {
 }
 
 const DEFAULT_DURATION_MS = 4000;
+const MAX_VISIBLE_TOASTS = 4;
+const emptySubscribe = () => () => {};
 
 const ToastContext = createContext<ToastContextValue>({
   showToast: () => 0,
   dismissToast: () => {},
 });
 
-/** Bridges CKPA toast notifications onto Astryx's native ToastViewport via useToast(). */
-export function ToastProvider({ children }: { children: ReactNode }) {
+function ToastContextBridge({ children }: { children: ReactNode }) {
   const triggerToast = useAstryxToast();
   const nextIdRef = useRef(1);
   const dismissersRef = useRef<Map<number, () => void>>(new Map());
@@ -69,6 +71,32 @@ export function ToastProvider({ children }: { children: ReactNode }) {
   );
 
   return <ToastContext.Provider value={value}>{children}</ToastContext.Provider>;
+}
+
+/**
+ * Bridges CKPA toast notifications onto a dedicated bottom-right non-blocking
+ * Astryx ToastViewport so notifications never obscure top-right metadata or buttons.
+ */
+export function ToastProvider({ children }: { children: ReactNode }) {
+  const isClient = useSyncExternalStore(
+    emptySubscribe,
+    () => true,
+    () => false
+  );
+
+  if (!isClient) {
+    return <ToastContextBridge>{children}</ToastContextBridge>;
+  }
+
+  return (
+    <ToastViewport
+      position="bottomEnd"
+      maxVisible={MAX_VISIBLE_TOASTS}
+      inset={{ bottom: 12 }}
+    >
+      <ToastContextBridge>{children}</ToastContextBridge>
+    </ToastViewport>
+  );
 }
 
 /** Access global toast notifications inside client components. */

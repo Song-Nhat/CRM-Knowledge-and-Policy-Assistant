@@ -4,29 +4,14 @@ from datetime import datetime
 
 from pydantic import BaseModel, Field
 
-from src.shared.enums import AuthorityTier, PolicyFamily, PolicyLifecycleStatus
+from src.shared.dto import PassageSummary
+from src.shared.enums import AuthorityTier, PolicyFamily
 
-
-class PassageSummary(BaseModel):
-    """Curated passage representation guarded by audience & lifecycle filtering."""
-
-    passage_id: str
-    document_id: str
-    document_version_id: str
-    title: str
-    content: str = Field(..., max_length=6000)
-    source_ref: str
-    page_number: int = Field(..., ge=1)
-    clause_ref: str
-    language: str = "vi"
-    scope: str
-    audience: list[str]
-    status: PolicyLifecycleStatus
-    has_essential_attachments: bool
-    effective_from: datetime
-    effective_to: datetime | None = None
-    supersedes: str | None = None
-    is_tombstoned: bool = False
+__all__ = [
+    "DocumentLineageResponse",
+    "PassageSummary",
+    "SnapshotAgeResponse",
+]
 
 
 class DocumentLineageResponse(BaseModel):

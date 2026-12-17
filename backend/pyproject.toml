@@ -27,7 +27,7 @@ dependencies = [
     "anyio>=4",
     "tzdata>=2024.1",
     "onnxruntime>=1.19",
-    "tokenizers>=0.20",
+    "tokenizers>=0.20,<0.24",
     "numpy>=1.26",
 ]
 
@@ -39,6 +39,7 @@ dev = [
     "ruff>=0.4",
     "mypy>=1.10",
     "factory-boy>=3.3",
+    "jsonschema>=4.23",
 ]
 prod = []
 

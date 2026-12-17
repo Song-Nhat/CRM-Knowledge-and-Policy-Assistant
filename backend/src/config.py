@@ -1,7 +1,85 @@
-from typing import Literal
+from pathlib import Path
+from typing import Literal, Self
 from urllib.parse import urlparse
 
+from pydantic import model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+_BACKEND_ROOT = Path(__file__).resolve().parents[1]
+_REPO_ROOT = _BACKEND_ROOT.parent
+_DEFAULT_OPT_MODELS_DIR = Path("/opt/ckpa/models")
+_MODEL_SUBDIRS = ("vietnamese-embedding", "bge-reranker-v2-m3")
+
+
+def _has_model_artifacts(path: Path) -> bool:
+    return path.is_dir() and (path / "tokenizer.json").is_file() and any(path.glob("*.onnx"))
+
+
+def _models_candidates() -> tuple[Path, ...]:
+    return (Path("models"), _BACKEND_ROOT / "models", _REPO_ROOT / "models")
+
+
+def _models_cache_candidates() -> tuple[Path, ...]:
+    return (Path("models_cache"), _BACKEND_ROOT / "models_cache", _REPO_ROOT / "models_cache")
+
+
+def _resolve_default_models_root() -> str:
+    """Resolve default local models root (/opt/ckpa/models, models/, then models_cache/)."""
+    if any(_has_model_artifacts(_DEFAULT_OPT_MODELS_DIR / sub) for sub in _MODEL_SUBDIRS):
+        return "/opt/ckpa/models"
+    for base in _models_candidates():
+        if any(_has_model_artifacts(base / sub) for sub in _MODEL_SUBDIRS):
+            return str(base.resolve())
+    for cache_dir in _models_cache_candidates():
+        if any(_has_model_artifacts(cache_dir / sub) for sub in _MODEL_SUBDIRS):
+            return str(cache_dir.resolve())
+    if _DEFAULT_OPT_MODELS_DIR.is_dir():
+        return "/opt/ckpa/models"
+    for base in _models_candidates():
+        if any((base / sub).is_dir() for sub in _MODEL_SUBDIRS):
+            return str(base.resolve())
+    for cache_dir in _models_cache_candidates():
+        if cache_dir.is_dir():
+            return str(cache_dir.resolve())
+    return "/opt/ckpa/models"
+
+
+def _resolve_default_model_dir(subdir: str) -> str:
+    """Resolve default subdir, falling back to models_cache/ when models/ is absent."""
+    models_candidates = tuple(base / subdir for base in _models_candidates())
+    opt_candidate = _DEFAULT_OPT_MODELS_DIR / subdir
+    cache_candidates = tuple(cache_dir / subdir for cache_dir in _models_cache_candidates())
+
+    if any(_has_model_artifacts(cand) for cand in models_candidates):
+        return f"models/{subdir}"
+    if _has_model_artifacts(opt_candidate):
+        return str(opt_candidate)
+    for cand in cache_candidates:
+        if _has_model_artifacts(cand):
+            return str(cand.resolve())
+
+    if any(cand.is_dir() for cand in models_candidates):
+        return f"models/{subdir}"
+    if _DEFAULT_OPT_MODELS_DIR.is_dir():
+        return f"models/{subdir}"
+    for cand in cache_candidates:
+        if cand.is_dir():
+            return str(cand.resolve())
+    return f"models/{subdir}"
+
+
+def _resolve_default_manifest_path() -> str:
+    """Resolve default manifest path, falling back to /opt/ckpa/models or models_cache if needed."""
+    default_candidates = tuple(base / "model_manifest.json" for base in _models_candidates())
+    if any(cand.is_file() for cand in default_candidates):
+        return "models/model_manifest.json"
+    for cand in (
+        _DEFAULT_OPT_MODELS_DIR / "model_manifest.json",
+        *(cache_dir / "model_manifest.json" for cache_dir in _models_cache_candidates()),
+    ):
+        if cand.is_file():
+            return str(cand.resolve())
+    return "models/model_manifest.json"
 
 
 class Settings(BaseSettings):
@@ -123,6 +201,20 @@ class Settings(BaseSettings):
 
     CELERY_BROKER_URL: str = "redis://localhost:6379/1"
     CELERY_RESULT_BACKEND: str = "redis://localhost:6379/2"
+
+    @model_validator(mode="after")
+    def _apply_local_model_fallbacks(self) -> Self:
+        """Preserve explicit env/arg overrides while falling back to models_cache/ on local dev."""
+        explicit_fields = set(self.model_fields_set)
+        if "LOCAL_MODEL_MANIFEST_PATH" not in explicit_fields:
+            self.LOCAL_MODEL_MANIFEST_PATH = _resolve_default_manifest_path()
+        if "LOCAL_MODELS_DIR" not in explicit_fields:
+            self.LOCAL_MODELS_DIR = _resolve_default_models_root()
+            if "LOCAL_EMBEDDING_MODEL_DIR" not in explicit_fields:
+                self.LOCAL_EMBEDDING_MODEL_DIR = _resolve_default_model_dir("vietnamese-embedding")
+            if "LOCAL_RERANKER_MODEL_DIR" not in explicit_fields:
+                self.LOCAL_RERANKER_MODEL_DIR = _resolve_default_model_dir("bge-reranker-v2-m3")
+        return self
 
     def verify_sec06_test_prod_isolation(self) -> dict[str, object]:
         """Enforce SEC 04 training lock and SEC 06 100% Dev/Test vs Prod isolation."""

@@ -22,7 +22,7 @@ class ReferralCreateRequest(BaseModel):
     policy_family: PolicyFamily
     question_summary: str = Field(..., min_length=5, max_length=2000)
     minimal_context: dict[str, Any] = Field(default_factory=dict)
-    hold_reason: str | None = Field(default=None, max_length=64)
+    hold_reason: str | None = Field(default=None, max_length=512)
 
     @field_validator("task_id", "target_owner", "question_summary", mode="before")
     @classmethod
@@ -82,7 +82,7 @@ class AnnexBReferralRequest(BaseModel):
     scope: str = Field(default="", max_length=500)
     governing_date: str | None = Field(default=None, max_length=32)
     answer_status: str = Field(default="hold", max_length=32)
-    hold_reason: str | None = Field(default=None, max_length=64)
+    hold_reason: str | None = Field(default=None, max_length=512)
     missing_facts: list[str] = Field(default_factory=list)
     source_refs: list[str] = Field(default_factory=list)
     has_essential_attachments: bool = True
