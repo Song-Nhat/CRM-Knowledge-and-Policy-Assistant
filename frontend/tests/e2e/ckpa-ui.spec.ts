@@ -1,4 +1,15 @@
+import crypto from "node:crypto";
+
 import { expect, test, type Locator, type Page } from "@playwright/test";
+
+const MOCK_HANDOVER_ZIP_BYTES = Buffer.from([
+  0x50, 0x4b, 0x05, 0x06, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+  0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+]);
+const MOCK_HANDOVER_SHA256 = crypto
+  .createHash("sha256")
+  .update(MOCK_HANDOVER_ZIP_BYTES)
+  .digest("hex");
 
 /** Open an Astryx Selector popover and choose an option by visible label. */
 async function selectAstryxOption(
@@ -493,6 +504,49 @@ async function setupApiMocks(page: Page) {
     if (method === "GET" && path.endsWith("/api/v1/referral")) {
       return route.fulfill({ json: referralsState });
     }
+    if (method === "POST" && path.endsWith("/api/v1/referral")) {
+      const body = route.request().postDataJSON() as {
+        task_id: string;
+        answer_package_id?: string | null;
+        owner_role?: string | null;
+        target_owner: string;
+        policy_family: ReferralItem["policy_family"];
+        question_summary: string;
+        hold_reason?: string | null;
+        minimal_context?: Record<string, unknown>;
+      };
+      if (body.hold_reason && body.hold_reason.length > 512) {
+        return route.fulfill({
+          status: 422,
+          json: {
+            error_code: "VALIDATION_ERROR",
+            detail: [{ loc: ["body", "hold_reason"], msg: "String should have at most 512 characters" }],
+          },
+        });
+      }
+      const created: ReferralItem = {
+        id: `REF-${String(referralsState.length + 1).padStart(3, "0")}`,
+        task_id: body.task_id,
+        answer_package_id: body.answer_package_id ?? null,
+        requester_id: MOCK_USER_PROFILE.user_id,
+        owner_role: body.owner_role ?? "policy_owner",
+        target_owner: body.target_owner,
+        policy_family: body.policy_family,
+        question_summary: body.question_summary,
+        hold_reason: body.hold_reason ?? null,
+        minimal_context: body.minimal_context ?? {},
+        status: "referred",
+        owner_response: null,
+        owner_responded_at: null,
+        responded_by: null,
+        resolution_note: null,
+        closed_at: null,
+        closed_by: null,
+        created_at: "2026-12-06T11:00:00+07:00",
+      };
+      referralsState = [created, ...referralsState];
+      return route.fulfill({ status: 201, json: created });
+    }
     if (method === "PATCH" && /\/api\/v1\/referral\/[^/]+$/.test(path)) {
       const referralId = decodeURIComponent(path.split("/").pop() ?? "");
       const body = route.request().postDataJSON() as {
@@ -532,6 +586,18 @@ async function setupApiMocks(page: Page) {
     }
     if (method === "GET" && path.endsWith("/api/v1/audit/cost-meter")) {
       return route.fulfill({ json: MOCK_COST_METER });
+    }
+    if (method === "GET" && path.endsWith("/api/v1/audit/export-open/bundle")) {
+      return route.fulfill({
+        status: 200,
+        contentType: "application/zip",
+        headers: {
+          "Content-Disposition": 'attachment; filename="ckpa-open-exit-bundle.zip"',
+          "X-CKPA-Export-SHA256": MOCK_HANDOVER_SHA256,
+          "Access-Control-Expose-Headers": "Content-Disposition, X-CKPA-Export-SHA256",
+        },
+        body: MOCK_HANDOVER_ZIP_BYTES,
+      });
     }
     if (method === "POST" && path.endsWith("/api/v1/audit/effort-logs")) {
       const body = route.request().postDataJSON() as PilotEffortCreateRequest;
@@ -1695,4 +1761,210 @@ test("Admin Users (/admin/users): lists DB users, creates user, checks SoD & sof
   });
   await page.goto("/admin/users");
   await expect(page.getByTestId("admin-users-forbidden")).toBeVisible();
+});
+
+test("Wave 2 PR #3 UX: deduplicated VND unit/currency, full hold_reason referral, bottom-right non-blocking toast, and Ca mới full reset", async ({
+  page,
+  context,
+}) => {
+  await context.grantPermissions(["clipboard-read", "clipboard-write"]);
+  await seedAuthSession(page);
+
+  const longHoldReason =
+    "Mức chiết khấu 25% vượt ngưỡng tối đa 15% trong chính sách hiện hành và cần Giám đốc Kinh doanh phê duyệt ngoại lệ thương mại.";
+  let answerCallCount = 0;
+
+  await page.route("**/api/v1/answer", async (route) => {
+    answerCallCount += 1;
+    if (answerCallCount === 1) {
+      return route.fulfill({
+        json: {
+          ...MOCK_HOLD_ANSWER_PACKAGE,
+          status: "hold_and_refer",
+          hold_reason: longHoldReason,
+          citations: [],
+          critical_fields: [
+            {
+              ...MOCK_ANSWER_PACKAGE.critical_fields[0],
+              field_id: "CF-003",
+              field_name: "Ngưỡng đơn hàng giá trị lớn",
+              field_type: "currency",
+              operator: ">=",
+              value: "1000000000",
+              unit: "VND",
+              currency: "vnd",
+            },
+            {
+              ...MOCK_ANSWER_PACKAGE.critical_fields[0],
+              field_id: "CF-004",
+              field_name: "Phí phạt trễ hạn",
+              field_type: "currency",
+              operator: "<=",
+              value: "500000",
+              unit: "/ngày",
+              currency: "VND",
+            },
+          ],
+        },
+      });
+    }
+    return route.fulfill({
+      json: {
+        ...MOCK_ANSWER_PACKAGE,
+        answer_id: "ANS-FRESH-002",
+        task_id: "TASK-FRESH-002",
+      },
+    });
+  });
+
+  await page.setViewportSize({ width: 1280, height: 800 });
+  await page.goto("/chat");
+
+  // Populate input, governing_date, future-preview checkbox, and 6D scope
+  const questionInput = page.locator("form textarea").first();
+  await questionInput.fill("Báo giá chiết khấu ngoại lệ 25% cho khách B2B cần hồ sơ gì?");
+  await page.getByLabel("Ngày hiệu lực").fill("2025-06-15");
+  await page.getByLabel("Xem trước sắp hiệu lực").check();
+  await selectAstryxOption(
+    page,
+    page.getByTestId("scope-grid").getByRole("combobox", { name: "Chi nhánh" }),
+    "TP. HCM"
+  );
+
+  await page.getByRole("button", { name: "Tra cứu chính sách" }).click();
+
+  // UX-POLISH-01: case-insensitive deduplication ("VND" + "vnd" -> "VND", "/ngày" + "VND" -> "/ngày VND")
+  const cfTable = page.getByRole("table");
+  await expect(cfTable).toContainText(">= 1000000000 VND");
+  await expect(cfTable).not.toContainText(/VND\s+VND/i);
+  await expect(cfTable).toContainText("<= 500000 /ngày VND");
+
+  // UX-BUG-01: full >64-char Vietnamese hold_reason transmits cleanly without truncation or 422
+  const referralReqPromise = page.waitForRequest(
+    (req) => req.method() === "POST" && req.url().includes("/api/v1/referral")
+  );
+  await page.getByTestId("inline-referral-button").click();
+  const referralReq = await referralReqPromise;
+  expect(referralReq.postDataJSON()).toMatchObject({
+    task_id: "TASK-HOLD-001",
+    answer_package_id: "ANS-HOLD-001",
+    hold_reason: longHoldReason,
+  });
+
+  // UX-POLISH-02 (Toast): bottom-right non-blocking stack does not overlap top-right controls/badges
+  const toastEl = page.locator("[data-toast-id]").first();
+  await expect(toastEl).toBeVisible();
+  await expect(toastEl).toContainText("Đã tạo phiếu chuyển xử lý nội bộ");
+
+  const geometry = await page.evaluate(() => {
+    const toast = document.querySelector("[data-toast-id]");
+    const vp = toast?.parentElement;
+    const latencyBadge = document.querySelector('[data-testid="workspace-latency-badge"]');
+    const copyBtn = document.querySelector('[data-testid="copy-internal-summary"]');
+    const topStatus = document.querySelector('[data-testid="topbar-system-status"]');
+    const newCaseBtn = Array.from(document.querySelectorAll("button")).find((b) =>
+      b.textContent?.includes("Ca mới")
+    );
+    const rect = (el: Element | null | undefined) =>
+      el ? el.getBoundingClientRect().toJSON() : null;
+    return {
+      vw: window.innerWidth,
+      vh: window.innerHeight,
+      vpPointerEvents: vp ? getComputedStyle(vp).pointerEvents : null,
+      toast: rect(toast),
+      latencyBadge: rect(latencyBadge),
+      copyBtn: rect(copyBtn),
+      topStatus: rect(topStatus),
+      newCaseBtn: rect(newCaseBtn),
+    };
+  });
+
+  expect(geometry.vpPointerEvents).toBe("none");
+  expect(geometry.toast).not.toBeNull();
+  expect(geometry.toast!.top).toBeGreaterThan(geometry.vh / 2);
+  expect(geometry.toast!.left).toBeGreaterThan(geometry.vw / 2);
+
+  for (const blocker of [
+    geometry.latencyBadge,
+    geometry.copyBtn,
+    geometry.topStatus,
+    geometry.newCaseBtn,
+  ]) {
+    if (!blocker) continue;
+    const overlaps =
+      geometry.toast!.left < blocker.right &&
+      geometry.toast!.right > blocker.left &&
+      geometry.toast!.top < blocker.bottom &&
+      geometry.toast!.bottom > blocker.top;
+    expect(overlaps).toBe(false);
+  }
+
+  // UX-POLISH-02 ("Ca mới"): resets active answer, effort, referral, and input controls cleanly
+  await page.getByRole("button", { name: "Ca mới" }).first().click();
+
+  await expect(page.getByTestId("answer-status-badge")).toHaveCount(0);
+  await expect(page.getByTestId("effort-bar")).toHaveCount(0);
+  await expect(page.getByTestId("workspace-latency-badge")).toHaveCount(0);
+  await expect(page.getByRole("button", { name: "Ca mới" })).toHaveCount(0);
+  await expect(
+    page.getByRole("heading", { name: "Sẵn sàng tra cứu chính sách nội bộ" })
+  ).toBeVisible();
+  await expect(questionInput).toHaveValue("");
+  await expect(questionInput).toBeFocused();
+  await expect(page.getByLabel("Ngày hiệu lực")).toHaveValue("");
+  await expect(page.getByLabel("Xem trước sắp hiệu lực")).not.toBeChecked();
+  await expect(page.getByTestId("scope-grid").getByRole("combobox", { name: "Chi nhánh" })).toContainText(
+    "Tất cả"
+  );
+
+  // Fresh query starts a clean case after reset
+  await page.getByRole("button", { name: "Chiết khấu 12% B2B" }).click();
+  await page.getByRole("button", { name: "Tra cứu chính sách" }).click();
+  await expect(page.getByTestId("answer-status-badge")).toHaveText("Đã trả lời");
+  await expect(
+    page.getByRole("article", { name: "Chi tiết câu trả lời" }).getByText("Mã ca: TASK-FRESH-002")
+  ).toBeVisible();
+});
+
+test("OPS 08 Admin Handover ZIP v2.0 downloads /api/v1/audit/export-open/bundle with SHA-256 summary", async ({
+  page,
+}) => {
+  const legacyExportCalls: string[] = [];
+  page.on("request", (req) => {
+    const urlPath = new URL(req.url()).pathname;
+    if (urlPath.endsWith("/api/v1/audit/export-open")) {
+      legacyExportCalls.push(urlPath);
+    }
+  });
+
+  await seedAuthSession(page, MOCK_USER_PROFILE);
+  await page.goto("/admin");
+  await page.getByTestId("admin-tab-cost").click();
+
+  const exportBtn = page.getByTestId("export-open-handover");
+  await expect(exportBtn).toBeVisible();
+  await expect(exportBtn).toHaveText("Xuất dữ liệu bàn giao");
+
+  const bundleReqPromise = page.waitForRequest(
+    (req) => req.method() === "GET" && req.url().includes("/api/v1/audit/export-open/bundle")
+  );
+  const downloadPromise = page.waitForEvent("download");
+  await exportBtn.click();
+  const [bundleReq, download] = await Promise.all([bundleReqPromise, downloadPromise]);
+
+  expect(bundleReq.url()).toContain("/api/v1/audit/export-open/bundle");
+  expect(download.suggestedFilename()).toBe("ckpa-open-exit-bundle.zip");
+  expect(legacyExportCalls).toEqual([]);
+
+  const summary = page.getByTestId("handover-export-summary");
+  await expect(summary).toBeVisible();
+  await expect(summary).toContainText("2.0");
+  await expect(summary).toContainText("ckpa-open-exit-bundle.zip");
+  await expect(page.getByTestId("handover-export-sha256")).toHaveText(MOCK_HANDOVER_SHA256);
+  await expect(
+    page
+      .getByRole("status")
+      .filter({ hasText: "Đã xuất gói bàn giao ZIP v2.0 (ckpa-open-exit-bundle.zip)." })
+      .first()
+  ).toBeVisible();
 });
