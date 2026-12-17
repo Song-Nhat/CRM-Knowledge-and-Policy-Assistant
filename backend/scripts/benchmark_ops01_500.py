@@ -104,6 +104,7 @@ class Ops01BenchmarkResult:
     batch_id: str
     indexing_mode: str
     indexed_passages: int
+    agreed_env_verified: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize benchmark result including indexing_mode for JSON/report consumers."""
@@ -472,6 +473,7 @@ async def _execute_benchmark_with_db(
         batch_id=report_500.batch_id or "",
         indexing_mode=indexing_mode,
         indexed_passages=indexed_passages,
+        agreed_env_verified=is_postgres,
     )
 
 
@@ -542,6 +544,7 @@ def write_markdown_report(result: Ops01BenchmarkResult, output_path: Path = REPO
         f"- **Thời điểm chạy (`Asia/Ho_Chi_Minh`):** `{result.run_at_vn}`",
         "- **Người thực hiện:** `[S5]` Nguyễn Ngọc Duy *(phối hợp `[S2]` Quốc Hưng)*",
         f"- **Database Engine:** `{result.backend_engine}` (`APP_ENV=test`, `SEC 06`)",
+        f"- **Agreed Environment Verified:** `{result.agreed_env_verified}`",
         f"- **Indexing Mode:** `{result.indexing_mode}` "
         f"(`{result.indexed_passages}` active passages)",
         f"- **Baseline LKG đầu vào (`CKPA-58`):** `{result.baseline_rows}` dòng "
