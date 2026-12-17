@@ -54,7 +54,7 @@ import {
   verifyAnswerCurrentState,
   type UserProfile,
 } from "../../lib/api";
-import { detectSuspectedPii, formatScopeValueVi, toIsoDateString } from "../../lib/format";
+import { detectSuspectedPii, formatScopeValueVi, normalizeVi, toIsoDateString } from "../../lib/format";
 import type { AnswerPackage, FeedbackReason, PolicyFamily } from "../../types/answer";
 
 /** Lightweight authoritative status check (0 LLM tokens / 0 AnswerPackage quota). */
@@ -228,6 +228,7 @@ export default function ChatWorkspacePage() {
   const pollRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const answerRef = useRef<AnswerPackage | null>(null);
   const reqSeqRef = useRef(0);
+  const caseResetSeqRef = useRef(0);
   const queryBusyRef = useRef(false);
   const referralBusyRef = useRef(false);
   const activeAbortRef = useRef<AbortController | null>(null);
@@ -513,42 +514,51 @@ export default function ChatWorkspacePage() {
     const current = answerRef.current;
     if (!current || referralBusyRef.current) return;
 
+    const startResetSeq = caseResetSeqRef.current;
     referralBusyRef.current = true;
     setReferralSubmitting(true);
     setErrorMessage(null);
 
     try {
-      const rawSummary = current.original_question.trim().slice(0, 200);
+      const safeTaskId = current.task_id.trim().slice(0, 64) || "TASK-UNKNOWN";
+      const rawSummary = normalizeVi(current.original_question).trim().slice(0, 2000);
       const safeSummary =
         rawSummary.length >= 5
           ? rawSummary
-          : `Yêu cầu chính sách: ${rawSummary || current.task_id}`;
-      const ownerTarget = current.referral_target ?? "policy_owner";
+          : `Yêu cầu chính sách: ${rawSummary || safeTaskId}`;
+      const rawTarget = current.referral_target?.trim() || "policy_owner";
+      const normalizedHoldReason = current.hold_reason
+        ? normalizeVi(current.hold_reason).trim()
+        : "";
       const ticket = await createLocalReferral({
-        task_id: current.task_id,
-        answer_package_id: current.answer_id,
-        owner_role: ownerTarget,
-        target_owner: ownerTarget,
+        task_id: safeTaskId,
+        answer_package_id: current.answer_id.trim() || undefined,
+        owner_role: rawTarget.slice(0, 64),
+        target_owner: rawTarget.slice(0, 128),
         policy_family: detectPolicyFamily(current),
         question_summary: safeSummary,
-        hold_reason: current.hold_reason ?? undefined,
+        hold_reason: normalizedHoldReason ? normalizedHoldReason.slice(0, 512) : undefined,
         minimal_context: {
           governing_date: current.governing_date,
           scope: current.scope,
           status: current.status,
         },
       });
+      if (startResetSeq !== caseResetSeqRef.current) return;
       showToast({
         tone: "success",
         message: `Đã tạo phiếu chuyển xử lý nội bộ (${ticket.id}).`,
       });
     } catch (err) {
+      if (startResetSeq !== caseResetSeqRef.current) return;
       const msg = formatApiError(err, "Không thể tạo phiếu chuyển xử lý. Vui lòng thử lại.");
       setErrorMessage(msg);
       showToast({ tone: "error", message: msg });
     } finally {
-      referralBusyRef.current = false;
-      setReferralSubmitting(false);
+      if (startResetSeq === caseResetSeqRef.current) {
+        referralBusyRef.current = false;
+        setReferralSubmitting(false);
+      }
     }
   }, [showToast]);
 
@@ -574,16 +584,30 @@ export default function ChatWorkspacePage() {
     activeAbortRef.current?.abort();
     activeAbortRef.current = null;
     reqSeqRef.current += 1;
+    caseResetSeqRef.current += 1;
     queryBusyRef.current = false;
-    if (pollRef.current) clearInterval(pollRef.current);
+    referralBusyRef.current = false;
+    setReferralSubmitting(false);
+    if (pollRef.current) {
+      clearInterval(pollRef.current);
+      pollRef.current = null;
+    }
     setLoading(false);
+    setLoadingStep(0);
+    answerRef.current = null;
     setAnswer(null);
     setTaskId(undefined);
     setQuestion("");
+    setGoverningDate("");
+    setAllowFuture(false);
+    setScope(DEFAULT_SCOPE);
+    setShowRawScope(false);
     setErrorMessage(null);
     setLastLatencyMs(null);
     setDrawerPassageId(null);
     setDrawerHighlightText(null);
+    effortPhaseRef.current = "idle";
+    effortTaskIdRef.current = null;
     resetCase();
     textareaRef.current?.focus();
   }, [resetCase]);
@@ -591,7 +615,7 @@ export default function ChatWorkspacePage() {
   const piiMatches = detectSuspectedPii(question);
   const scopeDims = parseScope(scope);
   const activeTaskId = answer?.task_id ?? taskId ?? effortTaskId ?? undefined;
-  const hasActiveCase = Boolean(answer || activeTaskId);
+  const hasActiveCase = Boolean(answer || activeTaskId || errorMessage);
   const isIndependentEvaluator = Boolean(profile?.roles.includes("independent_evaluator"));
 
   return (
