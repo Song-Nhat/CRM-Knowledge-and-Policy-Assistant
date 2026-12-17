@@ -32,6 +32,7 @@ from src.modules.knowledge.ingestion.router import import_csv_batch, validate_cs
 from src.modules.knowledge.ingestion.schemas import CsvValidationReport
 from src.modules.knowledge.ingestion.service import IngestionService
 from src.modules.knowledge.models import Document, DocumentVersion, Passage
+from src.modules.knowledge.retrieval.cache import PermissionScopedRetrievalCache
 from src.modules.knowledge.retrieval.service import RetrievalService, _effective_lifecycle_status
 from src.modules.knowledge.schemas import PassageSummary
 from src.modules.policy.admin.service import AdminService
@@ -637,19 +638,56 @@ async def test_admin_service_reuses_pooled_redis_client(monkeypatch: pytest.Monk
 @pytest.mark.asyncio
 async def test_ingestion_invalidates_shared_retrieval_cache_after_commit() -> None:
     svc = IngestionService()
+    events: list[str] = []
+
+    async def _commit_ok() -> None:
+        events.append("commit")
+
     db = AsyncMock()
     db.execute = AsyncMock(
         return_value=SimpleNamespace(scalar_one_or_none=lambda: None)
     )
     db.add = MagicMock()
     db.add_all = MagicMock()
-    db.commit = AsyncMock()
+    db.commit = AsyncMock(side_effect=_commit_ok)
+
+    cache = PermissionScopedRetrievalCache(use_redis=False)
+    user = _user()
+    spec = HybridQuerySpec(query="chiết khấu", governing_date=date(2026, 6, 1))
+    cached_passage = PassageSummary(
+        passage_id="PAS-CACHE-1",
+        document_id="DOC-1",
+        document_version_id="DV-1",
+        title="T",
+        content="Chiết khấu 5%.",
+        source_ref="S",
+        page_number=1,
+        clause_ref="1.1",
+        language="vi",
+        scope="all",
+        audience=["reader"],
+        status=PolicyLifecycleStatus.EFFECTIVE,
+        has_essential_attachments=True,
+        effective_from=datetime(2026, 1, 1, tzinfo=UTC),
+    )
+    cache.put(user, spec, [cached_passage])
+    assert cache.get(user, spec) is not None
+
+    orig_invalidate = cache.invalidate_all
+
+    def _tracked_invalidate() -> int:
+        events.append("invalidate_all")
+        return orig_invalidate()
 
     raw_csv = b"passage_id,document_id\n"
     with (
         patch.object(svc, "_validate_batch") as val_mock,
         patch.object(svc, "_apply_authoritative_rows", new=AsyncMock(return_value=(0, []))),
-        patch("src.modules.knowledge.ingestion.service.get_shared_retrieval_cache") as cache_fn,
+        patch(
+            "src.modules.knowledge.ingestion.service.get_shared_retrieval_cache",
+            return_value=cache,
+        ),
+        patch.object(cache, "invalidate_all", side_effect=_tracked_invalidate) as inv_spy,
     ):
         val_mock.return_value = SimpleNamespace(
             report=CsvValidationReport(
@@ -675,7 +713,32 @@ async def test_ingestion_invalidates_shared_retrieval_cache_after_commit() -> No
             idempotency_key="idem-1",
             submitted_by="steward-1",
         )
-        cache_fn.return_value.invalidate_all.assert_called_once()
+        db.commit.assert_awaited_once()
+        inv_spy.assert_called_once()
+        assert events == ["commit", "invalidate_all"]
+        assert cache.get(user, spec) is None
+        assert cache._epoch == 1
+
+        # Failed commit must NOT invalidate pre-existing retrieval cache entries.
+        events.clear()
+        inv_spy.reset_mock()
+        cache.put(user, spec, [cached_passage])
+        assert cache.get(user, spec) is not None
+        db.commit = AsyncMock(side_effect=RuntimeError("commit failed"))
+        with pytest.raises(RuntimeError, match="commit failed"):
+            await svc.import_csv_bytes(
+                db,
+                raw_csv,
+                source_type="passages",
+                batch_type=BatchType.DELTA,
+                expected_rows=0,
+                manifest_bytes=b"{}",
+                idempotency_key="idem-2",
+                submitted_by="steward-1",
+            )
+        inv_spy.assert_not_called()
+        assert events == []
+        assert cache.get(user, spec) is not None
 
 
 # ---------------------------------------------------------------------------
