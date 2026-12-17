@@ -30,8 +30,8 @@ class LocalReferral(TimestampMixin, Base):
     question_summary: Mapped[str] = mapped_column(Text, nullable=False)
     # minimal_context: PII-free structured context (scope, governing_date, missing_facts, case_id)
     minimal_context: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False, default=dict)
-    # hold_reason: HOLD trigger code (HOLD_ANS06, HOLD_ANS07, HOLD_DAT05, HOLD_DAT08, HOLD_SEC05)
-    hold_reason: Mapped[str | None] = mapped_column(String(64), nullable=True, index=True)
+    # hold_reason: HOLD trigger code (e.g. HOLD_ANS06) or Vietnamese CHAT escalation hold reason
+    hold_reason: Mapped[str | None] = mapped_column(String(512), nullable=True, index=True)
 
     # KNW 05 separate 3-state tracking: referred -> owner_responded -> closed
     status: Mapped[str] = mapped_column(String(32), default="referred", nullable=False, index=True)
