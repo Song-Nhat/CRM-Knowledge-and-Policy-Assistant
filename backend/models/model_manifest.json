@@ -85,7 +85,7 @@
       "normalize_embeddings": false,
       "query_prefix": "",
       "passage_prefix": "",
-      "max_length": 512,
+      "max_length": 256,
       "min_cosine": null,
       "min_logit": -4.0,
       "provider_files": {

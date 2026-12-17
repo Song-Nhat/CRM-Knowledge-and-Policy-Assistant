@@ -31,6 +31,7 @@ _SHA40_RE = re.compile(r"^[0-9a-f]{40}$")
 _SHA64_RE = re.compile(r"^[0-9a-f]{64}$")
 _DEFAULT_FALLBACK_MIN_COSINE = 0.28
 _DEFAULT_FALLBACK_MIN_LOGIT = -4.0
+_DEFAULT_FALLBACK_RERANKER_MAX_LENGTH = 256
 
 
 class ModelIntegrityError(RuntimeError):
@@ -680,8 +681,17 @@ class LocalOnnxReranker:
         )
         self._input_names = {inp.name for inp in self._session.get_inputs()}
 
+        rerank_max_len = effective_reranker_max_length(self._meta)
+        q_cap = 96 if rerank_max_len >= 512 else min(96, max(24, rerank_max_len // 4))
+        h_cap = 128 if rerank_max_len >= 512 else min(128, max(24, rerank_max_len // 4))
+        w_cap = 360 if rerank_max_len >= 512 else min(360, max(48, rerank_max_len - 48))
+        s_tok = 180 if rerank_max_len >= 512 else min(180, max(24, w_cap // 2))
         self._window_cfg = SlidingWindowConfig(
-            max_length=int(self._meta.get("max_length") or 512),
+            max_length=rerank_max_len,
+            window_tokens=w_cap,
+            stride_tokens=s_tok,
+            query_max_tokens=q_cap,
+            header_max_tokens=h_cap,
             passage_max_chars=max(512, int(getattr(settings, "PASSAGE_MAX_CHARS", 6000))),
         )
         self._tokenizer = tok_cls.from_file(str(tok_path))
@@ -912,6 +922,27 @@ def effective_min_logit(manifest_entry: dict[str, Any] | None = None) -> float:
     return _DEFAULT_FALLBACK_MIN_LOGIT
 
 
+def effective_reranker_max_length(manifest_entry: dict[str, Any] | None = None) -> int:
+    """Resolve active cross-encoder max_length: settings override -> manifest -> 256."""
+    override = getattr(settings, "LOCAL_RERANKER_MAX_LENGTH", None)
+    if override is not None and not isinstance(override, bool):
+        return max(128, min(512, int(override)))
+    entry = manifest_entry or _ACTIVE_RERANK_ENTRY
+    if entry is None:
+        try:
+            manifest = load_manifest_v2()
+            entry = next(
+                (m for m in manifest.get("models", []) if m.get("role") == "cross_encoder"), None
+            )
+        except Exception:
+            entry = None
+    if isinstance(entry, dict):
+        raw_len = entry.get("max_length")
+        if isinstance(raw_len, int) and not isinstance(raw_len, bool):
+            return max(128, min(512, raw_len))
+    return _DEFAULT_FALLBACK_RERANKER_MAX_LENGTH
+
+
 def get_runtime_manifest_status() -> dict[str, Any]:
     """Return sanitized runtime attestation fields for CLI, Celery worker, and /health/ready."""
     manifest_ver = "unavailable"
@@ -939,6 +970,11 @@ def get_runtime_manifest_status() -> dict[str, Any]:
         "rerank_fusion_mode": str(settings.RETRIEVAL_RERANK_FUSION_MODE),
         "rerank_candidates": int(settings.RETRIEVAL_RERANK_CANDIDATES),
         "max_length": int(emb._window_cfg.max_length if emb is not None else 512),
+        "reranker_max_length": int(
+            rer._window_cfg.max_length
+            if rer is not None
+            else effective_reranker_max_length()
+        ),
         "sliding_window_enabled": True,
         "checksum_verified": bool(_CHECKSUM_VERIFIED and emb is not None),
     }
