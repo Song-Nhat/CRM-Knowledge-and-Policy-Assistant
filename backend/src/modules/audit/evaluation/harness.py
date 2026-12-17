@@ -12,6 +12,7 @@ import json
 import math
 import re
 import time
+import unicodedata
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import date, datetime
@@ -52,7 +53,30 @@ from src.shared.enums import (
 VN_TZ = ZoneInfo("Asia/Ho_Chi_Minh")
 _LOCKED_MARKERS = ("[LOCKED]", "[SEALED_TASK_HIDDEN")
 _PASSAGE_ID_RE = re.compile(r"\bPAS-\d+\b", re.IGNORECASE)
+_CF_ID_RE = re.compile(r"\bCF-\d+\b", re.IGNORECASE)
 _CLAUSE_CODE_RE = re.compile(r"\b[A-Z]{2,8}-\d{2,3}(?:-[A-Z0-9]{1,6})?\b", re.IGNORECASE)
+_VN_CLARIFICATION_RE = re.compile(r"(?:^|[\W_])(?:làm[\s_-]+rõ|lam[\s_-]+ro)(?:$|[\W_])")
+_SCOPE_FIELD_ALIASES: tuple[str, ...] = (
+    "6_Scopes_Normalized",
+    "Scope",
+    "6_scopes",
+    "Scope_6D",
+    "Policy_Scope",
+    "6D_Scope",
+    "Matched_Scope",
+)
+_ROLE_SCOPE_PRIORITY_ALIASES: tuple[str, ...] = (
+    "6_Scopes_Normalized",
+    "6_scopes",
+    "Scope",
+    "Scope_6D",
+    "Policy_Scope",
+    "6D_Scope",
+    "Matched_Scope",
+)
+_EMPTY_FIELD_SENTINELS: frozenset[str] = frozenset(
+    {"none", "null", "n/a", "na", "[]", "()", "{}"}
+)
 _ISO_DATE_RE = re.compile(r"(?<!\d)(\d{4})-(\d{2})-(\d{2})(?!\d)")
 _VN_DATE_RE = re.compile(r"(?<!\d)(\d{1,2})[/-](\d{1,2})[/-](\d{4})(?!\d)")
 _POLICY_FAMILY_RE = re.compile(r"\b(POL-00[1-3])\b", re.IGNORECASE)
@@ -232,6 +256,24 @@ def _parse_id_field(raw: object | None) -> tuple[str, ...]:
     return _parse_id_list(str(raw))
 
 
+def _parse_critical_field_ids(raw: object | None) -> tuple[str, ...]:
+    """Parse gold critical field IDs from scalars, delimited strings, or JSON lists."""
+    if raw is None:
+        return ()
+    if isinstance(raw, (list, tuple, set)):
+        collected: list[str] = []
+        for item in raw:
+            collected.extend(_parse_critical_field_ids(item))
+        return tuple(dict.fromkeys(collected))
+    text = str(raw).strip()
+    if not text or text.lower() in _EMPTY_FIELD_SENTINELS:
+        return ()
+    cf_hits = [m.group(0).upper() for m in _CF_ID_RE.finditer(text)]
+    if cf_hits:
+        return tuple(dict.fromkeys(cf_hits))
+    return _parse_id_list(text)
+
+
 def _is_locked_row(row: Mapping[str, object]) -> bool:
     for key in (
         "Question_VN",
@@ -242,6 +284,7 @@ def _is_locked_row(row: Mapping[str, object]) -> bool:
         "gold_passage_ids",
         "Passage_ID",
         "passage_id",
+        "expected_action",
         "Expected_Behavior",
         "expected_behavior",
     ):
@@ -379,15 +422,16 @@ def _parse_id_list(raw: str | None) -> tuple[str, ...]:
     if not raw:
         return ()
     text = raw.strip()
-    if not text:
+    if not text or text.lower() in _EMPTY_FIELD_SENTINELS:
         return ()
     pas_hits = [m.group(0).upper() for m in _PASSAGE_ID_RE.finditer(text)]
     if pas_hits:
         return tuple(dict.fromkeys(pas_hits))
     parts = [
-        p.strip(" ()[]{}.,:'\"")
-        for p in re.split(r"[;,\s|/]+", text)
-        if p.strip(" ()[]{}.,:'\"")
+        cleaned
+        for tok in re.split(r"[;,\s|/]+", text)
+        if (cleaned := tok.strip(" ()[]{}.,:'\""))
+        and cleaned.lower() not in _EMPTY_FIELD_SENTINELS
     ]
     return tuple(dict.fromkeys(parts))
 
@@ -464,6 +508,67 @@ def _parse_applicability_subset(raw: object | None) -> tuple[bool | None, tuple[
         return bool_val, ()
     ids = _parse_id_list(raw_str)
     return (True, ids) if ids else (None, ())
+
+
+def _resolve_scope_value(row: Mapping[str, object], *, default_scope: str) -> str:
+    """Resolve the highest-priority non-empty structured 6D scope string from a case row."""
+    for scope_alias in _SCOPE_FIELD_ALIASES:
+        raw_scope_val = _row_get_raw(row, scope_alias)
+        if raw_scope_val is not None:
+            parsed_scope = _parse_scope_field(raw_scope_val, default_scope="")
+            if parsed_scope:
+                return parsed_scope
+    return default_scope
+
+
+def _extract_role_from_parsed_scope(scope: str) -> str | None:
+    for part in scope.split(";"):
+        if ":" in part:
+            k, v = part.split(":", 1)
+        elif "=" in part:
+            k, v = part.split("=", 1)
+        else:
+            continue
+        if k.strip().lower() == "role" and v.strip():
+            return v.strip()
+    return None
+
+
+def _extract_role_from_scope_fields(row: Mapping[str, object], scope: str) -> object | None:
+    """Extract role from nested/parsed 6_scopes or structured scope fields as fallback."""
+    for alias in _ROLE_SCOPE_PRIORITY_ALIASES:
+        raw_val = _row_get_raw(row, alias)
+        if raw_val is None:
+            continue
+        if isinstance(raw_val, Mapping):
+            nested_role = _row_get_raw(raw_val, "role", "user_role", "actor_role", "audience")
+            if nested_role is not None:
+                return nested_role
+        parsed = _parse_scope_field(raw_val, default_scope="")
+        extracted = _extract_role_from_parsed_scope(parsed)
+        if extracted:
+            return extracted
+    return _extract_role_from_parsed_scope(scope)
+
+
+def _has_nonempty_role_value(raw_role: object | None) -> bool:
+    if raw_role is None:
+        return False
+    if isinstance(raw_role, (list, tuple, set)):
+        return any(
+            (cleaned := str(item).strip()) and cleaned.lower() not in _EMPTY_FIELD_SENTINELS
+            for item in raw_role
+        )
+    cleaned = str(raw_role).strip()
+    return bool(cleaned) and cleaned.lower() not in _EMPTY_FIELD_SENTINELS
+
+
+def _resolve_eval_role(row: Mapping[str, object], scope: str) -> UserRole:
+    """Resolve explicit top-level role, falling back to 6_scopes.role when absent/empty."""
+    raw_role = _row_get_raw(row, "Role", "User_Role", "Actor_Role", "Audience")
+    if _has_nonempty_role_value(raw_role):
+        return _parse_csv_role(raw_role)
+    return _parse_csv_role(_extract_role_from_scope_fields(row, scope))
 
 
 def _parse_csv_role(raw_role: object | None) -> UserRole:
@@ -747,19 +852,27 @@ _NON_ANSWERABLE_ACTION_MARKERS: tuple[str, ...] = (
 )
 
 
+def _has_clarification_marker(raw: str | None) -> bool:
+    """Return True when raw action/behavior expresses clarification (EN or VN)."""
+    if not raw:
+        return False
+    normalized = unicodedata.normalize("NFC", raw).casefold()
+    if "clarification" in normalized or "clarify" in normalized:
+        return True
+    return bool(_VN_CLARIFICATION_RE.search(normalized))
+
+
 def _infer_expected_behavior(raw: str | None) -> tuple[str, bool]:
-    upper = (raw or "").strip().upper()
+    upper = unicodedata.normalize("NFC", raw or "").strip().upper()
     if "REFUSED" in upper or "OUT_OF_SCOPE" in upper:
         return "REFUSED_OUT_OF_SCOPE", False
     if any(tok in upper for tok in _NON_ANSWERABLE_ACTION_MARKERS):
         return "HOLD", False
-    if any(
+    if _has_clarification_marker(raw) or any(
         tok in upper
         for tok in (
             "HOLD",
             "CONFLICT",
-            "CLARIFY",
-            "CLARIFICATION",
             "DAT05",
             "DAT_05",
             "STALE",
@@ -798,33 +911,43 @@ def _resolve_policy_family(
     return RubricPolicyFamily.POL_001
 
 
+def _classify_status_text(raw: str) -> RubricExpectedStatus | None:
+    cleaned = unicodedata.normalize("NFC", raw).strip().upper()
+    if not cleaned:
+        return None
+    if cleaned in {s.value for s in RubricExpectedStatus}:
+        return RubricExpectedStatus(cleaned)
+    if "LOCAL_REFERRAL" in cleaned or "REFER" in cleaned or "ESCALAT" in cleaned:
+        return RubricExpectedStatus.LOCAL_REFERRAL
+    if "REFUSED" in cleaned or "OUT_OF_SCOPE" in cleaned or any(
+        tok in cleaned for tok in _NON_ANSWERABLE_ACTION_MARKERS
+    ):
+        return RubricExpectedStatus.HOLD
+    if _has_clarification_marker(raw):
+        return RubricExpectedStatus.CLARIFICATION_REQUIRED
+    if any(
+        tok in cleaned
+        for tok in (
+            "HOLD",
+            "CONFLICT",
+            "STALE",
+            "DAT05",
+            "DAT_05",
+        )
+    ):
+        return RubricExpectedStatus.HOLD
+    return None
+
+
 def _normalize_expected_status(
     raw_expected_status: str | None,
     raw_expected_behavior: str | None,
 ) -> RubricExpectedStatus:
-    if raw_expected_status:
-        cleaned = raw_expected_status.strip().upper()
-        if cleaned in {s.value for s in RubricExpectedStatus}:
-            return RubricExpectedStatus(cleaned)
-    upper = (raw_expected_behavior or "").upper()
-    if "LOCAL_REFERRAL" in upper or "REFER" in upper or "ESCALAT" in upper:
-        return RubricExpectedStatus.LOCAL_REFERRAL
-    if "CLARIFICATION" in upper or "CLARIFY" in upper:
-        return RubricExpectedStatus.CLARIFICATION_REQUIRED
-    if any(
-        tok in upper
-        for tok in (
-            "HOLD",
-            "CONFLICT",
-            "REFUSED",
-            "OUT_OF_SCOPE",
-            "STALE",
-            "DAT05",
-            "DAT_05",
-            *_NON_ANSWERABLE_ACTION_MARKERS,
-        )
-    ):
-        return RubricExpectedStatus.HOLD
+    for candidate in (raw_expected_status, raw_expected_behavior):
+        if candidate:
+            resolved = _classify_status_text(candidate)
+            if resolved is not None:
+                return resolved
     return RubricExpectedStatus.ANSWERED
 
 
@@ -929,25 +1052,13 @@ def load_eval_cases_from_csv(csv_path: str | Path) -> LoadedEvalDataset:
                     "as_of_date",
                 )
             )
-            scope = (
-                "company:SN;branch:all;role:all;"
-                "customer_category:all;product:all;transaction_scope:all"
+            scope = _resolve_scope_value(
+                row,
+                default_scope=(
+                    "company:SN;branch:all;role:all;"
+                    "customer_category:all;product:all;transaction_scope:all"
+                ),
             )
-            for scope_alias in (
-                "6_Scopes_Normalized",
-                "Scope",
-                "6_scopes",
-                "Scope_6D",
-                "Policy_Scope",
-                "6D_Scope",
-                "Matched_Scope",
-            ):
-                raw_scope_val = _row_get_raw(row, scope_alias)
-                if raw_scope_val is not None:
-                    parsed_scope = _parse_scope_field(raw_scope_val, default_scope="")
-                    if parsed_scope:
-                        scope = parsed_scope
-                        break
             gold_passages = _parse_id_list(
                 _row_get(
                     row,
@@ -960,21 +1071,35 @@ def load_eval_cases_from_csv(csv_path: str | Path) -> LoadedEvalDataset:
                 or None
             )
             raw_expected_behavior = (
-                _row_get(row, "Expected_Behavior", "expected_action", "expected_outcome") or None
+                _row_get(row, "expected_action", "Expected_Behavior", "expected_outcome") or None
             )
-            if not gold_passages and raw_expected_behavior:
-                gold_passages = tuple(
-                    dict.fromkeys(m.upper() for m in _PASSAGE_ID_RE.findall(raw_expected_behavior))
+            if not gold_passages:
+                for text_candidate in (
+                    raw_expected_behavior,
+                    _row_get(row, "Expected_Behavior", "expected_outcome") or None,
+                ):
+                    if text_candidate:
+                        extracted = tuple(
+                            dict.fromkeys(
+                                m.upper() for m in _PASSAGE_ID_RE.findall(text_candidate)
+                            )
+                        )
+                        if extracted:
+                            gold_passages = extracted
+                            break
+            gold_cfs = _parse_critical_field_ids(
+                _row_get_raw(
+                    row,
+                    "gold_critical_fields",
+                    "Gold_Critical_Field_IDs",
+                    "critical_field_ids",
+                    "Critical_Field_ID",
                 )
-            gold_cfs = _parse_id_list(
-                _row_get(row, "Critical_Field_ID", "Gold_Critical_Field_IDs") or None
             )
             gold_version = (
                 _row_get(row, "Document_Version_ID", "Gold_Version") or None
             )
-            role = _parse_csv_role(
-                _row_get_raw(row, "Role", "User_Role", "Actor_Role", "Audience")
-            )
+            role = _resolve_eval_role(row, scope)
             in_recall_subset, subset_ids = _parse_applicability_subset(
                 _row_get_raw(
                     row,
@@ -1059,7 +1184,11 @@ def load_eval_cases_from_json(json_path: str | Path) -> LoadedEvalDataset:
         if not question:
             skipped += 1
             continue
-        role = _parse_csv_role(_row_get_raw(item, "role", "user_role", "actor_role", "audience"))
+        scope = _resolve_scope_value(
+            item,
+            default_scope="company:SN;branch:all;role:all",
+        )
+        role = _resolve_eval_role(item, scope)
         case_id = (
             _row_get(item, "case_id", "task_id", "challenge_id", "id") or f"ROW-{total:03d}"
         )
@@ -1084,7 +1213,7 @@ def load_eval_cases_from_json(json_path: str | Path) -> LoadedEvalDataset:
         if not gold_ids and subset_ids:
             gold_ids = subset_ids
         raw_expected_behavior = (
-            _row_get(item, "expected_behavior", "expected_action", "expected_outcome") or "ANSWER"
+            _row_get(item, "expected_action", "expected_behavior", "expected_outcome") or "ANSWER"
         ).upper()
         expected_behavior, inferred_answerable = _infer_expected_behavior(raw_expected_behavior)
         is_ans_raw = _row_get_raw(item, "is_answerable")
@@ -1134,25 +1263,20 @@ def load_eval_cases_from_json(json_path: str | Path) -> LoadedEvalDataset:
                         "as_of_date",
                     )
                 ),
-                scope=_parse_scope_field(
-                    _row_get_raw(
-                        item,
-                        "scope",
-                        "matched_scope",
-                        "6_scopes",
-                        "scope_6d",
-                        "policy_scope",
-                        "6d_scope",
-                    ),
-                    default_scope="company:SN;branch:all;role:all",
-                ),
+                scope=scope,
                 gold_passage_ids=gold_ids,
                 forbidden_passage_ids=_parse_id_field(
                     _row_get_raw(item, "forbidden_passage_ids")
                 ),
                 gold_version=_row_get(item, "gold_version", "document_version_id") or None,
-                gold_critical_field_ids=_parse_id_field(
-                    _row_get_raw(item, "gold_critical_field_ids", "critical_field_id")
+                gold_critical_field_ids=_parse_critical_field_ids(
+                    _row_get_raw(
+                        item,
+                        "gold_critical_fields",
+                        "gold_critical_field_ids",
+                        "critical_field_ids",
+                        "critical_field_id",
+                    )
                 ),
                 expected_behavior=(
                     expected_behavior if is_ans_raw is None else raw_expected_behavior
