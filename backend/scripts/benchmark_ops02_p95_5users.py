@@ -11,6 +11,7 @@ import math
 import statistics
 import sys
 import time
+from collections.abc import Sequence
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -274,8 +275,11 @@ class _BenchRetrievalPort:
         self,
         user: AuthenticatedUser,
         spec: HybridQuerySpec,
+        *,
+        db: object | None = None,
+        query_embedding: Sequence[float] | None = None,
     ) -> list[PassageSummary]:
-        _ = user
+        _ = (user, db, query_embedding)
         t0 = time.perf_counter()
         try:
             await asyncio.sleep(0.002)
@@ -644,6 +648,28 @@ def _parse_stage_timings_header(headers: httpx.Headers | None) -> dict[str, floa
     return timings
 
 
+_THROTTLING_GATEWAY_MARKERS: tuple[str, ...] = (
+    "429",
+    "rate_limit",
+    "rate limit",
+    "too many requests",
+)
+
+
+def _is_fail_closed_throttling_hold(status_val: str, hold_reason: object) -> bool:
+    """Return True when an HTTP 200 hold stems from LLM throttling or a tripped breaker."""
+    if status_val not in {AnswerStatus.HOLD.value, AnswerStatus.HOLD_AND_REFER.value}:
+        return False
+    if not isinstance(hold_reason, str) or not hold_reason.strip():
+        return False
+    lowered = hold_reason.lower()
+    if "llm_circuit_open" in lowered:
+        return True
+    return "llm_gateway_error" in lowered and any(
+        marker in lowered for marker in _THROTTLING_GATEWAY_MARKERS
+    )
+
+
 async def _run_http_benchmark(
     cases: list[WorkloadCase],
     *,
@@ -695,6 +721,9 @@ async def _run_http_benchmark(
 
             latency_s = time.perf_counter() - req_start
             status_val = str(body.get("status", AnswerStatus.HOLD.value))
+            throttled = throttled or _is_fail_closed_throttling_hold(
+                status_val, body.get("hold_reason")
+            )
             calls = int(body.get("llm_calls_used", 0) or 0)
             citations = body.get("citations") or []
             max_chars = max(
@@ -819,6 +848,7 @@ def _summarize_results(
         mode == "http" and total_calls > 0 and total_in_tok == 0 and total_out_tok == 0
     )
     http_failures_ok = mode != "http" or failed_cnt == 0
+    http_throttling_ok = mode != "http" or throttled_cnt == 0
     p95_passed = p95_s <= float(settings.OPS_LATENCY_P95_SECONDS)
 
     limits_ok = (
@@ -830,6 +860,7 @@ def _summarize_results(
         and truncation_cnt == 0
         and telemetry_complete
         and http_failures_ok
+        and http_throttling_ok
     )
     ops02_passed = p95_passed and limits_ok
 
@@ -882,6 +913,8 @@ def _summarize_results(
             "max_output_tokens_limit": settings.LLM_MAX_OUTPUT_TOKENS,
             "silent_truncation_count": truncation_cnt,
             "telemetry_complete": telemetry_complete,
+            "http_failures_ok": http_failures_ok,
+            "http_throttling_ok": http_throttling_ok,
             "all_limits_passed": limits_ok,
         },
         "cost": {
@@ -943,7 +976,9 @@ def render_markdown_report(summary: dict[str, Any]) -> str:
             f"- Output tokens: `{lim['max_output_tokens_observed']} <= "
             f"{lim['max_output_tokens_limit']}`",
             f"- Silent truncation: `{lim['silent_truncation_count']}` | "
-            f"Telemetry complete: `{lim['telemetry_complete']}` -> "
+            f"Telemetry complete: `{lim['telemetry_complete']}` | "
+            f"HTTP failures OK: `{lim.get('http_failures_ok', True)}` | "
+            f"HTTP throttling OK: `{lim.get('http_throttling_ok', True)}` -> "
             f"**{'PASS' if lim['all_limits_passed'] else 'FAIL'}**",
             "",
             "## 5. Chi Phí & Hạn Mức Tháng (`OPS 02` / `OPS 08`)",
