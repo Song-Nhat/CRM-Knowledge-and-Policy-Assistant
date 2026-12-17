@@ -67,6 +67,9 @@ export default function AppShell({ children }: { children: ReactNode }) {
   const [emergencyStatus, setEmergencyStatus] = useState<EmergencyDisableState | null>(null);
   const [emergencyCheckFailed, setEmergencyCheckFailed] = useState(false);
   const isLoggingOutRef = useRef(false);
+  const emergencyInFlightRef = useRef<Promise<void> | null>(null);
+  const emergencyInFlightIsForcedRef = useRef(false);
+  const lastEmergencyFetchAtRef = useRef<number>(0);
 
   const title = ROUTE_TITLES[pathname] ?? "SongNhat CKPA";
   const canAccessAdmin = Boolean(profile?.roles?.some((role) => ADMIN_NAV_ROLES.has(role)));
@@ -102,28 +105,51 @@ export default function AppShell({ children }: { children: ReactNode }) {
     if (!authReady || !hasToken) {
       setEmergencyStatus(null);
       setEmergencyCheckFailed(false);
+      emergencyInFlightRef.current = null;
+      emergencyInFlightIsForcedRef.current = false;
+      lastEmergencyFetchAtRef.current = 0;
       return;
     }
     let cancelled = false;
-    const refreshEmergency = async () => {
-      try {
-        const state = await getEmergencyDisableState();
-        if (!cancelled) {
-          setEmergencyStatus(state);
-          setEmergencyCheckFailed(false);
-        }
-      } catch {
-        if (!cancelled) {
-          setEmergencyCheckFailed(true);
-        }
+    let latestSeq = 0;
+    const refreshEmergency = (force = false): Promise<void> => {
+      if (!force && Date.now() - lastEmergencyFetchAtRef.current < 5_000) {
+        return Promise.resolve();
       }
+      if (emergencyInFlightRef.current && (!force || emergencyInFlightIsForcedRef.current)) {
+        return emergencyInFlightRef.current;
+      }
+      const seq = ++latestSeq;
+      let request: Promise<void> | null = null;
+      request = (async () => {
+        try {
+          const state = await getEmergencyDisableState();
+          if (!cancelled && seq === latestSeq) {
+            lastEmergencyFetchAtRef.current = Date.now();
+            setEmergencyStatus(state);
+            setEmergencyCheckFailed(false);
+          }
+        } catch {
+          if (!cancelled && seq === latestSeq) {
+            setEmergencyCheckFailed(true);
+          }
+        } finally {
+          if (emergencyInFlightRef.current === request) {
+            emergencyInFlightRef.current = null;
+            emergencyInFlightIsForcedRef.current = false;
+          }
+        }
+      })();
+      emergencyInFlightRef.current = request;
+      emergencyInFlightIsForcedRef.current = force;
+      return request;
     };
-    void refreshEmergency();
-    const onFocus = () => void refreshEmergency();
-    const onEmergencyChanged = () => void refreshEmergency();
+    void refreshEmergency(true);
+    const onFocus = () => void refreshEmergency(false);
+    const onEmergencyChanged = () => void refreshEmergency(true);
     const onVisibilityChange = () => {
       if (document.visibilityState === "visible") {
-        void refreshEmergency();
+        void refreshEmergency(false);
       }
     };
     window.addEventListener("focus", onFocus);
@@ -131,6 +157,8 @@ export default function AppShell({ children }: { children: ReactNode }) {
     document.addEventListener("visibilitychange", onVisibilityChange);
     return () => {
       cancelled = true;
+      emergencyInFlightRef.current = null;
+      emergencyInFlightIsForcedRef.current = false;
       window.removeEventListener("focus", onFocus);
       window.removeEventListener("ckpa-emergency-change", onEmergencyChanged);
       document.removeEventListener("visibilitychange", onVisibilityChange);
