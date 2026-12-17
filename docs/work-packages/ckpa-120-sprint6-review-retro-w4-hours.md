@@ -1,14 +1,14 @@
 # BIÊN BẢN SPRINT 6 REVIEW, RETROSPECTIVE & QUYẾT TOÁN GIỜ CÔNG TUẦN 4 (`CKPA-120`)
 
 - **Mã Jira:** `CKPA-120` (`G2-AC08` — `[G2][Scrum] Sprint 6 Review, Giờ W4 & Retro G2`) | **Parent Epic:** `CKPA-85` (`[G2][WP04-05]`)
-- **Phụ thuộc đầu vào:** `CKPA-91..119` (G2 Sign-off / Hồ sơ tiền thẩm định `CKPA-118`, PR Purchaser `#113` `618e8d4` & `#114` `8f2c48c`), `CKPA-183` (`Done`), GitHub Issue `#108` (`CLOSED`), `CKPA-184` (tách `BUG-05` sang Tiền G3)
-- **Mở khóa (Unlocks):** Đóng `CKPA-120` & phối hợp `[P1]` hoàn tất `CKPA-119` để chuyển tag `v0.3.0-g2-supervised` trên baseline `main @ 05afd7c` (`v0.3.7.8-g2-rc`) và khởi động Pilot G3 (`CKPA-121`)
+- **Phụ thuộc đầu vào:** `CKPA-91..119` (`Done` — G2 Sign-off `CKPA-119`, Purchaser PR `#113` `618e8d4`, PR `#114` `60a9d68f` & PR `#115` `a526f061` đã **`MERGED`** lên `main`), `CKPA-183` (`Done`), GitHub Issue `#108` (`CLOSED`), `CKPA-184` (tách `BUG-05` sang Tiền G3 / Sprint 7)
+- **Mở khóa (Unlocks):** Đóng `CKPA-120 -> Done`, đóng Epic `CKPA-85 -> Done`, Complete Sprint 6 và mở cổng chuyển tiếp Pilot G3 (`CKPA-121`) trên baseline `v0.3.0-g2-supervised` (`05afd7ca` / `v0.3.7.8-g2-rc`)
 - **Truy vết RFP:** Mục 10 (*Week 4 & holiday shift `2027-01-01 -> 2027-01-04`*), Mục 11 (*Hours by role and week*, `<= 8h/ngày`, `<= 40h/tuần`, SoD), Scrum Guide 2020
 - **Người lập / Assignee (`CKPA-120`):** `[S1]` Hoàng Tiến *(Named Lead / Scrum Master)* | **Reporter / Nghiệm thu:** `[P1]` Vắn Mỹ Vân *(Purchaser Sponsor / PO)*
 - **Collaborators:** Toàn bộ `10` thành viên (`P1`–`P5`, `S1`–`S5`)
 - **Ngày lập & nộp hồ sơ:** `2026-12-18` (`Asia/Ho_Chi_Minh`)
-- **Baseline đối chiếu:** Build `main @ 05afd7c` (`v0.3.7.8-g2-rc` đóng băng cho G2) | Build `develop @ 0ad62fb` *(đã merge 6 PR `#110`–`#115` + `60eaf15`)* | Purchaser `main @ 618e8d4` & `PR #114` (`8f2c48c`) | `REPO-SEALED @ 3d9f7066` (`Errata v2.2`)
-- **Trạng thái văn kiện:** **`SUBMITTED_BY_S1 — PENDING_PO_ACCEPTANCE` (`[P1]` review & chuyển `CKPA-120 -> Done`)**
+- **Baseline đối chiếu:** Build `main @ 05afd7ca` (`v0.3.7.8-g2-rc` / tag `v0.3.0-g2-supervised` đóng băng cho G2) | Build `main @ 8b4ac34d` (`PR #116`, tag `v0.3.8-g3-rc`) | Purchaser `main @ a526f061` (`PR #114` `60a9d68f` & `PR #115` `a526f061` **`MERGED`**) | `REPO-SEALED @ 3d9f7066` (`Errata v2.2`)
+- **Trạng thái văn kiện:** **`APPROVED_BY_PO — CLOSED` (`[P1]` Vắn Mỹ Vân duyệt `APPROVED` ngày `2026-12-18`, đóng `CKPA-120 -> Done`)**
 
 ---
 
@@ -20,7 +20,7 @@ Toàn bộ `3` giai đoạn triển khai trong Sprint 6 (`98h + 104h + 40h = 242
 | :--- | :--- | :--- |
 | **Giai đoạn 1 (`98h`)** — *Workspace, Lifecycle, Ops & Legal Prep* | `CKPA-91..98`, `CKPA-100`, `CKPA-101`, `CKPA-103`, `CKPA-109` | **Hoàn tất:** Đóng băng RC kiểm định trên Build `main @ 05afd7c` (`v0.3.7.8-g2-rc`); hoàn tất gói pháp lý/AI `CKPA-103` & `OPTION_O1_ENABLED = False`. |
 | **Giai đoạn 2 (`104h`)** — *Independent Eval & Swarming* | `CKPA-99`, `CKPA-102`, `CKPA-104..108`, `CKPA-110`, `CKPA-118` | **Hoàn tất trên `Errata v2.2` (`3d9f7066`):** Đạt `100 Sealed = 95.00%`, `80 Challenges = 95.31%`, **`0` lỗi Critical Control**; `[P2]`/`[P3]` (`CKPA-107`/`108`) đạt `100%` đối soát & `[P4]` (`CKPA-110`) Fallback Drill `100%`. |
-| **Giai đoạn 3 (`40h`)** — *Đào tạo, `DEL 02/03`, `CKPA-119`, `CKPA-120`* | `CKPA-111..117`, `CKPA-119`, `CKPA-120` | **Hoàn tất hồ sơ trừ ký chốt cuối:** Purchaser **PR #113** (`Written Risk Acceptance v2.5` & `DEL 03` `CKPA-115`) đã **`MERGED`** lên `main @ 618e8d4`; **PR #114** (`CKPA-119`, `8f2c48c`) đã được `[P1]` ký ban hành (`SIGNED_APPROVED`, CI `2/2 SUCCESS`, chờ review/merge); nộp **`CKPA-120`** bằng biên bản này. |
+| **Giai đoạn 3 (`40h`)** — *Đào tạo, `DEL 02/03`, `CKPA-119`, `CKPA-120`* | `CKPA-111..117`, `CKPA-119`, `CKPA-120` | **Hoàn tất 100% (`30/30` Done):** Purchaser **PR #113** (`618e8d4`), **PR #114** (`CKPA-119`, `60a9d68f`) và **PR #115** (`develop -> main`, `a526f061`) đều đã **`MERGED`** (CI Purchaser Repo Guardrails `PASS`); tag `v0.3.0-g2-supervised` đã gắn trên `05afd7ca`; `[P1]` đã nghiệm thu **`APPROVED`** cho **`CKPA-120`** ngày `2026-12-18`. |
 | **QA Audit & Ổn định hóa hậu G2** (`CKPA-183` / `#108`) | PR `#110`–`#115`, `60eaf15`, `0ad62fb` → `develop`; tách `BUG-05` → `CKPA-184` | **`CKPA-183` = `Done`, Issue `#108` = `CLOSED`:** Trên `develop` (`0ad62fb` / `3ffe726`), Backend PG16+Redis7+ONNX **`875 passed, 0 failed, 0 skipped`**, Worker tuần tự PG16 **`46 passed, 0 failed, 0 skipped`**, Playwright **`20/20 passed`**, live isolated `OPS 07`/`08` **`PASS`**, CI **`12/12` `SUCCESS`**. Việc chạy live `OPS 02` (`BUG-05`) đủ TPM đã tách sang **`CKPA-184`** (`To Do`, Epic G3 `CKPA-121`). |
 
 ---
@@ -31,7 +31,7 @@ Toàn bộ `3` giai đoạn triển khai trong Sprint 6 (`98h + 104h + 40h = 242
 
 | Vai trò | Thành viên | Phía RFP | Tasks phụ trách trong G2 (`CKPA-91..120`) | GĐ 1 (h) | GĐ 2 (h) | GĐ 3 (h) | Tổng W4 (h) | Trạng thái & Đối chiếu trần `40h/tuần` |
 | :---: | :--- | :--- | :--- | :---: | :---: | :---: | :---: | :--- |
-| **`P1`** | Vắn Mỹ Vân | Purchaser | `CKPA-118` (8h), `CKPA-119` (6h) | 0 | 8 | 6 | **14h** | Đạt (`14h <= 40h`); đã nộp PR `#114` (`CKPA-119`) |
+| **`P1`** | Vắn Mỹ Vân | Purchaser | `CKPA-118` (8h), `CKPA-119` (6h) | 0 | 8 | 6 | **14h** | Đạt (`14h <= 40h`); đã `Done` 100%, PR `#114`/`#115` **`MERGED`** (`a526f061`) |
 | **`P2`** | Trương Đình Hữu Tài | Purchaser | `CKPA-95` (6h), `CKPA-107` (14h), `CKPA-112` (4h) | 6 | 14 | 4 | **24h** | Đạt (`24h <= 40h`); đã `Done` 100% |
 | **`P3`** | Trần Chí Kha | Purchaser | `CKPA-96` (6h), `CKPA-108` (14h), `CKPA-111` (4h), `CKPA-117` (4h) | 6 | 14 | 8 | **28h** | Đạt (`28h <= 40h`); đã `Done` 100% + merge PR `#113` |
 | **`P4`** | Ngô Thị Trà My | Purchaser | `CKPA-93`/`109` (12h), `CKPA-110` (14h), `CKPA-113` (4h) | 12 | 14 | 4 | **30h** | Đạt (`30h <= 40h`); đã `Done` 100% |
@@ -89,4 +89,4 @@ Toàn bộ `3` giai đoạn triển khai trong Sprint 6 (`98h + 104h + 40h = 242
 | Vai trò | Họ và tên | Trạng thái | Ngày (`UTC+7`) |
 | :--- | :--- | :---: | :---: |
 | **`[S1]` Named Lead / Scrum Master** *(Assignee `CKPA-120`)* | **Hoàng Tiến** | **`SIGNED_SUBMITTED`** *(Nộp Sprint 6 Review, Sổ giờ `242h` W4, Lịch `2027-01-04` & Retro G2)* | `2026-12-18` |
-| **`[P1]` Purchaser Sponsor / PO** *(Reporter `CKPA-120`)* | **Vắn Mỹ Vân** | **`PENDING_PO_ACCEPTANCE`** *(Chờ `[P1]` rà soát & chuyển `CKPA-120 -> Done`)* | `____-__-__` |
+| **`[P1]` Purchaser Sponsor / PO** *(Reporter `CKPA-120`)* | **Vắn Mỹ Vân** | **`APPROVED`** *(Nghiệm thu toàn bộ `CKPA-120`, phê duyệt đóng `CKPA-120`/`CKPA-85`/Sprint 6 trên Jira; ghi nhận bảo lưu `CKPA-184` Tiền G3, `DEL 05` `CKPA-39` và tách Waiver sang `CKPA-133`)* | `2026-12-18` |
