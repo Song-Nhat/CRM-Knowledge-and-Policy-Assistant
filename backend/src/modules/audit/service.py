@@ -103,6 +103,8 @@ _CRITICAL_FIELD_CSV_HEADERS: tuple[str, ...] = (
     "currency",
     "approval_role",
     "time_limit",
+    "exception_condition",
+    "required_documents",
     "source_clause",
     "scope",
     "audience",
@@ -172,6 +174,25 @@ def _sanitize_csv_cell(value: str | None) -> str:
     return value
 
 
+def _redact_pii_text(value: str | None) -> str | None:
+    """Defensively redact suspected PII from free-text OPS 08 export fields (SEC 02)."""
+    if not value:
+        return value
+    scan = scan_query_for_pii(value)
+    return scan.redacted_preview if scan.has_suspected_pii else value
+
+
+def _redact_pii_value(value: Any) -> Any:
+    """Recursively redact suspected PII from nested JSON structures in OPS 08 export."""
+    if isinstance(value, str):
+        return _redact_pii_text(value)
+    if isinstance(value, list):
+        return [_redact_pii_value(item) for item in value]
+    if isinstance(value, dict):
+        return {str(_redact_pii_text(str(k)) or k): _redact_pii_value(v) for k, v in value.items()}
+    return value
+
+
 class AuditService:
     """Provides access-controlled audit logs and full-lifecycle cost telemetry."""
 
@@ -237,13 +258,33 @@ class AuditService:
         )
 
     async def build_open_export_manifest_async(
-        self, db: AsyncSession | None = None
+        self,
+        db: AsyncSession | None = None,
+        current_user: AuthenticatedUser | None = None,
     ) -> OpenExportResponse:
         """Describe open non-proprietary export bundle with live DB record counts (OPS 08 / G4)."""
         if db is None:
             return self.build_open_export_manifest()
-        passage_count = int((await db.execute(select(func.count(Passage.id)))).scalar_one() or 0)
-        cf_count = int((await db.execute(select(func.count(CriticalField.id)))).scalar_one() or 0)
+        is_full_exit_role = (
+            current_user is None or bool(current_user.roles & _OPEN_EXIT_FULL_ROLES)
+        )
+        if is_full_exit_role:
+            passage_count = int(
+                (await db.execute(select(func.count(Passage.id)))).scalar_one() or 0
+            )
+            cf_count = int(
+                (await db.execute(select(func.count(CriticalField.id)))).scalar_one() or 0
+            )
+        else:
+            assert current_user is not None
+            passage_audiences = (await db.execute(select(Passage.audience))).scalars().all()
+            passage_count = sum(
+                1 for aud in passage_audiences if check_policy_audience(current_user, [aud])
+            )
+            cf_audiences = (await db.execute(select(CriticalField.audience))).scalars().all()
+            cf_count = sum(
+                1 for aud in cf_audiences if check_policy_audience(current_user, [aud])
+            )
         referral_count = int(
             (await db.execute(select(func.count(LocalReferral.id)))).scalar_one() or 0
         )
@@ -1045,6 +1086,8 @@ class AuditService:
                 _sanitize_csv_cell(cf.currency),
                 _sanitize_csv_cell(cf.approval_role),
                 _sanitize_csv_cell(cf.time_limit),
+                _sanitize_csv_cell(cf.exception_condition),
+                _sanitize_csv_cell(cf.required_documents),
                 _sanitize_csv_cell(cf.source_clause),
                 _sanitize_csv_cell(cf.scope),
                 _sanitize_csv_cell(cf.audience),
@@ -1092,14 +1135,14 @@ class AuditService:
                 "owner_role": r.owner_role,
                 "target_owner": r.target_owner,
                 "policy_family": r.policy_family,
-                "question_summary": r.question_summary,
-                "minimal_context": dict(r.minimal_context or {}),
-                "hold_reason": r.hold_reason,
+                "question_summary": _redact_pii_text(r.question_summary),
+                "minimal_context": _redact_pii_value(dict(r.minimal_context or {})),
+                "hold_reason": _redact_pii_text(r.hold_reason),
                 "status": r.status,
-                "owner_response": r.owner_response,
+                "owner_response": _redact_pii_text(r.owner_response),
                 "owner_responded_at": _dt_iso(r.owner_responded_at),
                 "responded_by": r.responded_by,
-                "resolution_note": r.resolution_note,
+                "resolution_note": _redact_pii_text(r.resolution_note),
                 "closed_at": _dt_iso(r.closed_at),
                 "closed_by": r.closed_by,
                 "created_at": _dt_iso(r.created_at),
@@ -1112,9 +1155,9 @@ class AuditService:
                 "task_id": fb.task_id,
                 "answer_package_id": fb.answer_package_id,
                 "reporter_id": fb.reporter_id,
-                "reason": fb.reason,
-                "unanswered_topic": fb.unanswered_topic,
-                "comment": fb.comment,
+                "reason": _redact_pii_text(fb.reason),
+                "unanswered_topic": _redact_pii_text(fb.unanswered_topic),
+                "comment": _redact_pii_text(fb.comment),
                 "candidate_status": fb.candidate_status,
                 "auto_applied": bool(fb.auto_applied),
                 "created_at": _dt_iso(fb.created_at),

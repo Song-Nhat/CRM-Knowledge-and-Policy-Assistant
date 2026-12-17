@@ -64,8 +64,7 @@ async def export_open_handover_manifest(
     ),
 ) -> OpenExportResponse:
     """Export open non-proprietary dataset metadata supporting exit without lock-in (OPS 08)."""
-    _ = current_user
-    return await service.build_open_export_manifest_async(db)
+    return await service.build_open_export_manifest_async(db, current_user=current_user)
 
 
 @router.get("/export-open/bundle")

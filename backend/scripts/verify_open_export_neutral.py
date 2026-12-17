@@ -6,8 +6,96 @@ import hashlib
 import io
 import json
 import pathlib
+import stat
 import sys
 import zipfile
+
+MAX_ENTRY_BYTES = 50 * 1024 * 1024
+MAX_TOTAL_UNCOMPRESSED_BYTES = 200 * 1024 * 1024
+_READ_CHUNK_BYTES = 64 * 1024
+
+
+def _preflight_zip_infos(zf: zipfile.ZipFile) -> tuple[list[str], set[str]]:
+    """Inspect ZipInfo central-directory metadata before reading any entry payload."""
+    errors: list[str] = []
+    seen_names: set[str] = set()
+    total_uncompressed_bytes = 0
+
+    for info in zf.infolist():
+        name = info.filename
+        raw_name = getattr(info, "orig_filename", name)
+        candidates = (
+            (name, raw_name)
+            if isinstance(raw_name, str) and raw_name != name
+            else (name,)
+        )
+        if not name or any("\x00" in cand for cand in candidates):
+            errors.append(f"Invalid empty or NUL ZIP entry name: {name!r}.")
+            continue
+        if any(cand.startswith(("/", "\\")) for cand in candidates):
+            errors.append(f"{name}: absolute path is forbidden in ZIP archive.")
+        if any("\\" in cand for cand in candidates):
+            errors.append(f"{name}: backslash is forbidden in ZIP archive.")
+        if any(":" in cand for cand in candidates):
+            errors.append(f"{name}: drive letter or colon is forbidden in ZIP archive.")
+        if any(".." in cand.replace("\\", "/").split("/") for cand in candidates):
+            errors.append(f"{name}: path traversal ('..') is forbidden in ZIP archive.")
+
+        if name in seen_names:
+            errors.append(f"{name}: duplicate ZIP entry is forbidden.")
+        seen_names.add(name)
+
+        mode = info.external_attr >> 16
+        if stat.S_ISLNK(mode):
+            errors.append(f"{name}: symlink entry is forbidden in ZIP archive.")
+
+        if info.file_size < 0 or info.file_size > MAX_ENTRY_BYTES:
+            errors.append(
+                f"{name}: uncompressed size {info.file_size} exceeds limit "
+                f"({MAX_ENTRY_BYTES} bytes)."
+            )
+        else:
+            total_uncompressed_bytes += info.file_size
+
+    if total_uncompressed_bytes > MAX_TOTAL_UNCOMPRESSED_BYTES:
+        errors.append(
+            f"Cumulative uncompressed ZIP size {total_uncompressed_bytes} exceeds limit "
+            f"({MAX_TOTAL_UNCOMPRESSED_BYTES} bytes)."
+        )
+
+    return errors, seen_names
+
+
+def _read_zip_entry_bounded(
+    zf: zipfile.ZipFile,
+    name: str,
+    *,
+    remaining_budget: int,
+) -> bytes:
+    """Validate ZipInfo metadata via getinfo and stream payload under strict size caps."""
+    info = zf.getinfo(name)
+    if stat.S_ISLNK(info.external_attr >> 16):
+        raise ValueError(f"{name}: symlink entry is forbidden in ZIP archive.")
+    cap = min(MAX_ENTRY_BYTES, remaining_budget)
+    if info.file_size < 0 or info.file_size > cap:
+        raise ValueError(
+            f"{name}: uncompressed size {info.file_size} exceeds allowed budget ({cap} bytes)."
+        )
+
+    chunks: list[bytes] = []
+    total_read = 0
+    with zf.open(info, "r") as handle:
+        while True:
+            chunk = handle.read(_READ_CHUNK_BYTES)
+            if not chunk:
+                break
+            total_read += len(chunk)
+            if total_read > cap:
+                raise ValueError(
+                    f"{name}: decompressed stream exceeds allowed budget ({cap} bytes)."
+                )
+            chunks.append(chunk)
+    return b"".join(chunks)
 
 
 def verify_open_export_zip(zip_path: pathlib.Path) -> tuple[bool, dict[str, object]]:
@@ -22,7 +110,14 @@ def verify_open_export_zip(zip_path: pathlib.Path) -> tuple[bool, dict[str, obje
 
     try:
         with zipfile.ZipFile(zip_path, "r") as zf:
-            names = set(zf.namelist())
+            preflight_errors, names = _preflight_zip_infos(zf)
+            if preflight_errors:
+                return False, {
+                    "status": "FAIL",
+                    "zip_path": str(zip_path),
+                    "errors": preflight_errors,
+                }
+
             if "manifest.json" not in names:
                 return False, {
                     "status": "FAIL",
@@ -30,9 +125,14 @@ def verify_open_export_zip(zip_path: pathlib.Path) -> tuple[bool, dict[str, obje
                     "errors": ["manifest.json missing from ZIP archive."],
                 }
 
+            remaining_budget = MAX_TOTAL_UNCOMPRESSED_BYTES
             try:
-                manifest = json.loads(zf.read("manifest.json").decode("utf-8"))
-            except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                manifest_raw = _read_zip_entry_bounded(
+                    zf, "manifest.json", remaining_budget=remaining_budget
+                )
+                remaining_budget -= len(manifest_raw)
+                manifest = json.loads(manifest_raw.decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
                 return False, {
                     "status": "FAIL",
                     "zip_path": str(zip_path),
@@ -118,7 +218,12 @@ def verify_open_export_zip(zip_path: pathlib.Path) -> tuple[bool, dict[str, obje
                     errors.append(f"{path}: listed in manifest.json but missing from ZIP.")
                     continue
 
-                raw = zf.read(path)
+                try:
+                    raw = _read_zip_entry_bounded(zf, path, remaining_budget=remaining_budget)
+                except ValueError as exc:
+                    errors.append(str(exc))
+                    continue
+                remaining_budget -= len(raw)
                 actual_bytes = len(raw)
                 if actual_bytes != expected_bytes:
                     errors.append(

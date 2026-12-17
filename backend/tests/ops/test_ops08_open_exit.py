@@ -7,6 +7,7 @@ import csv
 import hashlib
 import io
 import json
+import stat
 import subprocess
 import sys
 import zipfile
@@ -25,6 +26,11 @@ if str(_BACKEND_DIR) not in sys.path:
     sys.path.insert(0, str(_BACKEND_DIR))
 
 from scripts.ops08_open_exit_export import _EXPORT_TABLES, _AsyncSessionAdapter  # noqa: E402
+from scripts.verify_open_export_neutral import (  # noqa: E402
+    MAX_ENTRY_BYTES,
+    MAX_TOTAL_UNCOMPRESSED_BYTES,
+    verify_open_export_zip,
+)
 from src.db import Base, get_db  # noqa: E402
 from src.main import app  # noqa: E402
 from src.modules.audit.models import AuditLog  # noqa: E402
@@ -281,11 +287,12 @@ async def test_ops08_rbac_for_export_open_and_bundle() -> None:
                 headers = _bearer_headers(role)
                 r_manifest = await client.get("/api/v1/audit/export-open", headers=headers)
                 assert r_manifest.status_code == 200, role
-                assert r_manifest.json()["record_counts"] == {
-                    "passages": 2,
-                    "critical_fields": 2,
-                    "referrals": 1,
-                }
+                expected_counts = (
+                    {"passages": 2, "critical_fields": 2, "referrals": 1}
+                    if role in (UserRole.ADMINISTRATOR, UserRole.PRIVACY_SECURITY_OWNER)
+                    else {"passages": 1, "critical_fields": 1, "referrals": 1}
+                )
+                assert r_manifest.json()["record_counts"] == expected_counts
 
                 r_bundle = await client.get("/api/v1/audit/export-open/bundle", headers=headers)
                 assert r_bundle.status_code == 200, role
@@ -554,3 +561,300 @@ def test_audit_service_validate_token_budget_delegates_to_shared_guard() -> None
 
     with pytest.raises(QuotaExceeded, match="input token cap exceeded"):
         svc.validate_token_budget(input_tokens=5500, instruction_tokens=600, output_tokens=100)
+
+
+@pytest.mark.asyncio
+async def test_ops08_critical_fields_csv_includes_exception_and_required_documents() -> None:
+    """REV-08: critical_fields.csv exports exception_condition and required_documents sanitized."""
+    session = _create_seeded_session()
+    cf_public = session.get(CriticalField, "CF-PUBLIC")
+    assert cf_public is not None
+    cf_public.exception_condition = "=VIP_EXCEPTION(A1)"
+    cf_public.required_documents = "+Phieu de xuat; Hop dong B2B"
+    cf_admin = session.get(CriticalField, "CF-ADMIN-ONLY")
+    assert cf_admin is not None
+    cf_admin.exception_condition = "Can giam doc duyet"
+    cf_admin.required_documents = None
+    session.commit()
+
+    async def _override_get_db() -> AsyncIterator[_AsyncSessionAdapter]:
+        yield _AsyncSessionAdapter(session)
+
+    app.dependency_overrides[get_db] = _override_get_db
+    try:
+        async with AsyncClient(
+            transport=ASGITransport(app=app), base_url="http://test"
+        ) as client:
+            resp = await client.get(
+                "/api/v1/audit/export-open/bundle",
+                headers=_bearer_headers(UserRole.ADMINISTRATOR),
+            )
+            assert resp.status_code == 200
+            with zipfile.ZipFile(io.BytesIO(resp.content), "r") as zf:
+                reader = csv.DictReader(
+                    io.StringIO(zf.read("critical_fields.csv").decode("utf-8"), newline="")
+                )
+                assert reader.fieldnames is not None
+                assert "exception_condition" in reader.fieldnames
+                assert "required_documents" in reader.fieldnames
+                assert len(reader.fieldnames) == 19
+                rows_by_id = {row["id"]: row for row in reader}
+
+                assert rows_by_id["CF-PUBLIC"]["exception_condition"] == "'=VIP_EXCEPTION(A1)"
+                assert (
+                    rows_by_id["CF-PUBLIC"]["required_documents"]
+                    == "'+Phieu de xuat; Hop dong B2B"
+                )
+                assert rows_by_id["CF-ADMIN-ONLY"]["exception_condition"] == "Can giam doc duyet"
+                assert rows_by_id["CF-ADMIN-ONLY"]["required_documents"] == ""
+    finally:
+        app.dependency_overrides.clear()
+        session.close()
+
+
+@pytest.mark.asyncio
+async def test_ops08_export_redacts_pii_in_referrals_and_feedback_jsonl() -> None:
+    """LOW-01: OPS 08 export defensively redacts PII in referrals and feedback JSONL."""
+    session = _create_seeded_session()
+    ref = session.get(LocalReferral, "REF-01")
+    assert ref is not None
+    ref.question_summary = "Khach 0901234567 hoi muc chiet khau"
+    ref.hold_reason = "HOLD_ANS06 lien he 0912345678 hoac CCCD 079099001234"
+    ref.minimal_context = {
+        "scope": "company:SN",
+        "customer_email": "khach.vip@example.com",
+        "notes": ["Goi 0987654321", {"tax_id": "001099001122"}],
+    }
+    ref.owner_response = "Phan hoi gui mail audit.person@example.com"
+    ref.resolution_note = "Da xu ly qua so +84901234567"
+
+    fb = session.get(FeedbackCandidate, "FB-01")
+    assert fb is not None
+    fb.unanswered_topic = "Chinh sach cho khach@example.com"
+    fb.comment = "Can bo sung, SDT 0908887776 CCCD 123456789"
+    session.commit()
+
+    async def _override_get_db() -> AsyncIterator[_AsyncSessionAdapter]:
+        yield _AsyncSessionAdapter(session)
+
+    app.dependency_overrides[get_db] = _override_get_db
+    try:
+        async with AsyncClient(
+            transport=ASGITransport(app=app), base_url="http://test"
+        ) as client:
+            resp = await client.get(
+                "/api/v1/audit/export-open/bundle",
+                headers=_bearer_headers(UserRole.POLICY_OWNER),
+            )
+            assert resp.status_code == 200
+            with zipfile.ZipFile(io.BytesIO(resp.content), "r") as zf:
+                ref_raw = zf.read("referrals.jsonl").decode("utf-8")
+                fb_raw = zf.read("feedback_candidates.jsonl").decode("utf-8")
+
+                for raw_pii in (
+                    "0901234567",
+                    "0912345678",
+                    "079099001234",
+                    "khach.vip@example.com",
+                    "0987654321",
+                    "001099001122",
+                    "audit.person@example.com",
+                    "+84901234567",
+                    "khach@example.com",
+                    "0908887776",
+                    "123456789",
+                ):
+                    assert raw_pii not in ref_raw
+                    assert raw_pii not in fb_raw
+
+                ref_obj = json.loads(ref_raw.splitlines()[0])
+                assert ref_obj["target_owner"] == "policy_owner@songnhat.vn"
+                assert "[REDACTED_PHONE]" in ref_obj["question_summary"]
+                assert ref_obj["hold_reason"].startswith("HOLD_ANS06")
+                assert "[REDACTED_PHONE]" in ref_obj["hold_reason"]
+                assert "[REDACTED_ID]" in ref_obj["hold_reason"]
+                assert ref_obj["minimal_context"]["customer_email"] == "[REDACTED_EMAIL]"
+                assert ref_obj["minimal_context"]["notes"][0] == "Goi [REDACTED_PHONE]"
+                assert ref_obj["minimal_context"]["notes"][1]["tax_id"] == "[REDACTED_ID]"
+                assert "[REDACTED_EMAIL]" in ref_obj["owner_response"]
+                assert "[REDACTED_PHONE]" in ref_obj["resolution_note"]
+
+                fb_obj = json.loads(fb_raw.splitlines()[0])
+                assert fb_obj["unanswered_topic"] == "Chinh sach cho [REDACTED_EMAIL]"
+                assert "[REDACTED_PHONE]" in fb_obj["comment"]
+                assert "[REDACTED_ID]" in fb_obj["comment"]
+    finally:
+        app.dependency_overrides.clear()
+        session.close()
+
+
+def _write_minimal_manifest_zip(
+    zip_path: Path,
+    extra_entries: list[tuple[zipfile.ZipInfo | str, bytes]],
+    *,
+    corrupt_manifest: bool = False,
+) -> None:
+    payload = b"rows\n1\n"
+    manifest = {
+        "schema_version": "2.0",
+        "format": "open_zip_utf8_csv_jsonl",
+        "timezone": "Asia/Ho_Chi_Minh",
+        "exported_at_vn": "2026-01-01T00:00:00+07:00",
+        "exported_by_role": "administrator",
+        "o1_customer_records_excluded": True,
+        "audit_logs_included": False,
+        "files": [
+            {
+                "path": "passages.csv",
+                "format": "csv",
+                "rows": 1,
+                "bytes": len(payload),
+                "sha256": hashlib.sha256(payload).hexdigest(),
+            }
+        ],
+    }
+    manifest_bytes = b"{not-json" if corrupt_manifest else json.dumps(manifest).encode("utf-8")
+    with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("manifest.json", manifest_bytes)
+        zf.writestr("passages.csv", payload)
+        for name_or_info, data in extra_entries:
+            if isinstance(name_or_info, zipfile.ZipInfo):
+                zf.writestr(name_or_info, data)
+            else:
+                entry_info = zipfile.ZipInfo("placeholder", date_time=(2026, 1, 1, 0, 0, 0))
+                entry_info.filename = name_or_info
+                entry_info.compress_type = zipfile.ZIP_DEFLATED
+                zf.writestr(entry_info, data)
+
+
+@pytest.mark.parametrize(
+    "unsafe_name",
+    [
+        "../evil.txt",
+        "nested/../../evil.txt",
+        "foo\\..\\bar.txt",
+        "/etc/passwd",
+        "\\Windows\\win.ini",
+        "C:evil.txt",
+        "D:\\evil.txt",
+    ],
+)
+def test_verify_open_export_neutral_rejects_path_traversal_before_reading(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    unsafe_name: str,
+) -> None:
+    """SEC MED-02: reject traversal, absolute paths, and drive letters before payload reads."""
+    bad_zip = tmp_path / "traversal.zip"
+    _write_minimal_manifest_zip(bad_zip, [(unsafe_name, b"evil")], corrupt_manifest=True)
+
+    def _forbid_open(*_args: object, **_kwargs: object) -> object:
+        raise AssertionError("ZipFile.open must not be called when preflight metadata fails.")
+
+    def _forbid_read(*_args: object, **_kwargs: object) -> object:
+        raise AssertionError("ZipFile.read must not be called when preflight metadata fails.")
+
+    monkeypatch.setattr(zipfile.ZipFile, "open", _forbid_open)
+    monkeypatch.setattr(zipfile.ZipFile, "read", _forbid_read)
+
+    passed, report = verify_open_export_zip(bad_zip)
+    assert passed is False
+    assert report["status"] == "FAIL"
+    errors = report["errors"]
+    assert isinstance(errors, list) and errors
+    normalized_name = unsafe_name.replace("\\", "/")
+    assert any(unsafe_name in str(err) or normalized_name in str(err) for err in errors)
+
+
+def test_verify_open_export_neutral_rejects_relative_backslash_before_reading(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """SEC MED-02: reject relative backslash ZIP entries (e.g. sub\\file.txt) before reading."""
+    bad_zip = tmp_path / "backslash.zip"
+    _write_minimal_manifest_zip(bad_zip, [("sub\\file.txt", b"data")], corrupt_manifest=True)
+
+    def _forbid_open(*_args: object, **_kwargs: object) -> object:
+        raise AssertionError("ZipFile.open must not be called when backslash entry exists.")
+
+    def _forbid_read(*_args: object, **_kwargs: object) -> object:
+        raise AssertionError("ZipFile.read must not be called when backslash entry exists.")
+
+    monkeypatch.setattr(zipfile.ZipFile, "open", _forbid_open)
+    monkeypatch.setattr(zipfile.ZipFile, "read", _forbid_read)
+
+    passed, report = verify_open_export_zip(bad_zip)
+    assert passed is False
+    assert report["status"] == "FAIL"
+    errors = report["errors"]
+    assert isinstance(errors, list) and errors
+    assert any("backslash" in str(err).lower() for err in errors)
+
+
+def test_verify_open_export_neutral_rejects_symlink_before_reading(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """SEC MED-02: reject symlink ZipInfo entries before reading any payload."""
+    symlink_zip = tmp_path / "symlink.zip"
+    sym_info = zipfile.ZipInfo("leak_link")
+    sym_info.external_attr = (stat.S_IFLNK | 0o777) << 16
+    _write_minimal_manifest_zip(symlink_zip, [(sym_info, b"/etc/passwd")], corrupt_manifest=True)
+
+    def _forbid_open(*_args: object, **_kwargs: object) -> object:
+        raise AssertionError("ZipFile.open must not be called when symlink entry exists.")
+
+    monkeypatch.setattr(zipfile.ZipFile, "open", _forbid_open)
+
+    passed, report = verify_open_export_zip(symlink_zip)
+    assert passed is False
+    assert report["status"] == "FAIL"
+    errors = report["errors"]
+    assert isinstance(errors, list) and errors
+    assert any("symlink" in str(err).lower() for err in errors)
+
+
+def test_verify_open_export_neutral_rejects_zip_bomb_entry_and_total_caps(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """SEC MED-02: reject oversized entry (>50MB) and cumulative archive (>200MB) before reading."""
+    # 1) Single entry exceeding MAX_ENTRY_BYTES (50 MiB)
+    entry_bomb_zip = tmp_path / "entry_bomb.zip"
+    oversized_payload = b"\x00" * (MAX_ENTRY_BYTES + 1)
+    _write_minimal_manifest_zip(
+        entry_bomb_zip,
+        [("bomb.bin", oversized_payload)],
+        corrupt_manifest=True,
+    )
+
+    # 2) Multiple entries under MAX_ENTRY_BYTES with total > MAX_TOTAL_UNCOMPRESSED_BYTES
+    total_bomb_zip = tmp_path / "total_bomb.zip"
+    chunk_size = 45 * 1024 * 1024
+    assert chunk_size <= MAX_ENTRY_BYTES
+    assert chunk_size * 5 > MAX_TOTAL_UNCOMPRESSED_BYTES
+    chunk_payload = b"\x00" * chunk_size
+    _write_minimal_manifest_zip(
+        total_bomb_zip,
+        [(f"chunk_{idx}.bin", chunk_payload) for idx in range(5)],
+        corrupt_manifest=True,
+    )
+
+    def _forbid_open(*_args: object, **_kwargs: object) -> object:
+        raise AssertionError("ZipFile.open must not be called on ZIP bomb preflight failure.")
+
+    monkeypatch.setattr(zipfile.ZipFile, "open", _forbid_open)
+
+    passed_entry, report_entry = verify_open_export_zip(entry_bomb_zip)
+    assert passed_entry is False
+    assert report_entry["status"] == "FAIL"
+    entry_errors = report_entry["errors"]
+    assert isinstance(entry_errors, list) and entry_errors
+    assert any("exceeds limit" in str(err) for err in entry_errors)
+
+    passed_total, report_total = verify_open_export_zip(total_bomb_zip)
+    assert passed_total is False
+    assert report_total["status"] == "FAIL"
+    total_errors = report_total["errors"]
+    assert isinstance(total_errors, list) and total_errors
+    assert any("Cumulative uncompressed ZIP size" in str(err) for err in total_errors)
