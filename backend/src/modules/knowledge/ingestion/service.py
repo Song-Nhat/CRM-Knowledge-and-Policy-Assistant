@@ -280,6 +280,7 @@ class IngestionService:
                 validated=validated,
             )
         batch_id = uuid4().hex
+        indexed_doc_versions: set[str] = set()
         applied_rows, changed_sources = await self._apply_authoritative_rows(
             db,
             source_type=source_type,
@@ -287,6 +288,7 @@ class IngestionService:
             batch_id=batch_id,
             batch_timestamp=effective_batch_timestamp,
             validated=validated,
+            indexed_doc_versions_out=indexed_doc_versions,
         )
         for document_version_id, policy_version_id in changed_sources:
             await self._change_impact.record_impact(
@@ -360,6 +362,7 @@ class IngestionService:
             batch_id=batch_id,
             applied_rows=applied_rows,
             quarantined_rows=report.quarantined_rows,
+            indexed_document_version_ids=indexed_doc_versions,
         )
         return report
 
@@ -371,14 +374,24 @@ class IngestionService:
         batch_id: str,
         applied_rows: int,
         quarantined_rows: int,
+        indexed_document_version_ids: Iterable[str] = (),
     ) -> int:
         """Best-effort enqueue semantic delta indexing for changed passage document versions."""
         t0 = time.perf_counter()
         dispatched = 0
-        doc_version_ids = list(
-            dict.fromkeys(
-                dv_id for dv_id, _ in changed_sources if dv_id and source_type == "passages"
+        doc_version_ids = (
+            list(
+                dict.fromkeys(
+                    dv_id
+                    for dv_id in (
+                        *(dv_id for dv_id, _ in changed_sources),
+                        *indexed_document_version_ids,
+                    )
+                    if dv_id and dv_id.strip()
+                )
             )
+            if source_type == "passages"
+            else []
         )
         if (
             doc_version_ids
@@ -1173,6 +1186,7 @@ class IngestionService:
         batch_id: str,
         batch_timestamp: datetime,
         validated: _ValidatedBatch,
+        indexed_doc_versions_out: set[str] | None = None,
     ) -> tuple[int, set[tuple[str, str | None]]]:
         """Apply accepted rows, preserve quarantined LKG, and reconcile full-snapshot omissions."""
         quarantined_ids = {
@@ -1398,6 +1412,14 @@ class IngestionService:
                     )
                     existing_by_id[record_id] = updated_row
                 updated_values = self._authoritative_source_values(updated_row)
+                if (
+                    indexed_doc_versions_out is not None
+                    and source_type == "passages"
+                    and (previous_values is None or previous_values != updated_values)
+                    and isinstance(updated_row.document_version_id, str)
+                    and updated_row.document_version_id.strip()
+                ):
+                    indexed_doc_versions_out.add(updated_row.document_version_id)
                 if previous_values is not None and previous_values != updated_values:
                     if previous_document_version_id:
                         changed_sources.add(

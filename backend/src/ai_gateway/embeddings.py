@@ -6,6 +6,7 @@ import asyncio
 import logging
 import math
 import os
+from urllib.parse import urlparse
 
 import httpx
 
@@ -29,21 +30,49 @@ def get_embedding_circuit_breaker() -> CircuitBreaker:
     return _EMBEDDING_CIRCUIT_BREAKER
 
 
-def _resolve_embedding_api_key() -> str:
-    return (
-        settings.EMBEDDING_API_KEY.strip()
-        or os.getenv("EMBEDDING_API_KEY", "").strip()
-        or os.getenv("OPENAI_API_KEY", "").strip()
-        or settings.LLM_API_KEY.strip()
+def _is_openai_embedding_compatible_url(raw_url: str) -> bool:
+    """Return True when the URL is empty (default OpenAI) or targets api.openai.com."""
+    cleaned = raw_url.strip()
+    if not cleaned:
+        return True
+    candidate = cleaned if "://" in cleaned else f"https://{cleaned}"
+    host = (urlparse(candidate).hostname or "").lower()
+    return host == "api.openai.com"
+
+
+def _has_explicit_embedding_base_url() -> bool:
+    return bool(
+        settings.EMBEDDING_BASE_URL.strip()
+        or os.getenv("EMBEDDING_BASE_URL", "").strip()
+        or os.getenv("EMBEDDING_API_BASE", "").strip()
     )
 
 
+def _resolve_embedding_api_key() -> str:
+    explicit_or_openai = (
+        settings.EMBEDDING_API_KEY.strip()
+        or os.getenv("EMBEDDING_API_KEY", "").strip()
+        or os.getenv("OPENAI_API_KEY", "").strip()
+    )
+    if explicit_or_openai:
+        return explicit_or_openai
+    if _has_explicit_embedding_base_url() or (
+        _is_openai_embedding_compatible_url(_resolve_embedding_base_url())
+        and _is_openai_embedding_compatible_url(settings.LLM_BASE_URL)
+    ):
+        return settings.LLM_API_KEY.strip()
+    return ""
+
+
 def _resolve_embedding_base_url() -> str:
+    llm_base = settings.LLM_BASE_URL.strip()
+    compatible_llm_base = llm_base if _is_openai_embedding_compatible_url(llm_base) else ""
     raw = (
         settings.EMBEDDING_BASE_URL.strip()
         or os.getenv("EMBEDDING_BASE_URL", "").strip()
+        or os.getenv("EMBEDDING_API_BASE", "").strip()
         or os.getenv("OPENAI_BASE_URL", "").strip()
-        or settings.LLM_BASE_URL.strip()
+        or compatible_llm_base
         or DEFAULT_EMBEDDING_BASE_URL
     )
     return raw.rstrip("/")

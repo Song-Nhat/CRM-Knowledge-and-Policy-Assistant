@@ -15,6 +15,7 @@ from collections.abc import Callable
 from datetime import datetime
 from datetime import time as dt_time
 from typing import Any
+from urllib.parse import urlparse
 from uuid import uuid4
 from zoneinfo import ZoneInfo
 
@@ -149,6 +150,49 @@ def _local_embedding(text_value: str, *, dim: int) -> list[float]:
     return [v / norm for v in values]
 
 
+def _is_openai_embedding_compatible_url(raw_url: str) -> bool:
+    """Return True when the URL is empty (default OpenAI) or targets api.openai.com."""
+    cleaned = raw_url.strip()
+    if not cleaned:
+        return True
+    candidate = cleaned if "://" in cleaned else f"https://{cleaned}"
+    host = (urlparse(candidate).hostname or "").lower()
+    return host == "api.openai.com"
+
+
+def _resolve_embedding_base_url() -> str:
+    llm_base = os.getenv("LLM_BASE_URL", "").strip()
+    compatible_llm_base = llm_base if _is_openai_embedding_compatible_url(llm_base) else ""
+    raw = (
+        os.getenv("EMBEDDING_BASE_URL", "").strip()
+        or os.getenv("EMBEDDING_API_BASE", "").strip()
+        or os.getenv("OPENAI_BASE_URL", "").strip()
+        or compatible_llm_base
+        or "https://api.openai.com/v1"
+    )
+    return raw.rstrip("/")
+
+
+def _resolve_embedding_api_key() -> str:
+    explicit_or_openai = (
+        os.getenv("EMBEDDING_API_KEY", "").strip()
+        or os.getenv("OPENAI_API_KEY", "").strip()
+    )
+    if explicit_or_openai:
+        return explicit_or_openai
+    explicit_base = bool(
+        os.getenv("EMBEDDING_BASE_URL", "").strip()
+        or os.getenv("EMBEDDING_API_BASE", "").strip()
+    )
+    llm_base = os.getenv("LLM_BASE_URL", "").strip()
+    if explicit_base or (
+        _is_openai_embedding_compatible_url(_resolve_embedding_base_url())
+        and _is_openai_embedding_compatible_url(llm_base)
+    ):
+        return os.getenv("LLM_API_KEY", "").strip()
+    return ""
+
+
 def _generate_embeddings(
     text_values: list[str], *, dim: int = 1536
 ) -> tuple[list[list[float]], str]:
@@ -167,19 +211,15 @@ def _generate_embeddings(
             f"local-deterministic-sha256-{dim}",
         )
 
-    api_key = (
-        os.getenv("EMBEDDING_API_KEY")
-        or os.getenv("OPENAI_API_KEY")
-        or os.getenv("LLM_API_KEY")
-        or ""
-    ).strip()
+    api_key = _resolve_embedding_api_key()
     if not api_key:
-        raise RuntimeError(
-            "Embedding indexing requires EMBEDDING_API_KEY, OPENAI_API_KEY, "
-            "LLM_API_KEY, or explicit EMBEDDING_PROVIDER=local in non-production."
+        raise WorkerPermanentError(
+            "Embedding indexing requires EMBEDDING_API_KEY, OPENAI_API_KEY, or LLM_API_KEY "
+            "with an OpenAI-compatible EMBEDDING_BASE_URL (or explicit EMBEDDING_PROVIDER=local "
+            "in non-production)."
         )
 
-    api_base = (os.getenv("EMBEDDING_API_BASE") or "https://api.openai.com/v1").rstrip("/")
+    api_base = _resolve_embedding_base_url()
     model = os.getenv("EMBEDDING_MODEL", "text-embedding-3-small")
     batch_size = int(os.getenv("EMBEDDING_BATCH_SIZE", "64"))
     if batch_size < 1:
