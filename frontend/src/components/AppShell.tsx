@@ -56,6 +56,8 @@ const ROUTE_TITLES: Record<string, string> = {
   "/admin/users": "Tài khoản & Phân quyền RBAC",
 };
 
+const EMERGENCY_POLL_INTERVAL_MS = 15_000;
+
 export default function AppShell({ children }: { children: ReactNode }) {
   const pathname = usePathname() || "/";
   const router = useRouter();
@@ -69,7 +71,6 @@ export default function AppShell({ children }: { children: ReactNode }) {
   const isLoggingOutRef = useRef(false);
   const emergencyInFlightRef = useRef<Promise<void> | null>(null);
   const emergencyInFlightIsForcedRef = useRef(false);
-  const lastEmergencyFetchAtRef = useRef<number>(0);
 
   const title = ROUTE_TITLES[pathname] ?? "SongNhat CKPA";
   const canAccessAdmin = Boolean(profile?.roles?.some((role) => ADMIN_NAV_ROLES.has(role)));
@@ -107,15 +108,15 @@ export default function AppShell({ children }: { children: ReactNode }) {
       setEmergencyCheckFailed(false);
       emergencyInFlightRef.current = null;
       emergencyInFlightIsForcedRef.current = false;
-      lastEmergencyFetchAtRef.current = 0;
+      return;
+    }
+    if (typeof window === "undefined" || typeof document === "undefined") {
       return;
     }
     let cancelled = false;
     let latestSeq = 0;
+    let pollIntervalId: number | null = null;
     const refreshEmergency = (force = false): Promise<void> => {
-      if (!force && Date.now() - lastEmergencyFetchAtRef.current < 5_000) {
-        return Promise.resolve();
-      }
       if (emergencyInFlightRef.current && (!force || emergencyInFlightIsForcedRef.current)) {
         return emergencyInFlightRef.current;
       }
@@ -125,7 +126,6 @@ export default function AppShell({ children }: { children: ReactNode }) {
         try {
           const state = await getEmergencyDisableState();
           if (!cancelled && seq === latestSeq) {
-            lastEmergencyFetchAtRef.current = Date.now();
             setEmergencyStatus(state);
             setEmergencyCheckFailed(false);
           }
@@ -144,12 +144,34 @@ export default function AppShell({ children }: { children: ReactNode }) {
       emergencyInFlightIsForcedRef.current = force;
       return request;
     };
+    const stopPolling = () => {
+      if (pollIntervalId !== null) {
+        window.clearInterval(pollIntervalId);
+        pollIntervalId = null;
+      }
+    };
+    const startPolling = () => {
+      if (pollIntervalId !== null || document.visibilityState !== "visible") {
+        return;
+      }
+      pollIntervalId = window.setInterval(() => {
+        if (document.visibilityState === "visible") {
+          void refreshEmergency(false);
+        }
+      }, EMERGENCY_POLL_INTERVAL_MS);
+    };
+
     void refreshEmergency(true);
+    startPolling();
+
     const onFocus = () => void refreshEmergency(false);
     const onEmergencyChanged = () => void refreshEmergency(true);
     const onVisibilityChange = () => {
       if (document.visibilityState === "visible") {
+        startPolling();
         void refreshEmergency(false);
+      } else {
+        stopPolling();
       }
     };
     window.addEventListener("focus", onFocus);
@@ -157,6 +179,7 @@ export default function AppShell({ children }: { children: ReactNode }) {
     document.addEventListener("visibilitychange", onVisibilityChange);
     return () => {
       cancelled = true;
+      stopPolling();
       emergencyInFlightRef.current = null;
       emergencyInFlightIsForcedRef.current = false;
       window.removeEventListener("focus", onFocus);

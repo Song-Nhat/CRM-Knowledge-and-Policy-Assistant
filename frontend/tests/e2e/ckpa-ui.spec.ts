@@ -1696,3 +1696,82 @@ test("Admin Users (/admin/users): lists DB users, creates user, checks SoD & sof
   await page.goto("/admin/users");
   await expect(page.getByTestId("admin-users-forbidden")).toBeVisible();
 });
+
+test("NEW-01 & SEC MED-03: AppShell refreshes immediately on visibilitychange and polls every 15s only while visible", async ({
+  page,
+}) => {
+  await page.clock.install();
+  await seedAuthSession(page);
+
+  let emergencyPollCount = 0;
+  let emergencyDisabled = false;
+  await page.route("**/api/v1/admin/emergency-disable", async (route) => {
+    emergencyPollCount += 1;
+    await route.fulfill({
+      json: {
+        disabled: emergencyDisabled,
+        reason: emergencyDisabled ? "Tạm khóa định kỳ từ tab khác" : null,
+        fallback_mode: emergencyDisabled ? "manual_search_and_referral" : "normal",
+        actor_id: emergencyDisabled ? "s5-ngoc-duy" : null,
+        updated_at_vn: emergencyDisabled ? "2026-12-08T02:50:00+07:00" : null,
+        source: "redis",
+      },
+    });
+  });
+
+  await page.goto("/chat");
+  await expect(page.getByTestId("topbar-system-status")).toHaveText("Đã xác thực nguồn");
+  expect(emergencyPollCount).toBe(1);
+
+  // Immediately (<5s after mount) toggle hidden -> visible: NEW-01 ensures immediate refresh with no 5s cooldown
+  emergencyDisabled = true;
+  await page.evaluate(() => {
+    Object.defineProperty(document, "visibilityState", {
+      configurable: true,
+      get: () => "hidden",
+    });
+    document.dispatchEvent(new Event("visibilitychange"));
+    Object.defineProperty(document, "visibilityState", {
+      configurable: true,
+      get: () => "visible",
+    });
+    document.dispatchEvent(new Event("visibilitychange"));
+  });
+  await expect(page.getByTestId("topbar-system-status")).toHaveText("Đang tạm khóa khẩn cấp");
+  expect(emergencyPollCount).toBe(2);
+
+  // Periodic 15s polling while visible picks up updates without focus/event
+  emergencyDisabled = false;
+  await page.clock.runFor(15_000);
+  await expect(page.getByTestId("topbar-system-status")).toHaveText("Đã xác thực nguồn");
+  expect(emergencyPollCount).toBe(3);
+
+  // Hide document -> periodic polling stops cleanly across 30s
+  await page.evaluate(() => {
+    Object.defineProperty(document, "visibilityState", {
+      configurable: true,
+      get: () => "hidden",
+    });
+    document.dispatchEvent(new Event("visibilitychange"));
+  });
+  await page.clock.runFor(30_000);
+  expect(emergencyPollCount).toBe(3);
+
+  // Return to visible -> immediate check and 15s polling resumes
+  emergencyDisabled = true;
+  await page.evaluate(() => {
+    Object.defineProperty(document, "visibilityState", {
+      configurable: true,
+      get: () => "visible",
+    });
+    document.dispatchEvent(new Event("visibilitychange"));
+  });
+  await expect(page.getByTestId("topbar-system-status")).toHaveText("Đang tạm khóa khẩn cấp");
+  await expect(page.getByTestId("emergency-disable-banner")).toContainText(
+    "Tạm khóa định kỳ từ tab khác"
+  );
+  expect(emergencyPollCount).toBe(4);
+
+  await page.clock.runFor(15_000);
+  await expect.poll(() => emergencyPollCount).toBe(5);
+});
