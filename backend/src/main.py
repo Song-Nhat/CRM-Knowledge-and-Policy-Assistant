@@ -78,6 +78,7 @@ _ONNX_PREWARM_STATE: dict[str, object] = {"status": "not_started", "prewarmed": 
 async def lifespan(_application: FastAPI) -> AsyncIterator[None]:
     """Verify SEC 06/04 locks and pre-warm offline ONNX retrieval before readiness."""
     global _ONNX_PREWARM_STATE
+    _configure_logging()
     settings.verify_sec06_test_prod_isolation()
     _ONNX_PREWARM_STATE = {"status": "disabled", "prewarmed": 0}
     if settings.LOCAL_ONNX_RETRIEVAL_ENABLED:
@@ -137,6 +138,39 @@ _NETWORK_ERRNOS: frozenset[int] = frozenset(
     if code is not None
 )
 logger = logging.getLogger("ckpa.http")
+_HEALTH_200_LOG_RE = re.compile(r'"?GET /health(?:\?[^"\s]*)?(?:\s+HTTP/[^"\s]+)?"?\s+200\b')
+
+
+class _HealthAccessLogFilter(logging.Filter):
+    """Drop successful GET /health 200 access records while keeping errors and /ready."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        return not bool(_HEALTH_200_LOG_RE.search(record.getMessage()))
+
+
+def _resolve_log_level(raw_level: object) -> int:
+    """Resolve a logging level from config with safe fallback to INFO."""
+    name = str(raw_level or "INFO").strip().upper()
+    candidate = getattr(logging, name, None)
+    return candidate if isinstance(candidate, int) else logging.INFO
+
+
+def _configure_logging() -> None:
+    """Configure root/ckpa logging and health access-log filtering idempotently."""
+    level = _resolve_log_level(getattr(settings, "LOG_LEVEL", "INFO"))
+    root = logging.getLogger()
+    if not root.handlers:
+        handler = logging.StreamHandler()
+        handler.setFormatter(
+            logging.Formatter("%(asctime)s %(levelname)s %(name)s %(message)s")
+        )
+        root.addHandler(handler)
+    root.setLevel(level)
+    logging.getLogger("ckpa").setLevel(level)
+
+    access_logger = logging.getLogger("uvicorn.access")
+    if not any(isinstance(f, _HealthAccessLogFilter) for f in access_logger.filters):
+        access_logger.addFilter(_HealthAccessLogFilter())
 
 
 def _is_authority_connectivity_error(exc: BaseException) -> bool:
@@ -420,6 +454,7 @@ async def _probe_runtime_dependencies() -> dict[str, str]:
 
 def create_app(app_env: str | None = None) -> FastAPI:
     """Build the FastAPI application with SEC 06 runtime headers and docs controls."""
+    _configure_logging()
     docs_urls = _build_app_docs_urls(app_env if app_env is not None else settings.APP_ENV)
     application = FastAPI(
         title="SongNhat CRM Knowledge & Policy Assistant API",
@@ -532,23 +567,29 @@ def create_app(app_env: str | None = None) -> FastAPI:
             effective_env=effective_env,
             request_id=request_id,
         )
-        logged_error_code = error_code or getattr(request.state, "error_code", "") or "none"
-        duration_ms = (time.perf_counter() - started) * 1000.0
-        level = (
-            logging.ERROR
-            if response.status_code >= 500
-            else (logging.WARNING if response.status_code >= 400 else logging.INFO)
-        )
-        logger.log(
-            level,
-            "http_request request_id=%s method=%s path=%s status=%d duration_ms=%.1f error_code=%s",
-            request_id,
-            request.method,
-            request.url.path,
-            response.status_code,
-            duration_ms,
-            logged_error_code,
-        )
+        if not (
+            request.method == "GET"
+            and request.url.path == "/health"
+            and response.status_code == status.HTTP_200_OK
+        ):
+            logged_error_code = error_code or getattr(request.state, "error_code", "") or "none"
+            duration_ms = (time.perf_counter() - started) * 1000.0
+            level = (
+                logging.ERROR
+                if response.status_code >= 500
+                else (logging.WARNING if response.status_code >= 400 else logging.INFO)
+            )
+            logger.log(
+                level,
+                "http_request request_id=%s method=%s path=%s status=%d duration_ms=%.1f "
+                "error_code=%s",
+                request_id,
+                request.method,
+                request.url.path,
+                response.status_code,
+                duration_ms,
+                logged_error_code,
+            )
         return response
 
     _register_exception_handlers(application)
