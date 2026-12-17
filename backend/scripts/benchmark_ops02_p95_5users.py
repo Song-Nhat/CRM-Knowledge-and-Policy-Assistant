@@ -1037,9 +1037,9 @@ def render_markdown_report(summary: dict[str, Any]) -> str:
             f"{lim['max_output_tokens_limit']}`",
             f"- Silent truncation: `{lim['silent_truncation_count']}` | "
             f"Telemetry complete: `{lim['telemetry_complete']}` | "
+            f"Live LLM exercised: `{lim.get('live_llm_exercised', True)}` | "
             f"HTTP failures OK: `{lim.get('http_failures_ok', True)}` | "
-            f"HTTP throttling OK: `{lim.get('http_throttling_ok', True)}` | "
-            f"Live LLM exercised: `{lim['live_llm_exercised']}` -> "
+            f"HTTP throttling OK: `{lim.get('http_throttling_ok', True)}` -> "
             f"**{'PASS' if lim['all_limits_passed'] else 'FAIL'}**",
             "",
             "## 5. Chi Phí & Hạn Mức Tháng (`OPS 02` / `OPS 08`)",
