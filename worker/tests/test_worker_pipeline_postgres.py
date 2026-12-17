@@ -4,13 +4,14 @@ from __future__ import annotations
 
 import os
 import time
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from uuid import uuid4
 
 import pytest
 from sqlalchemy import func, select, text
-from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
+from src.config import settings
 from src.modules.knowledge.ingestion.models import (
     ImportBatch,
     ImportManifest,
@@ -63,24 +64,70 @@ def _passage_payload(suffix: str, document_id: str) -> dict[str, str | None]:
     }
 
 
+async def _next_batch_timestamp(session: AsyncSession, source_type: str = "passages") -> datetime:
+    """Return a UTC batch_timestamp strictly newer than any pre-existing batch."""
+    now = datetime.now(UTC)
+    latest_batch_ts = await session.scalar(
+        select(func.max(ImportBatch.batch_timestamp)).where(
+            ImportBatch.source_type == source_type,
+        )
+    )
+    if latest_batch_ts is None:
+        return now
+    latest_utc = (
+        latest_batch_ts.replace(tzinfo=UTC)
+        if latest_batch_ts.tzinfo is None
+        else latest_batch_ts.astimezone(UTC)
+    )
+    return max(now, latest_utc + timedelta(seconds=1))
+
+
 @pytest.mark.asyncio
-async def test_worker_import_processes_500_row_batch_with_quarantine_within_30_minutes() -> None:
+async def test_worker_import_processes_500_row_batch_with_quarantine_within_30_minutes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     database_url = os.environ["DATABASE_URL"]
     suffix = uuid4().hex[:12].upper()
     batch_id = f"BATCH-{suffix}"
     document_id = f"DOC-{suffix}"
-    now = datetime.now(UTC)
     engine = create_async_engine(database_url)
     session_factory = async_sessionmaker(engine, expire_on_commit=False)
     started_at = time.monotonic()
     try:
         async with session_factory() as session:
+            # Isolate against pre-existing batches/passages left by sequential backend runs
+            # without deleting external rows or bypassing real staleness/ceiling checks.
+            batch_timestamp = await _next_batch_timestamp(session, "passages")
+            existing_active_passages = (
+                await session.scalar(
+                    select(func.count())
+                    .select_from(Passage)
+                    .where(Passage.is_tombstoned.is_(False))
+                )
+            ) or 0
+            existing_active_docs = (
+                await session.scalar(
+                    select(func.count(func.distinct(Passage.document_id))).where(
+                        Passage.is_tombstoned.is_(False)
+                    )
+                )
+            ) or 0
+            monkeypatch.setattr(
+                settings,
+                "CORPUS_MAX_PASSAGES",
+                max(settings.CORPUS_MAX_PASSAGES, existing_active_passages + 300),
+            )
+            monkeypatch.setattr(
+                settings,
+                "CORPUS_MAX_DOCUMENTS",
+                max(settings.CORPUS_MAX_DOCUMENTS, existing_active_docs + 1),
+            )
             session.add(
                 ImportBatch(
                     id=batch_id,
                     source_type="passages",
                     batch_type=BatchType.DELTA.value,
-                    batch_timestamp=now,
+                    batch_timestamp=batch_timestamp,
                     idempotency_key=f"worker-{suffix}",
                     submitted_by="worker-integration-test",
                     status="validated",
@@ -165,6 +212,73 @@ async def test_worker_import_processes_500_row_batch_with_quarantine_within_30_m
             await connection.execute(
                 text("DELETE FROM documents WHERE id = :document_id"),
                 {"document_id": document_id},
+            )
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_worker_import_rejects_stale_batch_against_newer_completed_batch() -> None:
+    database_url = os.environ["DATABASE_URL"]
+    suffix = uuid4().hex[:12].upper()
+    stale_batch_id = f"BATCH-STALE-{suffix}"
+    newer_batch_id = f"BATCH-NEWER-{suffix}"
+    engine = create_async_engine(database_url)
+    session_factory = async_sessionmaker(engine, expire_on_commit=False)
+    try:
+        async with session_factory() as session:
+            base_ts = await _next_batch_timestamp(session, "passages")
+            session.add_all(
+                [
+                    ImportBatch(
+                        id=newer_batch_id,
+                        source_type="passages",
+                        batch_type=BatchType.DELTA.value,
+                        batch_timestamp=base_ts + timedelta(minutes=1),
+                        idempotency_key=f"worker-newer-{suffix}",
+                        submitted_by="worker-integration-test",
+                        status="completed",
+                    ),
+                    ImportBatch(
+                        id=stale_batch_id,
+                        source_type="passages",
+                        batch_type=BatchType.DELTA.value,
+                        batch_timestamp=base_ts,
+                        idempotency_key=f"worker-stale-{suffix}",
+                        submitted_by="worker-integration-test",
+                        status="validated",
+                    ),
+                ]
+            )
+            session.add(
+                ImportManifest(
+                    batch_id=stale_batch_id,
+                    expected_rows=0,
+                    received_rows=0,
+                    accepted_rows=0,
+                    rejected_rows=0,
+                    quarantined_rows=0,
+                    summary_json={},
+                )
+            )
+            await session.commit()
+
+        result = await import_task._run_batch_import_async(
+            stale_batch_id,
+            "passages",
+            BatchType.DELTA.value,
+            database_url,
+            max_rows=500,
+        )
+        assert result["status"] == "rejected_stale"
+
+        async with session_factory() as session:
+            stale_batch = await session.get(ImportBatch, stale_batch_id)
+            assert stale_batch is not None and stale_batch.status == "rejected"
+    finally:
+        async with engine.begin() as connection:
+            await connection.execute(
+                text("DELETE FROM import_batches WHERE id IN (:stale_id, :newer_id)"),
+                {"stale_id": stale_batch_id, "newer_id": newer_batch_id},
             )
         await engine.dispose()
 
