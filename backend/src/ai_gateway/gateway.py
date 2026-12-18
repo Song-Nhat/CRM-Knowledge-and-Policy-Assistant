@@ -85,7 +85,8 @@ class OpenAICompatibleGateway:
             if base_url is not None
             else (
                 getattr(settings, "LLM_BASE_URL", "")
-                or os.getenv("LLM_BASE_URL", DEFAULT_OPENAI_BASE_URL)
+                or os.getenv("LLM_BASE_URL", "")
+                or DEFAULT_OPENAI_BASE_URL
             )
         )
         self._base_url = resolved_base_url.rstrip("/")
@@ -351,7 +352,9 @@ class OpenAICompatibleGateway:
                     if matched_quote:
                         quote_text = matched_quote
                     else:
-                        excerpt = extract_citation_excerpt(passage.content, max_words=60)
+                        excerpt = extract_citation_excerpt(
+                            passage.content, min_words=1, max_words=60
+                        )
                         quote_text = excerpt.raw_excerpt or passage.content
 
                 citations.append(_make_citation(passage, quote_text))
