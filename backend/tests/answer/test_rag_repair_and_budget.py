@@ -762,3 +762,144 @@ async def test_combined_output_tokens_exceeding_900_after_repair_fails_closed_ho
     assert timings.output_tokens == 950
 
 
+@pytest.mark.parametrize("call1_input_tokens", [3500, 5900, 6000])
+@pytest.mark.asyncio
+async def test_repair_skips_call2_when_remaining_input_token_budget_insufficient(
+    call1_input_tokens: int,
+) -> None:
+    """CKPA-184: Skip Repair Call 2 and fail closed HOLD if Call 1 + Call 2 would exceed 6000."""
+    passage = _passage()
+
+    class _LargeInputLLM:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        async def generate(self, request: LLMGenerationRequest) -> LLMGenerationResult:
+            _ = request
+            self.calls += 1
+            return LLMGenerationResult(
+                guidance_text="Báo giá chuẩn có hiệu lực 15 ngày.",
+                verbatim_quotes=["Trích dẫn sai để kích hoạt repair."],
+                citations=(
+                    AnswerCitation(
+                        document_id=passage.document_id,
+                        document_version_id=passage.document_version_id,
+                        passage_id=passage.passage_id,
+                        title=passage.title,
+                        page_number=passage.page_number,
+                        clause_ref=passage.clause_ref,
+                        quoted_text="Trích dẫn sai để kích hoạt repair.",
+                        evidence_url="/api/v1/knowledge/passages/PAS-002",
+                    ),
+                ),
+                input_tokens=call1_input_tokens,
+                output_tokens=150,
+                llm_calls_used=1,
+            )
+
+    llm = _LargeInputLLM()
+    orch = AnswerOrchestratorService(
+        retrieval_port=_StubRetrieval([passage]),
+        llm_generator=llm,
+        audit_meter=_StubAudit(),
+    )
+    pkg, timings = await orch.execute_pipeline_with_timings(
+        _user(),
+        AnswerQueryRequest(question="Hiệu lực báo giá chuẩn tối đa bao nhiêu ngày làm việc?"),
+        candidates=[_candidate()],
+        critical_fields=[_critical_field()],
+    )
+
+    assert llm.calls == 1
+    assert pkg.status == AnswerStatus.HOLD
+    assert pkg.citations == []
+    assert pkg.hold_reason and "remaining input token budget" in pkg.hold_reason.lower()
+    assert timings.repair_attempted is False
+    assert timings.repair_succeeded is False
+    assert timings.input_tokens == call1_input_tokens
+    assert timings.input_tokens <= settings.LLM_MAX_INPUT_TOKENS
+
+
+@pytest.mark.asyncio
+async def test_combined_input_tokens_exceeding_6000_after_repair_fails_closed_hold() -> None:
+    """CKPA-184: Clamps repair max_input_tokens and fails closed HOLD if actual total > 6000."""
+    passage = _passage()
+    seen_max_input_tokens: list[int] = []
+
+    class _OverInputCapRepairLLM:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        async def generate(self, request: LLMGenerationRequest) -> LLMGenerationResult:
+            seen_max_input_tokens.append(request.max_input_tokens)
+            self.calls += 1
+            if self.calls == 1:
+                return LLMGenerationResult(
+                    guidance_text="Báo giá chuẩn có hiệu lực 15 ngày.",
+                    verbatim_quotes=["Trích dẫn sai để kích hoạt repair."],
+                    citations=(
+                        AnswerCitation(
+                            document_id=passage.document_id,
+                            document_version_id=passage.document_version_id,
+                            passage_id=passage.passage_id,
+                            title=passage.title,
+                            page_number=passage.page_number,
+                            clause_ref=passage.clause_ref,
+                            quoted_text="Trích dẫn sai để kích hoạt repair.",
+                            evidence_url="/api/v1/knowledge/passages/PAS-002",
+                        ),
+                    ),
+                    input_tokens=1000,
+                    output_tokens=120,
+                    llm_calls_used=1,
+                )
+            return LLMGenerationResult(
+                guidance_text=(
+                    "Theo Điều 1.2, báo giá chuẩn có hiệu lực tối đa 15 ngày làm việc "
+                    "kể từ ngày phát hành."
+                ),
+                verbatim_quotes=[passage.content],
+                citations=(
+                    AnswerCitation(
+                        document_id=passage.document_id,
+                        document_version_id=passage.document_version_id,
+                        passage_id=passage.passage_id,
+                        title=passage.title,
+                        page_number=passage.page_number,
+                        clause_ref=passage.clause_ref,
+                        quoted_text=passage.content,
+                        evidence_url="/api/v1/knowledge/passages/PAS-002",
+                    ),
+                ),
+                input_tokens=5100,
+                output_tokens=120,
+                llm_calls_used=1,
+            )
+
+    llm = _OverInputCapRepairLLM()
+    orch = AnswerOrchestratorService(
+        retrieval_port=_StubRetrieval([passage]),
+        llm_generator=llm,
+        audit_meter=_StubAudit(),
+    )
+    pkg, timings = await orch.execute_pipeline_with_timings(
+        _user(),
+        AnswerQueryRequest(question="Hiệu lực báo giá chuẩn tối đa bao nhiêu ngày làm việc?"),
+        candidates=[_candidate()],
+        critical_fields=[_critical_field()],
+    )
+
+    assert llm.calls == 2
+    assert seen_max_input_tokens == [
+        settings.LLM_MAX_INPUT_TOKENS,
+        settings.LLM_MAX_INPUT_TOKENS - 1000,
+    ]
+    assert pkg.status == AnswerStatus.HOLD
+    assert pkg.citations == []
+    assert pkg.hold_reason and "combined input token budget exceeded" in pkg.hold_reason.lower()
+    assert timings.repair_attempted is True
+    assert timings.repair_succeeded is False
+    assert timings.input_tokens == 6100
+
+
+
