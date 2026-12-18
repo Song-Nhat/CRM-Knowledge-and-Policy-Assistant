@@ -1,0 +1,4 @@
+path,rows,columns,sha256
+data/g1/full/Policy_Corpus_G1_Full.csv,96,21,6e0c77c7cc87a867918b12bf4526920d5f297da529c147cb3e668124adab3b91
+data/g1/full/Critical_Fields_G1_Full.csv,40,23,b9c42647408e5c1bacab43e501b8278b8e0a1972885f000b29e891d94654d27b
+data/g1/full/Source_URI_And_Checksum_Manifest_G1_Full.csv,136,13,423429b482f02a259357b22839cd354957ecf1fd28fda81e9462d760923bc168
