@@ -1,0 +1,198 @@
+{
+  "metadata": {
+    "task": "CKPA-126",
+    "session": "P02",
+    "date": "2026-12-18",
+    "timezone": "Asia/Ho_Chi_Minh",
+    "evidence_generated_at": "2026-12-18T19:28:22.245983+07:00",
+    "evidence_corrected_at": "2026-12-19T07:19:53.867+07:00",
+    "repository": "Song-Nhat/CRM-Knowledge-and-Policy-Assistant",
+    "branch": "ops/CKPA-126-p02-batch-csv-purge-verify",
+    "evidence_base_commit": "02f90a8a365c3a0ef17ad2d7f0909475b389504e",
+    "source_data_commit": "86d3457880eb35f6eaeece83a7f5059cb3077a3a",
+    "compose_configuration_file": "docker-compose.yml",
+    "scope": "non-Sealed G1 corpus",
+    "sealed_content_accessed": false,
+    "s4_evaluation_telemetry_emitted": false
+  },
+  "environment": {
+    "services": {
+      "backend": "running",
+      "postgresql": "running",
+      "redis": "running",
+      "celery_worker": "running"
+    },
+    "backend_health_http": 200,
+    "backend_ready_http": 200,
+    "database_dependency": "ok",
+    "redis_dependency": "ok",
+    "alembic_revision": "20261217_01",
+    "alembic_is_head": true,
+    "option_o1_enabled": false,
+    "llm_allow_training": false,
+    "llm_telemetry_enabled": false,
+    "local_onnx_retrieval_enabled": false,
+    "local_onnx_strict_startup": false,
+    "onnx_prewarm": "disabled"
+  },
+  "source_inputs": [
+    {
+      "path": "data/g1/full/Policy_Corpus_G1_Full.csv",
+      "rows": 96,
+      "schema_columns": 21,
+      "sha256": "6fdd13e26df8e78dc200c8b1932dcf6ebb2aab03d3cac61fd39edd9c66340d4a"
+    },
+    {
+      "path": "data/g1/full/Critical_Fields_G1_Full.csv",
+      "rows": 40,
+      "schema_columns": 23,
+      "sha256": "f131b4cace1b72e98348c4ca4908d334388243405c104e9270c4b3f1b211b4b5"
+    },
+    {
+      "path": "data/g1/full/Source_URI_And_Checksum_Manifest_G1_Full.csv",
+      "rows": 136,
+      "schema_columns": 13,
+      "sha256": "8b962f5705e5de45b7ce701b13b778d8cf1f5c9f2adbc824fd2013ffaa52e027"
+    }
+  ],
+  "batch_reconciliation": {
+    "invariant": "expected_rows = accepted_rows + quarantined_rows",
+    "import_timing": {
+      "scope": "both CSV batches in one live import operation",
+      "elapsed_seconds": 1.531,
+      "ops01_limit_seconds": 1800,
+      "within_sla": true,
+      "individual_batch_timestamps_persisted": false,
+      "timing_note": "The combined operation duration was recorded during import. Individual per-batch start/completion times were not persisted."
+    },
+    "batches": [
+      {
+        "batch_id": "cd9380e0aebd44298b1c85cff94cf00f",
+        "source_type": "passages",
+        "batch_type": "full_snapshot",
+        "status": "completed",
+        "expected_rows": 96,
+        "received_rows": 96,
+        "accepted_rows": 93,
+        "quarantined_rows": 3,
+        "quarantined_record_ids": [
+          "PAS-040",
+          "PAS-066",
+          "PAS-082"
+        ],
+        "quarantined_record_ids_source": "PR #117 review live database cross-check",
+        "rejected_rows": 0,
+        "mismatch": 0
+      },
+      {
+        "batch_id": "7f8948edf9034a6abea7f4a79ea6e6f5",
+        "source_type": "critical_fields",
+        "batch_type": "full_snapshot",
+        "status": "completed",
+        "expected_rows": 40,
+        "received_rows": 40,
+        "accepted_rows": 40,
+        "quarantined_rows": 0,
+        "rejected_rows": 0,
+        "mismatch": 0
+      }
+    ],
+    "aggregate": {
+      "expected_rows": 136,
+      "received_rows": 136,
+      "accepted_rows": 133,
+      "quarantined_rows": 3,
+      "rejected_rows": 0,
+      "mismatch": 0,
+      "quarantined_record_ids": [
+        "PAS-040",
+        "PAS-066",
+        "PAS-082"
+      ],
+      "result": "PASS"
+    }
+  },
+  "withdrawal_and_purge": {
+    "test_fixture": "synthetic non-Sealed CKPA-126 verification fixture",
+    "api": "POST /api/v1/admin/policies/{policy_version_id}/withdraw",
+    "http_status": 200,
+    "policy_version_id": "CKPA126-PVER-341FD9BA3D1F",
+    "document_version_id": "CKPA126-DVER-341FD9BA3D1F",
+    "change_impact_report_id": "IMP-267073C8B8864307",
+    "change_impact_event_type": "immediate_withdrawal",
+    "stale_answers_marked": 1,
+    "active_view_refresh_interval_seconds": 60,
+    "validation": {
+      "endpoint": "POST /api/v1/validation/verify",
+      "is_valid": false,
+      "stale": true,
+      "verified_citations_count": 0,
+      "error": "Answer package was marked stale by a KNW 04 source change."
+    },
+    "celery_worker": {
+      "task_id": "8d2c0ca3-4952-447a-a148-6a30f1e962e0",
+      "task_name": "src.tasks.index_task.withdraw_and_purge_cache",
+      "status": "succeeded",
+      "elapsed_seconds": 0.096442,
+      "sla_max_seconds": 300,
+      "within_sla": true,
+      "fail_closed_enforced": true,
+      "purged_keys_reported_by_worker": 0,
+      "purged_search_index_rows_reported_by_worker": 0,
+      "reverse_index_sets_cleared_by_worker": 0,
+      "completed_at_local": "2026-12-18T19:05:07.749229+07:00",
+      "worker_log_file": "celery-purge.log"
+    },
+    "redis_post_call_probe": {
+      "test_cache_keys_remaining": 0,
+      "reverse_index_sets_remaining": 0,
+      "withdrawal_tombstones_remaining_after_test_cleanup": 0,
+      "note": "The API invokes the shared Redis-backed cache purge before queueing Celery. The worker therefore reported no remaining test keys or index sets."
+    },
+    "api_timing_seconds": {
+      "worker_reported": 0.096442,
+      "api_end_to_end_reported": 0.198945,
+      "client_observed": 0.22274
+    },
+    "fixture_cleanup": {
+      "synthetic_document_remaining": false,
+      "synthetic_answer_packages_remaining": false,
+      "synthetic_answer_citations_remaining": false,
+      "change_impact_report_retained_as_evidence": true
+    },
+    "result": "PASS"
+  },
+  "scheduled_future_policy_gate": {
+    "policy_version_id": "PV-002-V2",
+    "passage_id": "PAS-068",
+    "status": "scheduled",
+    "effective_from_local": "2027-01-01T00:00:00+07:00",
+    "validation": {
+      "is_valid": false,
+      "stale": false,
+      "verified_citations_count": 0,
+      "error": "Authoritative policy version PV-002-V2 is not effective (scheduled)."
+    },
+    "result": "PASS"
+  },
+  "final_database_snapshot": {
+    "observed_at_local": "2026-12-18T19:28:22.245983+07:00",
+    "documents": 11,
+    "document_versions": 26,
+    "passages": 93,
+    "critical_fields": 40,
+    "import_batches": 2,
+    "quarantine_rows": 3,
+    "answer_packages": 0,
+    "answer_citations": 0,
+    "citations_to_withdrawn_scheduled_or_future_policies": 0
+  },
+  "overall": {
+    "csv_reconciliation": "PASS",
+    "withdrawn_answer_block": "PASS",
+    "cache_purge_sla": "PASS",
+    "scheduled_future_policy_block": "PASS",
+    "semantic_rag_generation": "UNVERIFIED - ONNX retrieval/prewarm disabled",
+    "verdict": "PASS WITH GENERATION LIMITATION"
+  }
+}
