@@ -3,6 +3,7 @@
 import asyncio
 import csv
 import hashlib
+import inspect
 import io
 import logging
 import re
@@ -12,12 +13,12 @@ from contextlib import nullcontext
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from decimal import Decimal, InvalidOperation
-from typing import cast
+from typing import Any, cast
 from uuid import uuid4
 from zoneinfo import ZoneInfo
 
 from sqlalchemy import select
-from sqlalchemy.exc import OperationalError
+from sqlalchemy.exc import OperationalError, ProgrammingError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.config import settings
@@ -35,7 +36,7 @@ from src.modules.knowledge.ingestion.schemas import (
 )
 from src.modules.knowledge.models import Document, DocumentVersion, Passage
 from src.modules.knowledge.retrieval.cache import get_shared_retrieval_cache
-from src.modules.policy.models import CriticalField, Policy, PolicyVersion
+from src.modules.policy.models import AuthorityEntry, CriticalField, Policy, PolicyVersion
 from src.shared.callbacks import CallbackManager, PipelineStageEvent
 from src.shared.contracts import IndexingDispatchPort
 from src.shared.enums import (
@@ -289,6 +290,7 @@ class IngestionService:
             batch_timestamp=effective_batch_timestamp,
             validated=validated,
             indexed_doc_versions_out=indexed_doc_versions,
+            submitted_by=submitted_by,
         )
         for document_version_id, policy_version_id in changed_sources:
             await self._change_impact.record_impact(
@@ -327,6 +329,21 @@ class IngestionService:
             quarantined_rows=report.quarantined_rows,
             summary_json=summary,
         )
+        if report.rejected_rows == 0:
+            await self._resolve_superseded_quarantine_rows(
+                db,
+                source_type=source_type,
+                batch_type=batch_type,
+                batch_id=batch_id,
+                accepted_ids={
+                    self._record_id(row, source_type) for _, row in validated.accepted_rows
+                },
+                quarantined_ids={
+                    issue.record_id
+                    for _, _, issue in validated.quarantined_rows
+                    if issue.record_id
+                },
+            )
         db.add(batch)
         db.add(manifest)
         db.add_all(
@@ -640,6 +657,7 @@ class IngestionService:
             batch_id=batch_id,
             batch_timestamp=self._as_utc(batch.batch_timestamp),
             validated=validated,
+            submitted_by=batch.submitted_by,
         )
         for document_version_id, policy_version_id in changed_sources:
             await self._change_impact.record_impact(
@@ -652,6 +670,20 @@ class IngestionService:
                 actor_id=batch.submitted_by,
                 reason="An accepted authoritative record changed in this import batch.",
             )
+        await self._resolve_superseded_quarantine_rows(
+            db,
+            source_type=batch.source_type,
+            batch_type=batch_type,
+            batch_id=batch_id,
+            accepted_ids={
+                self._record_id(row, batch.source_type) for _, row in validated.accepted_rows
+            },
+            quarantined_ids={
+                issue.record_id
+                for _, _, issue in validated.quarantined_rows
+                if issue.record_id
+            },
+        )
         batch.status = "completed"
         return {
             "batch_id": batch_id,
@@ -1177,6 +1209,53 @@ class IngestionService:
                     f"ceiling ({settings.CORPUS_MAX_CRITICAL_FIELDS})."
                 )
 
+    @staticmethod
+    async def _execute_optional_query(db: AsyncSession, stmt: Any) -> Any | None:
+        """Execute a query against an optional table safely inside a PG SAVEPOINT."""
+        begin_nested = getattr(db, "begin_nested", None)
+        try:
+            if callable(begin_nested) and not inspect.iscoroutinefunction(begin_nested):
+                async with begin_nested():
+                    return await db.execute(stmt)
+            return await db.execute(stmt)
+        except (OperationalError, ProgrammingError) as exc:
+            message = str(exc).lower()
+            if "no such table" in message or "does not exist" in message:
+                return None
+            raise
+
+    async def _resolve_superseded_quarantine_rows(
+        self,
+        db: AsyncSession,
+        *,
+        source_type: str,
+        batch_type: BatchType,
+        batch_id: str,
+        accepted_ids: set[str],
+        quarantined_ids: set[str],
+    ) -> None:
+        """Mark prior unresolved QuarantineRows superseded by a successful newer batch."""
+        covered_ids = accepted_ids | quarantined_ids
+        if not covered_ids:
+            return
+        q_stmt = (
+            select(QuarantineRow)
+            .join(ImportBatch, QuarantineRow.batch_id == ImportBatch.id)
+            .where(
+                ImportBatch.source_type == source_type,
+                QuarantineRow.resolved.is_(False),
+                QuarantineRow.batch_id != batch_id,
+            )
+        )
+        if batch_type != BatchType.FULL_SNAPSHOT:
+            q_stmt = q_stmt.where(QuarantineRow.record_id.in_(covered_ids))
+        q_res = await self._execute_optional_query(db, q_stmt)
+        prior_quarantined = (
+            q_res.scalars().all() if q_res is not None and hasattr(q_res, "scalars") else ()
+        )
+        for qrow in prior_quarantined:
+            qrow.resolved = True
+
     async def _apply_authoritative_rows(
         self,
         db: AsyncSession,
@@ -1187,6 +1266,7 @@ class IngestionService:
         batch_timestamp: datetime,
         validated: _ValidatedBatch,
         indexed_doc_versions_out: set[str] | None = None,
+        submitted_by: str = "csv_import",
     ) -> tuple[int, set[tuple[str, str | None]]]:
         """Apply accepted rows, preserve quarantined LKG, and reconcile full-snapshot omissions."""
         quarantined_ids = {
@@ -1210,15 +1290,14 @@ class IngestionService:
                     for doc in (await db.execute(select(Document))).scalars().all()
                 }
             if len(known_document_versions) > 1:
-                try:
+                passage_res = await self._execute_optional_query(
+                    db, select(Passage.id, Passage.document_version_id)
+                )
+                if passage_res is not None:
                     known_passage_versions = {
                         passage_id.upper(): doc_ver_id
-                        for passage_id, doc_ver_id in (
-                            await db.execute(select(Passage.id, Passage.document_version_id))
-                        ).all()
+                        for passage_id, doc_ver_id in passage_res.all()
                     }
-                except OperationalError:
-                    known_passage_versions = {}
         # Batch-prefetch existing authoritative rows and parent IDs to avoid N+1 round-trips.
         record_ids = {self._record_id(row, source_type) for _, row in validated.accepted_rows}
         existing_by_id: dict[str, Passage | CriticalField] = {}
@@ -1237,8 +1316,17 @@ class IngestionService:
         seen_documents: set[str] = set()
         existing_documents: dict[str, Document] = {}
         seen_doc_versions: set[str] = set()
+        existing_doc_versions: dict[str, DocumentVersion] = {}
         seen_policies: set[str] = set()
+        existing_policies: dict[str, Policy] = {}
         seen_policy_versions: set[str] = set()
+        existing_policy_versions: dict[str, PolicyVersion] = {}
+        policy_authority_by_family: dict[str, str] = {}
+        doc_ids: set[str] = set()
+        touched_policy_ids: set[str] = set()
+        resolved_versions: list[tuple[str, str]] = []
+        batch_pv_targets: dict[str, set[tuple[str, str]]] = {}
+        batch_policy_pv_docs: dict[tuple[str, str], set[str]] = {}
 
         if validated.accepted_rows:
             if source_type == "passages":
@@ -1259,66 +1347,99 @@ class IngestionService:
                     )
                     for _, row in validated.accepted_rows
                 ]
+                for (_, row), (_, doc_ver_pk) in zip(
+                    validated.accepted_rows, resolved_versions, strict=True
+                ):
+                    raw_pv_id = (row.get("policy_version_id") or "").strip()
+                    policy_id = (row.get("policy_id") or "").strip()
+                    batch_pv_targets.setdefault(raw_pv_id, set()).add((policy_id, doc_ver_pk))
+                    batch_policy_pv_docs.setdefault((policy_id, raw_pv_id), set()).add(doc_ver_pk)
+
                 doc_ids = {document_id for document_id, _ in resolved_versions}
                 doc_ver_pks = {version_id for _, version_id in resolved_versions}
                 policy_ids = {row.get("policy_id") or "" for _, row in validated.accepted_rows}
-                policy_ver_ids = {
-                    row.get("policy_version_id") or "" for _, row in validated.accepted_rows
-                }
+                touched_policy_ids = set(policy_ids)
                 if policy_ids:
-                    seen_policies = set(
-                        (await db.execute(select(Policy.id).where(Policy.id.in_(policy_ids))))
-                        .scalars()
-                        .all()
-                    )
-                if policy_ver_ids:
-                    seen_policy_versions = set(
-                        (
-                            await db.execute(
-                                select(PolicyVersion.id).where(
-                                    PolicyVersion.id.in_(policy_ver_ids)
-                                )
-                            )
-                        )
-                        .scalars()
-                        .all()
-                    )
+                    existing_policy_rows = (
+                        await db.execute(select(Policy).where(Policy.id.in_(policy_ids)))
+                    ).scalars().all()
+                    for policy_item in existing_policy_rows:
+                        if isinstance(policy_item, Policy):
+                            existing_policies[policy_item.id] = policy_item
+                            seen_policies.add(policy_item.id)
+                        elif isinstance(policy_item, str):
+                            seen_policies.add(policy_item)
+                existing_pv_rows = (await db.execute(select(PolicyVersion))).scalars().all()
+                for pv_item in existing_pv_rows:
+                    if isinstance(pv_item, PolicyVersion):
+                        existing_policy_versions[pv_item.id] = pv_item
+                        seen_policy_versions.add(pv_item.id)
+                    elif isinstance(pv_item, str):
+                        seen_policy_versions.add(pv_item)
+                auth_res = await self._execute_optional_query(
+                    db,
+                    select(AuthorityEntry)
+                    .where(AuthorityEntry.authority_tier == AuthorityTier.POLICY.value)
+                    .order_by(AuthorityEntry.id),
+                )
+                auth_rows = (
+                    auth_res.scalars().all()
+                    if auth_res is not None and hasattr(auth_res, "scalars")
+                    else ()
+                )
+                for entry in auth_rows:
+                    if isinstance(entry, AuthorityEntry):
+                        policy_authority_by_family.setdefault(entry.policy_family, entry.id)
 
             if doc_ids:
                 existing_doc_rows = (
                     await db.execute(select(Document).where(Document.id.in_(doc_ids)))
                 ).scalars().all()
-                for item in existing_doc_rows:
-                    if isinstance(item, Document):
-                        existing_documents[item.id] = item
-                        seen_documents.add(item.id)
-                    elif isinstance(item, str):
-                        seen_documents.add(item)
+                for doc_item in existing_doc_rows:
+                    if isinstance(doc_item, Document):
+                        existing_documents[doc_item.id] = doc_item
+                        seen_documents.add(doc_item.id)
+                    elif isinstance(doc_item, str):
+                        seen_documents.add(doc_item)
             if doc_ver_pks:
-                seen_doc_versions = set(
-                    (
-                        await db.execute(
-                            select(DocumentVersion.id).where(DocumentVersion.id.in_(doc_ver_pks))
-                        )
+                existing_dv_rows = (
+                    await db.execute(
+                        select(DocumentVersion).where(DocumentVersion.id.in_(doc_ver_pks))
                     )
-                    .scalars()
-                    .all()
-                )
+                ).scalars().all()
+                for dv_item in existing_dv_rows:
+                    if isinstance(dv_item, DocumentVersion):
+                        existing_doc_versions[dv_item.id] = dv_item
+                        seen_doc_versions.add(dv_item.id)
+                    elif isinstance(dv_item, str):
+                        seen_doc_versions.add(dv_item)
 
         no_autoflush_ctx = getattr(db, "no_autoflush", nullcontext())
         with no_autoflush_ctx:
-            for _, row in validated.accepted_rows:
+            for row_idx, (_, row) in enumerate(validated.accepted_rows):
                 record_id = self._record_id(row, source_type)
                 action = (row.get("record_action") or "").strip().lower()
                 current = existing_by_id.get(record_id)
 
-                incoming_version = (
-                    self._compose_document_version_id(
+                resolved_document_id = ""
+                resolved_version_id = ""
+                resolved_policy_version_id: str | None = None
+                if source_type == "passages":
+                    incoming_version: str | None = self._compose_document_version_id(
                         row.get("document_id") or "", row.get("document_version_id") or ""
                     )
-                    if source_type == "passages"
-                    else row.get("policy_version_id")
-                )
+                else:
+                    resolved_document_id, resolved_version_id = resolved_versions[row_idx]
+                    resolved_policy_version_id = self._resolve_policy_version_id(
+                        raw_pv_id=(row.get("policy_version_id") or "").strip(),
+                        policy_id=(row.get("policy_id") or "").strip(),
+                        doc_ver_pk=resolved_version_id,
+                        existing_policy_versions=existing_policy_versions,
+                        batch_pv_targets=batch_pv_targets,
+                        batch_policy_pv_docs=batch_policy_pv_docs,
+                    )
+                    incoming_version = resolved_policy_version_id
+
                 if current is not None:
                     current_timestamp = current.last_batch_timestamp
                     if current_timestamp is not None:
@@ -1376,6 +1497,8 @@ class IngestionService:
                         seen_documents=seen_documents,
                         seen_doc_versions=seen_doc_versions,
                         existing_documents=existing_documents,
+                        existing_doc_versions=existing_doc_versions,
+                        submitted_by=submitted_by,
                     )
                     existing_by_id[record_id] = updated_row
                 else:
@@ -1386,14 +1509,6 @@ class IngestionService:
                         self._authoritative_source_values(current)
                         if current is not None
                         else None
-                    )
-                    resolved_document_id, resolved_version_id = (
-                        self._resolve_critical_field_document_version(
-                            row,
-                            known_document_versions,
-                            known_documents=known_documents,
-                            known_passage_versions=known_passage_versions,
-                        )
                     )
                     updated_row = await self._upsert_critical_field(
                         db,
@@ -1408,7 +1523,13 @@ class IngestionService:
                         seen_policy_versions=seen_policy_versions,
                         document_id=resolved_document_id,
                         resolved_document_version_id=resolved_version_id,
+                        resolved_policy_version_id=resolved_policy_version_id,
                         existing_documents=existing_documents,
+                        existing_policies=existing_policies,
+                        existing_policy_versions=existing_policy_versions,
+                        policy_authority_by_family=policy_authority_by_family,
+                        known_document_versions=known_document_versions,
+                        submitted_by=submitted_by,
                     )
                     existing_by_id[record_id] = updated_row
                 updated_values = self._authoritative_source_values(updated_row)
@@ -1439,6 +1560,70 @@ class IngestionService:
                         )
                     )
                 applied += 1
+
+            if source_type == "passages" and doc_ids:
+                all_dvs: dict[str, DocumentVersion] = dict(existing_doc_versions)
+                db_dv_rows = (
+                    await db.execute(
+                        select(DocumentVersion).where(DocumentVersion.document_id.in_(doc_ids))
+                    )
+                ).scalars().all()
+                for dv in db_dv_rows:
+                    if isinstance(dv, DocumentVersion) and dv.id not in all_dvs:
+                        all_dvs[dv.id] = dv
+                dvs_by_doc: dict[str, list[DocumentVersion]] = {}
+                for dv in all_dvs.values():
+                    dvs_by_doc.setdefault(dv.document_id, []).append(dv)
+                for doc_dvs in dvs_by_doc.values():
+                    superseded_dvs = [
+                        dv
+                        for dv in doc_dvs
+                        if dv.status == PolicyLifecycleStatus.SUPERSEDED.value
+                    ]
+                    if not superseded_dvs:
+                        continue
+                    for eff_dv in doc_dvs:
+                        if (
+                            eff_dv.status != PolicyLifecycleStatus.EFFECTIVE.value
+                            or eff_dv.supersedes_version_id is not None
+                        ):
+                            continue
+                        eff_from = self._as_utc(eff_dv.effective_from)
+                        older_sup = [
+                            sup
+                            for sup in superseded_dvs
+                            if sup.id != eff_dv.id
+                            and self._as_utc(sup.effective_from) < eff_from
+                        ]
+                        if older_sup:
+                            prev_sup = max(
+                                older_sup,
+                                key=lambda sup: (
+                                    self._as_utc(sup.effective_to or sup.effective_from),
+                                    self._as_utc(sup.effective_from),
+                                    sup.id,
+                                ),
+                            )
+                            eff_dv.supersedes_version_id = prev_sup.id
+
+            if source_type == "critical_fields" and touched_policy_ids:
+                pv_by_policy_and_dv: dict[tuple[str, str], PolicyVersion] = {
+                    (pv.policy_id, pv.document_version_id): pv
+                    for pv in existing_policy_versions.values()
+                    if pv.policy_id in touched_policy_ids
+                }
+                for pv in existing_policy_versions.values():
+                    if (
+                        pv.policy_id not in touched_policy_ids
+                        or pv.supersedes_version_id is not None
+                    ):
+                        continue
+                    pv_dv = known_document_versions.get(pv.document_version_id)
+                    if pv_dv is None or not pv_dv.supersedes_version_id:
+                        continue
+                    prev_pv = pv_by_policy_and_dv.get((pv.policy_id, pv_dv.supersedes_version_id))
+                    if prev_pv is not None and prev_pv.id != pv.id:
+                        pv.supersedes_version_id = prev_pv.id
 
         if batch_type == BatchType.FULL_SNAPSHOT and validated.accepted_rows:
             present_ids = {
@@ -1612,11 +1797,113 @@ class IngestionService:
         digest = hashlib.sha256(composed_id.encode("utf-8")).hexdigest()[:32]
         return f"{composed_id[:31]}-{digest}"
 
+    @classmethod
+    def _resolve_policy_version_id(
+        cls,
+        *,
+        raw_pv_id: str,
+        policy_id: str,
+        doc_ver_pk: str,
+        existing_policy_versions: dict[str, PolicyVersion],
+        batch_pv_targets: dict[str, set[tuple[str, str]]],
+        batch_policy_pv_docs: dict[tuple[str, str], set[str]],
+    ) -> str:
+        """Disambiguate PolicyVersion PKs that collide across policies or document versions."""
+        target = (policy_id, doc_ver_pk)
+        existing_raw = existing_policy_versions.get(raw_pv_id)
+        if existing_raw is not None and (
+            existing_raw.policy_id,
+            existing_raw.document_version_id,
+        ) == target:
+            return raw_pv_id
+
+        composed = cls._compose_document_version_id(policy_id, raw_pv_id)
+        existing_composed = existing_policy_versions.get(composed)
+        if existing_composed is not None and (
+            existing_composed.policy_id,
+            existing_composed.document_version_id,
+        ) == target:
+            return composed
+
+        third = cls._compose_document_version_id("", f"{composed}:{doc_ver_pk}")
+        existing_third = existing_policy_versions.get(third)
+        if existing_third is not None and (
+            existing_third.policy_id,
+            existing_third.document_version_id,
+        ) == target:
+            return third
+
+        raw_collides = (existing_raw is not None) or len(
+            batch_pv_targets.get(raw_pv_id, set())
+        ) > 1
+        if not raw_collides:
+            return raw_pv_id
+
+        composed_collides = (existing_composed is not None) or len(
+            batch_policy_pv_docs.get((policy_id, raw_pv_id), set())
+        ) > 1
+        if not composed_collides and composed != raw_pv_id:
+            return composed
+
+        return third
+
     @staticmethod
     def _infer_policy_family(
-        *, identifier: str = "", title: str = "", scope: str = ""
+        *,
+        identifier: str = "",
+        title: str = "",
+        scope: str = "",
+        source_ref: str = "",
     ) -> str:
-        hints = f"{identifier} {title} {scope}".lower()
+        explicit_hints = f"{identifier} {source_ref} {scope}".lower()
+        if any(
+            token in explicit_hints
+            for token in (
+                "pol-002",
+                "doc-002",
+                "doc-005",
+                "doc-008",
+                "customer_info_handling",
+                "customer_info",
+                "family2",
+                "sop-crm-kh",
+                "dpa-b2b",
+            )
+        ):
+            return PolicyFamily.CUSTOMER_INFO_HANDLING.value
+        if any(
+            token in explicit_hints
+            for token in (
+                "pol-003",
+                "doc-003",
+                "doc-009",
+                "doc-010",
+                "doc-011",
+                "service_warranty_routing",
+                "service_warranty",
+                "family3",
+                "sop-crm-bh",
+                "oem-terms",
+            )
+        ):
+            return PolicyFamily.SERVICE_WARRANTY_ROUTING.value
+        if any(
+            token in explicit_hints
+            for token in (
+                "pol-001",
+                "doc-001",
+                "doc-004",
+                "doc-006",
+                "doc-007",
+                "commercial_quoting_approval",
+                "family1",
+                "sop-crm-qbg",
+                "hdnt-b2b",
+            )
+        ):
+            return PolicyFamily.COMMERCIAL_QUOTING_APPROVAL.value
+
+        hints = f"{identifier} {title} {scope} {source_ref}".lower()
         if any(
             token in hints
             for token in (
@@ -1626,9 +1913,6 @@ class IngestionService:
                 "bảo mật",
                 "thông tin khách hàng",
                 "dữ liệu cá nhân",
-                "family2",
-                "doc-002",
-                "pol-002",
             )
         ):
             return PolicyFamily.CUSTOMER_INFO_HANDLING.value
@@ -1641,9 +1925,6 @@ class IngestionService:
                 "dịch vụ",
                 "kỹ thuật",
                 "sự cố",
-                "family3",
-                "doc-003",
-                "pol-003",
             )
         ):
             return PolicyFamily.SERVICE_WARRANTY_ROUTING.value
@@ -1706,6 +1987,8 @@ class IngestionService:
         seen_documents: set[str],
         seen_doc_versions: set[str],
         existing_documents: dict[str, Document] | None = None,
+        existing_doc_versions: dict[str, DocumentVersion] | None = None,
+        submitted_by: str = "csv_import",
     ) -> Passage:
         recorded_at = self._parse_datetime(row.get("recorded_at")) or batch_timestamp
         effective_from = self._parse_datetime(row.get("effective_from")) or batch_timestamp
@@ -1720,23 +2003,27 @@ class IngestionService:
             if raw_supersedes_id
             else None
         )
+        source_ref = row.get("source_ref") or ""
+        status = row.get("status") or "draft"
+        inferred_family = self._infer_policy_family(
+            identifier=document_id,
+            title=row.get("title") or "",
+            scope=row.get("scope") or "",
+            source_ref=source_ref,
+        )
         inferred_tier = self._infer_authority_tier(
             identifier=document_id,
             title=row.get("title") or "",
-            source_ref=row.get("source_ref") or "",
+            source_ref=source_ref,
         )
         if document_id not in seen_documents:
             doc = Document(
                 id=document_id,
                 title=(row.get("title") or "")[:500],
-                policy_family=self._infer_policy_family(
-                    identifier=document_id,
-                    title=row.get("title") or "",
-                    scope=row.get("scope") or "",
-                ),
+                policy_family=inferred_family,
                 authority_tier=inferred_tier,
                 owner=row.get("owner") or "",
-                source_ref=row.get("source_ref") or "",
+                source_ref=source_ref,
             )
             db.add(doc)
             if existing_documents is not None:
@@ -1749,39 +2036,79 @@ class IngestionService:
                 and inferred_tier != AuthorityTier.POLICY.value
             ):
                 existing_doc.authority_tier = inferred_tier
+            if (
+                existing_doc.policy_family == PolicyFamily.COMMERCIAL_QUOTING_APPROVAL.value
+                and inferred_family != PolicyFamily.COMMERCIAL_QUOTING_APPROVAL.value
+            ):
+                existing_doc.policy_family = inferred_family
         if doc_ver_pk not in seen_doc_versions:
-            db.add(
-                DocumentVersion(
-                    id=doc_ver_pk,
-                    document_id=document_id,
-                    approver=row.get("approver"),
-                    recorded_at=recorded_at,
-                    published_at=published_at,
-                    effective_from=effective_from,
-                    effective_to=effective_to,
-                    status=row.get("status") or "draft",
-                    supersedes_version_id=supersedes_version_id,
-                )
+            doc_version = DocumentVersion(
+                id=doc_ver_pk,
+                document_id=document_id,
+                approver=row.get("approver"),
+                recorded_at=recorded_at,
+                published_at=published_at,
+                effective_from=effective_from,
+                effective_to=effective_to,
+                status=status,
+                supersedes_version_id=supersedes_version_id,
             )
+            db.add(doc_version)
+            if existing_doc_versions is not None:
+                existing_doc_versions[doc_ver_pk] = doc_version
             seen_doc_versions.add(doc_ver_pk)
+        elif (
+            existing_doc_versions is not None
+            and doc_ver_pk in existing_doc_versions
+            and supersedes_version_id is not None
+            and existing_doc_versions[doc_ver_pk].supersedes_version_id is None
+        ):
+            existing_doc_versions[doc_ver_pk].supersedes_version_id = supersedes_version_id
+
+        if status == PolicyLifecycleStatus.WITHDRAWN.value:
+            withdrawn_at: datetime | None = (
+                current.withdrawn_at
+                if current is not None and current.withdrawn_at is not None
+                else (effective_to or recorded_at or batch_timestamp)
+            )
+            raw_withdrawn_by = (
+                row.get("approver") or row.get("owner") or submitted_by or "csv_import"
+            ).strip()
+            withdrawn_by: str | None = (
+                current.withdrawn_by
+                if current is not None and current.withdrawn_by
+                else (raw_withdrawn_by or "csv_import")[:64]
+            )
+            withdrawal_reason: str | None = (
+                current.withdrawal_reason
+                if current is not None and current.withdrawal_reason
+                else f"Imported with withdrawn lifecycle status in batch {batch_id}."
+            )
+        else:
+            withdrawn_at = None
+            withdrawn_by = None
+            withdrawal_reason = None
 
         payload = dict(
             document_id=document_id,
             document_version_id=doc_ver_pk,
             title=row.get("title") or "",
             content=row.get("content") or "",
-            source_ref=row.get("source_ref") or "",
+            source_ref=source_ref,
             page_number=int(row.get("page_number") or "1"),
             clause_ref=row.get("clause_ref") or "",
             language=row.get("language") or "vi",
             scope=row.get("scope") or "",
             audience=row.get("audience") or "",
-            status=row.get("status") or "draft",
+            status=status,
             has_essential_attachments=(row.get("has_essential_attachments") or "").lower()
             == "true",
             is_tombstoned=False,
             tombstoned_at=None,
             tombstone_batch_id=None,
+            withdrawn_at=withdrawn_at,
+            withdrawn_by=withdrawn_by,
+            withdrawal_reason=withdrawal_reason,
             last_batch_id=batch_id,
             last_batch_timestamp=batch_timestamp,
             source_recorded_at=recorded_at,
@@ -1809,10 +2136,16 @@ class IngestionService:
         seen_policy_versions: set[str],
         document_id: str,
         resolved_document_version_id: str,
+        resolved_policy_version_id: str | None = None,
         existing_documents: dict[str, Document] | None = None,
+        existing_policies: dict[str, Policy] | None = None,
+        existing_policy_versions: dict[str, PolicyVersion] | None = None,
+        policy_authority_by_family: dict[str, str] | None = None,
+        known_document_versions: dict[str, DocumentVersion] | None = None,
+        submitted_by: str = "csv_import",
     ) -> CriticalField:
         policy_id = row.get("policy_id") or ""
-        policy_version_id = row.get("policy_version_id") or ""
+        policy_version_id = resolved_policy_version_id or (row.get("policy_version_id") or "")
         doc_id = document_id
         doc_ver_pk = resolved_document_version_id
         effective_from = self._parse_datetime(row.get("effective_from")) or batch_timestamp
@@ -1823,15 +2156,17 @@ class IngestionService:
         status = row.get("status") or "draft"
         owner = row.get("owner") or ""
         approver = row.get("approver") or None
+        source_clause = row.get("source_clause") or ""
         policy_family = self._infer_policy_family(
             identifier=policy_id,
             title=row.get("field_name") or "",
             scope=scope,
+            source_ref=source_clause,
         )
         inferred_tier = self._infer_authority_tier(
             identifier=doc_id,
             title=row.get("field_name") or "",
-            source_ref=row.get("source_clause") or "",
+            source_ref=source_clause,
         )
 
         if doc_id not in seen_documents:
@@ -1841,7 +2176,7 @@ class IngestionService:
                 policy_family=policy_family,
                 authority_tier=inferred_tier,
                 owner=owner,
-                source_ref=row.get("source_clause") or "",
+                source_ref=source_clause,
             )
             db.add(doc)
             if hasattr(db, "flush"):
@@ -1856,56 +2191,108 @@ class IngestionService:
                 and inferred_tier != AuthorityTier.POLICY.value
             ):
                 existing_doc.authority_tier = inferred_tier
+            if (
+                existing_doc.policy_family == PolicyFamily.COMMERCIAL_QUOTING_APPROVAL.value
+                and policy_family != PolicyFamily.COMMERCIAL_QUOTING_APPROVAL.value
+            ):
+                existing_doc.policy_family = policy_family
 
         if doc_ver_pk not in seen_doc_versions:
-            db.add(
-                DocumentVersion(
-                    id=doc_ver_pk,
-                    document_id=doc_id,
-                    approver=approver,
-                    recorded_at=recorded_at,
-                    published_at=None,
-                    effective_from=effective_from,
-                    effective_to=effective_to,
-                    status=status,
-                    supersedes_version_id=None,
-                )
+            doc_version = DocumentVersion(
+                id=doc_ver_pk,
+                document_id=doc_id,
+                approver=approver,
+                recorded_at=recorded_at,
+                published_at=None,
+                effective_from=effective_from,
+                effective_to=effective_to,
+                status=status,
+                supersedes_version_id=None,
             )
+            db.add(doc_version)
             if hasattr(db, "flush"):
                 await db.flush()
+            if known_document_versions is not None:
+                known_document_versions[doc_ver_pk] = doc_version
             seen_doc_versions.add(doc_ver_pk)
 
         if policy_id not in seen_policies:
-            db.add(
-                Policy(
-                    id=policy_id,
-                    title=(row.get("field_name") or policy_id)[:500],
-                    policy_family=policy_family,
-                )
+            authority_entry_id = (
+                policy_authority_by_family.get(policy_family)
+                if policy_authority_by_family
+                else None
             )
+            policy = Policy(
+                id=policy_id,
+                title=(row.get("field_name") or policy_id)[:500],
+                policy_family=policy_family,
+                authority_entry_id=authority_entry_id,
+            )
+            db.add(policy)
             if hasattr(db, "flush"):
                 await db.flush()
+            if existing_policies is not None:
+                existing_policies[policy_id] = policy
             seen_policies.add(policy_id)
+        elif existing_policies is not None and policy_id in existing_policies:
+            existing_policy = existing_policies[policy_id]
+            if existing_policy.authority_entry_id is None and policy_authority_by_family:
+                linked_entry_id = policy_authority_by_family.get(existing_policy.policy_family)
+                if linked_entry_id is not None:
+                    existing_policy.authority_entry_id = linked_entry_id
 
         if policy_version_id not in seen_policy_versions:
-            db.add(
-                PolicyVersion(
-                    id=policy_version_id,
-                    policy_id=policy_id,
-                    document_version_id=doc_ver_pk,
-                    scope=scope,
-                    audience=audience,
-                    status=status,
-                    effective_from=effective_from,
-                    effective_to=effective_to,
-                    recorded_at=recorded_at,
-                    owner=owner,
-                    approver=approver,
-                )
+            policy_version = PolicyVersion(
+                id=policy_version_id,
+                policy_id=policy_id,
+                document_version_id=doc_ver_pk,
+                scope=scope,
+                audience=audience,
+                status=status,
+                effective_from=effective_from,
+                effective_to=effective_to,
+                recorded_at=recorded_at,
+                owner=owner,
+                approver=approver,
             )
+            db.add(policy_version)
             if hasattr(db, "flush"):
                 await db.flush()
+            if existing_policy_versions is not None:
+                existing_policy_versions[policy_version_id] = policy_version
             seen_policy_versions.add(policy_version_id)
+        elif (
+            existing_policy_versions is not None
+            and policy_version_id in existing_policy_versions
+        ):
+            existing_pv = existing_policy_versions[policy_version_id]
+            existing_pv.status = status
+            existing_pv.effective_from = effective_from
+            existing_pv.effective_to = effective_to
+            existing_pv.owner = owner
+            existing_pv.approver = approver
+
+        if status == PolicyLifecycleStatus.WITHDRAWN.value:
+            withdrawn_at: datetime | None = (
+                current.withdrawn_at
+                if current is not None and current.withdrawn_at is not None
+                else (effective_to or recorded_at or batch_timestamp)
+            )
+            raw_withdrawn_by = (approver or owner or submitted_by or "csv_import").strip()
+            withdrawn_by: str | None = (
+                current.withdrawn_by
+                if current is not None and current.withdrawn_by
+                else (raw_withdrawn_by or "csv_import")[:64]
+            )
+            withdrawal_reason: str | None = (
+                current.withdrawal_reason
+                if current is not None and current.withdrawal_reason
+                else f"Imported with withdrawn lifecycle status in batch {batch_id}."
+            )
+        else:
+            withdrawn_at = None
+            withdrawn_by = None
+            withdrawal_reason = None
 
         payload = dict(
             policy_id=policy_id,
@@ -1921,13 +2308,16 @@ class IngestionService:
             time_limit=row.get("time_limit") or None,
             exception_condition=row.get("exception_condition") or None,
             required_documents=row.get("required_documents") or None,
-            source_clause=row.get("source_clause") or "",
+            source_clause=source_clause,
             scope=scope,
             audience=audience,
             status=status,
             is_tombstoned=False,
             tombstoned_at=None,
             tombstone_batch_id=None,
+            withdrawn_at=withdrawn_at,
+            withdrawn_by=withdrawn_by,
+            withdrawal_reason=withdrawal_reason,
             last_batch_id=batch_id,
             last_batch_timestamp=batch_timestamp,
             source_recorded_at=effective_from,
