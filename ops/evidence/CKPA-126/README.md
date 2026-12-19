@@ -3,7 +3,9 @@
 **Session:** P02, 2026-12-18 (UTC+7)  
 **Deadline:** 2026-12-18 23:30 UTC+7  
 **Evidence generated:** 2026-12-18 19:28 UTC+7  
-**Branch / commit:** `ops/CKPA-126-p02-batch-csv-purge-verify` / `86d3457880eb35f6eaeece83a7f5059cb3077a3a`  
+**Review corrections recorded:** 2026-12-19 07:19 UTC+7
+**Evidence branch / commit:** `ops/CKPA-126-p02-batch-csv-purge-verify` / `02f90a8a365c3a0ef17ad2d7f0909475b389504e`
+**Source data commit:** `86d3457880eb35f6eaeece83a7f5059cb3077a3a`
 **Scope:** non-Sealed G1 corpus only. No Sealed content was accessed and no S4 evaluation telemetry was emitted.
 
 ## Result
@@ -15,10 +17,10 @@ The CSV reconciliation, withdrawn-answer stale block, scheduled-policy block, an
 | Source | Batch ID | Schema | Expected | Accepted | Quarantined | Rejected | Mismatch |
 |---|---|---:|---:|---:|---:|---:|---:|
 | Passages | `cd9380e0aebd44298b1c85cff94cf00f` | 21 columns | 96 | 93 | 3 | 0 | 0 |
-| Critical fields | `7f8948edf9034a6abea7a4f79ea6e6f5` | 23 columns | 40 | 40 | 0 | 0 | 0 |
+| Critical fields | `7f8948edf9034a6abea7f4a79ea6e6f5` | 23 columns | 40 | 40 | 0 | 0 | 0 |
 | **Total** | | | **136** | **133** | **3** | **0** | **0** |
 
-Both batches are `completed`, and each satisfies `Expected = Accepted + Quarantined`. Input file hashes and schema widths are in `source-inputs.csv`; the detailed reconciliation is in `batch-reconciliation.csv`.
+Both batches are `completed`, and each satisfies `Expected = Accepted + Quarantined`. The observed end-to-end import operation for both batches completed in **1.531 seconds** (OPS 01 limit: 1,800 seconds). The importer did not persist separate per-batch start/completion durations, so the recorded timing is explicitly for the combined two-batch operation. The three quarantined passage IDs are `PAS-040`, `PAS-066`, and `PAS-082`, as confirmed in the PR review's database cross-check. Input file hashes and schema widths are in `source-inputs.csv`; those hashes are computed from the source commit's LF Git-blob bytes. All evidence files are LF, and detailed reconciliation, timing scope, and quarantine IDs are in `batch-reconciliation.csv`.
 
 ## KNW 04 / OPS 05 runtime checks
 
@@ -39,7 +41,7 @@ The scheduled source `PV-002-V2` / `PAS-068` is effective at `2027-01-01 00:00:0
 - Alembic revision: `20261217_01 (head)`.
 - Final corpus: 11 documents, 26 document versions, 93 passages, 40 critical fields, 2 import batches, and 3 quarantine rows.
 - Final answer state: 0 answer packages, 0 answer citations, and 0 citations referencing withdrawn, scheduled, or future-effective policies.
-- `OPTION_O1_ENABLED=false`, `LLM_ALLOW_TRAINING=false`, and `LLM_TELEMETRY_ENABLED=false`.
+- `ENABLE_O1_CONTEXT_IMPORT=false`, `LLM_ALLOW_TRAINING=false`, and `LLM_TELEMETRY_ENABLED=false`.
 - ONNX retrieval and strict startup were disabled in the running backend; `/ready` reported `onnx_prewarm=disabled`. Consequently, this run proves the final validation gates, not semantic retrieval or user-facing answer generation.
 - No tracked source files were changed. Pre-existing untracked worktree items were left untouched.
 

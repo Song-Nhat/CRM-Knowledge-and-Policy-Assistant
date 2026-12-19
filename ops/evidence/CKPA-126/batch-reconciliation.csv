@@ -1,4 +1,4 @@
-batch_id,source_type,batch_type,status,expected_rows,received_rows,accepted_rows,quarantined_rows,rejected_rows,mismatch_expected_minus_accepted_and_quarantined
-cd9380e0aebd44298b1c85cff94cf00f,passages,full_snapshot,completed,96,96,93,3,0,0
-7f8948edf9034a6abea7f4a79ea6e6f5,critical_fields,full_snapshot,completed,40,40,40,0,0,0
-AGGREGATE,all,all,completed,136,136,133,3,0,0
+batch_id,source_type,batch_type,status,expected_rows,received_rows,accepted_rows,quarantined_rows,rejected_rows,mismatch_expected_minus_accepted_and_quarantined,quarantined_record_ids,elapsed_seconds,elapsed_scope,ops01_limit_seconds,ops01_result
+cd9380e0aebd44298b1c85cff94cf00f,passages,full_snapshot,completed,96,96,93,3,0,0,PAS-040;PAS-066;PAS-082,,,1800,covered_by_combined_run
+7f8948edf9034a6abea7f4a79ea6e6f5,critical_fields,full_snapshot,completed,40,40,40,0,0,0,,,1800,covered_by_combined_run
+AGGREGATE,all,all,completed,136,136,133,3,0,0,,1.531,both_batches_combined,1800,PASS

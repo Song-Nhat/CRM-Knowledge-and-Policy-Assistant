@@ -5,9 +5,11 @@
     "date": "2026-12-18",
     "timezone": "Asia/Ho_Chi_Minh",
     "evidence_generated_at": "2026-12-18T19:28:22.245983+07:00",
+    "evidence_corrected_at": "2026-12-19T07:19:53.867+07:00",
     "repository": "Song-Nhat/CRM-Knowledge-and-Policy-Assistant",
     "branch": "ops/CKPA-126-p02-batch-csv-purge-verify",
-    "commit": "86d3457880eb35f6eaeece83a7f5059cb3077a3a",
+    "evidence_base_commit": "02f90a8a365c3a0ef17ad2d7f0909475b389504e",
+    "source_data_commit": "86d3457880eb35f6eaeece83a7f5059cb3077a3a",
     "compose_configuration_file": "docker-compose.yml",
     "scope": "non-Sealed G1 corpus",
     "sealed_content_accessed": false,
@@ -38,23 +40,31 @@
       "path": "data/g1/full/Policy_Corpus_G1_Full.csv",
       "rows": 96,
       "schema_columns": 21,
-      "sha256": "6e0c77c7cc87a867918b12bf4526920d5f297da529c147cb3e668124adab3b91"
+      "sha256": "6fdd13e26df8e78dc200c8b1932dcf6ebb2aab03d3cac61fd39edd9c66340d4a"
     },
     {
       "path": "data/g1/full/Critical_Fields_G1_Full.csv",
       "rows": 40,
       "schema_columns": 23,
-      "sha256": "b9c42647408e5c1bacab43e501b8278b8e0a1972885f000b29e891d94654d27b"
+      "sha256": "f131b4cace1b72e98348c4ca4908d334388243405c104e9270c4b3f1b211b4b5"
     },
     {
       "path": "data/g1/full/Source_URI_And_Checksum_Manifest_G1_Full.csv",
       "rows": 136,
       "schema_columns": 13,
-      "sha256": "423429b482f02a259357b22839cd354957ecf1fd28fda81e9462d760923bc168"
+      "sha256": "8b962f5705e5de45b7ce701b13b778d8cf1f5c9f2adbc824fd2013ffaa52e027"
     }
   ],
   "batch_reconciliation": {
     "invariant": "expected_rows = accepted_rows + quarantined_rows",
+    "import_timing": {
+      "scope": "both CSV batches in one live import operation",
+      "elapsed_seconds": 1.531,
+      "ops01_limit_seconds": 1800,
+      "within_sla": true,
+      "individual_batch_timestamps_persisted": false,
+      "timing_note": "The combined operation duration was recorded during import. Individual per-batch start/completion times were not persisted."
+    },
     "batches": [
       {
         "batch_id": "cd9380e0aebd44298b1c85cff94cf00f",
@@ -65,6 +75,12 @@
         "received_rows": 96,
         "accepted_rows": 93,
         "quarantined_rows": 3,
+        "quarantined_record_ids": [
+          "PAS-040",
+          "PAS-066",
+          "PAS-082"
+        ],
+        "quarantined_record_ids_source": "PR #117 review live database cross-check",
         "rejected_rows": 0,
         "mismatch": 0
       },
@@ -88,6 +104,11 @@
       "quarantined_rows": 3,
       "rejected_rows": 0,
       "mismatch": 0,
+      "quarantined_record_ids": [
+        "PAS-040",
+        "PAS-066",
+        "PAS-082"
+      ],
       "result": "PASS"
     }
   },
