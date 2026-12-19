@@ -1,0 +1,53 @@
+{
+  "mode": "drill-sqlite",
+  "ledger": {
+    "schema_version": "1.0",
+    "captured_at_vn": "2026-12-19T07:44:16.392815+07:00",
+    "rpo_max_hours": 24.0,
+    "rto_max_covered_hours": 4.0,
+    "withdrawn_policy_version_ids": [
+      "PV-OPS07-01"
+    ],
+    "withdrawn_document_version_ids": [
+      "DV-OPS07-01"
+    ],
+    "tombstoned_passage_ids": [
+      "PSG-OPS07-01",
+      "PSG-OPS07-02"
+    ],
+    "tombstoned_critical_field_ids": [
+      "CF-OPS07-01",
+      "CF-OPS07-02"
+    ],
+    "withdrawn_passage_ids": [
+      "PSG-OPS07-01"
+    ],
+    "withdrawn_critical_field_ids": [
+      "CF-OPS07-01"
+    ],
+    "revoked_user_ids": [
+      "USR-OPS07-REVOKED"
+    ],
+    "sha256": "296a8ef7e4fb10d8a0418bb670840aee4a8aa380670b6925ebd7c0db084a7033"
+  },
+  "report": {
+    "executed_at_vn": "2026-12-19T07:44:16.421503+07:00",
+    "rto_elapsed_seconds": 0.027378,
+    "rto_met": true,
+    "rpo_hours": 1.0,
+    "rpo_met": true,
+    "reapplied_policy_versions": 1,
+    "reapplied_document_versions": 1,
+    "reapplied_passages": 2,
+    "reapplied_critical_fields": 2,
+    "reapplied_revoked_users": 1,
+    "marked_stale_answers": 2,
+    "cache_epoch_bumped": false,
+    "resurrected_withdrawn_count": 0,
+    "resurrected_tombstone_count": 0,
+    "resurrected_revoked_users_count": 0,
+    "unmarked_stale_answers_count": 0,
+    "gate_passed": true,
+    "access_unlocked": true
+  }
+}

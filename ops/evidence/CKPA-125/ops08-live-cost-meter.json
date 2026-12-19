@@ -1,0 +1,61 @@
+{
+  "collected_at_vn": "2026-12-19T08:20:52.855797+07:00",
+  "target_url": "https://20.46.119.178.sslip.io",
+  "health": {
+    "status": "ok",
+    "version": "0.1.0",
+    "timezone": "Asia/Ho_Chi_Minh",
+    "streaming_enabled": false,
+    "mounted_modules": 13,
+    "dependencies": {
+      "database": "ok",
+      "redis": "ok"
+    }
+  },
+  "iam_status": {
+    "isolated_from_production": true,
+    "vpc_isolated": null,
+    "database_isolated": null,
+    "storage_isolated": null,
+    "api_keys_isolated": null,
+    "llm_allow_training": false,
+    "llm_zero_data_retention": true,
+    "llm_telemetry_enabled": false
+  },
+  "emergency_disable": {
+    "disabled": false,
+    "reason": null,
+    "actor_id": null,
+    "updated_at_vn": null,
+    "fallback_mode": "normal",
+    "manual_search_endpoint": "/api/v1/retrieval/search",
+    "referral_endpoint": "/api/v1/referral",
+    "source": "memory_fallback"
+  },
+  "cost_meter": {
+    "month_key": "2026-12",
+    "total_packages": 5,
+    "package_quota": 1000,
+    "total_llm_calls": 5,
+    "llm_call_quota": 2000,
+    "total_input_tokens": 17969,
+    "total_output_tokens": 1330,
+    "hold_count": 2,
+    "error_count": 0,
+    "total_estimated_cost_vnd": 1478.85
+  },
+  "ops_summary": {
+    "timezone": "Asia/Ho_Chi_Minh",
+    "answer_streaming_enabled": false,
+    "snapshot_staleness_threshold_hours": 25,
+    "cache_withdrawal_max_seconds": 300,
+    "pilot_max_named_users": 20,
+    "pilot_max_concurrent_sessions": 5,
+    "corpus_max_documents": 30,
+    "corpus_max_passages": 300,
+    "corpus_max_critical_fields": 50,
+    "active_passages_count": 90,
+    "indexed_passages_count": 90,
+    "embedding_provider_configured": true
+  }
+}

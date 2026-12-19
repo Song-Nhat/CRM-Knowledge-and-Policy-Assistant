@@ -1,0 +1,85 @@
+{
+  "ticket": "CKPA-114",
+  "criteria": "G2-AC03, G2-AC08",
+  "mode": "http",
+  "execution_scope": "live_http_stack (real FastAPI + DB + Redis)",
+  "target_supervised_tag": "v0.3.0-g2-supervised",
+  "tag_created": false,
+  "executed_at_vn": "2026-12-19T08:20:51.695639+07:00",
+  "elapsed_seconds": 0.745461,
+  "total_checks": 3,
+  "passed_checks": 3,
+  "all_passed": true,
+  "checks": [
+    {
+      "check_id": "http_admin_ops_summary",
+      "requirement": "Base Scope invariants (UTC+7, non-streaming) on live API",
+      "passed": true,
+      "detail": "GET /api/v1/admin/ops-summary -> HTTP 200",
+      "metrics": {
+        "status_code": 200,
+        "payload": {
+          "timezone": "Asia/Ho_Chi_Minh",
+          "answer_streaming_enabled": false,
+          "snapshot_staleness_threshold_hours": 25,
+          "cache_withdrawal_max_seconds": 300,
+          "pilot_max_named_users": 20,
+          "pilot_max_concurrent_sessions": 5,
+          "corpus_max_documents": 30,
+          "corpus_max_passages": 300,
+          "corpus_max_critical_fields": 50,
+          "active_passages_count": 90,
+          "indexed_passages_count": 90,
+          "embedding_provider_configured": true
+        }
+      }
+    },
+    {
+      "check_id": "http_ops08_cost_meter",
+      "requirement": "OPS 08 live monthly 1,000 packages / 2,000 calls meter",
+      "passed": true,
+      "detail": "GET /api/v1/audit/cost-meter -> HTTP 200",
+      "metrics": {
+        "status_code": 200,
+        "payload": {
+          "month_key": "2026-12",
+          "total_packages": 5,
+          "package_quota": 1000,
+          "total_llm_calls": 5,
+          "llm_call_quota": 2000,
+          "total_input_tokens": 17969,
+          "total_output_tokens": 1330,
+          "hold_count": 2,
+          "error_count": 0,
+          "total_estimated_cost_vnd": 1478.85
+        }
+      }
+    },
+    {
+      "check_id": "http_ops06_uptime_probe",
+      "requirement": "OPS 06 live uptime probe (>= 99.5%, 08:00-17:00 VN)",
+      "passed": true,
+      "detail": "GET /api/v1/admin/uptime-probe -> HTTP 200",
+      "metrics": {
+        "status_code": 200,
+        "payload": {
+          "timezone": "Asia/Ho_Chi_Minh",
+          "support_hours_start": "08:00",
+          "support_hours_end": "17:00",
+          "within_support_window": true,
+          "target_sla_percent": 99.5,
+          "healthy": true,
+          "components": {
+            "database": true,
+            "redis": true
+          },
+          "total_probes": 21,
+          "healthy_probes": 21,
+          "uptime_percent": 100.0,
+          "sla_met": true,
+          "checked_at_vn": "2026-12-19T08:20:51.263707+07:00"
+        }
+      }
+    }
+  ]
+}
