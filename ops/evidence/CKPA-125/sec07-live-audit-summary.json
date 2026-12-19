@@ -1,6 +1,6 @@
 {
   "collected_at_vn": "2026-12-19T08:20:53.130346+07:00",
-  "target_url": "https://20.46.119.178.sslip.io",
+  "target_url": "<LIVE_PILOT_VM_URL>",
   "total_audit_rows_inspected": 100,
   "action_counts": {
     "iam.token_exchange": 14,

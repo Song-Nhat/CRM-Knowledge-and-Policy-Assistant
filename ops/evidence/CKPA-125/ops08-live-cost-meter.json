@@ -1,6 +1,6 @@
 {
   "collected_at_vn": "2026-12-19T08:20:52.855797+07:00",
-  "target_url": "https://20.46.119.178.sslip.io",
+  "target_url": "<LIVE_PILOT_VM_URL>",
   "health": {
     "status": "ok",
     "version": "0.1.0",
