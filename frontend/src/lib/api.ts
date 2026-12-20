@@ -4,25 +4,43 @@
  */
 import type {
   AdminOpsSummary,
+  AnnexBHandlingResult,
+  AnnexBReferralRequest,
   AnswerPackage,
+  AnswerTelemetry,
+  AuditLogItem,
+  AuthorityEntryResponse,
   ChangeImpactReportItem,
   CostMeterSummary,
+  CriticalFieldItem,
   CsvValidationReport,
+  CurationExportResponse,
   CustomerContextO1,
   DevUserItem,
   DocumentLineageResponse,
   EmergencyDisableState,
+  EvalPartition,
+  EvaluationCaseResultResponse,
+  EvaluationRunCreateRequest,
+  EvaluationRunResponse,
   FeedbackCandidateItem,
+  FeedbackReason,
+  HealthLiveResponse,
+  HealthReadyResponse,
+  IamEnvironmentStatusResponse,
   IdentityUserCreateRequest,
   IdentityUserItem,
   IdentityUserListResponse,
   IdentityUserRolesUpdateRequest,
   IdentityUserStatusRequest,
   IdentityUserUpdateRequest,
+  InstantWithdrawalResponse,
   KNW01FlagRequest,
   LifecycleTransitionResponse,
+  ManualCsvFallbackDataset,
   OpenExportBundle,
   PassageSummary,
+  PermissionCheckResponse,
   PilotArm,
   PilotEffortCreateRequest,
   PilotEffortListResponse,
@@ -32,11 +50,19 @@ import type {
   PolicyLifecycleStatus,
   QuarantineItem,
   ReferralItem,
+  ReferralStatus,
   RetrievalSearchRequest,
+  RetrievalSearchResponse,
   ScopeOptionsResponse,
+  SelectionHealthResponse,
+  SelectionResult,
+  SelectionRunRequest,
   SnapshotAgeResponse,
   SystemUserRole,
+  ThresholdCheckRequest,
+  ThresholdCheckResponse,
   UnansweredTopicCount,
+  UptimeProbeResponse,
   VectorReindexResponse,
 } from "../types/answer";
 
@@ -88,7 +114,7 @@ export function getStoredUserProfile(): UserProfile | null {
   }
 }
 
-export function clearStoredAuth(reason?: "expired"): void {
+function clearStoredAuth(reason?: "expired"): void {
   if (typeof window === "undefined") return;
   try {
     window.sessionStorage.removeItem(AUTH_TOKEN_KEY);
@@ -123,8 +149,8 @@ export function subscribeAuthChange(listener: () => void): () => void {
   return () => window.removeEventListener(AUTH_EVENT_NAME, listener);
 }
 
-export const DEFAULT_REQUEST_TIMEOUT_MS = 45_000;
-export const UPLOAD_REQUEST_TIMEOUT_MS = 60_000;
+const DEFAULT_REQUEST_TIMEOUT_MS = 45_000;
+const UPLOAD_REQUEST_TIMEOUT_MS = 60_000;
 
 export interface ApiErrorOptions {
   errorCode?: string | null;
@@ -478,11 +504,84 @@ export function formatApiError(
   return fallback;
 }
 
-async function requestJson<T>(
+function parseOptionalInt(raw: string | null): number | null {
+  if (raw === null) return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  const parsed = Number.parseInt(trimmed, 10);
+  return Number.isFinite(parsed) ? parsed : null;
+}
+
+function parseOptionalFloat(raw: string | null): number | null {
+  if (raw === null) return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  const parsed = Number.parseFloat(trimmed);
+  return Number.isFinite(parsed) ? parsed : null;
+}
+
+function parseOptionalBool(raw: string | null): boolean | null {
+  if (raw === null) return null;
+  const normalized = raw.trim().toLowerCase();
+  if (normalized === "true") return true;
+  if (normalized === "false") return false;
+  return null;
+}
+
+function parseStageTimingsHeader(raw: string | null): Record<string, number> | null {
+  if (!raw || !raw.trim()) return null;
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      return null;
+    }
+    const result: Record<string, number> = {};
+    for (const [key, val] of Object.entries(parsed as Record<string, unknown>)) {
+      if (typeof val === "number" && Number.isFinite(val)) {
+        result[key] = val;
+      }
+    }
+    return Object.keys(result).length > 0 ? result : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Extract all 9 X-CKPA-* telemetry headers + X-Request-ID from /answer* HTTP responses.
+ * Fails gracefully to null / empty arrays when headers are omitted or malformed.
+ */
+export function parseAnswerTelemetryHeaders(headers: Headers): AnswerTelemetry {
+  const get = (name: string): string | null => headers?.get?.(name) ?? null;
+  const droppedRaw = get("X-CKPA-Dropped-Passages") ?? "";
+  const dropped_passages = droppedRaw
+    .split(",")
+    .map((item) => item.trim())
+    .filter((item) => item.length > 0);
+
+  const promptVersion = get("X-CKPA-Prompt-Version")?.trim() || null;
+  const guidanceStatus = get("X-CKPA-Guidance-Length-Status")?.trim() || null;
+  const requestId = get("X-Request-ID")?.trim() || null;
+
+  return {
+    input_tokens: parseOptionalInt(get("X-CKPA-Input-Tokens")),
+    output_tokens: parseOptionalInt(get("X-CKPA-Output-Tokens")),
+    stage_timings_ms: parseStageTimingsHeader(get("X-CKPA-Stage-Timings-Ms")),
+    silent_truncation: parseOptionalBool(get("X-CKPA-Silent-Truncation")),
+    prompt_version: promptVersion,
+    dropped_passages,
+    guidance_length_status: guidanceStatus,
+    repair_attempted: parseOptionalBool(get("X-CKPA-Repair-Attempted")),
+    estimated_cost_vnd: parseOptionalFloat(get("X-CKPA-Estimated-Cost-Vnd")),
+    request_id: requestId,
+  };
+}
+
+async function requestJsonWithResponse<T>(
   path: string,
   init?: RequestInit,
   timeoutMs = DEFAULT_REQUEST_TIMEOUT_MS
-): Promise<T> {
+): Promise<{ data: T; response: Response }> {
   const token = path === "/identity/token" ? null : getStoredAccessToken();
   const response = await fetchWithTimeout(
     `${API_BASE}/api/v1${path}`,
@@ -502,6 +601,40 @@ async function requestJson<T>(
       clearStoredAuth("expired");
     }
   }
+  if (!response.ok) {
+    const text = await response.text();
+    const meta = extractErrorMeta(text, response);
+    throw new ApiError(response.status, `API ${response.status}: ${text}`, meta);
+  }
+  const data = await parseJsonResponse<T>(response);
+  return { data, response };
+}
+
+async function requestJson<T>(
+  path: string,
+  init?: RequestInit,
+  timeoutMs = DEFAULT_REQUEST_TIMEOUT_MS
+): Promise<T> {
+  const { data } = await requestJsonWithResponse<T>(path, init, timeoutMs);
+  return data;
+}
+
+async function requestRootJson<T>(
+  rootPath: string,
+  init?: RequestInit,
+  timeoutMs = DEFAULT_REQUEST_TIMEOUT_MS
+): Promise<T> {
+  const response = await fetchWithTimeout(
+    `${API_BASE}${rootPath}`,
+    {
+      ...init,
+      headers: {
+        "Content-Type": "application/json",
+        ...(init?.headers ?? {}),
+      },
+    },
+    timeoutMs
+  );
   if (!response.ok) {
     const text = await response.text();
     const meta = extractErrorMeta(text, response);
@@ -562,7 +695,7 @@ export async function exchangeToken(idToken: string): Promise<UserProfile> {
     await revokeTokenBestEffort(previousToken);
   }
   try {
-    const profile = await requestJson<UserProfile>("/identity/me");
+    const profile = await getMyProfile();
     if (typeof window !== "undefined") {
       window.sessionStorage.setItem(AUTH_PROFILE_KEY, JSON.stringify(profile));
     }
@@ -574,8 +707,8 @@ export async function exchangeToken(idToken: string): Promise<UserProfile> {
   }
 }
 
-/** Fetch current authenticated profile from backend. */
-export async function getMyProfile(): Promise<UserProfile> {
+/** Fetch current authenticated profile from backend (internal helper). */
+async function getMyProfile(): Promise<UserProfile> {
   return requestJson<UserProfile>("/identity/me");
 }
 
@@ -606,11 +739,15 @@ export async function askPolicyQuestion(
   payload: AnswerQueryPayload,
   signal?: AbortSignal
 ): Promise<AnswerPackage> {
-  return requestJson<AnswerPackage>("/answer", {
+  const { data, response } = await requestJsonWithResponse<AnswerPackage>("/answer", {
     method: "POST",
     body: JSON.stringify(payload),
     signal,
   });
+  return {
+    ...data,
+    telemetry: parseAnswerTelemetryHeaders(response.headers),
+  };
 }
 
 /** Clarified follow-up preserving original task_id. */
@@ -618,11 +755,15 @@ export async function askFollowUpQuestion(
   payload: AnswerQueryPayload,
   signal?: AbortSignal
 ): Promise<AnswerPackage> {
-  return requestJson<AnswerPackage>("/answer/follow-up", {
+  const { data, response } = await requestJsonWithResponse<AnswerPackage>("/answer/follow-up", {
     method: "POST",
     body: JSON.stringify(payload),
     signal,
   });
+  return {
+    ...data,
+    telemetry: parseAnswerTelemetryHeaders(response.headers),
+  };
 }
 
 /** Regenerate AnswerPackage preserving task_id after source updates/clarification. */
@@ -630,11 +771,15 @@ export async function regenerateAnswerPackage(
   payload: AnswerQueryPayload,
   signal?: AbortSignal
 ): Promise<AnswerPackage> {
-  return requestJson<AnswerPackage>("/answer/regenerate", {
+  const { data, response } = await requestJsonWithResponse<AnswerPackage>("/answer/regenerate", {
     method: "POST",
     body: JSON.stringify(payload),
     signal,
   });
+  return {
+    ...data,
+    telemetry: parseAnswerTelemetryHeaders(response.headers),
+  };
 }
 
 /**
@@ -648,7 +793,7 @@ export async function submitKNW01Flag(payload: KNW01FlagRequest): Promise<Feedba
   });
 }
 
-/** Alias kept for backward compatibility. */
+/** @deprecated Use submitKNW01Flag (kept for existing callers until Wave 3B migrates referrals/page.tsx). */
 export const submitFeedback = submitKNW01Flag;
 
 export async function createLocalReferral(payload: {
@@ -667,8 +812,36 @@ export async function createLocalReferral(payload: {
   });
 }
 
-export async function listLocalReferrals(): Promise<ReferralItem[]> {
-  return requestJson<ReferralItem[]>("/referral");
+export interface ListReferralsParams {
+  status?: ReferralStatus | "";
+  task_id?: string;
+}
+
+export async function listLocalReferrals(params?: ListReferralsParams): Promise<ReferralItem[]> {
+  const qs = new URLSearchParams();
+  if (params?.status) {
+    qs.set("status", params.status);
+  }
+  if (params?.task_id?.trim()) {
+    qs.set("task_id", params.task_id.trim());
+  }
+  const suffix = qs.toString();
+  return requestJson<ReferralItem[]>(`/referral${suffix ? `?${suffix}` : ""}`);
+}
+
+/** Fetch a single local referral record by ID (KNW 05). */
+export async function getReferralDetail(referralId: string): Promise<ReferralItem> {
+  return requestJson<ReferralItem>(`/referral/${encodeURIComponent(referralId)}`);
+}
+
+/** Evaluate and persist an Annex B escalation referral (SC-01..SC-09). */
+export async function createAnnexBReferral(
+  payload: AnnexBReferralRequest
+): Promise<AnnexBHandlingResult> {
+  return requestJson<AnnexBHandlingResult>("/referral/annex-b", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
 }
 
 /** Update a local referral status with owner response or closure note (KNW 05). */
@@ -735,11 +908,14 @@ export async function listChangeImpacts(
 export async function withdrawPolicyImmediately(
   policyVersionId: string,
   reason: string
-): Promise<{ status: PolicyLifecycleStatus; stale_answers_marked: number }> {
-  return requestJson(`/admin/policies/${encodeURIComponent(policyVersionId)}/withdraw`, {
-    method: "POST",
-    body: JSON.stringify({ reason }),
-  });
+): Promise<InstantWithdrawalResponse> {
+  return requestJson<InstantWithdrawalResponse>(
+    `/admin/policies/${encodeURIComponent(policyVersionId)}/withdraw`,
+    {
+      method: "POST",
+      body: JSON.stringify({ reason }),
+    }
+  );
 }
 
 /**
@@ -767,7 +943,7 @@ export async function searchPassages(
   query: string,
   topKOrOptions: number | SearchPassagesOptions = 8,
   statuses?: PolicyLifecycleStatus[]
-): Promise<{ passages: PassageSummary[]; total_candidates_filtered: number }> {
+): Promise<RetrievalSearchResponse> {
   const opts: SearchPassagesOptions =
     typeof topKOrOptions === "number"
       ? { topK: topKOrOptions, statuses }
@@ -785,13 +961,10 @@ export async function searchPassages(
       : {}),
   };
 
-  return requestJson<{ passages: PassageSummary[]; total_candidates_filtered: number }>(
-    "/retrieval/search",
-    {
-      method: "POST",
-      body: JSON.stringify(body),
-    }
-  );
+  return requestJson<RetrievalSearchResponse>("/retrieval/search", {
+    method: "POST",
+    body: JSON.stringify(body),
+  });
 }
 
 export async function verifyAnswerCurrentState(answer: AnswerPackage): Promise<{
@@ -837,9 +1010,20 @@ export async function getSnapshotAge(): Promise<SnapshotAgeResponse> {
   return requestJson<SnapshotAgeResponse>("/knowledge/snapshot-age");
 }
 
-/** KNW 01 / KNW 06 feedback candidates queue. */
-export async function listFeedbackCandidates(): Promise<FeedbackCandidateItem[]> {
-  return requestJson<FeedbackCandidateItem[]>("/feedback/candidates");
+/** KNW 01 / KNW 06 feedback candidates queue (optional reason filter). */
+export async function listFeedbackCandidates(
+  reasonOrParams?: FeedbackReason | "" | { reason?: FeedbackReason | "" }
+): Promise<FeedbackCandidateItem[]> {
+  const reason =
+    typeof reasonOrParams === "string" ? reasonOrParams : reasonOrParams?.reason;
+  const qs = new URLSearchParams();
+  if (reason) {
+    qs.set("reason", reason);
+  }
+  const suffix = qs.toString();
+  return requestJson<FeedbackCandidateItem[]>(
+    `/feedback/candidates${suffix ? `?${suffix}` : ""}`
+  );
 }
 
 /** Anonymous aggregated unanswered topics (suppressed until k=5). */
@@ -847,9 +1031,28 @@ export async function listUnansweredTopics(): Promise<UnansweredTopicCount[]> {
   return requestJson<UnansweredTopicCount[]>("/feedback/unanswered-topics");
 }
 
-/** Monthly usage & cost meter (OPS 06). */
-export async function getMonthlyCostMeter(): Promise<CostMeterSummary> {
-  return requestJson<CostMeterSummary>("/audit/cost-meter");
+/** Export PII-redacted feedback candidates & k>=5 unanswered topics for manual curation (KNW 06). */
+export async function downloadFeedbackCurationExport(
+  reason?: FeedbackReason | ""
+): Promise<CurationExportResponse> {
+  const qs = new URLSearchParams();
+  if (reason) {
+    qs.set("reason", reason);
+  }
+  const suffix = qs.toString();
+  return requestJson<CurationExportResponse>(
+    `/feedback/curation-export${suffix ? `?${suffix}` : ""}`
+  );
+}
+
+/** Monthly usage & cost meter (OPS 06) with optional YYYY-MM month_key selector. */
+export async function getMonthlyCostMeter(monthKey?: string): Promise<CostMeterSummary> {
+  const qs = new URLSearchParams();
+  if (monthKey?.trim()) {
+    qs.set("month_key", monthKey.trim());
+  }
+  const suffix = qs.toString();
+  return requestJson<CostMeterSummary>(`/audit/cost-meter${suffix ? `?${suffix}` : ""}`);
 }
 
 async function requestBlobResponse(
@@ -919,10 +1122,13 @@ export interface OpenExportBundleDownload {
   sizeBytes: number;
 }
 
-/** Open non-proprietary exit/handover bundle metadata (OPS 08). */
+/** Open non-proprietary exit/handover bundle metadata preview (OPS 08). */
 export async function exportOpenHandover(): Promise<OpenExportBundle> {
   return requestJson<OpenExportBundle>("/audit/export-open");
 }
+
+/** Alias for Open Handover manifest preview (GET /api/v1/audit/export-open). */
+export const previewOpenHandoverManifest = exportOpenHandover;
 
 /** Download OPS 08 open-format ZIP v2.0 handover bundle with SHA-256 verification metadata. */
 export async function downloadOpenExportBundle(): Promise<OpenExportBundleDownload> {
@@ -944,8 +1150,57 @@ export async function downloadOpenExportBundle(): Promise<OpenExportBundleDownlo
 }
 
 /** Quarantined CSV rows awaiting steward remediation. */
-export async function listQuarantineItems(): Promise<QuarantineItem[]> {
-  return requestJson<QuarantineItem[]>("/ingestion/quarantine");
+export async function listQuarantineItems(unresolvedOnly?: boolean): Promise<QuarantineItem[]> {
+  const qs = new URLSearchParams();
+  if (typeof unresolvedOnly === "boolean") {
+    qs.set("unresolved_only", String(unresolvedOnly));
+  }
+  const suffix = qs.toString();
+  return requestJson<QuarantineItem[]>(`/ingestion/quarantine${suffix ? `?${suffix}` : ""}`);
+}
+
+export interface ValidateCsvParams {
+  sourceType: "passages" | "critical_fields";
+  batchType?: "full_snapshot" | "delta";
+  expectedRows?: number;
+  file: File;
+  manifestFile?: File | null;
+}
+
+/** Dry-run validate a UTF-8 CSV batch with optional manifest reconciliation (DAT 08). */
+export async function validateCsv(params: ValidateCsvParams): Promise<CsvValidationReport> {
+  const qs = new URLSearchParams({
+    source_type: params.sourceType,
+    batch_type: params.batchType ?? "delta",
+  });
+  if (typeof params.expectedRows === "number" && Number.isFinite(params.expectedRows)) {
+    qs.set("expected_rows", String(params.expectedRows));
+  }
+  const form = new FormData();
+  form.append("file", params.file);
+  if (params.manifestFile) {
+    form.append("manifest_file", params.manifestFile);
+  }
+
+  const token = getStoredAccessToken();
+  const response = await fetchWithTimeout(
+    `${API_BASE}/api/v1/ingestion/csv/validate?${qs.toString()}`,
+    {
+      method: "POST",
+      headers: token ? { Authorization: `Bearer ${token}` } : undefined,
+      body: form,
+    },
+    UPLOAD_REQUEST_TIMEOUT_MS
+  );
+  if (response.status === 401 && (!token || token === getStoredAccessToken())) {
+    clearStoredAuth("expired");
+  }
+  if (!response.ok) {
+    const text = await response.text();
+    const meta = extractErrorMeta(text, response);
+    throw new ApiError(response.status, `API ${response.status}: ${text}`, meta);
+  }
+  return await parseJsonResponse<CsvValidationReport>(response);
 }
 
 /** Upload CSV + manifest for Base Scope 2-CSV ingestion. */
@@ -955,12 +1210,20 @@ export async function importCsvBatch(params: {
   idempotencyKey: string;
   file: File;
   manifestFile: File;
+  expectedRows?: number;
+  batchTimestamp?: string;
 }): Promise<CsvValidationReport> {
   const qs = new URLSearchParams({
     source_type: params.sourceType,
     batch_type: params.batchType,
     idempotency_key: params.idempotencyKey,
   });
+  if (typeof params.expectedRows === "number" && Number.isFinite(params.expectedRows)) {
+    qs.set("expected_rows", String(params.expectedRows));
+  }
+  if (params.batchTimestamp?.trim()) {
+    qs.set("batch_timestamp", params.batchTimestamp.trim());
+  }
   const form = new FormData();
   form.append("file", params.file);
   form.append("manifest_file", params.manifestFile);
@@ -984,6 +1247,13 @@ export async function importCsvBatch(params: {
     throw new ApiError(response.status, `API ${response.status}: ${text}`, meta);
   }
   return await parseJsonResponse<CsvValidationReport>(response);
+}
+
+/** Probe Base Scope hard-lock (HTTP 403 O1_OPTION_DISABLED_IN_BASE_SCOPE) on O1 context import. */
+export async function probeO1ContextImport(): Promise<Record<string, string>> {
+  return requestJson<Record<string, string>>("/ingestion/o1/context/import", {
+    method: "POST",
+  });
 }
 
 export interface PilotEffortFilterParams {
@@ -1110,9 +1380,146 @@ export async function getSelectionScopeOptions(): Promise<ScopeOptionsResponse> 
   return requestJson<ScopeOptionsResponse>("/selection/scope-options");
 }
 
-/** Trigger manual pgvector embedding re-index for active passages lacking vectors. */
-export async function reindexEmbeddings(): Promise<VectorReindexResponse> {
-  return requestJson<VectorReindexResponse>("/admin/reindex-embeddings", {
+/** Trigger manual pgvector embedding re-index for active passages (optional force=true). */
+export async function reindexEmbeddings(force = false): Promise<VectorReindexResponse> {
+  const qs = force ? "?force=true" : "";
+  return requestJson<VectorReindexResponse>(`/admin/reindex-embeddings${qs}`, {
     method: "POST",
   });
+}
+
+// ---------------------------------------------------------------------------
+// Additional 60/60 BE Route Clients (Wave 0 — 022-frontend-ai-assistant-redesign)
+// ---------------------------------------------------------------------------
+
+/** Root liveness probe (GET /health). */
+export async function getHealthLive(): Promise<HealthLiveResponse> {
+  return requestRootJson<HealthLiveResponse>("/health");
+}
+
+/** Root readiness probe (GET /ready). */
+export async function getHealthReady(): Promise<HealthReadyResponse> {
+  return requestRootJson<HealthReadyResponse>("/ready");
+}
+
+/** Root readiness probe alias (GET /health/ready). */
+export async function getHealthReadyAlias(): Promise<HealthReadyResponse> {
+  return requestRootJson<HealthReadyResponse>("/health/ready");
+}
+
+/** SEC 06 Test/Prod isolation, SEC 04 training lock, and IAM telemetry. */
+export async function getIamStatus(): Promise<IamEnvironmentStatusResponse> {
+  return requestJson<IamEnvironmentStatusResponse>("/identity/iam-status");
+}
+
+/** Verify whether the authenticated user may access a policy audience tag list. */
+export async function checkIdentityPermission(
+  requiredAudiences: string[]
+): Promise<PermissionCheckResponse> {
+  return requestJson<PermissionCheckResponse>("/identity/check-permission", {
+    method: "POST",
+    body: JSON.stringify({ required_audiences: requiredAudiences }),
+  });
+}
+
+/** Fetch configured organizational policy owners and authority tiers (DAT 03). */
+export async function getAuthorityMatrix(): Promise<AuthorityEntryResponse[]> {
+  return requestJson<AuthorityEntryResponse[]>("/policy/authority-matrix");
+}
+
+/** Fetch deterministic critical policy parameters for a policy version. */
+export async function listPolicyCriticalFields(
+  policyVersionId: string,
+  allowHistorical = false
+): Promise<CriticalFieldItem[]> {
+  const qs = allowHistorical ? "?allow_historical=true" : "";
+  return requestJson<CriticalFieldItem[]>(
+    `/policy/versions/${encodeURIComponent(policyVersionId)}/critical-fields${qs}`
+  );
+}
+
+/** Execute a deterministic numeric threshold comparison outside the LLM (OPS 04). */
+export async function checkPolicyThreshold(
+  payload: ThresholdCheckRequest
+): Promise<ThresholdCheckResponse> {
+  return requestJson<ThresholdCheckResponse>("/policy/threshold-check", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+/** Execute the 0%-LLM deterministic Selection pipeline (SUB14). */
+export async function runDeterministicSelection(
+  payload: SelectionRunRequest
+): Promise<SelectionResult> {
+  return requestJson<SelectionResult>("/selection/run", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+/** Selection layer health confirmation. */
+export async function getSelectionHealth(): Promise<SelectionHealthResponse> {
+  return requestJson<SelectionHealthResponse>("/selection/health");
+}
+
+/** Access-restricted audit trail (SEC 08, privacy_security_owner / administrator). */
+export async function listAuditLogs(limit = 100): Promise<AuditLogItem[]> {
+  const qs = new URLSearchParams({ limit: String(limit) });
+  return requestJson<AuditLogItem[]>(`/audit/logs?${qs.toString()}`);
+}
+
+export interface ManualCsvFallbackDownload {
+  blob: Blob;
+  filename: string;
+  sizeBytes: number;
+}
+
+/** Download RBAC-filtered manual CSV fallback dataset (OPS 05). */
+export async function downloadManualCsvFallback(
+  dataset: ManualCsvFallbackDataset = "passages"
+): Promise<ManualCsvFallbackDownload> {
+  const qs = new URLSearchParams({ dataset });
+  const response = await requestBlobResponse(`/admin/manual-csv-fallback?${qs.toString()}`);
+  const blob = await response.blob();
+  const contentDisposition = response.headers?.get?.("Content-Disposition") ?? null;
+  const filename = parseContentDispositionFilename(contentDisposition, `${dataset}.csv`);
+  return {
+    blob,
+    filename,
+    sizeBytes: blob.size,
+  };
+}
+
+/** Execute OPS 06 uptime SLA probe (>=99.5% during 08:00-17:00 VN). */
+export async function getUptimeProbe(recordSample = true): Promise<UptimeProbeResponse> {
+  const qs = new URLSearchParams({ record_sample: String(recordSample) });
+  return requestJson<UptimeProbeResponse>(`/admin/uptime-probe?${qs.toString()}`);
+}
+
+/** Record a Chinese-Wall-isolated evaluation run against Section 8 thresholds. */
+export async function createEvaluationRun(
+  payload: EvaluationRunCreateRequest
+): Promise<EvaluationRunResponse> {
+  return requestJson<EvaluationRunResponse>("/evaluation/runs", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+/** List evaluation runs for a partition (enforces Chinese Wall on sealed_100). */
+export async function listEvaluationRuns(
+  partition: EvalPartition
+): Promise<EvaluationRunResponse[]> {
+  const qs = new URLSearchParams({ partition });
+  return requestJson<EvaluationRunResponse[]>(`/evaluation/runs?${qs.toString()}`);
+}
+
+/** Read per-case evaluation diagnostics for a run under Chinese Wall isolation. */
+export async function listEvaluationRunCases(
+  runId: string
+): Promise<EvaluationCaseResultResponse[]> {
+  return requestJson<EvaluationCaseResultResponse[]>(
+    `/evaluation/runs/${encodeURIComponent(runId)}/cases`
+  );
 }

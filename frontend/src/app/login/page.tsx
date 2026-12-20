@@ -7,15 +7,18 @@ import { Banner } from "@astryxdesign/core/Banner";
 import { Button } from "@astryxdesign/core/Button";
 import { Card } from "@astryxdesign/core/Card";
 import { Center } from "@astryxdesign/core/Center";
-import { Divider } from "@astryxdesign/core/Divider";
+import { Collapsible } from "@astryxdesign/core/Collapsible";
 import { Heading } from "@astryxdesign/core/Heading";
 import { HStack } from "@astryxdesign/core/HStack";
 import { Icon } from "@astryxdesign/core/Icon";
 import { Link } from "@astryxdesign/core/Link";
+import { SegmentedControl, SegmentedControlItem } from "@astryxdesign/core/SegmentedControl";
 import { Spinner } from "@astryxdesign/core/Spinner";
 import { Text } from "@astryxdesign/core/Text";
 import { TextInput } from "@astryxdesign/core/TextInput";
 import { VStack } from "@astryxdesign/core/VStack";
+
+import { UserIcon } from "../../components/icons";
 import { StatusBadge } from "../../components/ui/StatusBadge";
 import {
   exchangeToken,
@@ -25,6 +28,7 @@ import {
   listDevUsers,
   subscribeAuthChange,
 } from "../../lib/api";
+import { formatShortDisplayName } from "../../lib/format";
 import type { DevUserItem } from "../../types/answer";
 
 const SHOW_DEV_LOGIN =
@@ -65,6 +69,8 @@ const TEAM_DEV_ACCOUNTS = [
   { id: "s5-ngoc-duy", label: "S5 · Ngọc Duy (Vận hành & Quản trị)", role: "administrator" },
 ];
 
+type DevAccountGroup = "roles" | "team";
+
 function resolveNextPath(nextParam?: string | null): string {
   if (typeof window === "undefined") return "/chat";
   const next = nextParam ?? new URLSearchParams(window.location.search).get("next") ?? "";
@@ -90,6 +96,7 @@ function LoginPageContent() {
   const [error, setError] = useState<string | null>(null);
   const [signedInEmail, setSignedInEmail] = useState<string | null>(null);
   const [dbDevUsers, setDbDevUsers] = useState<DevUserItem[]>([]);
+  const [devGroup, setDevGroup] = useState<DevAccountGroup>("roles");
 
   const isSessionExpired = searchParams.get("reason") === "expired";
 
@@ -145,6 +152,17 @@ function LoginPageContent() {
     void doLogin(idToken);
   }
 
+  const teamAccounts =
+    dbDevUsers.length > 0
+      ? dbDevUsers.map((acc) => ({
+          id: acc.user_id,
+          label: `${formatShortDisplayName(acc.full_name)} (${acc.roles.join(", ")})`,
+          role: acc.roles.join(","),
+        }))
+      : TEAM_DEV_ACCOUNTS;
+
+  const activeDevAccounts = devGroup === "roles" ? ROLE_DEV_ACCOUNTS : teamAccounts;
+
   return (
     <VStack width="100%" maxWidth={520} gap={4}>
       <Card padding={6} width="100%" elevation="low">
@@ -157,8 +175,8 @@ function LoginPageContent() {
 
             <Heading level={1}>Đăng nhập SongNhat CKPA</Heading>
             <Text as="p" color="secondary">
-              Dùng mã xác thực nội bộ để tra cứu chính sách và quy trình CRM. Hệ thống áp dụng giới
-              hạn phiên hoạt động đồng thời trên toàn hệ thống theo cấu hình Pilot nội bộ.
+              Dùng mã xác thực SSO / OIDC nội bộ để tra cứu chính sách và quy trình CRM. Hệ thống áp
+              dụng giới hạn phiên hoạt động đồng thời theo cấu hình Pilot nội bộ.
             </Text>
           </VStack>
 
@@ -198,7 +216,7 @@ function LoginPageContent() {
               onChange={(val) => setIdToken(val.slice(0, 4096))}
               placeholder={
                 SHOW_DEV_LOGIN
-                  ? "Nhập mã SSO hoặc chọn tài khoản thử nghiệm bên dưới"
+                  ? "Nhập mã SSO hoặc mở mục Tài khoản thử nghiệm bên dưới"
                   : "Nhập mã xác thực SSO / OIDC do hệ thống cấp"
               }
               autoComplete="off"
@@ -230,60 +248,55 @@ function LoginPageContent() {
 
       {SHOW_DEV_LOGIN && (
         <Card padding={4} width="100%">
-          <VStack gap={3}>
-            <Text type="label" weight="semibold" color="secondary">
-              Chọn nhanh theo Vai trò hệ thống (7 vai trò)
-            </Text>
-            <HStack wrap="wrap" gap={2}>
-              {ROLE_DEV_ACCOUNTS.map((acc) => (
-                <Button
-                  key={acc.id}
-                  label={acc.label}
-                  variant="secondary"
-                  size="sm"
-                  isDisabled={loading}
-                  tooltip={`sso:songnhat:${acc.id} (${acc.role})`}
-                  onClick={() => {
-                    const assertion = `sso:songnhat:${acc.id}`;
-                    setIdToken(assertion);
-                    void doLogin(assertion);
-                  }}
+          <Collapsible
+            defaultIsOpen={false}
+            data-testid="dev-accounts-collapsible"
+            trigger={
+              <HStack gap={2} align="center">
+                <Icon icon={UserIcon} size="sm" color="secondary" />
+                <Text type="label" weight="semibold" color="secondary">
+                  Tài khoản thử nghiệm (Dev / Pilot)
+                </Text>
+              </HStack>
+            }
+          >
+            <VStack gap={3} padding={2}>
+              <SegmentedControl
+                value={devGroup}
+                onChange={(val) => setDevGroup(val as DevAccountGroup)}
+                label="Chọn nhóm tài khoản thử nghiệm"
+                size="sm"
+                layout="fill"
+              >
+                <SegmentedControlItem value="roles" label="7 Vai trò" />
+                <SegmentedControlItem
+                  value="team"
+                  label={
+                    dbDevUsers.length > 0 ? `${dbDevUsers.length} Thành viên` : "10 Thành viên"
+                  }
                 />
-              ))}
-            </HStack>
+              </SegmentedControl>
 
-            <Divider />
-
-            <Text type="label" weight="semibold" color="secondary">
-              {dbDevUsers.length > 0
-                ? `Tài khoản DB đang hoạt động (${dbDevUsers.length})`
-                : "Chọn nhanh theo 10 Thành viên dự án (P1–P5 & S1–S5)"}
-            </Text>
-            <HStack wrap="wrap" gap={2}>
-              {(dbDevUsers.length > 0
-                ? dbDevUsers.map((acc) => ({
-                    id: acc.user_id,
-                    label: `${acc.full_name} (${acc.roles.join(", ")})`,
-                    role: acc.roles.join(","),
-                  }))
-                : TEAM_DEV_ACCOUNTS
-              ).map((acc) => (
-                <Button
-                  key={acc.id}
-                  label={acc.label}
-                  variant="secondary"
-                  size="sm"
-                  isDisabled={loading}
-                  tooltip={`sso:songnhat:${acc.id} (${acc.role})`}
-                  onClick={() => {
-                    const assertion = `sso:songnhat:${acc.id}`;
-                    setIdToken(assertion);
-                    void doLogin(assertion);
-                  }}
-                />
-              ))}
-            </HStack>
-          </VStack>
+              <HStack wrap="wrap" gap={2}>
+                {activeDevAccounts.map((acc) => (
+                  <Button
+                    key={acc.id}
+                    label={acc.label}
+                    variant="secondary"
+                    size="sm"
+                    isDisabled={loading}
+                    tooltip={`sso:songnhat:${acc.id} (${acc.role})`}
+                    data-testid={`dev-login-${acc.id}`}
+                    onClick={() => {
+                      const assertion = `sso:songnhat:${acc.id}`;
+                      setIdToken(assertion);
+                      void doLogin(assertion);
+                    }}
+                  />
+                ))}
+              </HStack>
+            </VStack>
+          </Collapsible>
         </Card>
       )}
     </VStack>

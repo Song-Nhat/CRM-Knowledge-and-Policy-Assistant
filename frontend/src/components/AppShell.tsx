@@ -4,54 +4,58 @@ import { usePathname, useRouter } from "next/navigation";
 import { useEffect, useRef, useState, type ReactNode } from "react";
 
 import { AppShell as AstryxAppShell } from "@astryxdesign/core/AppShell";
+import { Avatar } from "@astryxdesign/core/Avatar";
+import { Badge } from "@astryxdesign/core/Badge";
 import { Banner } from "@astryxdesign/core/Banner";
-import { Button } from "@astryxdesign/core/Button";
 import { Center } from "@astryxdesign/core/Center";
+import { DropdownMenu } from "@astryxdesign/core/DropdownMenu";
 import { HStack } from "@astryxdesign/core/HStack";
+import { IconButton } from "@astryxdesign/core/IconButton";
 import { Link } from "@astryxdesign/core/Link";
+import { MobileNav } from "@astryxdesign/core/MobileNav";
 import { SideNav, SideNavHeading, SideNavItem, SideNavSection } from "@astryxdesign/core/SideNav";
 import { Spinner } from "@astryxdesign/core/Spinner";
+import { StatusDot } from "@astryxdesign/core/StatusDot";
 import { Text } from "@astryxdesign/core/Text";
 import { Token } from "@astryxdesign/core/Token";
 import { TopNav } from "@astryxdesign/core/TopNav";
 import { VStack } from "@astryxdesign/core/VStack";
+
 import {
   consumeSessionExpiredFlag,
   getEmergencyDisableState,
+  getHealthReady,
   getStoredAccessToken,
   getStoredUserProfile,
+  listLocalReferrals,
   logoutSession,
   subscribeAuthChange,
   type UserProfile,
 } from "../lib/api";
 import { formatVnDateTime } from "../lib/format";
-import type { EmergencyDisableState } from "../types/answer";
+import type { EmergencyDisableState, HealthReadyResponse } from "../types/answer";
+import { BookIcon, LogoutIcon, ShieldIcon, UserIcon } from "./icons";
+import { ManualCsvFallbackPopover } from "./ManualCsvFallbackPopover";
 import { StatusBadge } from "./ui/StatusBadge";
-
-const NAV_ITEMS = [
-  { href: "/chat", label: "Tra cứu", key: "chat", icon: "search" as const },
-  { href: "/evidence", label: "Kho nguồn", key: "evidence", icon: "info" as const },
-  { href: "/referrals", label: "Chuyển xử lý", key: "referrals", icon: "clock" as const },
-  { href: "/admin", label: "Quản trị", key: "admin", icon: "wrench" as const },
-  { href: "/admin/users", label: "Tài khoản & Quyền", key: "users", icon: "settings" as const },
-];
 
 const ADMIN_NAV_ROLES = new Set([
   "administrator",
   "steward",
   "policy_owner",
   "privacy_security_owner",
-  "independent_evaluator",
 ]);
+
+const EVALUATION_NAV_ROLES = new Set(["independent_evaluator", "administrator"]);
 
 const USER_GOV_NAV_ROLES = new Set(["administrator", "privacy_security_owner"]);
 
 const ROUTE_TITLES: Record<string, string> = {
-  "/": "Tổng quan",
+  "/": "Tra cứu chính sách",
   "/login": "Đăng nhập hệ thống",
   "/chat": "Tra cứu chính sách",
   "/evidence": "Kho nguồn & Phiên bản",
   "/referrals": "Chuyển xử lý & Phản hồi",
+  "/evaluation": "Đánh giá Độc lập (Chinese Wall)",
   "/admin": "Quản trị & Thu hồi",
   "/admin/users": "Tài khoản & Phân quyền RBAC",
 };
@@ -61,25 +65,25 @@ const EMERGENCY_POLL_INTERVAL_MS = 15_000;
 export default function AppShell({ children }: { children: ReactNode }) {
   const pathname = usePathname() || "/";
   const router = useRouter();
-  const [fallbackOpen, setFallbackOpen] = useState(false);
   const [authReady, setAuthReady] = useState(false);
   const [profile, setProfile] = useState<UserProfile | null>(null);
   const [hasToken, setHasToken] = useState(false);
   const [loggingOut, setLoggingOut] = useState(false);
   const [emergencyStatus, setEmergencyStatus] = useState<EmergencyDisableState | null>(null);
   const [emergencyCheckFailed, setEmergencyCheckFailed] = useState(false);
+  const [healthReady, setHealthReady] = useState<HealthReadyResponse | null>(null);
+  const [pendingReferralCount, setPendingReferralCount] = useState<number>(0);
+
   const isLoggingOutRef = useRef(false);
   const emergencyInFlightRef = useRef<Promise<void> | null>(null);
   const emergencyInFlightIsForcedRef = useRef(false);
 
   const title = ROUTE_TITLES[pathname] ?? "SongNhat CKPA";
-  const canAccessAdmin = Boolean(profile?.roles?.some((role) => ADMIN_NAV_ROLES.has(role)));
-  const canAccessUsers = Boolean(profile?.roles?.some((role) => USER_GOV_NAV_ROLES.has(role)));
-  const visibleNavItems = NAV_ITEMS.filter((item) => {
-    if (item.key === "admin") return canAccessAdmin;
-    if (item.key === "users") return canAccessUsers;
-    return true;
-  });
+  const roles = profile?.roles ?? [];
+  const canAccessAdmin = roles.some((role) => ADMIN_NAV_ROLES.has(role));
+  const canAccessEvaluation = roles.some((role) => EVALUATION_NAV_ROLES.has(role));
+  const canAccessUsers = roles.some((role) => USER_GOV_NAV_ROLES.has(role));
+  const hasGovernanceItems = canAccessEvaluation || canAccessAdmin || canAccessUsers;
 
   useEffect(() => {
     const syncAuth = () => {
@@ -92,20 +96,11 @@ export default function AppShell({ children }: { children: ReactNode }) {
   }, []);
 
   useEffect(() => {
-    if (!fallbackOpen) return;
-    const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape") {
-        setFallbackOpen(false);
-      }
-    };
-    window.addEventListener("keydown", handleKeyDown);
-    return () => window.removeEventListener("keydown", handleKeyDown);
-  }, [fallbackOpen]);
-
-  useEffect(() => {
     if (!authReady || !hasToken) {
       setEmergencyStatus(null);
       setEmergencyCheckFailed(false);
+      setHealthReady(null);
+      setPendingReferralCount(0);
       emergencyInFlightRef.current = null;
       emergencyInFlightIsForcedRef.current = false;
       return;
@@ -116,7 +111,8 @@ export default function AppShell({ children }: { children: ReactNode }) {
     let cancelled = false;
     let latestSeq = 0;
     let pollIntervalId: number | null = null;
-    const refreshEmergency = (force = false): Promise<void> => {
+
+    const refreshSystemStatus = (force = false): Promise<void> => {
       if (emergencyInFlightRef.current && (!force || emergencyInFlightIsForcedRef.current)) {
         return emergencyInFlightRef.current;
       }
@@ -124,14 +120,21 @@ export default function AppShell({ children }: { children: ReactNode }) {
       let request: Promise<void> | null = null;
       request = (async () => {
         try {
-          const state = await getEmergencyDisableState();
-          if (!cancelled && seq === latestSeq) {
-            setEmergencyStatus(state);
+          const [emergencyRes, readyRes] = await Promise.allSettled([
+            getEmergencyDisableState(),
+            getHealthReady(),
+          ]);
+          if (cancelled || seq !== latestSeq) return;
+          if (emergencyRes.status === "fulfilled") {
+            setEmergencyStatus(emergencyRes.value);
             setEmergencyCheckFailed(false);
-          }
-        } catch {
-          if (!cancelled && seq === latestSeq) {
+          } else {
             setEmergencyCheckFailed(true);
+          }
+          if (readyRes.status === "fulfilled") {
+            setHealthReady(readyRes.value);
+          } else {
+            setHealthReady(null);
           }
         } finally {
           if (emergencyInFlightRef.current === request) {
@@ -144,6 +147,18 @@ export default function AppShell({ children }: { children: ReactNode }) {
       emergencyInFlightIsForcedRef.current = force;
       return request;
     };
+
+    const refreshReferralBadge = async () => {
+      try {
+        const referred = await listLocalReferrals({ status: "referred" });
+        if (!cancelled && Array.isArray(referred)) {
+          setPendingReferralCount(referred.length);
+        }
+      } catch {
+        // Non-blocking badge update
+      }
+    };
+
     const stopPolling = () => {
       if (pollIntervalId !== null) {
         window.clearInterval(pollIntervalId);
@@ -156,20 +171,24 @@ export default function AppShell({ children }: { children: ReactNode }) {
       }
       pollIntervalId = window.setInterval(() => {
         if (document.visibilityState === "visible") {
-          void refreshEmergency(false);
+          void refreshSystemStatus(false);
         }
       }, EMERGENCY_POLL_INTERVAL_MS);
     };
 
-    void refreshEmergency(true);
+    void refreshSystemStatus(true);
+    void refreshReferralBadge();
     startPolling();
 
-    const onFocus = () => void refreshEmergency(false);
-    const onEmergencyChanged = () => void refreshEmergency(true);
+    const onFocus = () => {
+      void refreshSystemStatus(false);
+      void refreshReferralBadge();
+    };
+    const onEmergencyChanged = () => void refreshSystemStatus(true);
     const onVisibilityChange = () => {
       if (document.visibilityState === "visible") {
         startPolling();
-        void refreshEmergency(false);
+        void refreshSystemStatus(false);
       } else {
         stopPolling();
       }
@@ -280,6 +299,72 @@ export default function AppShell({ children }: { children: ReactNode }) {
     />
   ) : undefined;
 
+  const isSelected = (href: string) => {
+    if (href === "/admin") {
+      return pathname === "/admin";
+    }
+    return pathname === href || pathname.startsWith(`${href}/`);
+  };
+
+  const navSections = (
+    <>
+      <SideNavSection title="Không gian làm việc">
+        <SideNavItem
+          href="/chat"
+          label="Tra cứu AI"
+          icon="search"
+          isSelected={isSelected("/chat")}
+        />
+        <SideNavItem
+          href="/evidence"
+          label="Kho nguồn"
+          icon={BookIcon}
+          isSelected={isSelected("/evidence")}
+        />
+        <SideNavItem
+          href="/referrals"
+          label="Chuyển xử lý"
+          icon="clock"
+          isSelected={isSelected("/referrals")}
+          endContent={
+            pendingReferralCount > 0 ? (
+              <Badge variant="warning" label={pendingReferralCount} />
+            ) : undefined
+          }
+        />
+      </SideNavSection>
+
+      {hasGovernanceItems && (
+        <SideNavSection title="Quản trị & Đánh giá">
+          {canAccessEvaluation && (
+            <SideNavItem
+              href="/evaluation"
+              label="Đánh giá độc lập"
+              icon={ShieldIcon}
+              isSelected={isSelected("/evaluation")}
+            />
+          )}
+          {canAccessAdmin && (
+            <SideNavItem
+              href="/admin"
+              label="Quản trị vận hành"
+              icon="wrench"
+              isSelected={isSelected("/admin")}
+            />
+          )}
+          {canAccessUsers && (
+            <SideNavItem
+              href="/admin/users"
+              label="Tài khoản & Quyền"
+              icon={UserIcon}
+              isSelected={isSelected("/admin/users")}
+            />
+          )}
+        </SideNavSection>
+      )}
+    </>
+  );
+
   const sideNav = (
     <SideNav
       aria-label="Điều hướng chính"
@@ -287,34 +372,51 @@ export default function AppShell({ children }: { children: ReactNode }) {
         <SideNavHeading
           heading="SongNhat CKPA"
           subheading="Trợ lý chính sách nội bộ"
-          headingHref="/"
+          headingHref="/chat"
         />
       }
-      footer={
-        <VStack gap={1}>
-          <Token label="Phạm vi chuẩn" size="sm" />
-          <Text type="supporting" color="secondary">
-            Giờ Việt Nam (UTC+7)
-          </Text>
-        </VStack>
-      }
     >
-      <SideNavSection title="Khu vực làm việc" isHeaderHidden>
-        {visibleNavItems.map((item) => {
-          const active = pathname === item.href || pathname.startsWith(`${item.href}/`);
-          return (
-            <SideNavItem
-              key={item.href}
-              href={item.href}
-              label={item.label}
-              icon={item.icon}
-              isSelected={active}
-            />
-          );
-        })}
-      </SideNavSection>
+      {navSections}
     </SideNav>
   );
+
+  const mobileNav = (
+    <MobileNav
+      label="Điều hướng chính"
+      header="SongNhat CKPA"
+      data-testid="mobile-nav-drawer"
+    >
+      {navSections}
+    </MobileNav>
+  );
+
+  const isReadyDegraded = Boolean(healthReady && healthReady.status !== "ready");
+  const readyTooltip = healthReady
+    ? `Đã xác thực nguồn · Sẵn sàng (${healthReady.status}) · ONNX: ${healthReady.onnx_prewarm}`
+    : "Đã xác thực nguồn · Hệ thống sẵn sàng";
+
+  const systemStatusControl = emergencyStatus?.disabled ? (
+    <StatusBadge
+      tone="err"
+      label="Đang tạm khóa khẩn cấp"
+      data-testid="topbar-system-status"
+    />
+  ) : emergencyCheckFailed || !emergencyStatus || isReadyDegraded ? (
+    <StatusBadge
+      tone="warn"
+      label={isReadyDegraded ? "Hệ thống suy giảm" : "Chưa xác minh trạng thái"}
+      data-testid="topbar-system-status"
+    />
+  ) : (
+    <StatusDot
+      variant="success"
+      label="Đã xác thực nguồn"
+      tooltip={readyTooltip}
+      data-testid="topbar-system-status"
+    />
+  );
+
+  const displayName = profile?.email ?? "Tài khoản nội bộ";
 
   const topNav = (
     <TopNav
@@ -325,48 +427,55 @@ export default function AppShell({ children }: { children: ReactNode }) {
         </Text>
       }
       endContent={
-        <HStack gap={2} align="center" wrap="wrap">
-          {emergencyStatus?.disabled ? (
-            <StatusBadge
-              tone="err"
-              label="Đang tạm khóa khẩn cấp"
-              data-testid="topbar-system-status"
-            />
-          ) : emergencyCheckFailed || !emergencyStatus ? (
-            <StatusBadge
-              tone="warn"
-              label="Chưa xác minh trạng thái"
-              data-testid="topbar-system-status"
-            />
-          ) : (
-            <StatusBadge
-              tone="ok"
-              label="Đã xác thực nguồn"
-              data-testid="topbar-system-status"
-            />
-          )}
-          <Button
-            label="Tài liệu dự phòng"
-            variant="secondary"
-            size="sm"
-            aria-expanded={fallbackOpen}
-            onClick={() => setFallbackOpen((open) => !open)}
-          />
+        <HStack gap={2} align="center">
+          {systemStatusControl}
+          <ManualCsvFallbackPopover />
           {authReady && hasToken && (
-            <>
-              <Token
-                label={profile?.email ?? "Đã đăng nhập"}
-                size="sm"
-                description={profile?.roles?.join(", ") ?? undefined}
-              />
-              <Button
-                label={loggingOut ? "Đang thoát..." : "Đăng xuất"}
-                variant="ghost"
-                size="sm"
-                isDisabled={loggingOut}
-                onClick={() => void handleLogout()}
-              />
-            </>
+            <DropdownMenu
+              placement="below"
+              alignment="end"
+              menuWidth={260}
+              presentation="adaptive"
+              renderTrigger={(triggerProps) => (
+                <IconButton
+                  {...triggerProps}
+                  label={`Tài khoản: ${displayName}`}
+                  tooltip={`${displayName} · Giờ Việt Nam (UTC+7)`}
+                  variant="ghost"
+                  size="sm"
+                  data-testid="topbar-user-menu-trigger"
+                  icon={<Avatar name={displayName} size="sm" tooltip={false} />}
+                />
+              )}
+              header={
+                <VStack gap={1} padding={2}>
+                  <Text type="label" weight="semibold">
+                    {displayName}
+                  </Text>
+                  {roles.length > 0 && (
+                    <Text type="supporting" color="secondary">
+                      {roles.join(", ")}
+                    </Text>
+                  )}
+                  <HStack gap={2} align="center" wrap="wrap">
+                    <Token label="Phạm vi chuẩn" size="sm" />
+                    <Text type="supporting" color="secondary">
+                      Giờ Việt Nam (UTC+7)
+                    </Text>
+                  </HStack>
+                </VStack>
+              }
+              items={[
+                {
+                  id: "logout",
+                  label: loggingOut ? "Đang thoát..." : "Đăng xuất",
+                  icon: LogoutIcon,
+                  variant: "destructive",
+                  isDisabled: loggingOut,
+                  onClick: () => void handleLogout(),
+                },
+              ]}
+            />
           )}
         </HStack>
       }
@@ -379,23 +488,10 @@ export default function AppShell({ children }: { children: ReactNode }) {
       contentPadding={4}
       banner={emergencyBanner}
       sideNav={sideNav}
+      mobileNav={mobileNav}
       topNav={topNav}
     >
-      <VStack gap={4}>
-        {fallbackOpen && (
-          <Banner
-            status="warning"
-            collapsible={false}
-            role="note"
-            title="Tài liệu dự phòng thủ công:"
-            description="Khi hệ thống tạm khóa, tra cứu 2 tệp CSV đã phê duyệt tại kho nội bộ (08:00 - 17:00 VN)."
-            isDismissable
-            dismissLabel="Đóng"
-            onDismiss={() => setFallbackOpen(false)}
-          />
-        )}
-        {children}
-      </VStack>
+      {children}
     </AstryxAppShell>
   );
 }

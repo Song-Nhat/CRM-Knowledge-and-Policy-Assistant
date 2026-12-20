@@ -36,6 +36,44 @@ export function normalizeVi(text: string): string {
   return (text ?? "").normalize("NFC");
 }
 
+const VN_COMMON_SURNAMES = new Set([
+  "nguyễn",
+  "trần",
+  "lê",
+  "phạm",
+  "hoàng",
+  "huỳnh",
+  "phan",
+  "vũ",
+  "võ",
+  "đặng",
+  "bùi",
+  "đỗ",
+  "hồ",
+  "ngô",
+  "dương",
+  "lý",
+  "đinh",
+  "đoàn",
+  "trương",
+  "đào",
+  "mai",
+  "tô",
+  "cao",
+  "lương",
+  "trịnh",
+]);
+
+/** Shorten Vietnamese personal names to middle + given name while leaving role titles unchanged. */
+export function formatShortDisplayName(fullName: string): string {
+  const normalized = normalizeVi(fullName).trim().replace(/\s+/g, " ");
+  if (!normalized || /[\d&]/.test(normalized)) return normalized;
+  const parts = normalized.split(" ");
+  if (parts.length < 3) return normalized;
+  if (!VN_COMMON_SURNAMES.has(parts[0].toLowerCase())) return normalized;
+  return parts.slice(-2).join(" ");
+}
+
 function parseIsoDateSafe(iso?: string | null): Date | null {
   if (!iso) return null;
   const trimmed = iso.trim();
@@ -110,8 +148,8 @@ export const SCOPE_DIMENSION_LABELS_VI: Record<string, string> = {
   transaction_scope: "Phạm vi GD",
 };
 
-/** Vietnamese labels for standard scope option values. */
-export const SCOPE_VALUE_LABELS_VI: Record<string, string> = {
+/** Vietnamese labels for standard scope option values (internal lookup for formatScopeValueVi). */
+const SCOPE_VALUE_LABELS_VI: Record<string, string> = {
   all: "Tất cả",
   unspecified: "Chưa chỉ định",
   SN: "SongNhat",
@@ -163,7 +201,7 @@ export const SCOPE_VALUE_LABELS_VI: Record<string, string> = {
 };
 
 /** Combined lookup map for both 6-dimension scope keys and common option values. */
-export const SCOPE_LABELS_VI: Record<string, string> = {
+const SCOPE_LABELS_VI: Record<string, string> = {
   ...SCOPE_DIMENSION_LABELS_VI,
   ...SCOPE_VALUE_LABELS_VI,
 };
