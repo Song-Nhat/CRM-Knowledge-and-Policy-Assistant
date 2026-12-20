@@ -15,7 +15,7 @@
   - [fixtures/hard_paraphrase_benchmark_100.json](./fixtures/hard_paraphrase_benchmark_100.json): Bộ `100` câu hỏi paraphrase khó phục vụ đo A/B Layer A offline (`LOCAL_ONNX_RETRIEVAL_ENABLED=true` vs `false`).
 
 ## 2. Chạy Offline Layer A (`retrieval_only`) & Layer B (`end_to_end`)
-Xem đầy đủ các lệnh CLI (`python -m src.modules.audit.evaluation.cli --partition ... --mode retrieval_only|end_to_end`) và worker parity (`src.tasks.eval_task.run_evaluation`) tại [docs/eval-runner-rubric-v2-2.md](../../../docs/eval-runner-rubric-v2-2.md).
+Xem đầy đủ các lệnh CLI (`python -m src.modules.evaluation.cli --partition ... --mode retrieval_only|end_to_end`) và worker parity (`src.tasks.eval_task.run_evaluation`) tại [docs/eval-runner-rubric-v2-2.md](../../../docs/eval-runner-rubric-v2-2.md).
 
 ## 3. Ngưỡng Đậu Cổng Phát hành G2
 - Critical controls: **`0` lỗi**.

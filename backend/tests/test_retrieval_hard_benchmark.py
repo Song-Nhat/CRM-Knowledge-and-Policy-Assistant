@@ -11,7 +11,7 @@ import pytest
 
 from src.ai_gateway import local_onnx
 from src.config import settings
-from src.modules.audit.evaluation.harness import (
+from src.modules.evaluation.harness import (
     RagEvaluationHarness,
     load_corpus_passages_csv,
     load_eval_cases_from_json,

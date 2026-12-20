@@ -10,9 +10,9 @@ from pathlib import Path
 
 import pytest
 
-from src.modules.audit.evaluation.cli import _run_cli
-from src.modules.audit.evaluation.harness import load_corpus_passages_csv
-from src.modules.audit.evaluation.service import EvaluationService
+from src.modules.evaluation.cli import _run_cli
+from src.modules.evaluation.harness import load_corpus_passages_csv
+from src.modules.evaluation.service import EvaluationService
 from src.modules.knowledge.retrieval.service import RetrievalService
 from src.shared.auth import AuthenticatedUser
 from src.shared.contracts import HybridQuerySpec

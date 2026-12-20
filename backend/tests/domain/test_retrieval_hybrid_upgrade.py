@@ -13,7 +13,7 @@ from sqlalchemy.orm import Session
 
 from src.db import Base
 from src.modules.answer.models import AnswerCitationRecord, AnswerPackageRecord
-from src.modules.audit.evaluation.harness import (
+from src.modules.evaluation.harness import (
     load_corpus_passages_csv,
     load_eval_cases_from_json,
 )
@@ -1288,7 +1288,7 @@ async def test_search_hybrid_invokes_local_onnx_when_query_embedding_none() -> N
 @pytest.mark.asyncio
 async def test_hard_paraphrase_benchmark_100_recall_and_zero_cc() -> None:
     """100-case non-sealed adversarial benchmark achieves >= 95% Recall@5 with 0 CC."""
-    from src.modules.audit.evaluation.harness import RagEvaluationHarness
+    from src.modules.evaluation.harness import RagEvaluationHarness
     from src.shared.enums import EvalPartition
 
     bench_path = (
@@ -2216,7 +2216,7 @@ def test_ret03_wildcard_all_denominator_normalization_in_scope_scoring() -> None
 @pytest.mark.asyncio
 async def test_ret04_numeric_paraphrase_regression_suite_no_cf_and_with_cf() -> None:
     """RET-04: 24-case non-sealed numeric & scope paraphrase regression gate passes with 0 CC."""
-    from src.modules.audit.evaluation.harness import (
+    from src.modules.evaluation.harness import (
         RagEvaluationHarness,
         load_critical_fields_csv,
     )

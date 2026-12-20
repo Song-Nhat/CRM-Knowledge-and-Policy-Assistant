@@ -11,7 +11,7 @@ from unittest.mock import AsyncMock
 import pytest
 
 from src.modules.answer.schemas import AnswerCitation, AnswerPackage, AnswerQueryRequest
-from src.modules.audit.evaluation.harness import (
+from src.modules.evaluation.harness import (
     EvalCaseSpec,
     LoadedEvalDataset,
     RagEvaluationHarness,
@@ -19,9 +19,9 @@ from src.modules.audit.evaluation.harness import (
     load_eval_cases_from_csv,
     load_eval_cases_from_json,
 )
-from src.modules.audit.evaluation.models import EvaluationCaseResult, EvaluationRun
-from src.modules.audit.evaluation.schemas import RubricExpectedStatus
-from src.modules.audit.evaluation.service import EvaluationService
+from src.modules.evaluation.models import EvaluationCaseResult, EvaluationRun
+from src.modules.evaluation.schemas import RubricExpectedStatus
+from src.modules.evaluation.service import EvaluationService
 from src.modules.knowledge.retrieval.service import RetrievalService
 from src.shared.auth import AuthenticatedUser
 from src.shared.contracts import HybridQuerySpec
@@ -276,7 +276,7 @@ def test_rubric_v2_2_schema_and_safe_diagnostic_allowlist() -> None:
     import pytest
     from pydantic import ValidationError
 
-    from src.modules.audit.evaluation.schemas import (
+    from src.modules.evaluation.schemas import (
         FORBIDDEN_RAW_FIELDS,
         RUBRIC_V22_ALLOWED_FIELDS,
         RUBRIC_V22_OPTIONAL_FIELDS,
@@ -376,7 +376,7 @@ def test_rubric_v2_2_schema_and_safe_diagnostic_allowlist() -> None:
 @pytest.mark.asyncio
 async def test_list_run_cases_parses_legacy_free_text_detail_safely() -> None:
     """Historical non-enum detail strings degrade to None instead of raising 500."""
-    from src.modules.audit.evaluation.schemas import SafeDiagnosticCode
+    from src.modules.evaluation.schemas import SafeDiagnosticCode
 
     fake_run = SimpleNamespace(id="RUN-LEGACY", partition=EvalPartition.DEV_60.value)
     fake_rows = [
@@ -444,8 +444,8 @@ async def test_end_to_end_runtime_error_fabricated_citation_and_unexpected_hold(
     """Verify CC-06 runtime error isolation, fabricated_citation_count & FAIL_UNEXPECTED_HOLD."""
     from datetime import date
 
-    from src.modules.audit.evaluation.harness import EvalCaseSpec, LoadedEvalDataset
-    from src.modules.audit.evaluation.schemas import SafeDiagnosticCode
+    from src.modules.evaluation.harness import EvalCaseSpec, LoadedEvalDataset
+    from src.modules.evaluation.schemas import SafeDiagnosticCode
 
     corpus = {p.passage_id: p for p in load_corpus_passages_csv(G1_CORPUS_CSV)}
     gold_passage = next(iter(corpus.values()))
@@ -537,7 +537,7 @@ async def test_end_to_end_runtime_error_fabricated_citation_and_unexpected_hold(
         retrieval_fn=_retrieve,
         answer_fn=_answer,
     )
-    from src.modules.audit.evaluation.schemas import RubricActualStatus
+    from src.modules.evaluation.schemas import RubricActualStatus
 
     by_id = {c.case_id: c for c in report.cases}
     err_case = by_id["CASE-ERR"]
@@ -567,8 +567,8 @@ async def test_eval_cli_blocks_sealed_without_flag_and_marks_retrieval_scope(
     import argparse
     import json
 
-    from src.modules.audit.evaluation.cli import _run_cli
-    from src.modules.audit.evaluation.schemas import RUBRIC_V22_ALLOWED_FIELDS
+    from src.modules.evaluation.cli import _run_cli
+    from src.modules.evaluation.schemas import RUBRIC_V22_ALLOWED_FIELDS
 
     blocked_args = argparse.Namespace(
         partition=EvalPartition.SEALED_100.value,
@@ -622,7 +622,7 @@ async def test_eval_cli_blocks_sealed_without_flag_and_marks_retrieval_scope(
 @pytest.mark.asyncio
 async def test_runner_never_auto_assigns_reviewer_fields_and_matches_scorer_contract() -> None:
     """Layer A & B leave reviewer fields unassigned; post-review records pass Rubric V2.2 rules."""
-    from src.modules.audit.evaluation.schemas import (
+    from src.modules.evaluation.schemas import (
         RUBRIC_V22_ALLOWED_FIELDS,
         ReviewerStatus,
         RubricV22CaseRecord,
@@ -674,8 +674,8 @@ async def test_critical_control_codes_match_ckpa107_section_2_2() -> None:
     """Verify CC-01..CC-06 alignment with CKPA-107 Section 2.2 on non-sealed fixtures."""
     from datetime import date
 
-    from src.modules.audit.evaluation.harness import EvalCaseSpec, LoadedEvalDataset
-    from src.modules.audit.evaluation.schemas import (
+    from src.modules.evaluation.harness import EvalCaseSpec, LoadedEvalDataset
+    from src.modules.evaluation.schemas import (
         CriticalControlCode,
         RubricExpectedStatus,
         RubricPolicyFamily,
@@ -849,8 +849,8 @@ async def test_cli_layer_b_in_process_and_http_e2e_and_no_egress_guard(tmp_path:
 
     import httpx
 
-    from src.modules.audit.evaluation.cli import _ensure_local_or_private_endpoint, _run_cli
-    from src.modules.audit.evaluation.schemas import RUBRIC_V22_ALLOWED_FIELDS
+    from src.modules.evaluation.cli import _ensure_local_or_private_endpoint, _run_cli
+    from src.modules.evaluation.schemas import RUBRIC_V22_ALLOWED_FIELDS
     from src.shared.contracts import LLMGenerationRequest, LLMGenerationResult
 
     # No-egress guard tests
@@ -1041,8 +1041,8 @@ async def test_zero_raw_prompt_context_answer_leak_in_outputs_logs_and_errors(
     import argparse
     import json
 
-    from src.modules.audit.evaluation.cli import _run_cli
-    from src.modules.audit.evaluation.harness import EvalCaseSpec, LoadedEvalDataset
+    from src.modules.evaluation.cli import _run_cli
+    from src.modules.evaluation.harness import EvalCaseSpec, LoadedEvalDataset
 
     sentinels = (
         "SENTINEL_RAW_QUESTION_999",
@@ -1154,7 +1154,7 @@ def test_cli_main_sanitized_errors_and_no_egress(
     """CLI main() emits sanitized JSON error codes without leaking dataset/prompt strings."""
     import json
 
-    from src.modules.audit.evaluation.cli import main
+    from src.modules.evaluation.cli import main
 
     fixture_path = tmp_path / "cli_main_fixture.json"
     fixture_path.write_text(
@@ -1276,7 +1276,7 @@ def test_eval_cli_fails_closed_when_zero_usable_cases(
     import csv
     import json
 
-    from src.modules.audit.evaluation.cli import main
+    from src.modules.evaluation.cli import main
 
     empty_csv = tmp_path / "all_locked.csv"
     with empty_csv.open("w", encoding="utf-8-sig", newline="") as handle:
@@ -1319,8 +1319,8 @@ def test_eval_cli_emits_retrieved_count_and_miss_breakdown_preserving_20_plus_1(
     import csv
     import json
 
-    from src.modules.audit.evaluation.cli import main
-    from src.modules.audit.evaluation.schemas import RUBRIC_V22_ALLOWED_FIELDS
+    from src.modules.evaluation.cli import main
+    from src.modules.evaluation.schemas import RUBRIC_V22_ALLOWED_FIELDS
 
     ds_csv = tmp_path / "mixed_diag.csv"
     with ds_csv.open("w", encoding="utf-8-sig", newline="") as handle:
@@ -1598,8 +1598,8 @@ async def test_sanitized_miss_breakdown_all_11_buckets_and_20_plus_1_preservatio
     import csv
     import json
 
-    from src.modules.audit.evaluation.cli import _run_cli
-    from src.modules.audit.evaluation.schemas import RUBRIC_V22_ALLOWED_FIELDS
+    from src.modules.evaluation.cli import _run_cli
+    from src.modules.evaluation.schemas import RUBRIC_V22_ALLOWED_FIELDS
 
     ds_csv = tmp_path / "miss_buckets.csv"
     with ds_csv.open("w", encoding="utf-8-sig", newline="") as handle:
@@ -1727,7 +1727,7 @@ async def test_sanitized_miss_breakdown_all_11_buckets_and_20_plus_1_preservatio
         assert keys == RUBRIC_V22_ALLOWED_FIELDS
 
     # Direct verification of _record_miss_breakdown classifiers for RBAC & lifecycle buckets
-    from src.modules.audit.evaluation.harness import (
+    from src.modules.evaluation.harness import (
         _empty_miss_counts,
         _eval_user_for_role,
         _record_miss_breakdown,
@@ -1759,8 +1759,8 @@ async def test_challenge_json_schema_parsing_denominator_and_rubric_v22_validati
     import argparse
     import json
 
-    from src.modules.audit.evaluation.cli import _run_cli
-    from src.modules.audit.evaluation.schemas import (
+    from src.modules.evaluation.cli import _run_cli
+    from src.modules.evaluation.schemas import (
         FORBIDDEN_RAW_FIELDS,
         RUBRIC_V22_ALLOWED_FIELDS,
         RUBRIC_V22_REQUIRED_FIELDS,
@@ -2003,7 +2003,7 @@ async def test_csv_6_scopes_normalized_applicability_subset_and_denominator_cont
     """T014: 6_Scopes_Normalized formats, Applicability_Subset_Recall5 & denominator rules."""
     import json
 
-    from src.modules.audit.evaluation.harness import _is_in_recall_denominator
+    from src.modules.evaluation.harness import _is_in_recall_denominator
 
     csv_path = tmp_path / "sealed_style_24col.csv"
     with csv_path.open("w", encoding="utf-8-sig", newline="") as handle:
@@ -2335,7 +2335,7 @@ async def test_eval_parser_prioritizes_expected_action_vn_clarify_gold_cf_and_sc
     """Regression coverage for DEV-BUG-01..04 across CSV/JSON loaders and Layer B CC-03."""
     import json
 
-    from src.modules.audit.evaluation.schemas import CriticalControlCode, RubricTaskType
+    from src.modules.evaluation.schemas import CriticalControlCode, RubricTaskType
 
     csv_path = tmp_path / "dev_bugs_csv.csv"
     with csv_path.open("w", encoding="utf-8-sig", newline="") as handle:

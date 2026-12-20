@@ -11,8 +11,8 @@ import pytest
 from src.ai_gateway.gateway import OpenAICompatibleGateway
 from src.modules.answer.service import AnswerOrchestratorService
 from src.modules.knowledge.schemas import PassageSummary
-from src.modules.policy.schemas import PolicyLifecycleStatus
 from src.shared.contracts import LLMGenerationRequest
+from src.shared.enums import PolicyLifecycleStatus
 
 
 def _sample_passage() -> PassageSummary:

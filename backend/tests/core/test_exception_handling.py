@@ -557,7 +557,7 @@ async def test_answer_o1_rejects_before_io_and_snapshot_propagates_connectivity(
 @pytest.mark.asyncio
 async def test_missing_eval_run_and_policy_version_critical_fields_enforce_404_409_403() -> None:
     """Missing eval run returns 404; critical-fields enforces 404/409/403 lifecycle RBAC."""
-    from src.modules.audit.evaluation.service import EvaluationService
+    from src.modules.evaluation.service import EvaluationService
     from src.modules.policy.service import PolicyService
 
     reader = AuthenticatedUser(
