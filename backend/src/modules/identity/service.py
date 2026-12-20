@@ -21,7 +21,6 @@ from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.config import settings
-from src.modules.audit.models import AuditLog
 from src.modules.identity.models import User, UserRoleAssignment
 from src.modules.identity.schemas import (
     DevUserItem,
@@ -48,6 +47,7 @@ from src.shared.auth import (
     revoke_user_tokens_after,
     validate_compatible_roles,
 )
+from src.shared.contracts import AuditMeterPort, get_default_audit_meter_port
 from src.shared.enums import UserRole
 
 logger = logging.getLogger(__name__)
@@ -60,10 +60,11 @@ MAX_SESSIONS_PER_USER = 5
 class IdentityService:
     """Handles organizational authentication, 4-role IAM, 5-session cap, and SEC 08 audit."""
 
-    def __init__(self) -> None:
+    def __init__(self, audit_meter: AuditMeterPort | None = None) -> None:
         self._active_sessions: dict[str, datetime] = {}
         self._sessions_lock = threading.Lock()
         self._audit_events: deque[dict[str, object]] = deque(maxlen=1000)
+        self._audit_meter: AuditMeterPort | None = audit_meter
 
     @staticmethod
     def _is_production() -> bool:
@@ -117,12 +118,17 @@ class IdentityService:
         outcome: str,
         detail: str,
     ) -> None:
-        """Persist SEC 08 IAM audit event into AuditLog when a real DB session is available."""
+        """Persist SEC 08 IAM audit event via AuditMeterPort when a real DB session is available."""
         if db is None or not hasattr(db, "add") or not hasattr(db, "commit"):
             return
+        meter = self._audit_meter or get_default_audit_meter_port()
+        if meter is None:
+            logger.warning("iam_audit_port_unregistered action=%s", action)
+            return
         try:
-            db.add(
-                AuditLog(
+            await asyncio.wait_for(
+                meter.record_audit_event(
+                    db,
                     actor_id=actor_id[:64],
                     actor_role=actor_role[:64],
                     action=action[:128],
@@ -130,12 +136,10 @@ class IdentityService:
                     resource_id=resource_id[:64],
                     outcome=outcome[:32],
                     detail=detail,
-                    metadata_json={"app_env": settings.APP_ENV},
-                )
+                    metadata={"app_env": settings.APP_ENV},
+                ),
+                timeout=1.5,
             )
-            commit_result = db.commit()
-            if asyncio.iscoroutine(commit_result):
-                await asyncio.wait_for(commit_result, timeout=1.5)
         except Exception as exc:
             logger.warning(
                 "iam_audit_persist_failed action=%s error_type=%s",

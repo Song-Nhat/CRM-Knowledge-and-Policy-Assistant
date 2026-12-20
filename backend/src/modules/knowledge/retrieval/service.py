@@ -13,7 +13,6 @@ from datetime import date, datetime
 from decimal import Decimal, InvalidOperation
 from functools import lru_cache
 from typing import Any
-from zoneinfo import ZoneInfo
 
 from sqlalchemy import func, select
 
@@ -31,22 +30,27 @@ from src.modules.knowledge.retrieval.cache import (
     get_shared_retrieval_cache,
 )
 from src.modules.knowledge.schemas import PassageSummary
-from src.modules.policy.models import CriticalField
-from src.modules.policy.schemas import CriticalFieldItem
 from src.shared.auth import AuthenticatedUser, check_policy_audience
-from src.shared.contracts import HybridQuerySpec
+from src.shared.contracts import (
+    CriticalFieldReadPort,
+    HybridQuerySpec,
+    get_default_critical_field_read_port,
+)
+from src.shared.dto import CriticalFieldItem
 from src.shared.enums import (
     ComparisonOperator,
     CriticalFieldType,
     PolicyLifecycleStatus,
     UserRole,
 )
+from src.shared.exceptions import ConfigurationError
 from src.shared.scope import (
     SCOPE_LABELS_VI,
     compute_soft_scope_overlap,
     parse_scope_6dim,
     scope_matches_filter,
 )
+from src.shared.time_utils import get_tz, to_vn_date, within_effective_window
 from src.shared.vn_glossary import (
     VIETNAMESE_CRM_SYNONYMS,
     VIETNAMESE_DOMAIN_PARAPHRASES,
@@ -496,19 +500,6 @@ def _is_postgresql_session(db: object | None) -> bool:
     return getattr(dialect, "name", None) == "postgresql"
 
 
-@lru_cache(maxsize=4)
-def _get_tz(tz_name: str) -> ZoneInfo:
-    return ZoneInfo(tz_name)
-
-
-def _to_vn_date(dt: datetime | date, tz: ZoneInfo) -> date:
-    """Convert datetime/date to VN calendar date, localizing naive datetimes to VN TZ."""
-    if isinstance(dt, datetime):
-        localized = dt.astimezone(tz) if dt.tzinfo is not None else dt.replace(tzinfo=tz)
-        return localized.date()
-    return dt
-
-
 def _effective_lifecycle_status(
     passage_status: str, version_status: str
 ) -> PolicyLifecycleStatus:
@@ -532,15 +523,6 @@ def _effective_lifecycle_status(
     if p_status == PolicyLifecycleStatus.EFFECTIVE and v_status != PolicyLifecycleStatus.EFFECTIVE:
         return v_status
     return p_status
-
-
-def _within_effective_window(passage: PassageSummary, target_date: date, tz: ZoneInfo) -> bool:
-    """Return True when target_date falls inside [effective_from, effective_to] in VN TZ."""
-    if target_date < _to_vn_date(passage.effective_from, tz):
-        return False
-    if passage.effective_to is not None and target_date > _to_vn_date(passage.effective_to, tz):
-        return False
-    return True
 
 
 @lru_cache(maxsize=512)
@@ -1281,8 +1263,13 @@ def _populate_empty_trace(
 class RetrievalService:
     """Filters by permission/lifecycle before ranking and preserves Vietnamese negations."""
 
-    def __init__(self, cache: PermissionScopedRetrievalCache | None = None) -> None:
+    def __init__(
+        self,
+        cache: PermissionScopedRetrievalCache | None = None,
+        critical_field_read_port: CriticalFieldReadPort | None = None,
+    ) -> None:
         self._cache = cache
+        self._critical_field_read_port = critical_field_read_port
 
     @staticmethod
     def get_runtime_attestation() -> dict[str, Any]:
@@ -1417,7 +1404,7 @@ class RetrievalService:
         is_privileged = bool(user.roles & _PRIVILEGED_LIFECYCLE_ROLES)
         privileged_status_mode = bool(status_filter) and is_privileged
 
-        tz = _get_tz(settings.APP_TIMEZONE)
+        tz = get_tz(settings.APP_TIMEZONE)
         target_date = governing_date
         if target_date is None:
             target_date = datetime.now(tz).date()
@@ -1460,7 +1447,7 @@ class RetrievalService:
                     PolicyLifecycleStatus.EFFECTIVE,
                     PolicyLifecycleStatus.SUPERSEDED,
                 }:
-                    if not _within_effective_window(p, target_date, tz):
+                    if not within_effective_window(p, target_date, tz):
                         continue
             else:
                 # Withdrawn is STRICT FAIL-CLOSED for non-privileged / default retrieval
@@ -1481,7 +1468,7 @@ class RetrievalService:
                 if p.status == PolicyLifecycleStatus.SCHEDULED:
                     if not allow_future_preview:
                         continue
-                    eff_start = _to_vn_date(p.effective_from, tz)
+                    eff_start = to_vn_date(p.effective_from, tz)
                     if target_date < eff_start and not allow_future_preview:
                         continue
 
@@ -1489,12 +1476,12 @@ class RetrievalService:
                 elif p.status == PolicyLifecycleStatus.SUPERSEDED:
                     if not allow_historical:
                         continue
-                    if not _within_effective_window(p, target_date, tz):
+                    if not within_effective_window(p, target_date, tz):
                         continue
 
                 # 5e. Effective policies (current active)
                 elif p.status == PolicyLifecycleStatus.EFFECTIVE:
-                    if not _within_effective_window(p, target_date, tz):
+                    if not within_effective_window(p, target_date, tz):
                         continue
 
                 if status_filter and p.status not in status_filter:
@@ -2125,6 +2112,13 @@ class RetrievalService:
         """Fetch RBAC, scope, and lifecycle prefiltered CriticalFields for eligible passages."""
         if not prefiltered or not _has_db_bind(db):
             return []
+        cf_port = self._critical_field_read_port or get_default_critical_field_read_port()
+        if cf_port is None:
+            logger.warning("critical_field_read_port_unregistered")
+            raise ConfigurationError(
+                "CriticalFieldReadPort is not registered; call "
+                "src.bootstrap.register_default_ports() or inject critical_field_read_port."
+            )
         dv_ids = list(dict.fromkeys(p.document_version_id for p in prefiltered))
         is_privileged = bool(user.roles & _PRIVILEGED_LIFECYCLE_ROLES)
         include_withdrawn = (
@@ -2133,29 +2127,21 @@ class RetrievalService:
             and PolicyLifecycleStatus.WITHDRAWN in (status_filter or set())
         )
         try:
-            stmt = select(CriticalField).where(
-                CriticalField.document_version_id.in_(dv_ids),
-                CriticalField.is_tombstoned.is_(False),
+            rows = await cf_port.fetch_for_document_versions(
+                db, dv_ids, include_withdrawn=include_withdrawn
             )
-            if not include_withdrawn:
-                stmt = stmt.where(CriticalField.status != PolicyLifecycleStatus.WITHDRAWN.value)
-            if hasattr(db, "begin_nested"):
-                async with db.begin_nested():  # type: ignore[attr-defined]
-                    rows = (await db.execute(stmt)).scalars().all()  # type: ignore[attr-defined]
-            else:
-                rows = (await db.execute(stmt)).scalars().all()  # type: ignore[attr-defined]
         except Exception as exc:
             logger.debug("critical_field_retrieval_load_skipped error_type=%s", type(exc).__name__)
             return []
 
         items: list[CriticalFieldItem] = []
         for row in rows:
-            if not isinstance(row, CriticalField):
-                continue
             audiences = [a.strip() for a in (row.audience or "").split(",") if a.strip()]
             if not check_policy_audience(user, audiences):
                 continue
-            if scope_filter and row.scope and not self._scope_matches(row.scope, scope_filter):
+            if scope_filter and (
+                not row.scope or not self._scope_matches(row.scope, scope_filter)
+            ):
                 continue
             try:
                 cf_status = PolicyLifecycleStatus(row.status)

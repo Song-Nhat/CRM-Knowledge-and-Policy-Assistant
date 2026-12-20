@@ -15,12 +15,12 @@ from src.modules.policy.admin.schemas import (
     UptimeProbeResponse,
     VectorReindexResponse,
 )
-from src.modules.policy.admin.service import AdminService
+from src.modules.policy.admin.service import get_default_admin_service
 from src.shared.auth import AuthenticatedUser, get_current_user, require_roles
 from src.shared.enums import UserRole
 
 router = APIRouter()
-service = AdminService()
+service = get_default_admin_service()
 
 
 @router.post("/policies/{policy_version_id}/transition", response_model=LifecycleTransitionResponse)

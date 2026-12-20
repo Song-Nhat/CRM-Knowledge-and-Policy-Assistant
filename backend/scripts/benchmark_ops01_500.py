@@ -23,6 +23,7 @@ from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 from sqlalchemy.orm import Session
 
+from src.bootstrap import register_default_ports
 from src.config import settings
 from src.db import Base
 from src.modules.answer.models import AnswerCitationRecord, AnswerPackageRecord
@@ -298,6 +299,7 @@ async def _execute_benchmark_with_db(
     run_tag: str,
 ) -> Ops01BenchmarkResult:
     """Execute OPS 01 benchmark, LKG verification, and checksum fault injection on given DB."""
+    register_default_ports()
     service = IngestionService()
     full_csv_bytes = (FULL_CORPUS_DIR / "Policy_Corpus_G1_Full.csv").read_bytes()
     full_manifest_bytes = (

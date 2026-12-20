@@ -1,43 +1,16 @@
 """Pydantic schemas for critical fields, governing-date applicability, and authority tiers [CKPA-17]."""  # noqa: E501
 
-from datetime import date, datetime
+from datetime import date
 from decimal import Decimal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, Field
 
+from src.shared.dto import ApplicabilityCandidate, CriticalFieldItem
 from src.shared.enums import (
     AuthorityTier,
     ComparisonOperator,
-    CriticalFieldType,
     PolicyFamily,
-    PolicyLifecycleStatus,
 )
-
-
-class CriticalFieldItem(BaseModel):
-    """Typed structured policy parameter rendered deterministically by UI & validation.
-
-    Strictly frozen under Gate G1, SRS Mục 4.3, SRS-FR-06.1 [CKPA-17].
-    """
-
-    model_config = ConfigDict(extra="forbid")
-
-    field_id: str
-    policy_id: str
-    policy_version_id: str
-    document_version_id: str
-    field_name: str
-    field_type: CriticalFieldType
-    operator: ComparisonOperator
-    value: str
-    unit: str | None = None
-    currency: str | None = None
-    approval_role: str
-    time_limit: str | None = None
-    exception_condition: str | None = None
-    required_documents: list[str] = Field(default_factory=list)
-    source_clause: str
-    status: PolicyLifecycleStatus
 
 
 class AuthorityEntryResponse(BaseModel):
@@ -50,18 +23,6 @@ class AuthorityEntryResponse(BaseModel):
     owner_role: str
     backup_owner: str | None = None
     escalation_sla_hours: int
-
-
-class ApplicabilityCandidate(BaseModel):
-    """Minimal version candidate evaluated for governing-date and conflict rules."""
-
-    version_id: str
-    policy_id: str | None = None
-    authority_tier: AuthorityTier
-    status: PolicyLifecycleStatus
-    effective_from: datetime
-    effective_to: datetime | None = None
-    scope: str
 
 
 class ApplicabilityResult(BaseModel):
@@ -91,3 +52,13 @@ class ThresholdCheckResponse(BaseModel):
     operator: ComparisonOperator
     actual_value: Decimal
     threshold_value: str
+
+
+__all__ = [
+    "ApplicabilityCandidate",
+    "ApplicabilityResult",
+    "AuthorityEntryResponse",
+    "CriticalFieldItem",
+    "ThresholdCheckRequest",
+    "ThresholdCheckResponse",
+]

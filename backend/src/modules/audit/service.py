@@ -2,6 +2,7 @@
 
 import csv
 import hashlib
+import inspect
 import io
 import json
 import uuid
@@ -36,7 +37,7 @@ from src.modules.collaboration.referral.models import LocalReferral
 from src.modules.knowledge.models import Passage
 from src.modules.policy.models import CriticalField, PolicyLifecycleEvent, PolicyVersion
 from src.shared.auth import AuthenticatedUser, check_policy_audience
-from src.shared.contracts import QuotaStatus
+from src.shared.contracts import QuotaStatus, register_default_audit_meter_port
 from src.shared.enums import UserRole
 from src.shared.exceptions import QuotaExceeded
 from src.shared.pii_guard import scan_query_for_pii
@@ -799,7 +800,55 @@ class AuditService:
                 metadata_json=metadata or {},
             )
         )
-        await db.commit()
+        commit_result = db.commit()
+        if inspect.isawaitable(commit_result):
+            await commit_result
+
+    async def record_and_count_uptime_probes(
+        self,
+        db: AsyncSession,
+        *,
+        day_key: str,
+        record_sample: bool,
+        healthy: bool,
+    ) -> tuple[int, int]:
+        """Atomically persist (if requested) and count OPS 06 DB uptime samples for day_key."""
+        if record_sample:
+            db.add(
+                AuditLog(
+                    actor_id="system:ops06",
+                    actor_role="system",
+                    action="ops06.uptime_probe",
+                    resource_type="runtime_health",
+                    resource_id=day_key,
+                    outcome="healthy" if healthy else "unhealthy",
+                    metadata_json={"source": "database_fallback"},
+                )
+            )
+            flush_result = db.flush()
+            if inspect.isawaitable(flush_result):
+                await flush_result
+
+        total_result = await db.execute(
+            select(func.count(AuditLog.id)).where(
+                AuditLog.action == "ops06.uptime_probe",
+                AuditLog.resource_id == day_key,
+            )
+        )
+        healthy_result = await db.execute(
+            select(func.count(AuditLog.id)).where(
+                AuditLog.action == "ops06.uptime_probe",
+                AuditLog.resource_id == day_key,
+                AuditLog.outcome == "healthy",
+            )
+        )
+        total_probes = int(total_result.scalar_one())
+        healthy_probes = int(healthy_result.scalar_one())
+        if record_sample:
+            commit_result = db.commit()
+            if inspect.isawaitable(commit_result):
+                await commit_result
+        return total_probes, healthy_probes
 
     @staticmethod
     def _effort_row_to_item(row: PilotEffortLog) -> PilotEffortLogItem:
@@ -1288,3 +1337,6 @@ class AuditService:
             },
         )
         return zip_bytes, manifest
+
+
+register_default_audit_meter_port(AuditService())

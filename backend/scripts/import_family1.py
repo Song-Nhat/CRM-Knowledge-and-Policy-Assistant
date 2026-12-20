@@ -5,6 +5,7 @@ from datetime import datetime
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
+from src.bootstrap import register_default_ports
 from src.db import AsyncSessionLocal
 from src.modules.knowledge.ingestion.service import IngestionService
 from src.shared.enums import BatchType
@@ -16,6 +17,7 @@ VN_TZ = ZoneInfo("Asia/Ho_Chi_Minh")
 
 
 async def main() -> None:
+    register_default_ports()
     service = IngestionService()
     artifacts = (
         (

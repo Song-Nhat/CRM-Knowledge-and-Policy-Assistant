@@ -12,8 +12,8 @@ from src.config import settings
 from src.db import get_db
 from src.modules.answer.schemas import AnswerPackage, AnswerQueryRequest
 from src.modules.answer.service import AnswerOrchestratorService, PipelineStageTimings
-from src.modules.knowledge.router import service as knowledge_service
-from src.modules.policy.admin.router import service as admin_service
+from src.modules.knowledge.service import KnowledgeService
+from src.modules.policy.admin.service import get_default_admin_service
 from src.shared.auth import AuthenticatedUser, get_current_user
 from src.shared.enums import UserRole
 from src.shared.exceptions import AccessDenied, O1OptionDisabledError
@@ -21,6 +21,8 @@ from src.shared.exceptions import AccessDenied, O1OptionDisabledError
 logger = logging.getLogger(__name__)
 router = APIRouter()
 service = AnswerOrchestratorService(llm_generator=OpenAICompatibleGateway())
+knowledge_service = KnowledgeService()
+admin_service = get_default_admin_service()
 
 _FUTURE_PREVIEW_ROLES: frozenset[UserRole] = frozenset(
     {UserRole.POLICY_OWNER, UserRole.STEWARD, UserRole.ADMINISTRATOR}

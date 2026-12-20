@@ -23,7 +23,6 @@ from sqlalchemy.exc import OperationalError, SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.config import settings
-from src.modules.audit.models import AuditLog
 from src.modules.knowledge.change_impact import ChangeImpactService
 from src.modules.knowledge.change_impact_schemas import ChangeImpactReportResponse
 from src.modules.knowledge.models import (
@@ -43,7 +42,12 @@ from src.modules.policy.admin.schemas import (
 )
 from src.modules.policy.models import CriticalField, PolicyLifecycleEvent, PolicyVersion
 from src.shared.auth import AuthenticatedUser
-from src.shared.contracts import CachePurgePort
+from src.shared.contracts import (
+    AuditMeterPort,
+    CachePurgePort,
+    UptimeProbeAuditPort,
+    get_default_audit_meter_port,
+)
 from src.shared.embedding_config import resolve_embedding_config
 from src.shared.enums import PolicyLifecycleStatus, UserRole
 from src.shared.exceptions import (
@@ -53,6 +57,7 @@ from src.shared.exceptions import (
     SourceConflict,
 )
 
+logger = logging.getLogger(__name__)
 _ORIGINAL_REDIS_FROM_URL = redis.from_url
 
 _TRANSITION_ROLES_BY_TARGET: dict[PolicyLifecycleStatus, frozenset[UserRole]] = {
@@ -83,12 +88,13 @@ _TRANSITION_ROLES_BY_TARGET: dict[PolicyLifecycleStatus, frozenset[UserRole]] = 
 class AdminService:
     """Enforces 7-state policy governance and instant withdrawal semantics (KNW 03, KNW 04)."""
 
-    def __init__(self) -> None:
+    def __init__(self, audit_meter: AuditMeterPort | None = None) -> None:
         self._emergency_disabled: bool = False
         self._emergency_disable_reason: str | None = None
         self._emergency_disable_actor_id: str | None = None
         self._emergency_disable_updated_at_vn: str | None = None
         self._change_impact = ChangeImpactService()
+        self._audit_meter: AuditMeterPort | None = audit_meter
         self._redis_lock = threading.Lock()
         self._redis_client: Any = None
         self._redis_url: str | None = None
@@ -713,22 +719,24 @@ class AdminService:
         self._emergency_disable_updated_at_vn = now_vn_iso
 
         if db is not None:
-            db.add(
-                AuditLog(
+            meter = self._audit_meter or get_default_audit_meter_port()
+            if meter is not None:
+                await meter.record_audit_event(
+                    db,
                     actor_id=user.user_id,
                     actor_role=",".join(sorted(r.value for r in user.roles)),
                     action="ops05.emergency_disable",
                     resource_type="assistant_runtime",
-                    resource_id=settings.EMERGENCY_DISABLE_CACHE_KEY,
+                    resource_id=settings.EMERGENCY_DISABLE_CACHE_KEY[:64],
                     outcome="enabled" if disabled else "disabled",
                     detail=reason,
-                    metadata_json={
+                    metadata={
                         "redis_persisted": redis_persisted,
                         "fallback_mode": payload["fallback_mode"],
                     },
                 )
-            )
-            await db.commit()
+            else:
+                logger.warning("emergency_disable_audit_port_unregistered")
 
         if (
             redis_error is not None
@@ -945,12 +953,16 @@ class AdminService:
                         client.send_task("src.tasks.index_task.index_passages", args=[dv_id])
                         dispatched += 1
                     except (CeleryError, KombuError, OSError) as exc:
-                        logging.getLogger(__name__).warning(
-                            "admin_reindex_dispatch_failed dv_id=%s error=%s", dv_id, exc
+                        logger.warning(
+                            "admin_reindex_dispatch_failed dv_id=%s error_type=%s",
+                            dv_id,
+                            type(exc).__name__,
                         )
 
-        db.add(
-            AuditLog(
+        meter = self._audit_meter or get_default_audit_meter_port()
+        if meter is not None:
+            await meter.record_audit_event(
+                db,
                 actor_id=user.user_id,
                 actor_role=",".join(sorted(r.value for r in user.roles)),
                 action="knowledge.reindex_embeddings_dispatched",
@@ -961,14 +973,14 @@ class AdminService:
                     f"Dispatched {dispatched} document versions (force={force}, "
                     f"unindexed_before={unindexed_before})."
                 ),
-                metadata_json={
+                metadata={
                     "dispatched_versions": dispatched,
                     "unindexed_passages_before": unindexed_before,
                     "force": force,
                 },
             )
-        )
-        await db.commit()
+        else:
+            logger.warning("reindex_embeddings_audit_port_unregistered")
 
         return VectorReindexResponse(
             dispatched_versions=dispatched,
@@ -1084,8 +1096,8 @@ class AdminService:
             checked_at_vn=current_vn.isoformat(),
         )
 
-    @staticmethod
     async def _read_database_uptime_counts(
+        self,
         db: AsyncSession | None,
         day_key: str,
         *,
@@ -1098,41 +1110,30 @@ class AdminService:
                 "OPS 06 fail-closed: neither Redis counters nor a database session is available."
             )
 
-        try:
-            if record_sample:
-                db.add(
-                    AuditLog(
-                        actor_id="system:ops06",
-                        actor_role="system",
-                        action="ops06.uptime_probe",
-                        resource_type="runtime_health",
-                        resource_id=day_key,
-                        outcome="healthy" if healthy else "unhealthy",
-                        metadata_json={"source": "database_fallback"},
-                    )
-                )
-                await db.flush()
+        meter = self._audit_meter or get_default_audit_meter_port()
+        if not isinstance(meter, UptimeProbeAuditPort):
+            raise AuthorityUnavailable(
+                "OPS 06 fail-closed: UptimeProbeAuditPort is not registered for "
+                "database uptime counter persistence."
+            )
 
-            total_result = await db.execute(
-                select(func.count(AuditLog.id)).where(
-                    AuditLog.action == "ops06.uptime_probe",
-                    AuditLog.resource_id == day_key,
-                )
+        try:
+            return await meter.record_and_count_uptime_probes(
+                db,
+                day_key=day_key,
+                record_sample=record_sample,
+                healthy=healthy,
             )
-            healthy_result = await db.execute(
-                select(func.count(AuditLog.id)).where(
-                    AuditLog.action == "ops06.uptime_probe",
-                    AuditLog.resource_id == day_key,
-                    AuditLog.outcome == "healthy",
-                )
-            )
-            total_probes = int(total_result.scalar_one())
-            healthy_probes = int(healthy_result.scalar_one())
-            if record_sample:
-                await db.commit()
-            return total_probes, healthy_probes
         except (SQLAlchemyError, OSError, TimeoutError) as exc:
             raise AuthorityUnavailable(
                 "OPS 06 fail-closed: unable to read or persist uptime counters "
                 "in Redis or database."
             ) from exc
+
+
+_DEFAULT_ADMIN_SERVICE = AdminService()
+
+
+def get_default_admin_service() -> AdminService:
+    """Return the process-shared AdminService singleton (preserves OPS 05 fallback state)."""
+    return _DEFAULT_ADMIN_SERVICE

@@ -9,7 +9,7 @@ import uuid
 from collections.abc import Awaitable, Callable, Sequence
 from contextvars import ContextVar
 from dataclasses import dataclass
-from datetime import date
+from datetime import date, datetime
 from pathlib import Path
 from typing import Any, cast
 
@@ -31,8 +31,7 @@ from src.modules.answer.citation_ux import (
 from src.modules.answer.models import AnswerCitationRecord, AnswerPackageRecord
 from src.modules.answer.schemas import AnswerCitation, AnswerPackage, AnswerQueryRequest
 from src.modules.answer.validation.service import ValidationService
-from src.modules.audit.service import AuditService
-from src.modules.knowledge.retrieval.service import RetrievalService, _get_tz, _to_vn_date
+from src.modules.knowledge.retrieval.service import RetrievalService
 from src.modules.knowledge.schemas import PassageSummary
 from src.modules.policy.models import PolicyVersion
 from src.modules.policy.schemas import ApplicabilityCandidate, CriticalFieldItem
@@ -53,8 +52,10 @@ from src.shared.contracts import (
     LLMGenerationResult,
     LLMGeneratorPort,
     PolicyGatePort,
+    QuotaStatus,
     RetrievalPort,
     ValidationGatePort,
+    get_default_audit_meter_port,
 )
 from src.shared.enums import AnswerStatus, PolicyLifecycleStatus, UserRole
 from src.shared.exceptions import AccessDenied, ConfigurationError, O1OptionDisabledError
@@ -66,6 +67,7 @@ from src.shared.injection_guard import (
     scan_llm_output_for_leaks,
 )
 from src.shared.pii_guard import scan_query_for_pii
+from src.shared.time_utils import get_tz, to_vn_date
 
 _FUTURE_PREVIEW_ALLOWED_ROLES: frozenset[UserRole] = frozenset(
     {UserRole.POLICY_OWNER, UserRole.STEWARD, UserRole.ADMINISTRATOR}
@@ -361,6 +363,59 @@ async def _invoke_retrieval_search(
     return await search_fn(user, spec, **kwargs)
 
 
+class _UnavailableAuditMeter:
+    """Fail-closed fallback AuditMeterPort when no Audit BC port has been registered."""
+
+    async def check_monthly_quota(
+        self,
+        db: AsyncSession | None = None,
+        month_key: str | None = None,
+    ) -> QuotaStatus:
+        logger.error("answer_audit_meter_port_unregistered")
+        return QuotaStatus(
+            month_key=month_key or datetime.now(get_tz(settings.APP_TIMEZONE)).strftime("%Y-%m"),
+            packages_used=0,
+            package_quota=settings.ANSWER_MAX_PACKAGES_PER_MONTH,
+            llm_calls_used=0,
+            llm_call_quota=settings.LLM_MAX_CALLS_PER_MONTH,
+            allowed=False,
+            reason="Monthly quota authority is unavailable; failing closed (OPS 08).",
+        )
+
+    async def record_usage_meter(
+        self,
+        db: AsyncSession | None = None,
+        *,
+        task_id: str,
+        answer_package_id: str | None = None,
+        llm_calls: int = 0,
+        input_tokens: int = 0,
+        output_tokens: int = 0,
+        is_hold: bool = False,
+        is_error: bool = False,
+        estimated_cost_vnd: float = 0.0,
+    ) -> None:
+        return None
+
+    async def record_audit_event(
+        self,
+        db: AsyncSession | None = None,
+        *,
+        actor_id: str,
+        actor_role: str,
+        action: str,
+        resource_type: str,
+        resource_id: str,
+        outcome: str,
+        detail: str | None = None,
+        metadata: dict[str, object] | None = None,
+    ) -> None:
+        return None
+
+
+_UNAVAILABLE_AUDIT_METER = _UnavailableAuditMeter()
+
+
 class AnswerOrchestratorService:
     """Produces non-streamed, post-validated 7-part AnswerPackages bounded by RFP limits."""
 
@@ -386,12 +441,24 @@ class AnswerOrchestratorService:
         self._retrieval_port = selected_retrieval
         self._llm_generator: LLMGeneratorPort | None = llm_generator
         self._validation_gate: ValidationGatePort = validation_gate or ValidationService()
-        self._audit_meter: AuditMeterPort = audit_meter or AuditService()
+        self._audit_meter_override: AuditMeterPort | None = audit_meter
         self._query_embedder: Callable[[str], Awaitable[Sequence[float] | None]] = (
             query_embedder or embed_query_safe
         )
         self._callback_manager: CallbackManager | None = callback_manager
         self._prompt_cache: dict[str, tuple[int, int, str]] = {}
+
+    @property
+    def _audit_meter(self) -> AuditMeterPort:
+        return (
+            self._audit_meter_override
+            or get_default_audit_meter_port()
+            or _UNAVAILABLE_AUDIT_METER
+        )
+
+    @_audit_meter.setter
+    def _audit_meter(self, value: AuditMeterPort | None) -> None:
+        self._audit_meter_override = value
 
     @property
     def last_stage_timings(self) -> PipelineStageTimings | None:
@@ -1147,7 +1214,7 @@ class AnswerOrchestratorService:
                     clause_ref=p.clause_ref,
                     quoted_text=p.content[:300],
                     evidence_url=f"/api/v1/knowledge/passages/{p.passage_id}",
-                    effective_date=_to_vn_date(p.effective_from, _get_tz(settings.APP_TIMEZONE)),
+                    effective_date=to_vn_date(p.effective_from, get_tz(settings.APP_TIMEZONE)),
                 )
                 for p in passages[: settings.ANSWER_MAX_PASSAGES]
             ]
@@ -1246,10 +1313,7 @@ class AnswerOrchestratorService:
         if (
             db is not None
             and callable(pre_reserve_fn)
-            and (
-                isinstance(self._audit_meter, AuditService)
-                or inspect.iscoroutinefunction(pre_reserve_fn)
-            )
+            and inspect.iscoroutinefunction(pre_reserve_fn)
         ):
             pre_quota = await pre_reserve_fn(
                 db,
@@ -1738,14 +1802,7 @@ class AnswerOrchestratorService:
             AnswerStatus.STALE,
         }
         reserve_fn = getattr(self._audit_meter, "reserve_and_record_usage_atomic", None)
-        if (
-            db is not None
-            and callable(reserve_fn)
-            and (
-                isinstance(self._audit_meter, AuditService)
-                or inspect.iscoroutinefunction(reserve_fn)
-            )
-        ):
+        if db is not None and callable(reserve_fn) and inspect.iscoroutinefunction(reserve_fn):
             quota_status = await reserve_fn(
                 db,
                 task_id=package.task_id,

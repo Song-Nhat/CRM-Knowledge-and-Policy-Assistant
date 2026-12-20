@@ -12,7 +12,7 @@ from contextlib import nullcontext
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from decimal import Decimal, InvalidOperation
-from typing import cast
+from typing import Any, cast
 from uuid import uuid4
 from zoneinfo import ZoneInfo
 
@@ -35,9 +35,12 @@ from src.modules.knowledge.ingestion.schemas import (
 )
 from src.modules.knowledge.models import Document, DocumentVersion, Passage
 from src.modules.knowledge.retrieval.cache import get_shared_retrieval_cache
-from src.modules.policy.models import CriticalField, Policy, PolicyVersion
 from src.shared.callbacks import CallbackManager, PipelineStageEvent
-from src.shared.contracts import IndexingDispatchPort
+from src.shared.contracts import (
+    IndexingDispatchPort,
+    PolicyIngestionPort,
+    get_default_policy_ingestion_port,
+)
 from src.shared.enums import (
     AuthorityTier,
     BatchType,
@@ -49,6 +52,7 @@ from src.shared.enums import (
     UserRole,
 )
 from src.shared.exceptions import (
+    ConfigurationError,
     CorpusCeilingExceeded,
     IdempotencyKeyConflict,
     SourceConflict,
@@ -187,10 +191,21 @@ class IngestionService:
         *,
         indexing_dispatcher: IndexingDispatchPort | None = None,
         callback_manager: CallbackManager | None = None,
+        policy_ingestion_port: PolicyIngestionPort | None = None,
     ) -> None:
         self._change_impact = ChangeImpactService()
         self._indexing_dispatcher = indexing_dispatcher
         self._callback_manager = callback_manager
+        self._policy_ingestion_port = policy_ingestion_port
+
+    def _require_policy_ingestion_port(self) -> PolicyIngestionPort:
+        port = self._policy_ingestion_port or get_default_policy_ingestion_port()
+        if port is None:
+            raise ConfigurationError(
+                "PolicyIngestionPort is not registered; "
+                "call src.bootstrap.register_default_ports() or pass policy_ingestion_port."
+            )
+        return port
 
     def validate_csv_bytes(
         self,
@@ -1156,12 +1171,8 @@ class IngestionService:
                     f"ceiling ({settings.CORPUS_MAX_DOCUMENTS})."
                 )
         else:
-            existing_ids = (
-                await db.execute(
-                    select(CriticalField.id).where(CriticalField.is_tombstoned.is_(False))
-                )
-            ).scalars().all()
-            active_fields: set[str] = set(existing_ids)
+            policy_port = self._require_policy_ingestion_port()
+            active_fields: set[str] = await policy_port.list_active_critical_field_ids(db)
             if batch_type == BatchType.FULL_SNAPSHOT:
                 active_fields &= present_ids
             for _, row in validated.accepted_rows:
@@ -1221,7 +1232,7 @@ class IngestionService:
                     known_passage_versions = {}
         # Batch-prefetch existing authoritative rows and parent IDs to avoid N+1 round-trips.
         record_ids = {self._record_id(row, source_type) for _, row in validated.accepted_rows}
-        existing_by_id: dict[str, Passage | CriticalField] = {}
+        existing_by_id: dict[str, Any] = {}
         if record_ids:
             if source_type == "passages":
                 prefetched_passages = (
@@ -1229,10 +1240,10 @@ class IngestionService:
                 ).scalars().all()
                 existing_by_id = {obj.id: obj for obj in prefetched_passages}
             else:
-                prefetched_fields = (
-                    await db.execute(select(CriticalField).where(CriticalField.id.in_(record_ids)))
-                ).scalars().all()
-                existing_by_id = {obj.id: obj for obj in prefetched_fields}
+                policy_port = self._require_policy_ingestion_port()
+                existing_by_id = await policy_port.fetch_critical_fields_by_ids(
+                    db, list(record_ids)
+                )
 
         seen_documents: set[str] = set()
         existing_documents: dict[str, Document] = {}
@@ -1265,23 +1276,14 @@ class IngestionService:
                 policy_ver_ids = {
                     row.get("policy_version_id") or "" for _, row in validated.accepted_rows
                 }
+                policy_port = self._require_policy_ingestion_port()
                 if policy_ids:
-                    seen_policies = set(
-                        (await db.execute(select(Policy.id).where(Policy.id.in_(policy_ids))))
-                        .scalars()
-                        .all()
+                    seen_policies = await policy_port.fetch_existing_policy_ids(
+                        db, list(policy_ids)
                     )
                 if policy_ver_ids:
-                    seen_policy_versions = set(
-                        (
-                            await db.execute(
-                                select(PolicyVersion.id).where(
-                                    PolicyVersion.id.in_(policy_ver_ids)
-                                )
-                            )
-                        )
-                        .scalars()
-                        .all()
+                    seen_policy_versions = await policy_port.fetch_existing_policy_version_ids(
+                        db, list(policy_ver_ids)
                     )
 
             if doc_ids:
@@ -1330,9 +1332,9 @@ class IngestionService:
                                 current.document_version_id
                                 if source_type == "passages"
                                 else (
-                                    current.policy_version_id
-                                    if isinstance(current, CriticalField)
-                                    else None
+                                    None
+                                    if isinstance(current, Passage)
+                                    else getattr(current, "policy_version_id", None)
                                 )
                             )
                             if not self._higher_version(incoming_version, current_version):
@@ -1343,9 +1345,9 @@ class IngestionService:
                         changed_sources.add(
                             (
                                 current.document_version_id,
-                                current.policy_version_id
-                                if isinstance(current, CriticalField)
-                                else None,
+                                None
+                                if isinstance(current, Passage)
+                                else getattr(current, "policy_version_id", None),
                             )
                         )
                         current.is_tombstoned = True
@@ -1366,7 +1368,7 @@ class IngestionService:
                         if current is not None
                         else None
                     )
-                    updated_row: Passage | CriticalField = self._upsert_passage(
+                    updated_row: Any = self._upsert_passage(
                         db,
                         row,
                         record_id,
@@ -1401,7 +1403,7 @@ class IngestionService:
                         record_id,
                         batch_id,
                         batch_timestamp,
-                        current=cast(CriticalField | None, current),
+                        current=current,
                         seen_documents=seen_documents,
                         seen_doc_versions=seen_doc_versions,
                         seen_policies=seen_policies,
@@ -1425,17 +1427,17 @@ class IngestionService:
                         changed_sources.add(
                             (
                                 previous_document_version_id,
-                                current.policy_version_id
-                                if isinstance(current, CriticalField)
-                                else None,
+                                None
+                                if isinstance(current, Passage)
+                                else getattr(current, "policy_version_id", None),
                             )
                         )
                     changed_sources.add(
                         (
                             updated_row.document_version_id,
-                            updated_row.policy_version_id
-                            if isinstance(updated_row, CriticalField)
-                            else None,
+                            None
+                            if isinstance(updated_row, Passage)
+                            else getattr(updated_row, "policy_version_id", None),
                         )
                     )
                 applied += 1
@@ -1444,10 +1446,10 @@ class IngestionService:
             present_ids = {
                 self._record_id(row, source_type) for _, row in validated.accepted_rows
             } | quarantined_ids
-            existing_rows: list[Passage | CriticalField] = (
+            existing_rows: list[Any] = (
                 list((await db.execute(select(Passage))).scalars().all())
                 if source_type == "passages"
-                else list((await db.execute(select(CriticalField))).scalars().all())
+                else await self._require_policy_ingestion_port().fetch_all_critical_fields(db)
             )
             for existing_row in existing_rows:
                 if existing_row.id in present_ids or existing_row.is_tombstoned:
@@ -1455,9 +1457,9 @@ class IngestionService:
                 changed_sources.add(
                     (
                         existing_row.document_version_id,
-                        existing_row.policy_version_id
-                        if isinstance(existing_row, CriticalField)
-                        else None,
+                        None
+                        if isinstance(existing_row, Passage)
+                        else getattr(existing_row, "policy_version_id", None),
                     )
                 )
                 existing_row.is_tombstoned = True
@@ -1562,7 +1564,7 @@ class IngestionService:
         return policy_id.upper() in (doc.source_ref or "").upper()
 
     @staticmethod
-    def _authoritative_source_values(row: Passage | CriticalField) -> tuple[object, ...]:
+    def _authoritative_source_values(row: Any) -> tuple[object, ...]:
         if isinstance(row, Passage):
             return (
                 row.document_id,
@@ -1802,7 +1804,7 @@ class IngestionService:
         batch_id: str,
         batch_timestamp: datetime,
         *,
-        current: CriticalField | None,
+        current: Any | None,
         seen_documents: set[str],
         seen_doc_versions: set[str],
         seen_policies: set[str],
@@ -1810,7 +1812,7 @@ class IngestionService:
         document_id: str,
         resolved_document_version_id: str,
         existing_documents: dict[str, Document] | None = None,
-    ) -> CriticalField:
+    ) -> Any:
         policy_id = row.get("policy_id") or ""
         policy_version_id = row.get("policy_version_id") or ""
         doc_id = document_id
@@ -1875,37 +1877,25 @@ class IngestionService:
                 await db.flush()
             seen_doc_versions.add(doc_ver_pk)
 
-        if policy_id not in seen_policies:
-            db.add(
-                Policy(
-                    id=policy_id,
-                    title=(row.get("field_name") or policy_id)[:500],
-                    policy_family=policy_family,
-                )
-            )
-            if hasattr(db, "flush"):
-                await db.flush()
-            seen_policies.add(policy_id)
-
-        if policy_version_id not in seen_policy_versions:
-            db.add(
-                PolicyVersion(
-                    id=policy_version_id,
-                    policy_id=policy_id,
-                    document_version_id=doc_ver_pk,
-                    scope=scope,
-                    audience=audience,
-                    status=status,
-                    effective_from=effective_from,
-                    effective_to=effective_to,
-                    recorded_at=recorded_at,
-                    owner=owner,
-                    approver=approver,
-                )
-            )
-            if hasattr(db, "flush"):
-                await db.flush()
-            seen_policy_versions.add(policy_version_id)
+        policy_port = self._require_policy_ingestion_port()
+        await policy_port.ensure_policy_and_version(
+            db,
+            policy_id=policy_id,
+            policy_version_id=policy_version_id,
+            document_version_id=doc_ver_pk,
+            title=row.get("field_name") or "",
+            policy_family=policy_family,
+            scope=scope,
+            audience=audience,
+            status=status,
+            effective_from=effective_from,
+            effective_to=effective_to,
+            recorded_at=recorded_at,
+            owner=owner,
+            approver=approver,
+            seen_policies=seen_policies,
+            seen_policy_versions=seen_policy_versions,
+        )
 
         payload = dict(
             policy_id=policy_id,
@@ -1932,13 +1922,12 @@ class IngestionService:
             last_batch_timestamp=batch_timestamp,
             source_recorded_at=effective_from,
         )
-        if current is None:
-            field = CriticalField(id=record_id, **payload)
-            db.add(field)
-            return field
-        for key, value in payload.items():
-            setattr(current, key, value)
-        return current
+        return policy_port.upsert_critical_field(
+            db,
+            record_id=record_id,
+            current=current,
+            payload=payload,
+        )
 
     @staticmethod
     def _parse_datetime(value: str | None) -> datetime | None:

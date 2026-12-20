@@ -1,5 +1,6 @@
 """Change Impact report creation and query helpers (KNW 04)."""
 
+import logging
 from uuid import uuid4
 
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -7,6 +8,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from src.modules.knowledge.models import ChangeImpactReport
 from src.shared.constants import ACTIVE_VIEW_REFRESH_INTERVAL_SECONDS
 from src.shared.contracts import AnswerStalePort, get_default_answer_stale_port
+
+logger = logging.getLogger(__name__)
 
 __all__ = ["ACTIVE_VIEW_REFRESH_INTERVAL_SECONDS", "ChangeImpactService"]
 
@@ -37,6 +40,12 @@ class ChangeImpactService:
                     db,
                     document_version_id=document_version_id,
                     policy_version_id=policy_version_id,
+                )
+            else:
+                logger.warning(
+                    "answer_stale_port_unregistered document_version_id=%s policy_version_id=%s",
+                    document_version_id,
+                    policy_version_id,
                 )
 
         report = ChangeImpactReport(

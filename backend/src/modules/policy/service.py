@@ -1,9 +1,7 @@
 """Policy applicability, authority matrix, and deterministic threshold logic (DAT 03-06)."""
 
-from datetime import date, datetime
+from datetime import date
 from decimal import Decimal, InvalidOperation
-from functools import lru_cache
-from zoneinfo import ZoneInfo
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -29,6 +27,7 @@ from src.shared.enums import (
 )
 from src.shared.exceptions import AccessDenied, PolicyNotFound, PolicyWithdrawn
 from src.shared.scope import parse_scope_6dim, scope_matches_filter, scopes_overlap_6dim
+from src.shared.time_utils import get_tz, to_vn_date, today_vn
 
 _PRIVILEGED_POLICY_ROLES: frozenset[UserRole] = frozenset(
     {
@@ -37,11 +36,6 @@ _PRIVILEGED_POLICY_ROLES: frozenset[UserRole] = frozenset(
         UserRole.ADMINISTRATOR,
     }
 )
-
-
-@lru_cache(maxsize=4)
-def _get_tz(tz_name: str) -> ZoneInfo:
-    return ZoneInfo(tz_name)
 
 
 class PolicyService:
@@ -74,9 +68,9 @@ class PolicyService:
         self, requested_date: date | None
     ) -> tuple[date, bool, bool]:
         """Resolve effective calendar date in Asia/Ho_Chi_Minh and historical/future flags."""
-        today_vn = datetime.now(_get_tz(settings.APP_TIMEZONE)).date()
-        target = requested_date or today_vn
-        return target, target < today_vn, target > today_vn
+        current_vn_date = today_vn()
+        target = requested_date or current_vn_date
+        return target, target < current_vn_date, target > current_vn_date
 
     def evaluate_candidates(
         self,
@@ -87,7 +81,7 @@ class PolicyService:
         scope_filter: str | None = None,
     ) -> ApplicabilityResult:
         """Select applicable versions without inferring implicit contract override precedence."""
-        tz = _get_tz(settings.APP_TIMEZONE)
+        tz = get_tz(settings.APP_TIMEZONE)
         gov_date, is_historical, is_future = self.resolve_governing_date_vn(requested_date)
         future_preview = is_future and allow_future_preview
         eligible: list[ApplicabilityCandidate] = []
@@ -100,8 +94,8 @@ class PolicyService:
             ):
                 continue
 
-            eff_from = self._to_vn_date(c.effective_from, tz)
-            eff_to = self._to_vn_date(c.effective_to, tz) if c.effective_to else None
+            eff_from = to_vn_date(c.effective_from, tz)
+            eff_to = to_vn_date(c.effective_to, tz) if c.effective_to else None
             if eff_from <= gov_date and (eff_to is None or gov_date <= eff_to):
                 if self._candidate_matches_scope_filter(c.scope, scope_filter):
                     eligible.append(c)
@@ -158,9 +152,9 @@ class PolicyService:
     ) -> PolicyGateDecision:
         """Evaluate Layer 2 deterministic applicability, conflict hold, and critical fields."""
         if requested_date is None:
-            today_vn = datetime.now(_get_tz(settings.APP_TIMEZONE)).date()
+            current_vn_date = today_vn()
             return PolicyGateDecision(
-                governing_date=today_vn,
+                governing_date=current_vn_date,
                 timezone=settings.APP_TIMEZONE,
                 is_historical=False,
                 is_future_preview=False,
@@ -221,10 +215,6 @@ class PolicyService:
             snapshot_age_hours=snapshot_age_hours,
             is_snapshot_stale=is_snapshot_stale,
         )
-
-    def _to_vn_date(self, dt: datetime, tz: ZoneInfo) -> date:
-        localized = dt.astimezone(tz) if dt.tzinfo is not None else dt.replace(tzinfo=tz)
-        return localized.date()
 
     def _is_status_eligible(
         self,

@@ -1,6 +1,6 @@
 """Knowledge repository services enforcing corpus bounds and audience isolation."""
 
-from datetime import date, datetime
+from datetime import datetime
 from zoneinfo import ZoneInfo
 
 from sqlalchemy import func, select
@@ -17,6 +17,7 @@ from src.modules.knowledge.schemas import (
 from src.shared.auth import AuthenticatedUser, check_policy_audience
 from src.shared.enums import AuthorityTier, PolicyFamily, PolicyLifecycleStatus, UserRole
 from src.shared.exceptions import AccessDenied, PolicyNotFound, PolicyWithdrawn
+from src.shared.time_utils import to_vn_date, today_vn
 
 _PRIVILEGED_KNOWLEDGE_ROLES: frozenset[UserRole] = frozenset(
     {
@@ -50,17 +51,6 @@ _READER_BLOCKED_PASSAGE_STATUSES: frozenset[str] = frozenset(
 )
 
 
-def _today_vn() -> date:
-    return datetime.now(ZoneInfo(settings.APP_TIMEZONE)).date()
-
-
-def _to_vn_date(dt: datetime) -> date:
-    tz = ZoneInfo(settings.APP_TIMEZONE)
-    if dt.tzinfo is None:
-        return dt.replace(tzinfo=tz).date()
-    return dt.astimezone(tz).date()
-
-
 class KnowledgeService:
     """Provides audience-filtered access to approved documents, versions, and passages."""
 
@@ -92,7 +82,7 @@ class KnowledgeService:
             raise AccessDenied(
                 f"Reader cannot access passage in '{passage.status}' lifecycle state."
             )
-        if is_reader_only and _to_vn_date(version.effective_from) > _today_vn():
+        if is_reader_only and to_vn_date(version.effective_from) > today_vn():
             raise AccessDenied(
                 "Reader cannot access passage before its effective_from date (Asia/Ho_Chi_Minh)."
             )
@@ -177,7 +167,7 @@ class KnowledgeService:
             raise PolicyNotFound(f"Document {document_id} was not found.")
 
         is_reader_only = not bool(user.roles & _PRIVILEGED_KNOWLEDGE_ROLES)
-        today_vn = _today_vn()
+        current_date_vn = today_vn()
 
         versions = (
             (
@@ -197,7 +187,7 @@ class KnowledgeService:
                 for v in versions
                 if getattr(v, "status", None) not in _UNPUBLISHED_LINEAGE_STATUSES
                 and getattr(v, "effective_from", None) is not None
-                and _to_vn_date(v.effective_from) <= today_vn
+                and to_vn_date(v.effective_from) <= current_date_vn
             ]
             if not versions:
                 raise AccessDenied("User lacks access to any published version of this document.")
