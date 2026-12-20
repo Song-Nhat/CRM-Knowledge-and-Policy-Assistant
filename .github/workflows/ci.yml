@@ -33,6 +33,8 @@ jobs:
             path: src/modules/collaboration
           - module: audit
             path: src/modules/audit
+          - module: evaluation
+            path: src/modules/evaluation
           - module: ai_gateway
             path: src/ai_gateway
           - module: shared
@@ -140,6 +142,7 @@ jobs:
               "answer",
               "audit",
               "collaboration",
+              "evaluation",
               "identity",
               "knowledge",
               "policy",
@@ -152,7 +155,7 @@ jobs:
           )
 
           legacy_re = re.compile(
-              r"src\.modules\.(admin|selection|ingestion|retrieval|validation|referral|feedback|evaluation)\b"
+              r"src\.modules\.(?:admin|selection|ingestion|retrieval|validation|referral|feedback|audit\.evaluation)\b"
           )
           hits = []
           for root in ("backend/src", "backend/tests", "worker/src", "worker/tests"):
@@ -165,7 +168,7 @@ jobs:
                       if legacy_re.search(line):
                           hits.append(f"{py_file}:{lineno}: {line.strip()}")
           assert not hits, "Legacy module imports detected:\n" + "\n".join(hits)
-          print("Architecture boundary gate passed (6 modules, gateway present, 0 legacy imports).")
+          print("Architecture boundary gate passed (7 modules, gateway present, 0 legacy imports).")
           PY
 
       - name: Run Alembic migrations against PostgreSQL

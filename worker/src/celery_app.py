@@ -31,3 +31,17 @@ app.conf.beat_schedule = {
         "schedule": 60.0,
     },
 }
+
+
+def _register_backend_ports() -> None:
+    """Wire backend default ports when backend/src is importable alongside the worker."""
+    try:
+        from src.bootstrap import register_default_ports
+
+        register_default_ports()
+    except ModuleNotFoundError as exc:
+        if exc.name not in {"src.bootstrap", "src"}:
+            raise
+
+
+_register_backend_ports()

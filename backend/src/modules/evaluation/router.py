@@ -4,12 +4,12 @@ from fastapi import APIRouter, Depends, Query
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.db import get_db
-from src.modules.audit.evaluation.schemas import (
+from src.modules.evaluation.schemas import (
     EvaluationCaseResultResponse,
     EvaluationRunCreateRequest,
     EvaluationRunResponse,
 )
-from src.modules.audit.evaluation.service import EvaluationService
+from src.modules.evaluation.service import EvaluationService
 from src.shared.auth import AuthenticatedUser, get_current_user, require_roles
 from src.shared.enums import EvalPartition, UserRole
 

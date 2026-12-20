@@ -6,8 +6,8 @@ from collections.abc import Sequence
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from src.modules.audit.evaluation.models import EvaluationCaseResult, EvaluationRun
-from src.modules.audit.evaluation.schemas import (
+from src.modules.evaluation.models import EvaluationCaseResult, EvaluationRun
+from src.modules.evaluation.schemas import (
     EvaluationCaseOutcome,
     EvaluationCaseResultResponse,
     EvaluationRunCreateRequest,

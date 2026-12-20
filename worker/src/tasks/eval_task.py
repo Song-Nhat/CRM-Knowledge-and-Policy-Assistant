@@ -50,18 +50,18 @@ async def _run_evaluation_async(
     from src.ai_gateway.gateway import DEFAULT_OPENAI_BASE_URL, OpenAICompatibleGateway
     from src.ai_gateway.local_onnx import effective_min_cosine, effective_min_logit
     from src.config import settings
-    from src.modules.audit.evaluation.cli import (
+    from src.modules.evaluation.cli import (
         _ensure_local_or_private_endpoint,
         build_in_process_answer_runner,
     )
-    from src.modules.audit.evaluation.harness import (
+    from src.modules.evaluation.harness import (
         RagEvaluationHarness,
         load_corpus_passages_csv,
         load_critical_fields_csv,
         load_eval_cases_from_csv,
         load_eval_cases_from_json,
     )
-    from src.modules.audit.evaluation.service import EvaluationService
+    from src.modules.evaluation.service import EvaluationService
     from src.modules.knowledge.retrieval.service import RetrievalService
     from src.shared.auth import AuthenticatedUser
     from src.shared.contracts import LLMGeneratorPort

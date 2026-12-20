@@ -18,7 +18,7 @@ if str(BACKEND_ROOT) not in sys.path:
 
 from src.ai_gateway import local_onnx  # noqa: E402
 from src.config import settings  # noqa: E402
-from src.modules.audit.evaluation.harness import (  # noqa: E402
+from src.modules.evaluation.harness import (  # noqa: E402
     RagEvaluationHarness,
     _percentile,
     load_corpus_passages_csv,

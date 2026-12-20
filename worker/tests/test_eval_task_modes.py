@@ -21,7 +21,7 @@ SYNTHETIC_FIXTURE = (
 @pytest.mark.asyncio
 async def test_worker_eval_task_dispatches_retrieval_only_and_end_to_end(tmp_path: Path) -> None:
     from src.modules.answer.schemas import AnswerCitation
-    from src.modules.audit.evaluation.harness import load_corpus_passages_csv
+    from src.modules.evaluation.harness import load_corpus_passages_csv
     from src.shared.contracts import LLMGenerationRequest, LLMGenerationResult
 
     corpus = {p.passage_id: p for p in load_corpus_passages_csv(G1_CORPUS_CSV)}

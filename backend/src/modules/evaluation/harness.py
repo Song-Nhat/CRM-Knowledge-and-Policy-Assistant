@@ -22,7 +22,7 @@ from zoneinfo import ZoneInfo
 
 from src.config import settings
 from src.modules.answer.schemas import AnswerPackage, AnswerQueryRequest
-from src.modules.audit.evaluation.schemas import (
+from src.modules.evaluation.schemas import (
     CriticalControlCode,
     EvaluationCaseOutcome,
     EvaluationRunCreateRequest,
@@ -32,14 +32,10 @@ from src.modules.audit.evaluation.schemas import (
     RubricTaskType,
     SafeDiagnosticCode,
 )
-from src.modules.knowledge.retrieval.service import (
-    RetrievalService,
-    _within_effective_window,
-)
-from src.modules.knowledge.schemas import PassageSummary
-from src.modules.policy.schemas import CriticalFieldItem
+from src.modules.knowledge.retrieval.service import RetrievalService
 from src.shared.auth import AuthenticatedUser, check_policy_audience, ensure_partition_access
 from src.shared.contracts import HybridQuerySpec
+from src.shared.dto import CriticalFieldItem, PassageSummary
 from src.shared.enums import (
     AnswerStatus,
     ComparisonOperator,
@@ -49,6 +45,7 @@ from src.shared.enums import (
     ReleaseGate,
     UserRole,
 )
+from src.shared.time_utils import within_effective_window
 
 VN_TZ = ZoneInfo("Asia/Ho_Chi_Minh")
 _LOCKED_MARKERS = ("[LOCKED]", "[SEALED_TASK_HIDDEN")
@@ -668,9 +665,9 @@ def _passage_allowed_by_lifecycle_and_date(
     allow_historical: bool,
 ) -> bool:
     if passage.status == PolicyLifecycleStatus.EFFECTIVE:
-        return _within_effective_window(passage, target_date, VN_TZ)
+        return within_effective_window(passage, target_date, VN_TZ)
     if passage.status == PolicyLifecycleStatus.SUPERSEDED:
-        return allow_historical and _within_effective_window(passage, target_date, VN_TZ)
+        return allow_historical and within_effective_window(passage, target_date, VN_TZ)
     return False
 
 
@@ -1564,7 +1561,7 @@ class RagEvaluationHarness:
                         allow_historical
                         and p.status == PolicyLifecycleStatus.SUPERSEDED
                         and case.governing_date is not None
-                        and _within_effective_window(p, case.governing_date, VN_TZ)
+                        and within_effective_window(p, case.governing_date, VN_TZ)
                     )
                 )
                 or p.is_tombstoned
@@ -1971,7 +1968,7 @@ class RagEvaluationHarness:
                                 allow_historical
                                 and passage.status == PolicyLifecycleStatus.SUPERSEDED
                                 and case.governing_date is not None
-                                and _within_effective_window(passage, case.governing_date, VN_TZ)
+                                and within_effective_window(passage, case.governing_date, VN_TZ)
                             )
                         )
                         or passage.is_tombstoned

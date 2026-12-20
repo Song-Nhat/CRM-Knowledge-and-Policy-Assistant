@@ -7,6 +7,7 @@ import asyncio
 import ipaddress
 import json
 import os
+import re
 import sys
 from collections.abc import Sequence
 from datetime import datetime
@@ -22,7 +23,7 @@ from src.ai_gateway.local_onnx import effective_min_cosine, effective_min_logit
 from src.config import settings
 from src.modules.answer.schemas import AnswerPackage, AnswerQueryRequest
 from src.modules.answer.service import AnswerOrchestratorService
-from src.modules.audit.evaluation.harness import (
+from src.modules.evaluation.harness import (
     AnswerRunner,
     RagEvaluationHarness,
     _resolve_policy_family,
@@ -31,10 +32,8 @@ from src.modules.audit.evaluation.harness import (
     load_eval_cases_from_csv,
     load_eval_cases_from_json,
 )
-from src.modules.audit.evaluation.service import EvaluationService
+from src.modules.evaluation.service import EvaluationService
 from src.modules.knowledge.retrieval.service import RetrievalService
-from src.modules.knowledge.schemas import PassageSummary
-from src.modules.policy.schemas import ApplicabilityCandidate, CriticalFieldItem
 from src.modules.policy.service import PolicyService
 from src.shared.auth import AuthenticatedUser, check_policy_audience
 from src.shared.contracts import (
@@ -44,6 +43,7 @@ from src.shared.contracts import (
     QuotaStatus,
     RetrievalPort,
 )
+from src.shared.dto import ApplicabilityCandidate, CriticalFieldItem, PassageSummary
 from src.shared.enums import (
     AuthorityTier,
     EvalPartition,
@@ -91,8 +91,12 @@ def _resolve_repo_path(raw_path: str | Path) -> Path:
     return candidate
 
 
+_DOCKER_SERVICE_LABEL_RE = re.compile(r"^[a-z][a-z0-9_-]{0,62}$")
+_BLOCKED_METADATA_HOSTS = frozenset({"metadata.google.internal", "metadata"})
+
+
 def _ensure_local_or_private_endpoint(url: str, *, allow_non_local: bool = False) -> str:
-    """Fail closed if an offline evaluation endpoint points to a public/egress host."""
+    """Fail closed if an offline evaluation endpoint points to a public/egress or IMDS host."""
     cleaned = url.strip().rstrip("/")
     parsed = urlparse(cleaned)
     if parsed.scheme not in {"http", "https"} or not parsed.hostname:
@@ -100,18 +104,26 @@ def _ensure_local_or_private_endpoint(url: str, *, allow_non_local: bool = False
     if allow_non_local:
         return cleaned
 
-    host = parsed.hostname.strip().lower()
-    if host in {"localhost", "127.0.0.1", "::1"} or host.endswith((".local", ".internal")):
-        return cleaned
-    if "." not in host:
-        # Docker Compose service DNS name inside isolated internal network.
-        return cleaned
+    host = parsed.hostname.strip().lower().rstrip(".")
+    if host in _BLOCKED_METADATA_HOSTS:
+        raise PermissionError("NO_EGRESS_BLOCKED: cloud metadata host is forbidden.")
     try:
         ip_obj = ipaddress.ip_address(host)
+        if isinstance(ip_obj, ipaddress.IPv6Address) and ip_obj.ipv4_mapped is not None:
+            ip_obj = ip_obj.ipv4_mapped
+        if ip_obj.is_link_local or ip_obj.is_unspecified or ip_obj.is_multicast:
+            raise PermissionError("NO_EGRESS_BLOCKED: link-local/unspecified IP is forbidden.")
         if ip_obj.is_loopback or ip_obj.is_private:
             return cleaned
+        raise PermissionError("NO_EGRESS_BLOCKED: public IP endpoint is forbidden.")
     except ValueError:
         pass
+
+    if host == "localhost" or host.endswith((".local", ".internal")):
+        return cleaned
+    if _DOCKER_SERVICE_LABEL_RE.fullmatch(host) and not host.startswith("0x"):
+        # Single-label Docker Compose DNS name (rejects numeric/hex IP literals).
+        return cleaned
     raise PermissionError(
         "NO_EGRESS_BLOCKED: offline Layer B requires a local or private endpoint; "
         "pass --allow-non-local-endpoint only when explicitly authorized."
