@@ -29,6 +29,7 @@ try {
       path.join(frontendRoot, "src", "types", "answer.ts"),
       path.join(frontendRoot, "src", "lib", "format.ts"),
       path.join(frontendRoot, "src", "lib", "api.ts"),
+      path.join(frontendRoot, "src", "hooks", "useStaleRevalidation.ts"),
     ],
     {
       cwd: frontendRoot,
@@ -41,10 +42,18 @@ try {
 
   const run = spawnSync(
     process.execPath,
-    ["--test", path.join(__dirname, "format-and-api.test.mjs")],
+    [
+      "--test",
+      path.join(__dirname, "format-and-api.test.mjs"),
+      path.join(__dirname, "wave0-foundations.test.mjs"),
+    ],
     {
       cwd: frontendRoot,
-      env: { ...process.env, CKPA_UNIT_DIST: tmpDir },
+      env: {
+        ...process.env,
+        CKPA_UNIT_DIST: tmpDir,
+        NODE_PATH: path.join(frontendRoot, "node_modules"),
+      },
       stdio: "inherit",
     }
   );

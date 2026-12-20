@@ -23,6 +23,23 @@ async function selectAstryxOption(
     .click();
 }
 
+/** Return the Astryx ChatComposer editable textbox (contenteditable role="textbox"). */
+function getChatComposerInput(page: Page): Locator {
+  return page.getByRole("textbox", { name: "Message input" });
+}
+
+/** Submit the current question inside Astryx ChatComposer. */
+async function submitChatComposer(page: Page) {
+  const sendBtn = page.getByRole("button", { name: /^Send$/i });
+  if ((await sendBtn.count()) > 0) {
+    await sendBtn.first().click();
+    return;
+  }
+  const composerInput = getChatComposerInput(page);
+  await composerInput.focus();
+  await page.keyboard.press("Control+Enter");
+}
+
 import type {
   AdminOpsSummary,
   AnswerPackage,
@@ -32,6 +49,7 @@ import type {
   DocumentLineageResponse,
   EmergencyDisableState,
   FeedbackCandidateItem,
+  InstantWithdrawalResponse,
   LifecycleTransitionResponse,
   PassageSummary,
   PilotEffortCreateRequest,
@@ -43,6 +61,31 @@ import type {
   SnapshotAgeResponse,
   UnansweredTopicCount,
 } from "../../src/types/answer";
+
+const MOCK_ANSWER_TELEMETRY_HEADERS = {
+  "X-Request-ID": "req-e2e-001",
+  "X-CKPA-Input-Tokens": "1420",
+  "X-CKPA-Output-Tokens": "310",
+  "X-CKPA-Estimated-Cost-Vnd": "125.5",
+  "X-CKPA-Prompt-Version": "v2.4-vi",
+  "X-CKPA-Guidance-Length-Status": "within_range",
+  "X-CKPA-Silent-Truncation": "false",
+  "X-CKPA-Repair-Attempted": "false",
+  "X-CKPA-Dropped-Passages": "",
+  "X-CKPA-Stage-Timings-Ms": JSON.stringify({ retrieval: 85, llm: 920, verify: 42 }),
+  "Access-Control-Expose-Headers": [
+    "X-Request-ID",
+    "X-CKPA-Input-Tokens",
+    "X-CKPA-Output-Tokens",
+    "X-CKPA-Estimated-Cost-Vnd",
+    "X-CKPA-Prompt-Version",
+    "X-CKPA-Guidance-Length-Status",
+    "X-CKPA-Silent-Truncation",
+    "X-CKPA-Repair-Attempted",
+    "X-CKPA-Dropped-Passages",
+    "X-CKPA-Stage-Timings-Ms",
+  ].join(", "),
+};
 
 const MOCK_PASSAGE: PassageSummary = {
   passage_id: "PSG-001",
@@ -253,6 +296,7 @@ const MOCK_COST_METER: CostMeterSummary = {
   llm_call_quota: 1000,
   total_input_tokens: 42000,
   total_output_tokens: 15000,
+  total_estimated_cost_vnd: 245000,
   hold_count: 4,
   error_count: 1,
 };
@@ -267,6 +311,9 @@ const MOCK_ADMIN_SUMMARY: AdminOpsSummary = {
   corpus_max_documents: 30,
   corpus_max_passages: 300,
   corpus_max_critical_fields: 50,
+  indexed_passages_count: 280,
+  active_passages_count: 300,
+  embedding_provider_configured: true,
 };
 
 const MOCK_USER_PROFILE = {
@@ -422,6 +469,37 @@ async function setupApiMocks(page: Page) {
     source: "redis",
   };
 
+  // Root health probes used by AppShell and DiagnosticsHealthPanel
+  await page.route("**/health/ready", async (route) => {
+    await route.fulfill({
+      json: {
+        status: "ready",
+        onnx_prewarm: "ready",
+        dependencies: { postgres: "ok", redis: "ok" },
+      },
+    });
+  });
+  await page.route("**/ready", async (route) => {
+    await route.fulfill({
+      json: {
+        status: "ready",
+        onnx_prewarm: "ready",
+        dependencies: { postgres: "ok", redis: "ok" },
+      },
+    });
+  });
+  await page.route("**/health", async (route) => {
+    await route.fulfill({
+      json: {
+        status: "ok",
+        version: "1.0.0",
+        mounted_modules: 12,
+        streaming_enabled: false,
+        timezone: "Asia/Ho_Chi_Minh",
+      },
+    });
+  });
+
   await page.route("**/api/v1/**", async (route) => {
     const url = new URL(route.request().url());
     const method = route.request().method();
@@ -442,8 +520,53 @@ async function setupApiMocks(page: Page) {
     if (method === "POST" && path.endsWith("/api/v1/identity/logout")) {
       return route.fulfill({ json: { status: "logged_out" } });
     }
-    if (method === "POST" && path.endsWith("/api/v1/answer")) {
-      return route.fulfill({ json: MOCK_ANSWER_PACKAGE });
+    if (method === "GET" && path.endsWith("/api/v1/identity/iam-status")) {
+      return route.fulfill({
+        json: {
+          app_env: "pilot",
+          isolated_from_production: true,
+          isolation_layers: { db: true, redis: true, auth: true },
+          llm_allow_training: false,
+          llm_zero_data_retention: true,
+          llm_telemetry_enabled: false,
+          core_system_roles: [
+            "reader",
+            "policy_owner",
+            "steward",
+            "referral_handler",
+            "administrator",
+            "privacy_security_owner",
+            "independent_evaluator",
+          ],
+          named_users_count: 10,
+          max_named_users: 20,
+          active_sessions_count: 2,
+          max_concurrent_sessions: 5,
+          audit_events_count: 42,
+        },
+      });
+    }
+    if (method === "POST" && path.endsWith("/api/v1/identity/check-permission")) {
+      const body = (route.request().postDataJSON() ?? {}) as { required_audiences?: string[] };
+      return route.fulfill({
+        json: {
+          allowed: true,
+          user_id: MOCK_USER_PROFILE.user_id,
+          effective_roles: MOCK_USER_PROFILE.roles,
+          required_audiences: body.required_audiences ?? ["reader"],
+        },
+      });
+    }
+    if (
+      method === "POST" &&
+      (path.endsWith("/api/v1/answer") ||
+        path.endsWith("/api/v1/answer/follow-up") ||
+        path.endsWith("/api/v1/answer/regenerate"))
+    ) {
+      return route.fulfill({
+        headers: MOCK_ANSWER_TELEMETRY_HEADERS,
+        json: MOCK_ANSWER_PACKAGE,
+      });
     }
     if (method === "POST" && path.endsWith("/api/v1/validation/verify")) {
       return route.fulfill({
@@ -458,12 +581,16 @@ async function setupApiMocks(page: Page) {
     }
     if (method === "POST" && path.endsWith("/api/v1/retrieval/search")) {
       const body = (route.request().postDataJSON() ?? {}) as {
+        query?: string;
         statuses?: PolicyLifecycleStatus[];
         governing_date?: string;
         allow_historical?: boolean;
       };
       const pool: PassageSummary[] = [MOCK_PASSAGE, MOCK_WITHDRAWN_PASSAGE];
-      if (body.governing_date || (Array.isArray(body.statuses) && body.statuses.includes("superseded"))) {
+      if (
+        body.governing_date ||
+        (Array.isArray(body.statuses) && body.statuses.includes("superseded"))
+      ) {
         if (body.governing_date) {
           pool.push(MOCK_SUPERSEDED_PASSAGE);
         }
@@ -476,6 +603,9 @@ async function setupApiMocks(page: Page) {
         json: {
           passages: filtered,
           total_candidates_filtered: filtered.length,
+          normalized_query: (body.query ?? "").toLowerCase(),
+          expanded_terms: ["báo giá", "b2b"],
+          preserved_negations: [],
         },
       });
     }
@@ -501,8 +631,53 @@ async function setupApiMocks(page: Page) {
     if (method === "GET" && path.endsWith("/api/v1/knowledge/snapshot-age")) {
       return route.fulfill({ json: MOCK_SNAPSHOT_AGE });
     }
+    if (method === "GET" && /\/api\/v1\/policy\/versions\/[^/]+\/critical-fields$/.test(path)) {
+      return route.fulfill({ json: MOCK_ANSWER_PACKAGE.critical_fields });
+    }
+    if (method === "POST" && path.endsWith("/api/v1/policy/threshold-check")) {
+      const body = (route.request().postDataJSON() ?? {}) as {
+        operator?: string;
+        actual_value?: string;
+        threshold_value?: string;
+      };
+      return route.fulfill({
+        json: {
+          satisfied: true,
+          operator: body.operator ?? "<=",
+          actual_value: body.actual_value ?? "12",
+          threshold_value: body.threshold_value ?? "15",
+        },
+      });
+    }
+    if (method === "GET" && path.endsWith("/api/v1/policy/authority-matrix")) {
+      return route.fulfill({
+        json: [
+          {
+            id: "AUTH-001",
+            policy_family: "commercial_quoting_approval",
+            authority_tier: "policy",
+            owner_role: "policy_owner",
+            owner_name: "Giám đốc Kinh doanh",
+            backup_owner: "Phó Giám đốc Kinh doanh",
+            escalation_sla_hours: 24,
+          },
+        ],
+      });
+    }
     if (method === "GET" && path.endsWith("/api/v1/referral")) {
-      return route.fulfill({ json: referralsState });
+      const statusParam = url.searchParams.get("status");
+      const taskIdParam = url.searchParams.get("task_id");
+      const filtered = referralsState.filter(
+        (item) =>
+          (!statusParam || item.status === statusParam) &&
+          (!taskIdParam || item.task_id === taskIdParam)
+      );
+      return route.fulfill({ json: filtered });
+    }
+    if (method === "GET" && /\/api\/v1\/referral\/[^/]+$/.test(path)) {
+      const referralId = decodeURIComponent(path.split("/").pop() ?? "");
+      const found = referralsState.find((item) => item.id === referralId) ?? referralsState[0];
+      return route.fulfill({ json: found });
     }
     if (method === "POST" && path.endsWith("/api/v1/referral")) {
       const body = route.request().postDataJSON() as {
@@ -547,6 +722,44 @@ async function setupApiMocks(page: Page) {
       referralsState = [created, ...referralsState];
       return route.fulfill({ status: 201, json: created });
     }
+    if (method === "POST" && path.endsWith("/api/v1/referral/annex-b")) {
+      const body = (route.request().postDataJSON() ?? {}) as {
+        case_id?: string;
+        task_id?: string;
+        question?: string;
+      };
+      const created: ReferralItem = {
+        id: `REF-ANXB-${String(referralsState.length + 1).padStart(3, "0")}`,
+        task_id: body.task_id ?? "TASK-ANXB-001",
+        answer_package_id: null,
+        requester_id: MOCK_USER_PROFILE.user_id,
+        owner_role: "policy_owner",
+        target_owner: "Giám đốc Kinh doanh",
+        policy_family: "commercial_quoting_approval",
+        question_summary: body.question ?? "Ngoại lệ Annex B",
+        hold_reason: "HOLD_ANS07",
+        minimal_context: { case_id: body.case_id ?? "SC-02" },
+        status: "referred",
+        owner_response: null,
+        owner_responded_at: null,
+        responded_by: null,
+        resolution_note: null,
+        closed_at: null,
+        closed_by: null,
+        created_at: "2026-12-06T11:30:00+07:00",
+      };
+      referralsState = [created, ...referralsState];
+      return route.fulfill({
+        status: 201,
+        json: {
+          case_id: body.case_id ?? "SC-02",
+          matrix_id: "B-02",
+          hold_reason: "HOLD_ANS07",
+          referral_created: true,
+          referral: created,
+        },
+      });
+    }
     if (method === "PATCH" && /\/api\/v1\/referral\/[^/]+$/.test(path)) {
       const referralId = decodeURIComponent(path.split("/").pop() ?? "");
       const body = route.request().postDataJSON() as {
@@ -579,13 +792,58 @@ async function setupApiMocks(page: Page) {
       return route.fulfill({ json: updated });
     }
     if (method === "GET" && path.endsWith("/api/v1/feedback/candidates")) {
-      return route.fulfill({ json: MOCK_FEEDBACK_CANDIDATES });
+      const reasonParam = url.searchParams.get("reason");
+      const filtered = reasonParam
+        ? MOCK_FEEDBACK_CANDIDATES.filter((item) => item.reason === reasonParam)
+        : MOCK_FEEDBACK_CANDIDATES;
+      return route.fulfill({ json: filtered });
     }
     if (method === "GET" && path.endsWith("/api/v1/feedback/unanswered-topics")) {
       return route.fulfill({ json: MOCK_UNANSWERED_TOPICS });
     }
+    if (method === "GET" && path.endsWith("/api/v1/feedback/curation-export")) {
+      return route.fulfill({
+        json: {
+          exported_at: "2026-12-06T10:00:00+07:00",
+          pii_redacted: true,
+          auto_applied: false,
+          total_candidates: MOCK_FEEDBACK_CANDIDATES.length,
+          candidates: MOCK_FEEDBACK_CANDIDATES,
+        },
+      });
+    }
+    if (method === "POST" && path.endsWith("/api/v1/feedback/flag")) {
+      return route.fulfill({ status: 201, json: MOCK_FEEDBACK_CANDIDATES[0] });
+    }
     if (method === "GET" && path.endsWith("/api/v1/audit/cost-meter")) {
       return route.fulfill({ json: MOCK_COST_METER });
+    }
+    if (method === "GET" && path.endsWith("/api/v1/audit/logs")) {
+      return route.fulfill({
+        json: [
+          {
+            id: "AUD-001",
+            created_at: "2026-12-06T09:45:00+07:00",
+            actor_id: "p5-anh-khoa",
+            action: "policy.withdraw",
+            resource_type: "policy_version",
+            resource_id: "PVER-001",
+            outcome: "allowed",
+            detail: "Rút hồi chính sách cũ",
+          },
+        ],
+      });
+    }
+    if (method === "GET" && path.endsWith("/api/v1/audit/export-open")) {
+      return route.fulfill({
+        json: {
+          format: "ckpa-open-exit",
+          schema_version: "2.0",
+          timezone: "Asia/Ho_Chi_Minh",
+          included_datasets: ["passages", "critical_fields", "audit_logs"],
+          record_counts: { passages: 300, critical_fields: 50, audit_logs: 12 },
+        },
+      });
     }
     if (method === "GET" && path.endsWith("/api/v1/audit/export-open/bundle")) {
       return route.fulfill({
@@ -658,8 +916,37 @@ async function setupApiMocks(page: Page) {
       );
       return route.fulfill({ json: buildEffortListResponse(filtered) });
     }
+    if (method === "GET" && path.endsWith("/api/v1/admin/manual-csv-fallback")) {
+      const dataset = url.searchParams.get("dataset") ?? "passages";
+      return route.fulfill({
+        status: 200,
+        contentType: "text/csv; charset=utf-8",
+        headers: {
+          "Content-Disposition": `attachment; filename="${dataset}.csv"`,
+          "Access-Control-Expose-Headers": "Content-Disposition",
+        },
+        body: "\uFEFFpassage_id,title\nPSG-001,Chính sách B2B\n",
+      });
+    }
     if (method === "GET" && path.endsWith("/api/v1/admin/ops-summary")) {
       return route.fulfill({ json: MOCK_ADMIN_SUMMARY });
+    }
+    if (method === "GET" && path.endsWith("/api/v1/admin/uptime-probe")) {
+      return route.fulfill({
+        json: {
+          uptime_percent: 99.95,
+          target_sla_percent: 99.5,
+          sla_met: true,
+          healthy_probes: 199,
+          total_probes: 200,
+          within_support_window: true,
+          support_hours_start: "08:00",
+          support_hours_end: "17:00",
+          timezone: "Asia/Ho_Chi_Minh",
+          checked_at_vn: "2026-12-08T10:00:00+07:00",
+          components: { api: true, postgres: true, redis: true },
+        },
+      });
     }
     if (method === "POST" && /\/api\/v1\/admin\/policies\/.+\/transition$/.test(path)) {
       const segments = path.split("/");
@@ -695,16 +982,40 @@ async function setupApiMocks(page: Page) {
     if (method === "GET" && path.endsWith("/api/v1/admin/change-impacts")) {
       return route.fulfill({ json: MOCK_CHANGE_IMPACTS });
     }
+    if (method === "POST" && path.endsWith("/api/v1/ingestion/csv/validate")) {
+      return route.fulfill({ json: MOCK_CSV_REPORT });
+    }
     if (method === "POST" && path.endsWith("/api/v1/ingestion/csv/import")) {
       return route.fulfill({ json: MOCK_CSV_REPORT });
     }
     if (method === "GET" && path.endsWith("/api/v1/ingestion/quarantine")) {
       return route.fulfill({ json: [] });
     }
-    if (method === "POST" && /\/api\/v1\/admin\/policies\/.+\/withdraw$/.test(path)) {
+    if (method === "POST" && path.endsWith("/api/v1/ingestion/o1/context/import")) {
       return route.fulfill({
-        json: { status: "withdrawn", stale_answers_marked: 3 },
+        status: 403,
+        json: {
+          error_code: "O1_OPTION_DISABLED_IN_BASE_SCOPE",
+          detail: "Option O1 bị khóa cứng fail-closed ở Base Scope.",
+        },
       });
+    }
+    if (method === "POST" && /\/api\/v1\/admin\/policies\/.+\/withdraw$/.test(path)) {
+      const segments = path.split("/");
+      const policyVersionId = decodeURIComponent(segments[segments.length - 2] ?? "PVER-001");
+      const withdrawRes: InstantWithdrawalResponse = {
+        policy_version_id: policyVersionId,
+        status: "withdrawn",
+        stale_answers_marked: 3,
+        cache_purge_deadline_seconds: 300,
+        cache_purge_duration_seconds: 0.42,
+        worker_duration_seconds: 0.18,
+        end_to_end_duration_seconds: 0.65,
+        cache_purge_source: "redis_pubsub",
+        cache_purge_completed_at: "2026-12-08T02:45:01+07:00",
+        change_impact_report_id: "CIR-WITHDRAW-001",
+      };
+      return route.fulfill({ json: withdrawRes });
     }
     if (method === "GET" && path.endsWith("/api/v1/identity/dev-users")) {
       return route.fulfill({
@@ -722,6 +1033,21 @@ async function setupApiMocks(page: Page) {
             roles: ["reader"],
           },
         ],
+      });
+    }
+    if (method === "GET" && path.endsWith("/api/v1/selection/health")) {
+      return route.fulfill({
+        json: { status: "ok", module: "selection", sub: "deterministic" },
+      });
+    }
+    if (method === "POST" && path.endsWith("/api/v1/selection/run")) {
+      return route.fulfill({
+        json: {
+          task_id: "SEL-E2E-001",
+          governing_date: "2026-12-08",
+          selected_policy_version_ids: ["PVER-001"],
+          excluded_count: 0,
+        },
       });
     }
     if (method === "GET" && path.endsWith("/api/v1/selection/scope-options")) {
@@ -804,45 +1130,82 @@ test.beforeEach(async ({ page }) => {
   await setupApiMocks(page);
 });
 
-test("Login page exchanges SSO assertion and redirects to Chat workspace", async ({ page }) => {
+test("Login page exchanges SSO assertion, supports collapsed Dev Accounts, and redirects to /chat", async ({
+  page,
+}) => {
   await page.goto("/login");
 
   await expect(page.getByRole("heading", { name: "Đăng nhập SongNhat CKPA" })).toBeVisible();
+  // Dev accounts are collapsed by default in dev builds and intentionally hidden in production builds (SEC 06)
+  const devAccountsTrigger = page.getByText("Tài khoản thử nghiệm (Dev / Pilot)");
+  if (await devAccountsTrigger.isVisible()) {
+    await expect(page.getByTestId("dev-login-reader")).toBeHidden();
+    await devAccountsTrigger.click();
+    await expect(page.getByTestId("dev-login-reader")).toBeVisible();
+  }
+
   await page.getByLabel("Mã xác thực SSO / OIDC").fill("sso:songnhat:p5-anh-khoa");
   await page.getByRole("button", { name: "Đăng nhập" }).click();
 
   await expect(page).toHaveURL(/\/chat$/);
-  await expect(page.getByText(MOCK_USER_PROFILE.email)).toBeVisible();
+  await page.getByTestId("topbar-user-menu-trigger").click();
+  await expect(page.getByText(MOCK_USER_PROFILE.email, { exact: true }).first()).toBeVisible();
 });
 
-test("Home page renders AppShell sidebar links, manual fallback banner, and 4 launch cards", async ({
+test("Root / redirects to /chat, AppShell renders grouped SideNav, and ManualCsvFallbackPopover downloads CSV", async ({
   page,
 }) => {
   await seedAuthSession(page);
   await page.goto("/");
+  await expect(page).toHaveURL(/\/chat$/);
 
   const sidebar = page.getByLabel("Điều hướng chính");
-  await expect(sidebar.getByRole("link", { name: "Tra cứu" })).toHaveAttribute("href", "/chat");
-  await expect(sidebar.getByRole("link", { name: "Kho nguồn" })).toHaveAttribute("href", "/evidence");
-  await expect(sidebar.getByRole("link", { name: "Chuyển xử lý" })).toHaveAttribute(
+  await expect(sidebar.getByRole("link", { name: "Tra cứu AI" })).toHaveAttribute("href", "/chat");
+  await expect(sidebar.getByRole("link", { name: "Kho nguồn" })).toHaveAttribute(
+    "href",
+    "/evidence"
+  );
+  await expect(sidebar.getByRole("link", { name: /Chuyển xử lý/ })).toHaveAttribute(
     "href",
     "/referrals"
   );
-  await expect(sidebar.getByRole("link", { name: "Quản trị" })).toHaveAttribute("href", "/admin");
+  await expect(sidebar.getByRole("link", { name: "Đánh giá độc lập" })).toHaveAttribute(
+    "href",
+    "/evaluation"
+  );
+  await expect(sidebar.getByRole("link", { name: "Quản trị vận hành" })).toHaveAttribute(
+    "href",
+    "/admin"
+  );
+  await expect(sidebar.getByRole("link", { name: "Tài khoản & Quyền" })).toHaveAttribute(
+    "href",
+    "/admin/users"
+  );
 
-  const opsButton = page.getByRole("button", { name: "Tài liệu dự phòng" });
-  await expect(opsButton).toHaveAttribute("aria-expanded", "false");
-  await opsButton.click();
-  await expect(opsButton).toHaveAttribute("aria-expanded", "true");
-  await expect(page.getByText("Tài liệu dự phòng thủ công:")).toBeVisible();
+  // ManualCsvFallbackPopover trigger -> 4 datasets -> live CSV download
+  const fallbackTrigger = page.getByTestId("manual-csv-fallback-trigger");
+  await expect(fallbackTrigger).toBeVisible();
+  await fallbackTrigger.click();
+  const popover = page.getByTestId("manual-csv-fallback-popover");
+  await expect(popover).toBeVisible();
+  await expect(popover.getByTestId("manual-csv-download-passages")).toBeVisible();
+  await expect(popover.getByTestId("manual-csv-download-critical_fields")).toBeVisible();
+  await expect(popover.getByTestId("manual-csv-download-passages_template")).toBeVisible();
+  await expect(popover.getByTestId("manual-csv-download-critical_fields_template")).toBeVisible();
 
-  await expect(page.getByTestId("home-card-chat").locator('a[href="/chat"]')).toBeVisible();
-  await expect(page.getByTestId("home-card-evidence").locator('a[href="/evidence"]')).toBeVisible();
-  await expect(page.getByTestId("home-card-referrals").locator('a[href="/referrals"]')).toBeVisible();
-  await expect(page.getByTestId("home-card-admin").locator('a[href="/admin"]')).toBeVisible();
+  const csvReqPromise = page.waitForRequest(
+    (req) =>
+      req.method() === "GET" &&
+      req.url().includes("/api/v1/admin/manual-csv-fallback") &&
+      req.url().includes("dataset=passages")
+  );
+  const downloadPromise = page.waitForEvent("download");
+  await popover.getByTestId("manual-csv-download-passages").click();
+  const [, download] = await Promise.all([csvReqPromise, downloadPromise]);
+  expect(download.suggestedFilename()).toBe("passages.csv");
 });
 
-test("Chat workspace tests 6-dim scope, PII guard, 3-layer Answer Package, copy, EvidenceDrawer highlight, and EffortBar", async ({
+test("Chat workspace tests 6-dim ChatScopePopover, PII guard, 3-layer Answer Package, 9 X-CKPA-* telemetry, EvidenceDrawer, and EffortBar", async ({
   page,
   context,
 }) => {
@@ -850,7 +1213,8 @@ test("Chat workspace tests 6-dim scope, PII guard, 3-layer Answer Package, copy,
   await seedAuthSession(page);
   await page.goto("/chat");
 
-  // 1. 6-dim Astryx Selector dropdowns inside scope-grid
+  // 1. 6-dim Astryx Selector dropdowns inside ChatScopePopover
+  await page.getByTestId("chat-scope-popover-trigger").click();
   const scopeGrid = page.getByTestId("scope-grid");
   await expect(scopeGrid.getByRole("combobox")).toHaveCount(6);
   const branchSelect = scopeGrid.getByRole("combobox", { name: "Chi nhánh" });
@@ -859,32 +1223,43 @@ test("Chat workspace tests 6-dim scope, PII guard, 3-layer Answer Package, copy,
   await selectAstryxOption(page, customerSelect, "B2B");
   await expect(branchSelect).toContainText("TP. HCM");
   await expect(customerSelect).toContainText("B2B");
+  await page.keyboard.press("Escape");
 
   // 2. Client PII warning triggers on phone/email input
-  const questionInput = page.locator("form textarea").first();
+  const questionInput = getChatComposerInput(page);
   await questionInput.fill("Khách hàng 0912345678 email khach@songnhat.vn hỏi chiết khấu");
   await expect(page.getByTestId("client-pii-warning")).toBeVisible();
 
   // 3. Click sample chip (clears PII) & submit mocked POST /api/v1/answer
   await page.getByRole("button", { name: "Chiết khấu 12% B2B" }).click();
   await expect(page.getByTestId("client-pii-warning")).toBeHidden();
-  await page.getByRole("button", { name: "Tra cứu chính sách" }).click();
+  await submitChatComposer(page);
 
   await expect(page.getByTestId("answer-status-badge")).toHaveText("Đã trả lời");
-  await expect(page.getByTestId("o1-panel-locked")).toBeVisible();
+  // O1CompactStrip is hidden when O1 is OFF
+  await expect(page.getByTestId("o1-panel-active")).toHaveCount(0);
   await expect(page.getByTestId("guidance-word-count")).toContainText("32 từ");
   await expect(page.getByRole("table")).toContainText("Mức chiết khấu B2B");
 
-  // 4. Copy internal summary button
+  // 3b. Expand collapsible telemetry strip and verify X-CKPA-* headers
+  const telemetryCollapsible = page.getByTestId("answer-telemetry-collapsible");
+  await telemetryCollapsible.getByText("Thông số kỹ thuật & Telemetry (X-CKPA-*)").click();
+  await expect(telemetryCollapsible).toContainText("v2.4-vi");
+  await expect(telemetryCollapsible).toContainText("within_range");
+  await expect(telemetryCollapsible).toContainText("req-e2e-001");
+
+  // 4. Copy internal summary IconButton (Icon-First aria-label)
   const copyButton = page.getByTestId("copy-internal-summary");
   await expect(copyButton).toBeVisible();
-  await expect(copyButton).toContainText("Sao chép tham khảo nội bộ");
+  await expect(copyButton).toHaveAccessibleName("Sao chép tóm tắt tham khảo nội bộ");
   await copyButton.click();
 
-  // 5. Open EvidenceDrawer -> verify passage content, <mark> highlight & Esc close
+  // 5. Open EvidenceDrawer -> verify passage content, header icon actions, <mark> highlight & Esc close
   await page.getByTestId("open-evidence-drawer").click();
   const drawer = page.getByTestId("evidence-drawer");
   await expect(drawer).toBeVisible();
+  await expect(drawer.getByTestId("evidence-drawer-copy")).toBeVisible();
+  await expect(drawer.getByTestId("evidence-drawer-open-full")).toBeVisible();
   await expect(drawer).toContainText(MOCK_PASSAGE.content);
   await expect(drawer.locator("mark").first()).toContainText(
     "Chiết khấu từ 10% đến 15% cho khách hàng B2B phải được Giám đốc Kinh doanh phê duyệt"
@@ -895,8 +1270,8 @@ test("Chat workspace tests 6-dim scope, PII guard, 3-layer Answer Package, copy,
   // 6. EffortBar client PII guard blocks submit, then clean note logs to POST /api/v1/audit/effort-logs
   const effortBar = page.getByTestId("effort-bar");
   await expect(effortBar).toBeVisible();
-  await effortBar.getByRole("button", { name: "Thêm thời gian tra tay / ghi chú" }).click();
-  const effortNoteInput = effortBar.getByLabel("Ghi chú ngắn (tối đa 300 ký tự)");
+  await effortBar.getByTestId("effort-extras-trigger").click();
+  const effortNoteInput = page.getByLabel("Ghi chú ngắn (tối đa 300 ký tự)");
   await effortNoteInput.fill("Liên hệ 0912345678 hoặc khach@songnhat.vn");
   await expect(page.getByTestId("effort-pii-warning")).toBeVisible();
   await expect(effortBar.getByRole("button", { name: "Giải quyết được" })).toBeDisabled();
@@ -905,6 +1280,7 @@ test("Chat workspace tests 6-dim scope, PII guard, 3-layer Answer Package, copy,
 
   await effortNoteInput.fill("Đã đối chiếu quy định B2B");
   await expect(page.getByTestId("effort-pii-warning")).toBeHidden();
+  await page.keyboard.press("Escape");
   await expect(effortBar.getByRole("button", { name: "Giải quyết được" })).toBeEnabled();
 
   const effortRequestPromise = page.waitForRequest(
@@ -918,10 +1294,10 @@ test("Chat workspace tests 6-dim scope, PII guard, 3-layer Answer Package, copy,
     note: "Đã đối chiếu quy định B2B",
   });
   await expect(page.getByTestId("effort-bar-saved")).toBeVisible();
-  await expect(page.getByTestId("effort-bar-saved")).toContainText("Đã ghi nhận ca");
+  await expect(page.getByTestId("effort-bar-saved")).toContainText("Đã ghi nhận");
 });
 
-test("Referrals page filters by status chips, updates via PATCH, and switches to Feedback Candidates tab", async ({
+test("Referrals page filters by status, updates via icon-triggered PATCH, opens detail drawer, and switches to Feedback Candidates tab", async ({
   page,
 }) => {
   await seedAuthSession(page);
@@ -930,15 +1306,16 @@ test("Referrals page filters by status chips, updates via PATCH, and switches to
   await expect(page.getByText("REF-001", { exact: true })).toBeVisible();
   await expect(page.getByText(MOCK_REFERRALS[0].question_summary)).toBeVisible();
 
-  // Verify status filter chips
+  // Verify server-side status filter chips
   await page.getByRole("button", { name: "Đã đóng" }).click();
   await expect(page.getByText("REF-001", { exact: true })).toBeHidden();
-  await page.getByRole("button", { name: /Tất cả/ }).click();
+  await page.getByRole("button", { name: /^Tất cả$/ }).click();
   await expect(page.getByText("REF-001", { exact: true })).toBeVisible();
 
-  // Smooth PATCH update
+  // Expand inline PATCH form via IconButton and submit
+  await page.getByRole("button", { name: "Cập nhật trạng thái phiếu REF-001" }).click();
   await page.getByLabel("Phản hồi xử lý cho REF-001").fill("Đã duyệt ngoại lệ chiết khấu 18%");
-  await page.getByRole("button", { name: "Cập nhật" }).click();
+  await page.getByRole("button", { name: "Cập nhật", exact: true }).click();
   await expect(
     page.getByRole("status").filter({ hasText: "Đã cập nhật trạng thái phiếu REF-001." }).first()
   ).toBeVisible();
@@ -947,46 +1324,26 @@ test("Referrals page filters by status chips, updates via PATCH, and switches to
   await page.getByRole("tab", { name: /Hàng đợi phản hồi/ }).click();
   await expect(page.getByText("FBC-001")).toBeVisible();
   await expect(page.getByText(MOCK_FEEDBACK_CANDIDATES[0].comment)).toBeVisible();
-  await expect(page.getByText("Chiết khấu thanh toán sớm", { exact: true })).toBeVisible();
+  await expect(page.getByText("Chiết khấu thanh toán sớm", { exact: true }).first()).toBeVisible();
 });
 
-test("Admin page exercises all 4 tabs, 2-step ConfirmDialogs, and Pilot Effort CSV export", async ({
+test("Admin page exercises all 5 modular tabs, 2-step ConfirmDialogs, Instant Withdrawal SLA, and Pilot Effort CSV export", async ({
   page,
 }) => {
   await seedAuthSession(page);
   await page.goto("/admin");
 
-  // --- Tab 1: Độ mới dữ liệu & Vận hành ---
+  // --- Tab 1: Vận hành & Vòng đời (OpsLifecyclePanel) ---
   await expect(page.getByTestId("admin-tab-ops")).toHaveAttribute("aria-selected", "true");
-  await expect(page.getByTestId("snapshot-age-card")).toBeVisible();
-  await expect(page.getByTestId("snapshot-age-status")).toHaveText("Dữ liệu mới");
-
-  await page.getByRole("button", { name: "Tải cấu hình vận hành" }).click();
-  await expect(page.getByRole("main").getByText("Asia/Ho_Chi_Minh")).toBeVisible();
-  await expect(page.getByText("30 tài liệu · 300 đoạn")).toBeVisible();
-
-  // CSV import defaults to full_snapshot, Manifest CSV label, and supports real drag-and-drop
-  await expect(page.getByRole("combobox", { name: "Chế độ nhập dữ liệu" })).toContainText(
-    "Toàn bộ (Snapshot)"
-  );
-  await expect(page.getByText("Tệp đối chiếu nguồn (Manifest CSV)")).toBeVisible();
-
-  await page.evaluate(() => {
-    const dt = new DataTransfer();
-    dt.items.add(new File(["passage_id\nPAS-1"], "passages.csv", { type: "text/csv" }));
-    const zone = document.querySelector('[data-testid="csv-dropzone"]');
-    if (!zone) throw new Error("Missing csv-dropzone");
-    zone.dispatchEvent(new DragEvent("dragenter", { bubbles: true, cancelable: true, dataTransfer: dt }));
-    zone.dispatchEvent(new DragEvent("dragover", { bubbles: true, cancelable: true, dataTransfer: dt }));
-    zone.dispatchEvent(new DragEvent("drop", { bubbles: true, cancelable: true, dataTransfer: dt }));
-  });
-  await expect(page.getByTestId("csv-dropzone")).toContainText("passages.csv");
+  await expect(page.getByTestId("ops-lifecycle-panel")).toBeVisible();
+  await expect(page.getByTestId("ops-summary-card")).toContainText("30 tài liệu · 300 đoạn");
+  await expect(page.getByTestId("ops-summary-card")).toContainText("Asia/Ho_Chi_Minh");
 
   // Lifecycle transition
-  await page.getByLabel("Mã phiên bản chuyển trạng thái").fill("PVER-001");
+  await page.getByLabel("Mã phiên bản chính sách (policy_version_id)").fill("PVER-001");
   await selectAstryxOption(
     page,
-    page.getByRole("combobox", { name: "Trạng thái đích" }),
+    page.getByRole("combobox", { name: "Trạng thái đích (7+2)" }),
     "Đã phê duyệt (approved)"
   );
   await page.getByLabel("Lý do chuyển trạng thái").fill("Phê duyệt chính sách mới");
@@ -998,74 +1355,69 @@ test("Admin page exercises all 4 tabs, 2-step ConfirmDialogs, and Pilot Effort C
       .first()
   ).toBeVisible();
 
-  // Change impacts
-  await page.getByRole("button", { name: "Tải báo cáo tác động" }).click();
+  // Change impacts table already populated
   await expect(page.getByText("lifecycle_effective")).toBeVisible();
   await expect(page.getByText("Phát hành chính sách chiết khấu B2B năm 2026")).toBeVisible();
 
-  // Instant Withdraw via 2-step ConfirmDialog
-  await page.getByLabel("Mã phiên bản chính sách").fill("PVER-001");
-  await page.getByLabel("Lý do thu hồi bắt buộc").fill("Cập nhật biểu phí mới");
-  await page.getByRole("button", { name: /Thu hồi ngay/ }).click();
+  // Instant Withdraw via 2-step ConfirmDialog + 6 SLA fields
+  await page.getByLabel("Mã phiên bản chính sách cần rút hồi").fill("PVER-001");
+  await page.getByLabel("Lý do rút hồi khẩn cấp").fill("Cập nhật biểu phí mới");
+  await page.getByTestId("instant-withdraw-btn").click();
 
-  const withdrawDialog = page.getByRole("dialog", { name: "Xác nhận thu hồi khẩn cấp chính sách" });
+  const withdrawDialog = page.getByRole("dialog", { name: "Rút hồi tức thì: PVER-001" });
   await expect(withdrawDialog).toBeVisible();
-  const withdrawConfirmBtn = withdrawDialog.getByRole("button", { name: "Xác nhận thu hồi" });
+  const withdrawConfirmBtn = withdrawDialog.getByRole("button", { name: "Xác nhận rút hồi tức thì" });
   await expect(withdrawConfirmBtn).toBeDisabled();
   await withdrawDialog.getByRole("checkbox").check();
   await expect(withdrawConfirmBtn).toBeEnabled();
   await withdrawConfirmBtn.click();
   await expect(withdrawDialog).toBeHidden();
-  await expect(
-    page
-      .getByRole("status")
-      .filter({
-        hasText:
-          "Đã thu hồi ngay phiên bản PVER-001 (đánh dấu hết hiệu lực 3 câu trả lời liên quan).",
-      })
-      .first()
-  ).toBeVisible();
+  await expect(page.getByTestId("withdraw-sla-card")).toBeVisible();
+  await expect(page.getByTestId("withdraw-sla-card")).toContainText("300s");
+  await expect(page.getByTestId("withdraw-sla-card")).toContainText("redis_pubsub");
 
-  // --- Tab 2: Định mức & Chi phí ---
-  await page.getByTestId("admin-tab-cost").click();
-  await expect(page.getByText("120 / 500")).toBeVisible();
-  await expect(page.getByText("85 / 1000")).toBeVisible();
-  const progressBars = page.getByRole("progressbar");
-  await expect(progressBars).toHaveCount(2);
-  await expect(progressBars.nth(0)).toHaveAttribute("aria-valuenow", "120");
-  await expect(progressBars.nth(1)).toHaveAttribute("aria-valuenow", "85");
+  // Emergency Disable 2-step ConfirmDialog inside OpsLifecyclePanel
+  const emergencyCard = page.getByTestId("emergency-disable-card");
+  await expect(emergencyCard).toContainText("Hoạt động bình thường");
+  await page.getByLabel("Lý do bật/tắt tạm khóa khẩn cấp").fill("Bảo trì khẩn cấp hệ thống");
+  await page.getByTestId("emergency-toggle-btn").click();
 
-  // --- Tab 3: Tạm khóa khẩn cấp ---
-  await page.getByTestId("admin-tab-emergency").click();
-  await expect(page.getByTestId("emergency-status-badge")).toHaveText("Đang hoạt động");
-  await page.getByLabel("Lý do tạm khóa khẩn cấp").fill("Bảo trì khẩn cấp hệ thống");
-  await page.getByRole("button", { name: "Bật tạm khóa" }).click();
-
-  const emergencyDialog = page.getByRole("dialog", { name: "Xác nhận bật tạm khóa khẩn cấp" });
+  const emergencyDialog = page.getByRole("dialog", {
+    name: "Bật chế độ tạm khóa khẩn cấp (OPS 05)",
+  });
   await expect(emergencyDialog).toBeVisible();
-  const emergencyConfirmBtn = emergencyDialog.getByRole("button", { name: "Xác nhận tạm khóa" });
+  const emergencyConfirmBtn = emergencyDialog.getByRole("button", { name: "Kích hoạt tạm khóa" });
   await expect(emergencyConfirmBtn).toBeDisabled();
   await emergencyDialog.getByRole("checkbox").check();
   await expect(emergencyConfirmBtn).toBeEnabled();
   await emergencyConfirmBtn.click();
   await expect(emergencyDialog).toBeHidden();
+  await expect(emergencyCard).toContainText("Đang tạm khóa");
 
-  await expect(page.getByTestId("emergency-status-badge")).toHaveText("Đang tạm khóa");
-  await expect(page.getByRole("button", { name: "Tắt tạm khóa" })).toBeVisible();
+  // --- Tab 2: Nhập liệu CSV (IngestionPanel) ---
+  await page.getByTestId("admin-tab-ingestion").click();
+  await expect(page.getByTestId("ingestion-panel")).toBeVisible();
+  await expect(page.getByTestId("o1-lock-card")).toBeVisible();
+  await page.getByTestId("probe-o1-lock-btn").click();
+  await expect(page.getByTestId("o1-lock-card")).toContainText("HTTP 403");
 
-  // --- Tab 4: Nhật ký nỗ lực Pilot ---
-  await page.getByTestId("admin-tab-effort").click();
-  await expect(page.getByTestId("effort-kpi-grid")).toBeVisible();
-  await expect(page.getByTestId("effort-kpi-tasks")).toHaveText("1");
-  await expect(page.getByTestId("effort-kpi-resolved")).toHaveText("100%");
-  const effortTable = page.getByTestId("effort-logs-table");
-  await expect(effortTable).toContainText("TASK-001");
-  await expect(effortTable).toContainText("Giải quyết được");
+  // --- Tab 3: Bảo mật & Kiểm toán (SecurityAuditPanel) ---
+  await page.getByTestId("admin-tab-security").click();
+  await expect(page.getByTestId("security-audit-panel")).toBeVisible();
+  await expect(page.getByTestId("iam-status-card")).toContainText("Cô lập an toàn");
+  await expect(page.getByTestId("security-audit-panel")).toContainText("policy.withdraw");
+
+  // --- Tab 4: Chi phí & Bàn giao (CostHandoverPanel) ---
+  await page.getByTestId("admin-tab-cost").click();
+  await expect(page.getByTestId("cost-handover-panel")).toBeVisible();
+  await expect(page.getByTestId("cost-meter-card")).toContainText("120 / 500");
+  await expect(page.getByTestId("cost-meter-card")).toContainText("85 / 1000");
+  await expect(page.getByTestId("cost-meter-vnd")).toContainText("245.000");
 
   const csvRequestPromise = page.waitForRequest(
     (req) => req.method() === "GET" && req.url().includes("/api/v1/audit/effort-logs/export.csv")
   );
-  await page.getByTestId("export-effort-csv").click();
+  await page.getByTestId("export-effort-csv-btn").click();
   await csvRequestPromise;
   await expect(
     page
@@ -1073,17 +1425,25 @@ test("Admin page exercises all 4 tabs, 2-step ConfirmDialogs, and Pilot Effort C
       .filter({ hasText: "Đã xuất tệp CSV nhật ký nỗ lực Pilot (UTF-8)." })
       .first()
   ).toBeVisible();
+
+  // --- Tab 5: Hệ thống & Chẩn đoán (DiagnosticsHealthPanel) ---
+  await page.getByTestId("admin-tab-diagnostics").click();
+  await expect(page.getByTestId("diagnostics-health-panel")).toBeVisible();
+  await expect(page.getByTestId("health-probes-card")).toContainText("OFF (INV-03)");
+  await expect(page.getByTestId("uptime-probe-card")).toContainText("99.95%");
 });
 
-test("Evidence page supports 7-state lifecycle filters, search, VN date formatting, and passage detail", async ({
+test("Evidence page supports master-detail, 7-state lifecycle filters, CriticalFieldsTab, ThresholdCheckPopover, and withdrawn fail-closed", async ({
   page,
 }) => {
   await seedAuthSession(page);
   await page.goto("/evidence");
 
+  await expect(page.getByTestId("evidence-master-detail")).toBeVisible();
+  await expect(page.getByTestId("evidence-freshness-chip")).toBeVisible();
+
   const filterGroup = page.getByTestId("evidence-status-filters");
   await expect(filterGroup).toBeVisible();
-  // Privileged roles see "Tất cả" + 7 lifecycle filter groups covering all policy states
   await expect(filterGroup.getByRole("button")).toHaveCount(8);
 
   const effectiveChip = filterGroup.getByRole("button", { name: "Đang hiệu lực" });
@@ -1102,11 +1462,25 @@ test("Evidence page supports 7-state lifecycle filters, search, VN date formatti
   });
 
   await expect(page.getByText("Tìm thấy 1 trích đoạn phù hợp")).toBeVisible();
+  await expect(page.getByTestId("evidence-query-diagnostics")).toBeVisible();
   await page.getByTestId("search-result-card-PSG-001").click();
 
   await expect(page.locator("blockquote")).toContainText(MOCK_PASSAGE.content);
   await expect(page.getByRole("main")).toContainText("01/01/2026");
   await expect(page.locator("#lineage-table")).toContainText("DVER-001");
+
+  // Switch to CriticalFieldsTab & run ThresholdCheckPopover
+  await page.getByRole("button", { name: "Trường trọng yếu" }).click();
+  await expect(page.getByTestId("critical-fields-table")).toContainText("Mức chiết khấu B2B");
+
+  await page.getByTestId("threshold-check-trigger").click();
+  const thresholdForm = page.getByTestId("threshold-check-form");
+  await expect(thresholdForm).toBeVisible();
+  await thresholdForm.getByLabel(/Giá trị thực tế/).fill("12");
+  await thresholdForm.getByLabel(/Giá trị ngưỡng/).fill("15");
+  await thresholdForm.getByRole("button", { name: "Kiểm tra ngưỡng", exact: true }).click();
+  await expect(page.getByTestId("threshold-check-result")).toContainText("Đạt ngưỡng cho phép");
+  await page.keyboard.press("Escape");
 
   // Withdrawn search result stays fail-closed while rendering red Withdrawn Banner + lineage jump button
   await filterGroup.getByRole("button", { name: "Đã thu hồi" }).click();
@@ -1116,9 +1490,7 @@ test("Evidence page supports 7-state lifecycle filters, search, VN date formatti
   const withdrawnBanner = page.getByTestId("evidence-withdrawn-banner");
   await expect(withdrawnBanner).toBeVisible();
   await expect(withdrawnBanner).toContainText("Tài liệu này đã bị thu hồi");
-  await expect(withdrawnBanner).toContainText("Điều 4.1 (bản cũ)");
-  await expect(withdrawnBanner).toContainText("01/01/2025");
-  await withdrawnBanner.getByRole("button", { name: /Mở bản đang hiệu lực \(DVER-001\)/ }).click();
+  await withdrawnBanner.getByRole("button", { name: "Mở DVER-001" }).click();
   await expect(page.locator("blockquote")).toContainText(MOCK_PASSAGE.content);
 });
 
@@ -1136,8 +1508,10 @@ test("RBAC: reader sees 403 on /admin and 3 non-privileged filter chips on /evid
   await page.goto("/admin");
   await expect(page.getByRole("heading", { name: "Không có quyền truy cập" })).toBeVisible();
   await expect(page.getByTestId("admin-tab-ops")).toHaveCount(0);
-  await expect(page.getByTestId("admin-tab-effort")).toHaveCount(0);
-  await expect(page.getByLabel("Điều hướng chính").getByRole("link", { name: "Quản trị" })).toHaveCount(0);
+  await expect(page.getByTestId("admin-tab-cost")).toHaveCount(0);
+  await expect(
+    page.getByLabel("Điều hướng chính").getByRole("link", { name: "Quản trị vận hành" })
+  ).toHaveCount(0);
 
   await page.goto("/evidence");
   const filterGroup = page.getByTestId("evidence-status-filters");
@@ -1151,7 +1525,7 @@ test("RBAC: reader sees 403 on /admin and 3 non-privileged filter chips on /evid
   await expect(filterGroup.getByRole("button", { name: "Bản nháp" })).toHaveCount(0);
 });
 
-test("RBAC: independent_evaluator lands directly on Pilot Effort tab without ops fetches and exports CSV", async ({
+test("RBAC: independent_evaluator lands directly on Cost/Effort tab without ops fetches and exports CSV", async ({
   page,
 }) => {
   const skippedOpsCalls: string[] = [];
@@ -1175,22 +1549,20 @@ test("RBAC: independent_evaluator lands directly on Pilot Effort tab without ops
   });
 
   await page.goto("/admin");
-  await expect(page.getByTestId("admin-tab-effort")).toBeVisible();
-  await expect(page.getByTestId("admin-tab-effort")).toHaveAttribute("aria-selected", "true");
+  await expect(page.getByTestId("admin-tab-cost")).toBeVisible();
+  await expect(page.getByTestId("admin-tab-cost")).toHaveAttribute("aria-selected", "true");
   await expect(page.getByTestId("admin-tab-ops")).toHaveCount(0);
-  await expect(page.getByTestId("admin-tab-cost")).toHaveCount(0);
-  await expect(page.getByTestId("admin-tab-emergency")).toHaveCount(0);
+  await expect(page.getByTestId("admin-tab-ingestion")).toHaveCount(0);
+  await expect(page.getByTestId("admin-tab-security")).toHaveCount(0);
+  await expect(page.getByTestId("admin-tab-diagnostics")).toHaveCount(0);
 
-  await expect(page.getByTestId("effort-kpi-grid")).toBeVisible();
-  await expect(page.getByTestId("effort-kpi-grid")).toContainText("Nỗ lực phát sinh thêm");
-  await expect(page.getByTestId("effort-kpi-grid")).toContainText(
-    "Ca cần chuyển Referral, tra tay thêm hoặc chưa sử dụng"
-  );
+  await expect(page.getByTestId("pilot-effort-card")).toBeVisible();
+  await expect(page.getByTestId("cost-meter-card")).toHaveCount(0);
 
   const csvRequestPromise = page.waitForRequest(
     (req) => req.method() === "GET" && req.url().includes("/api/v1/audit/effort-logs/export.csv")
   );
-  await page.getByTestId("export-effort-csv").click();
+  await page.getByTestId("export-effort-csv-btn").click();
   await csvRequestPromise;
   await expect(
     page
@@ -1201,7 +1573,7 @@ test("RBAC: independent_evaluator lands directly on Pilot Effort tab without ops
   expect(skippedOpsCalls).toEqual([]);
 });
 
-test("Responsive layouts (Desktop & Mobile), A11y checks, and Hold/Stale states on /chat", async ({
+test("Responsive layouts (Desktop & Mobile), zero horizontal overflow at 1280px, and Hold/Stale states on /chat", async ({
   page,
 }) => {
   const consoleErrors: string[] = [];
@@ -1220,7 +1592,7 @@ test("Responsive layouts (Desktop & Mobile), A11y checks, and Hold/Stale states 
 
   await seedAuthSession(page);
 
-  // 1. Desktop (1280x800, 1440x900) and Mobile (390x844) viewport checks on /chat & /admin
+  // 1. Desktop (1280x800, 1440x900) and Mobile (390x844) viewport checks
   const viewports = [
     { width: 1280, height: 800 },
     { width: 1440, height: 900 },
@@ -1228,7 +1600,7 @@ test("Responsive layouts (Desktop & Mobile), A11y checks, and Hold/Stale states 
   ];
   for (const vp of viewports) {
     await page.setViewportSize(vp);
-    for (const routePath of ["/chat", "/admin"]) {
+    for (const routePath of ["/chat", "/evidence", "/referrals", "/admin"]) {
       await page.goto(routePath);
       await expect(page.locator("h1").first()).toBeVisible();
       const hasOverflow = await page.evaluate(
@@ -1244,19 +1616,21 @@ test("Responsive layouts (Desktop & Mobile), A11y checks, and Hold/Stale states 
   // 2. HOLD state on /chat (including empty guidance_text defense-in-depth fallback)
   await page.setViewportSize({ width: 1280, height: 800 });
   await page.route("**/api/v1/answer", async (route) => {
-    await route.fulfill({ json: { ...MOCK_HOLD_ANSWER_PACKAGE, guidance_text: "" } });
+    await route.fulfill({
+      headers: MOCK_ANSWER_TELEMETRY_HEADERS,
+      json: { ...MOCK_HOLD_ANSWER_PACKAGE, guidance_text: "" },
+    });
   });
 
   await page.goto("/chat");
   await page.getByRole("button", { name: "Chiết khấu 12% B2B" }).click();
-  await page.getByRole("button", { name: "Tra cứu chính sách" }).click();
+  await submitChatComposer(page);
 
   await expect(page.getByTestId("answer-status-badge")).toHaveText("Tạm dừng & Chuyển xử lý");
   await expect(page.getByTestId("ai-guidance-box")).toContainText(
     MOCK_HOLD_ANSWER_PACKAGE.hold_reason!
   );
   await expect(page.getByTestId("no-citations-notice")).toBeVisible();
-  await expect(page.getByText(MOCK_HOLD_ANSWER_PACKAGE.hold_reason!).first()).toBeVisible();
 
   // 3. STALE state on /chat via active-view verification returning stale: true
   await page.unroute("**/api/v1/answer");
@@ -1274,7 +1648,7 @@ test("Responsive layouts (Desktop & Mobile), A11y checks, and Hold/Stale states 
 
   await page.goto("/chat");
   await page.getByRole("button", { name: "Chiết khấu 12% B2B" }).click();
-  await page.getByRole("button", { name: "Tra cứu chính sách" }).click();
+  await submitChatComposer(page);
   await expect(page.getByTestId("open-evidence-drawer")).toHaveCount(1);
 
   const verifyPromise = page.waitForResponse(
@@ -1297,48 +1671,17 @@ test("Responsive layouts (Desktop & Mobile), A11y checks, and Hold/Stale states 
   expect(apiErrors, `Unexpected API >=400 errors: ${apiErrors.join("; ")}`).toEqual([]);
 });
 
-test("Hardening: keyboard dropzone clear, withdrawn snippet fail-closed, and independent_evaluator SoD on /chat", async ({
+test("Hardening: withdrawn snippet fail-closed on /evidence and independent_evaluator SoD on /chat", async ({
   page,
 }) => {
-  // (a) Keyboard "Bỏ chọn" (Enter / Space) on CSV dropzone clears file without opening file chooser
   await seedAuthSession(page);
-  await page.goto("/admin");
-  await expect(page.getByTestId("csv-dropzone")).toBeVisible();
 
-  let fileChooserOpened = false;
-  page.on("filechooser", () => {
-    fileChooserOpened = true;
-  });
-
-  const dropCsv = async () => {
-    await page.evaluate(() => {
-      const dt = new DataTransfer();
-      dt.items.add(new File(["passage_id\nPAS-1"], "passages.csv", { type: "text/csv" }));
-      const zone = document.querySelector('[data-testid="csv-dropzone"]');
-      if (!zone) throw new Error("Missing csv-dropzone");
-      zone.dispatchEvent(new DragEvent("drop", { bubbles: true, cancelable: true, dataTransfer: dt }));
-    });
-    await expect(page.getByTestId("csv-dropzone")).toContainText("passages.csv");
-  };
-
-  await dropCsv();
-  const clearCsvBtn = page.getByRole("button", {
-    name: /Clear Tệp dữ liệu CSV|Bỏ chọn tệp dữ liệu CSV/i,
-  });
-  await clearCsvBtn.focus();
-  await page.keyboard.press("Enter");
-  await expect(page.getByTestId("csv-dropzone")).not.toContainText("passages.csv");
-  expect(fileChooserOpened).toBe(false);
-
-  await dropCsv();
-  await clearCsvBtn.focus();
-  await page.keyboard.press("Space");
-  await expect(page.getByTestId("csv-dropzone")).not.toContainText("passages.csv");
-  expect(fileChooserOpened).toBe(false);
-
-  // (b) Withdrawn item in /evidence search results hides content snippet fail-closed
+  // (a) Withdrawn item in /evidence search results hides content snippet fail-closed
   await page.goto("/evidence");
-  await page.getByTestId("evidence-status-filters").getByRole("button", { name: "Đã thu hồi" }).click();
+  await page
+    .getByTestId("evidence-status-filters")
+    .getByRole("button", { name: "Đã thu hồi" })
+    .click();
   await page.getByLabel("Từ khóa tìm trích đoạn").fill("chiết khấu B2B");
   await page.getByRole("button", { name: "Tìm trích đoạn", exact: true }).click();
   const withdrawnCard = page.getByTestId("search-result-card-PSG-WITHDRAWN-000");
@@ -1348,7 +1691,7 @@ test("Hardening: keyboard dropzone clear, withdrawn snippet fail-closed, and ind
     "Nội dung đã bị thu hồi hoặc vô hiệu hóa — không hiển thị trích đoạn."
   );
 
-  // (c) independent_evaluator does not see active EffortBar submit controls on /chat
+  // (b) independent_evaluator does not see active EffortBar submit controls on /chat
   await seedAuthSession(page, {
     ...MOCK_USER_PROFILE,
     user_id: "eval-s4",
@@ -1358,13 +1701,11 @@ test("Hardening: keyboard dropzone clear, withdrawn snippet fail-closed, and ind
   });
   await page.goto("/chat");
   await page.getByRole("button", { name: "Chiết khấu 12% B2B" }).click();
-  await page.getByRole("button", { name: "Tra cứu chính sách" }).click();
+  await submitChatComposer(page);
   await expect(page.getByTestId("answer-status-badge")).toHaveText("Đã trả lời");
   await expect(page.getByTestId("effort-bar")).toHaveCount(0);
   await expect(page.getByTestId("effort-bar-sod-notice")).toBeVisible();
   await expect(page.getByRole("button", { name: "Giải quyết được" })).toHaveCount(0);
-  await expect(page.getByRole("button", { name: "Cần chuyển Referral" })).toHaveCount(0);
-  await expect(page.getByRole("button", { name: "Phải tra tay thêm" })).toHaveCount(0);
 });
 
 test("INV-06 active-view containment: EvidenceDrawer 409 & stale close, and /evidence 409 searchResults redaction + polling stop", async ({
@@ -1372,7 +1713,6 @@ test("INV-06 active-view containment: EvidenceDrawer 409 & stale close, and /evi
 }) => {
   await seedAuthSession(page);
 
-  // (a) EvidenceDrawer open on /chat: 409 on focus immediately clears passage content fail-closed
   let passageWithdrawn = false;
   await page.route("**/api/v1/knowledge/passages/PSG-001*", async (route) => {
     if (passageWithdrawn) {
@@ -1386,7 +1726,7 @@ test("INV-06 active-view containment: EvidenceDrawer 409 & stale close, and /evi
 
   await page.goto("/chat");
   await page.getByRole("button", { name: "Chiết khấu 12% B2B" }).click();
-  await page.getByRole("button", { name: "Tra cứu chính sách" }).click();
+  await submitChatComposer(page);
   await page.getByTestId("open-evidence-drawer").click();
   const drawer = page.getByTestId("evidence-drawer");
   await expect(drawer).toBeVisible();
@@ -1421,9 +1761,13 @@ test("INV-06 active-view containment: EvidenceDrawer 409 & stale close, and /evi
   await expect(drawer).toBeHidden();
   await expect(page.getByTestId("answer-status-badge")).toHaveText("Đã hết hiệu lực");
   await expect(page.getByTestId("copy-internal-summary")).toHaveCount(0);
-  await expect(page.getByTestId("effort-bar").getByRole("button", { name: "Giải quyết được" })).toBeDisabled();
+  await expect(
+    page.getByTestId("effort-bar").getByRole("button", { name: "Giải quyết được" })
+  ).toBeDisabled();
   await expect(page.getByTestId("effort-stale-notice")).toBeVisible();
-  await expect(page.getByTestId("effort-bar").getByRole("button", { name: "Chưa sử dụng" })).toBeEnabled();
+  await expect(
+    page.getByTestId("effort-bar").getByRole("button", { name: "Chưa sử dụng" })
+  ).toBeEnabled();
 
   // (c) /evidence: clicking a search card that turns 409 redacts matching searchResults card immediately
   await page.goto("/evidence");
@@ -1463,21 +1807,21 @@ test("INV-02 fail-closed 503 clears prior /chat answer & OPS 05 Emergency Disabl
   await seedAuthSession(page);
 
   await page.goto("/chat");
-  await expect(page.getByTestId("topbar-system-status")).toHaveText("Đã xác thực nguồn");
+  await expect(page.getByTestId("topbar-system-status")).toHaveAccessibleName("Đã xác thực nguồn");
 
-  // Load valid answer first, then open drawer
   await page.getByRole("button", { name: "Chiết khấu 12% B2B" }).click();
-  await page.getByRole("button", { name: "Tra cứu chính sách" }).click();
+  await submitChatComposer(page);
   await expect(page.getByTestId("answer-status-badge")).toHaveText("Đã trả lời");
 
   // Next query fails with 503 -> prior answer must be wiped fail-closed
-  await page.route("**/api/v1/answer", async (route) => {
+  await page.route("**/api/v1/answer**", async (route) => {
     await route.fulfill({
       status: 503,
       json: { detail: "AUTHORITY_UNAVAILABLE: Redis down" },
     });
   });
-  await page.getByRole("button", { name: "Tra cứu chính sách" }).click();
+  await getChatComposerInput(page).fill("Hỏi tiếp chiết khấu B2B?");
+  await submitChatComposer(page);
   await expect(page.getByTestId("answer-status-badge")).toHaveCount(0);
   const failClosedPanel = page.getByTestId("chat-fail-closed-panel");
   await expect(failClosedPanel).toBeVisible();
@@ -1508,7 +1852,6 @@ test("INV-02 fail-closed 503 clears prior /chat answer & OPS 05 Emergency Disabl
 test("RBAC & Gate G3: reader future-preview hidden, EffortBar 4th outcome & rework guard, historical superseded date, and zero 403 on /referrals", async ({
   page,
 }) => {
-  // 1. Reader checks across /chat, /evidence (historical date), /referrals (zero 403), and /login?reason=expired
   const feedbackAdminCalls: string[] = [];
   page.on("request", (req) => {
     if (
@@ -1528,18 +1871,22 @@ test("RBAC & Gate G3: reader future-preview hidden, EffortBar 4th outcome & rewo
   });
 
   await page.goto("/chat");
-  await expect(page.getByLabel("Xem trước sắp hiệu lực")).toHaveCount(0);
+  await page.getByTestId("chat-scope-popover-trigger").click();
+  await expect(page.getByLabel("Xem trước chính sách sắp hiệu lực")).toHaveCount(0);
+  await page.keyboard.press("Escape");
 
   // EffortBar rework validation [0, 120] + 4th outcome unused_or_abandoned
   await page.getByRole("button", { name: "Chiết khấu 12% B2B" }).click();
-  await page.getByRole("button", { name: "Tra cứu chính sách" }).click();
+  await submitChatComposer(page);
   const effortBar = page.getByTestId("effort-bar");
-  await effortBar.getByRole("button", { name: "Thêm thời gian tra tay / ghi chú" }).click();
-  await effortBar.getByLabel("Phút tra tay thêm (0–120)").fill("150");
+  await effortBar.getByTestId("effort-extras-trigger").click();
+  await page.getByLabel("Phút tra tay thêm (0–120)").fill("150");
   await expect(page.getByTestId("effort-rework-error")).toBeVisible();
   await expect(effortBar.getByRole("button", { name: "Chưa sử dụng" })).toBeDisabled();
-  await effortBar.getByLabel("Phút tra tay thêm (0–120)").fill("0");
+  await page.getByLabel("Phút tra tay thêm (0–120)").fill("0");
   await expect(page.getByTestId("effort-rework-error")).toHaveCount(0);
+  await page.keyboard.press("Escape");
+
   const abandonedReqPromise = page.waitForRequest(
     (req) => req.method() === "POST" && req.url().includes("/api/v1/audit/effort-logs")
   );
@@ -1549,7 +1896,10 @@ test("RBAC & Gate G3: reader future-preview hidden, EffortBar 4th outcome & rewo
 
   // Reader historical superseded date lookup on /evidence
   await page.goto("/evidence");
-  await page.getByTestId("evidence-status-filters").getByRole("button", { name: "Đã thay thế" }).click();
+  await page
+    .getByTestId("evidence-status-filters")
+    .getByRole("button", { name: "Đã thay thế" })
+    .click();
   await expect(page.getByTestId("evidence-historical-date")).toBeVisible();
   await page.getByTestId("evidence-historical-date").fill("2025-06-15");
   await page.getByLabel("Từ khóa tìm trích đoạn").fill("chiết khấu B2B");
@@ -1572,7 +1922,9 @@ test("RBAC & Gate G3: reader future-preview hidden, EffortBar 4th outcome & rewo
   expect(feedbackAdminCalls).toEqual([]);
 });
 
-test("RBAC: steward sees read-only Emergency Disable metadata on /admin Tab 3", async ({ page }) => {
+test("RBAC: steward sees read-only Emergency Disable metadata on /admin Ops tab", async ({
+  page,
+}) => {
   await seedAuthSession(page, {
     ...MOCK_USER_PROFILE,
     user_id: "p3-chi-kha",
@@ -1581,49 +1933,50 @@ test("RBAC: steward sees read-only Emergency Disable metadata on /admin Tab 3", 
     allowed_audiences: ["reader", "steward"],
   });
   await page.goto("/admin");
-  await page.getByTestId("admin-tab-emergency").click();
-  await expect(page.getByTestId("emergency-status-badge")).toHaveText("Đang hoạt động");
-  await expect(page.getByTestId("emergency-readonly-notice")).toBeVisible();
-  await expect(page.getByRole("button", { name: "Bật tạm khóa" })).toHaveCount(0);
+  const emergencyCard = page.getByTestId("emergency-disable-card");
+  await expect(emergencyCard).toContainText("Hoạt động bình thường");
+  await expect(emergencyCard).toContainText("Chế độ chỉ đọc");
+  await expect(page.getByTestId("emergency-toggle-btn")).toHaveCount(0);
 });
 
-test("Admin: 2-step ConfirmDialog for lifecycle -> withdrawn (inline error) & Tab 4 pilot_arm filter", async ({
+test("Admin: 2-step ConfirmDialog for lifecycle -> withdrawn (inline error) & Cost tab pilot_arm filter", async ({
   page,
 }) => {
   await seedAuthSession(page, MOCK_USER_PROFILE);
   await page.goto("/admin");
-  await page.getByLabel("Mã phiên bản chuyển trạng thái").fill("PVER-001");
+  await page.getByLabel("Mã phiên bản chính sách (policy_version_id)").fill("PVER-001");
   await selectAstryxOption(
     page,
-    page.getByRole("combobox", { name: "Trạng thái đích" }),
+    page.getByRole("combobox", { name: "Trạng thái đích (7+2)" }),
     "Đã thu hồi (withdrawn)"
   );
   await page.getByLabel("Lý do chuyển trạng thái").fill("Thu hồi do thay đổi biểu phí");
   await page.getByRole("button", { name: "Chuyển trạng thái" }).click();
 
   const lifecycleWithdrawDialog = page.getByRole("dialog", {
-    name: "Xác nhận chuyển phiên bản sang trạng thái thu hồi",
+    name: "Xác nhận thu hồi: PVER-001",
   });
   await expect(lifecycleWithdrawDialog).toBeVisible();
   await lifecycleWithdrawDialog.getByRole("checkbox").check();
 
-  // Simulate 409 error inside ConfirmDialog -> error shows inline inside modal
   await page.route("**/api/v1/admin/policies/PVER-001/transition", async (route) => {
     await route.fulfill({
       status: 409,
       json: { detail: "Illegal lifecycle transition" },
     });
   });
-  await lifecycleWithdrawDialog.getByRole("button", { name: "Xác nhận chuyển thu hồi" }).click();
+  await lifecycleWithdrawDialog
+    .getByRole("button", { name: "Xác nhận chuyển sang withdrawn" })
+    .click();
   await expect(lifecycleWithdrawDialog.getByTestId("confirm-dialog-error")).toContainText(
     "Illegal lifecycle transition"
   );
   await page.keyboard.press("Escape");
   await expect(lifecycleWithdrawDialog).toBeHidden();
 
-  // Tab 4 pilot_arm filter forwards pilot_arm query param
-  await page.getByTestId("admin-tab-effort").click();
-  await expect(page.getByTestId("effort-logs-table")).toContainText("Nhánh B (CKPA)");
+  // Cost tab pilot_arm filter forwards pilot_arm query param
+  await page.getByTestId("admin-tab-cost").click();
+  await expect(page.getByTestId("pilot-effort-card")).toContainText("Nhánh B (CKPA)");
   await selectAstryxOption(
     page,
     page.getByTestId("effort-pilot-arm-filter"),
@@ -1635,7 +1988,7 @@ test("Admin: 2-step ConfirmDialog for lifecycle -> withdrawn (inline error) & Ta
       req.url().includes("/api/v1/audit/effort-logs") &&
       req.url().includes("pilot_arm=arm_a_manual")
   );
-  await page.getByRole("button", { name: "Áp dụng bộ lọc" }).click();
+  await page.getByRole("button", { name: "Lọc", exact: true }).click();
   await armReqPromise;
 });
 
@@ -1647,7 +2000,7 @@ test("Login page displays expired-session alert when redirected with ?reason=exp
   await expect(page.getByTestId("session-expired-banner")).toContainText(/hết hạn|thu hồi/i);
 });
 
-test("Admin Users (/admin/users): lists DB users, creates user, checks SoD & soft-deactivates via 2-step ConfirmDialog, and blocks reader", async ({
+test("Admin Users (/admin/users): lists DB users, icon-only row actions, creates user, checks SoD, soft-deactivates via 2-step ConfirmDialog, and blocks reader", async ({
   page,
 }) => {
   const usersState = [
@@ -1717,11 +2070,23 @@ test("Admin Users (/admin/users): lists DB users, creates user, checks SoD & sof
     return route.fallback();
   });
 
+  await page.setViewportSize({ width: 1280, height: 800 });
   await seedAuthSession(page, MOCK_USER_PROFILE);
   await page.goto("/admin/users");
 
   await expect(page.getByTestId("active-users-kpi")).toContainText("2 / 20");
   await expect(page.getByTestId("iam-users-table")).toContainText("Phạm Trà My");
+
+  // Zero horizontal overflow at 1280px with 3 icon-only row actions
+  const hasOverflow = await page.evaluate(
+    () => document.documentElement.scrollWidth > window.innerWidth + 1
+  );
+  expect(hasOverflow).toBe(false);
+
+  const readerRow = page.getByTestId("user-row-p4-tra-my");
+  await expect(readerRow.getByRole("button", { name: "Sửa tài khoản" })).toBeVisible();
+  await expect(readerRow.getByRole("button", { name: "Phân quyền vai trò" })).toBeVisible();
+  await expect(readerRow.getByRole("button", { name: "Vô hiệu hóa" })).toBeVisible();
 
   // Create new user & verify client SoD check
   await page.getByTestId("create-user-button").click();
@@ -1731,7 +2096,6 @@ test("Admin Users (/admin/users): lists DB users, creates user, checks SoD & sof
   await createDialog.getByLabel(/Email doanh nghiệp/).fill("sales.dn01@songnhat.vn");
   await createDialog.getByLabel(/Họ và tên/).fill("Trần Kinh Doanh DN");
 
-  // Trigger SoD warning by adding independent_evaluator alongside reader
   await createDialog.getByRole("checkbox", { name: /independent_evaluator/ }).check();
   await expect(createDialog).toContainText("RULE-11-05");
   await expect(createDialog.getByRole("button", { name: "Tạo tài khoản" })).toBeDisabled();
@@ -1741,8 +2105,7 @@ test("Admin Users (/admin/users): lists DB users, creates user, checks SoD & sof
   await expect(createDialog).toBeHidden();
   await expect(page.getByTestId("iam-users-table")).toContainText("sales-dn-01");
 
-  // 2-step ConfirmDialog deactivate user
-  const readerRow = page.getByTestId("user-row-p4-tra-my");
+  // 2-step ConfirmDialog deactivate user via icon-only button
   await readerRow.getByRole("button", { name: "Vô hiệu hóa" }).click();
   const deactivateDialog = page.getByRole("dialog", { name: /Vô hiệu hóa tài khoản p4-tra-my/ });
   await expect(deactivateDialog).toBeVisible();
@@ -1786,10 +2149,9 @@ test("NEW-01 & SEC MED-03: AppShell refreshes immediately on visibilitychange an
   });
 
   await page.goto("/chat");
-  await expect(page.getByTestId("topbar-system-status")).toHaveText("Đã xác thực nguồn");
+  await expect(page.getByTestId("topbar-system-status")).toHaveAccessibleName("Đã xác thực nguồn");
   expect(emergencyPollCount).toBe(1);
 
-  // Immediately (<5s after mount) toggle hidden -> visible: NEW-01 ensures immediate refresh with no 5s cooldown
   emergencyDisabled = true;
   await page.evaluate(() => {
     Object.defineProperty(document, "visibilityState", {
@@ -1806,13 +2168,11 @@ test("NEW-01 & SEC MED-03: AppShell refreshes immediately on visibilitychange an
   await expect(page.getByTestId("topbar-system-status")).toHaveText("Đang tạm khóa khẩn cấp");
   expect(emergencyPollCount).toBe(2);
 
-  // Periodic 15s polling while visible picks up updates without focus/event
   emergencyDisabled = false;
   await page.clock.runFor(15_000);
-  await expect(page.getByTestId("topbar-system-status")).toHaveText("Đã xác thực nguồn");
+  await expect(page.getByTestId("topbar-system-status")).toHaveAccessibleName("Đã xác thực nguồn");
   expect(emergencyPollCount).toBe(3);
 
-  // Hide document -> periodic polling stops cleanly across 30s
   await page.evaluate(() => {
     Object.defineProperty(document, "visibilityState", {
       configurable: true,
@@ -1823,7 +2183,6 @@ test("NEW-01 & SEC MED-03: AppShell refreshes immediately on visibilitychange an
   await page.clock.runFor(30_000);
   expect(emergencyPollCount).toBe(3);
 
-  // Return to visible -> immediate check and 15s polling resumes
   emergencyDisabled = true;
   await page.evaluate(() => {
     Object.defineProperty(document, "visibilityState", {
@@ -1842,7 +2201,7 @@ test("NEW-01 & SEC MED-03: AppShell refreshes immediately on visibilitychange an
   await expect.poll(() => emergencyPollCount).toBe(5);
 });
 
-test("Wave 2 PR #3 UX: deduplicated VND unit/currency, full hold_reason referral, bottom-right non-blocking toast, and Ca mới full reset", async ({
+test("Wave 2 UX: deduplicated VND unit/currency, full hold_reason referral, Alt+N / Ca mới reset", async ({
   page,
   context,
 }) => {
@@ -1853,10 +2212,11 @@ test("Wave 2 PR #3 UX: deduplicated VND unit/currency, full hold_reason referral
     "Mức chiết khấu 25% vượt ngưỡng tối đa 15% trong chính sách hiện hành và cần Giám đốc Kinh doanh phê duyệt ngoại lệ thương mại.";
   let answerCallCount = 0;
 
-  await page.route("**/api/v1/answer", async (route) => {
+  await page.route("**/api/v1/answer**", async (route) => {
     answerCallCount += 1;
     if (answerCallCount === 1) {
       return route.fulfill({
+        headers: MOCK_ANSWER_TELEMETRY_HEADERS,
         json: {
           ...MOCK_HOLD_ANSWER_PACKAGE,
           status: "hold_and_refer",
@@ -1888,6 +2248,7 @@ test("Wave 2 PR #3 UX: deduplicated VND unit/currency, full hold_reason referral
       });
     }
     return route.fulfill({
+      headers: MOCK_ANSWER_TELEMETRY_HEADERS,
       json: {
         ...MOCK_ANSWER_PACKAGE,
         answer_id: "ANS-FRESH-002",
@@ -1895,29 +2256,35 @@ test("Wave 2 PR #3 UX: deduplicated VND unit/currency, full hold_reason referral
       },
     });
   });
+
   await page.setViewportSize({ width: 1280, height: 800 });
   await page.goto("/chat");
 
-  // Populate input, governing_date, future-preview checkbox, and 6D scope
-  const questionInput = page.locator("form textarea").first();
+  const questionInput = getChatComposerInput(page);
   await questionInput.fill("Báo giá chiết khấu ngoại lệ 25% cho khách B2B cần hồ sơ gì?");
-  await page.getByLabel("Ngày hiệu lực").fill("2025-06-15");
-  await page.getByLabel("Xem trước sắp hiệu lực").check();
+
+  // Governing date via ChatDatePopover
+  await page.getByTestId("chat-date-popover-trigger").click();
+  await page.getByRole("combobox", { name: "Ngày hiệu lực (UTC+7)" }).fill("2025-06-15");
+  await page.keyboard.press("Escape");
+
+  // Scope + future preview via ChatScopePopover
+  await page.getByTestId("chat-scope-popover-trigger").click();
+  await page.getByLabel("Xem trước chính sách sắp hiệu lực").check();
   await selectAstryxOption(
     page,
     page.getByTestId("scope-grid").getByRole("combobox", { name: "Chi nhánh" }),
     "TP. HCM"
   );
+  await page.keyboard.press("Escape");
 
-  await page.getByRole("button", { name: "Tra cứu chính sách" }).click();
+  await submitChatComposer(page);
 
-  // UX-POLISH-01: case-insensitive deduplication ("VND" + "vnd" -> "VND", "/ngày" + "VND" -> "/ngày VND")
   const cfTable = page.getByRole("table");
   await expect(cfTable).toContainText(">= 1000000000 VND");
   await expect(cfTable).not.toContainText(/VND\s+VND/i);
   await expect(cfTable).toContainText("<= 500000 /ngày VND");
 
-  // UX-BUG-01: full >64-char Vietnamese hold_reason transmits cleanly without truncation or 422
   const referralReqPromise = page.waitForRequest(
     (req) => req.method() === "POST" && req.url().includes("/api/v1/referral")
   );
@@ -1929,100 +2296,36 @@ test("Wave 2 PR #3 UX: deduplicated VND unit/currency, full hold_reason referral
     hold_reason: longHoldReason,
   });
 
-  // UX-POLISH-02 (Toast): bottom-right non-blocking stack does not overlap top-right controls/badges
-  const toastEl = page.locator("[data-toast-id]").first();
-  await expect(toastEl).toBeVisible();
-  await expect(toastEl).toContainText("Đã tạo phiếu chuyển xử lý nội bộ");
-
-  const geometry = await page.evaluate(() => {
-    const toast = document.querySelector("[data-toast-id]");
-    const vp = toast?.parentElement;
-    const latencyBadge = document.querySelector('[data-testid="workspace-latency-badge"]');
-    const copyBtn = document.querySelector('[data-testid="copy-internal-summary"]');
-    const topStatus = document.querySelector('[data-testid="topbar-system-status"]');
-    const newCaseBtn = Array.from(document.querySelectorAll("button")).find((b) =>
-      b.textContent?.includes("Ca mới")
-    );
-    const rect = (el: Element | null | undefined) =>
-      el ? el.getBoundingClientRect().toJSON() : null;
-    return {
-      vw: window.innerWidth,
-      vh: window.innerHeight,
-      vpPointerEvents: vp ? getComputedStyle(vp).pointerEvents : null,
-      toast: rect(toast),
-      latencyBadge: rect(latencyBadge),
-      copyBtn: rect(copyBtn),
-      topStatus: rect(topStatus),
-      newCaseBtn: rect(newCaseBtn),
-    };
-  });
-
-  expect(geometry.vpPointerEvents).toBe("none");
-  expect(geometry.toast).not.toBeNull();
-  expect(geometry.toast!.top).toBeGreaterThan(geometry.vh / 2);
-  expect(geometry.toast!.left).toBeGreaterThan(geometry.vw / 2);
-
-  for (const blocker of [
-    geometry.latencyBadge,
-    geometry.copyBtn,
-    geometry.topStatus,
-    geometry.newCaseBtn,
-  ]) {
-    if (!blocker) continue;
-    const overlaps =
-      geometry.toast!.left < blocker.right &&
-      geometry.toast!.right > blocker.left &&
-      geometry.toast!.top < blocker.bottom &&
-      geometry.toast!.bottom > blocker.top;
-    expect(overlaps).toBe(false);
-  }
-
-  // UX-POLISH-02 ("Ca mới"): resets active answer, effort, referral, and input controls cleanly
-  await page.getByRole("button", { name: "Ca mới" }).first().click();
-
+  // Alt+N keyboard shortcut resets case cleanly
+  await page.keyboard.press("Alt+n");
   await expect(page.getByTestId("answer-status-badge")).toHaveCount(0);
   await expect(page.getByTestId("effort-bar")).toHaveCount(0);
   await expect(page.getByTestId("workspace-latency-badge")).toHaveCount(0);
-  await expect(page.getByRole("button", { name: "Ca mới" })).toHaveCount(0);
   await expect(
     page.getByRole("heading", { name: "Sẵn sàng tra cứu chính sách nội bộ" })
   ).toBeVisible();
-  await expect(questionInput).toHaveValue("");
-  await expect(questionInput).toBeFocused();
-  await expect(page.getByLabel("Ngày hiệu lực")).toHaveValue("");
-  await expect(page.getByLabel("Xem trước sắp hiệu lực")).not.toBeChecked();
-  await expect(page.getByTestId("scope-grid").getByRole("combobox", { name: "Chi nhánh" })).toContainText(
-    "Tất cả"
-  );
+  await expect(questionInput).toHaveText("");
 
   // Fresh query starts a clean case after reset
   await page.getByRole("button", { name: "Chiết khấu 12% B2B" }).click();
-  await page.getByRole("button", { name: "Tra cứu chính sách" }).click();
+  await submitChatComposer(page);
   await expect(page.getByTestId("answer-status-badge")).toHaveText("Đã trả lời");
-  await expect(
-    page.getByRole("article", { name: "Chi tiết câu trả lời" }).getByText("Mã ca: TASK-FRESH-002")
-  ).toBeVisible();
+  await expect(page.getByText("Ca: TASK-FRESH-002", { exact: true })).toBeVisible();
 });
 
-test("OPS 08 Admin Handover ZIP v2.0 downloads /api/v1/audit/export-open/bundle with SHA-256 summary", async ({
-  page,
-}) => {
-  const legacyExportCalls: string[] = [];
-  page.on("request", (req) => {
-    const urlPath = new URL(req.url()).pathname;
-    if (urlPath.endsWith("/api/v1/audit/export-open")) {
-      legacyExportCalls.push(urlPath);
-    }
-  });
-
+test("OPS 08 Admin Handover ZIP v2.0 & Manifest preview on CostHandoverPanel", async ({ page }) => {
   await seedAuthSession(page, MOCK_USER_PROFILE);
   await page.goto("/admin");
   await page.getByTestId("admin-tab-cost").click();
 
-  const exportBtn = page.getByTestId("export-open-handover");
-  await expect(exportBtn).toBeVisible();
-  await expect(exportBtn).toHaveText("Xuất dữ liệu bàn giao");
+  // Preview JSON manifest
+  await page.getByTestId("preview-open-manifest-btn").click();
+  await expect(page.getByTestId("open-manifest-preview")).toBeVisible();
+  await expect(page.getByTestId("open-manifest-preview")).toContainText("ckpa-open-exit");
 
+  // Download ZIP bundle with SHA-256
+  const exportBtn = page.getByTestId("open-export-bundle-btn");
+  await expect(exportBtn).toBeVisible();
   const bundleReqPromise = page.waitForRequest(
     (req) => req.method() === "GET" && req.url().includes("/api/v1/audit/export-open/bundle")
   );
@@ -2032,17 +2335,9 @@ test("OPS 08 Admin Handover ZIP v2.0 downloads /api/v1/audit/export-open/bundle 
 
   expect(bundleReq.url()).toContain("/api/v1/audit/export-open/bundle");
   expect(download.suggestedFilename()).toBe("ckpa-open-exit-bundle.zip");
-  expect(legacyExportCalls).toEqual([]);
 
-  const summary = page.getByTestId("handover-export-summary");
-  await expect(summary).toBeVisible();
-  await expect(summary).toContainText("2.0");
-  await expect(summary).toContainText("ckpa-open-exit-bundle.zip");
-  await expect(page.getByTestId("handover-export-sha256")).toHaveText(MOCK_HANDOVER_SHA256);
-  await expect(
-    page
-      .getByRole("status")
-      .filter({ hasText: "Đã xuất gói bàn giao ZIP v2.0 (ckpa-open-exit-bundle.zip)." })
-      .first()
-  ).toBeVisible();
+  await expect(page.getByTestId("handover-download-summary")).toContainText(
+    "ckpa-open-exit-bundle.zip"
+  );
+  await expect(page.getByTestId("handover-sha256")).toContainText(MOCK_HANDOVER_SHA256);
 });

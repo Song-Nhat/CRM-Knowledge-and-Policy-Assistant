@@ -12,8 +12,18 @@ const require = createRequire(import.meta.url);
 const formatMod = require(path.join(distRoot, "lib", "format.js"));
 const apiMod = require(path.join(distRoot, "lib", "api.js"));
 
-const { detectSuspectedPii, buildInternalCopyText } = formatMod;
+const { detectSuspectedPii, buildInternalCopyText, formatShortDisplayName } = formatMod;
 const { ApiError, fetchWithTimeout, formatApiError, getSnapshotAge } = apiMod;
+
+test("formatShortDisplayName returns middle + given name for VN personal names and preserves titles", () => {
+  assert.equal(formatShortDisplayName("Nguyễn Mỹ Vân"), "Mỹ Vân");
+  assert.equal(formatShortDisplayName("Phạm Lương Yến Nhi"), "Yến Nhi");
+  assert.equal(formatShortDisplayName("Ngô Ngọc Duy"), "Ngọc Duy");
+  assert.equal(formatShortDisplayName("Đại diện Chính sách Báo giá"), "Đại diện Chính sách Báo giá");
+  assert.equal(formatShortDisplayName("Nhân viên Kinh doanh HCM 01"), "Nhân viên Kinh doanh HCM 01");
+  assert.equal(formatShortDisplayName("Quản lý Tri thức & Chuyển tuyến 01"), "Quản lý Tri thức & Chuyển tuyến 01");
+  assert.equal(formatShortDisplayName("p4-tra-my"), "p4-tra-my");
+});
 
 test("detectSuspectedPii matches VN mobile, 024/028 landlines, email, and 9/12-digit IDs", () => {
   assert.deepEqual(detectSuspectedPii("Liên hệ 0912345678"), ["SĐT"]);
