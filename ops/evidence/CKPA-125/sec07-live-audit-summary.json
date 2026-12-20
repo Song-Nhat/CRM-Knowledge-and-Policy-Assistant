@@ -1,215 +1,215 @@
 {
-  "collected_at_vn": "2026-12-20T09:56:00.385629+07:00",
+  "collected_at_vn": "2026-12-20T22:15:33.783092+07:00",
   "target_url": "<LIVE_PILOT_VM_URL>",
   "total_audit_rows_inspected": 100,
   "action_counts": {
-    "iam.token_exchange": 46,
-    "iam.logout": 27,
+    "iam.token_exchange": 39,
+    "iam.logout": 26,
+    "answer_execute_pipeline": 33,
     "export_open_bundle": 1,
-    "iam.session_cap_exceeded": 1,
-    "answer_execute_pipeline": 25
+    "iam.session_cap_exceeded": 1
   },
   "sec07_or_emergency_events": [],
   "recent_events_sanitized": [
     {
-      "id": 450,
+      "id": 512,
       "action": "iam.token_exchange",
       "actor_role": "administrator",
       "resource_type": "iam_environment",
       "outcome": "success",
-      "created_at": "2026-12-20T02:55:52.095495Z"
+      "created_at": "2026-12-20T15:15:26.701691Z"
     },
     {
-      "id": 449,
+      "id": 511,
       "action": "iam.logout",
-      "actor_role": "administrator",
+      "actor_role": "steward",
       "resource_type": "iam_environment",
       "outcome": "success",
-      "created_at": "2026-12-20T02:51:35.219817Z"
+      "created_at": "2026-12-20T14:35:48.573686Z"
     },
     {
-      "id": 448,
+      "id": 510,
       "action": "iam.token_exchange",
-      "actor_role": "administrator",
+      "actor_role": "steward",
       "resource_type": "iam_environment",
       "outcome": "success",
-      "created_at": "2026-12-20T02:51:34.616357Z"
+      "created_at": "2026-12-20T14:09:47.614313Z"
     },
     {
-      "id": 447,
+      "id": 509,
+      "action": "iam.token_exchange",
+      "actor_role": "steward",
+      "resource_type": "iam_environment",
+      "outcome": "success",
+      "created_at": "2026-12-20T14:08:59.395333Z"
+    },
+    {
+      "id": 508,
       "action": "iam.logout",
       "actor_role": "reader",
       "resource_type": "iam_environment",
       "outcome": "success",
-      "created_at": "2026-12-20T02:22:28.208378Z"
+      "created_at": "2026-12-20T14:08:53.829649Z"
     },
     {
-      "id": 446,
-      "action": "iam.token_exchange",
-      "actor_role": "reader",
-      "resource_type": "iam_environment",
-      "outcome": "success",
-      "created_at": "2026-12-20T02:21:25.525445Z"
-    },
-    {
-      "id": 445,
-      "action": "iam.logout",
-      "actor_role": "administrator",
-      "resource_type": "iam_environment",
-      "outcome": "success",
-      "created_at": "2026-12-20T02:21:21.616156Z"
-    },
-    {
-      "id": 444,
-      "action": "export_open_bundle",
-      "actor_role": "administrator",
-      "resource_type": "open_exit_bundle",
-      "outcome": "success",
-      "created_at": "2026-12-20T02:21:21.287855Z"
-    },
-    {
-      "id": 443,
-      "action": "iam.token_exchange",
-      "actor_role": "administrator",
-      "resource_type": "iam_environment",
-      "outcome": "success",
-      "created_at": "2026-12-20T02:21:20.645366Z"
-    },
-    {
-      "id": 442,
-      "action": "iam.logout",
-      "actor_role": "independent_evaluator",
-      "resource_type": "iam_environment",
-      "outcome": "success",
-      "created_at": "2026-12-20T02:21:20.537819Z"
-    },
-    {
-      "id": 441,
-      "action": "iam.token_exchange",
-      "actor_role": "independent_evaluator",
-      "resource_type": "iam_environment",
-      "outcome": "success",
-      "created_at": "2026-12-20T02:21:19.992639Z"
-    },
-    {
-      "id": 440,
+      "id": 507,
       "action": "iam.logout",
       "actor_role": "reader",
       "resource_type": "iam_environment",
       "outcome": "success",
-      "created_at": "2026-12-20T02:21:19.877729Z"
+      "created_at": "2026-12-20T14:06:25.601289Z"
     },
     {
-      "id": 439,
+      "id": 506,
       "action": "iam.token_exchange",
       "actor_role": "reader",
       "resource_type": "iam_environment",
       "outcome": "success",
-      "created_at": "2026-12-20T02:21:18.873754Z"
+      "created_at": "2026-12-20T14:06:06.772999Z"
     },
     {
-      "id": 438,
+      "id": 505,
+      "action": "iam.logout",
+      "actor_role": "reader,steward",
+      "resource_type": "iam_environment",
+      "outcome": "success",
+      "created_at": "2026-12-20T14:04:14.344785Z"
+    },
+    {
+      "id": 504,
+      "action": "iam.logout",
+      "actor_role": "steward",
+      "resource_type": "iam_environment",
+      "outcome": "success",
+      "created_at": "2026-12-20T14:04:10.249283Z"
+    },
+    {
+      "id": 503,
+      "action": "iam.token_exchange",
+      "actor_role": "reader,steward",
+      "resource_type": "iam_environment",
+      "outcome": "success",
+      "created_at": "2026-12-20T14:04:10.147468Z"
+    },
+    {
+      "id": 502,
+      "action": "iam.token_exchange",
+      "actor_role": "steward",
+      "resource_type": "iam_environment",
+      "outcome": "success",
+      "created_at": "2026-12-20T14:03:18.372095Z"
+    },
+    {
+      "id": 501,
+      "action": "iam.token_exchange",
+      "actor_role": "reader",
+      "resource_type": "iam_environment",
+      "outcome": "success",
+      "created_at": "2026-12-20T14:03:07.132739Z"
+    },
+    {
+      "id": 500,
+      "action": "iam.token_exchange",
+      "actor_role": "policy_owner,reader",
+      "resource_type": "iam_environment",
+      "outcome": "success",
+      "created_at": "2026-12-20T13:59:13.387998Z"
+    },
+    {
+      "id": 499,
+      "action": "iam.logout",
+      "actor_role": "policy_owner,reader",
+      "resource_type": "iam_environment",
+      "outcome": "success",
+      "created_at": "2026-12-20T13:59:01.638398Z"
+    },
+    {
+      "id": 498,
       "action": "iam.logout",
       "actor_role": "reader",
       "resource_type": "iam_environment",
       "outcome": "success",
-      "created_at": "2026-12-20T02:15:37.419701Z"
+      "created_at": "2026-12-20T13:54:11.900652Z"
     },
     {
-      "id": 437,
-      "action": "iam.logout",
+      "id": 497,
+      "action": "iam.token_exchange",
+      "actor_role": "policy_owner,reader",
+      "resource_type": "iam_environment",
+      "outcome": "success",
+      "created_at": "2026-12-20T13:51:59.522092Z"
+    },
+    {
+      "id": 496,
+      "action": "iam.token_exchange",
       "actor_role": "reader",
       "resource_type": "iam_environment",
       "outcome": "success",
-      "created_at": "2026-12-20T02:15:37.311161Z"
+      "created_at": "2026-12-20T13:48:46.534581Z"
     },
     {
-      "id": 436,
-      "action": "iam.logout",
-      "actor_role": "reader",
-      "resource_type": "iam_environment",
-      "outcome": "success",
-      "created_at": "2026-12-20T02:15:37.204764Z"
-    },
-    {
-      "id": 435,
-      "action": "iam.logout",
-      "actor_role": "reader",
-      "resource_type": "iam_environment",
-      "outcome": "success",
-      "created_at": "2026-12-20T02:15:37.095398Z"
-    },
-    {
-      "id": 434,
-      "action": "iam.logout",
-      "actor_role": "reader",
-      "resource_type": "iam_environment",
-      "outcome": "success",
-      "created_at": "2026-12-20T02:15:36.981749Z"
-    },
-    {
-      "id": 433,
-      "action": "iam.session_cap_exceeded",
+      "id": 495,
+      "action": "iam.token_exchange",
       "actor_role": "policy_owner",
       "resource_type": "iam_environment",
-      "outcome": "denied",
-      "created_at": "2026-12-20T02:15:36.809008Z"
+      "outcome": "success",
+      "created_at": "2026-12-20T13:14:36.541281Z"
     },
     {
-      "id": 432,
-      "action": "answer_execute_pipeline",
-      "actor_role": "reader",
-      "resource_type": "answer_package",
-      "outcome": "hold",
-      "created_at": "2026-12-20T02:15:36.029910Z"
-    },
-    {
-      "id": 431,
-      "action": "answer_execute_pipeline",
-      "actor_role": "reader",
-      "resource_type": "answer_package",
-      "outcome": "answered_with_conditions",
-      "created_at": "2026-12-20T02:15:35.090203Z"
-    },
-    {
-      "id": 430,
-      "action": "answer_execute_pipeline",
-      "actor_role": "reader",
-      "resource_type": "answer_package",
-      "outcome": "answered_with_conditions",
-      "created_at": "2026-12-20T02:15:33.177965Z"
-    },
-    {
-      "id": 429,
-      "action": "answer_execute_pipeline",
-      "actor_role": "reader",
-      "resource_type": "answer_package",
-      "outcome": "hold",
-      "created_at": "2026-12-20T02:15:29.438761Z"
-    },
-    {
-      "id": 428,
-      "action": "answer_execute_pipeline",
-      "actor_role": "reader",
-      "resource_type": "answer_package",
-      "outcome": "hold",
-      "created_at": "2026-12-20T02:15:29.404333Z"
-    },
-    {
-      "id": 427,
+      "id": 494,
       "action": "iam.token_exchange",
       "actor_role": "reader",
       "resource_type": "iam_environment",
       "outcome": "success",
-      "created_at": "2026-12-20T02:15:27.497636Z"
+      "created_at": "2026-12-20T12:04:08.720596Z"
     },
     {
-      "id": 426,
+      "id": 493,
+      "action": "iam.token_exchange",
+      "actor_role": "administrator,privacy_security_owner",
+      "resource_type": "iam_environment",
+      "outcome": "success",
+      "created_at": "2026-12-20T11:59:10.343504Z"
+    },
+    {
+      "id": 492,
+      "action": "iam.logout",
+      "actor_role": "steward",
+      "resource_type": "iam_environment",
+      "outcome": "success",
+      "created_at": "2026-12-20T11:42:31.026050Z"
+    },
+    {
+      "id": 491,
+      "action": "iam.token_exchange",
+      "actor_role": "steward",
+      "resource_type": "iam_environment",
+      "outcome": "success",
+      "created_at": "2026-12-20T11:42:27.394526Z"
+    },
+    {
+      "id": 490,
+      "action": "iam.logout",
+      "actor_role": "reader",
+      "resource_type": "iam_environment",
+      "outcome": "success",
+      "created_at": "2026-12-20T11:38:45.896261Z"
+    },
+    {
+      "id": 489,
       "action": "iam.token_exchange",
       "actor_role": "reader",
       "resource_type": "iam_environment",
       "outcome": "success",
-      "created_at": "2026-12-20T02:15:27.484506Z"
+      "created_at": "2026-12-20T11:38:45.419169Z"
+    },
+    {
+      "id": 488,
+      "action": "iam.logout",
+      "actor_role": "reader",
+      "resource_type": "iam_environment",
+      "outcome": "success",
+      "created_at": "2026-12-20T11:38:15.314962Z"
     }
   ],
   "pii_redacted": true
