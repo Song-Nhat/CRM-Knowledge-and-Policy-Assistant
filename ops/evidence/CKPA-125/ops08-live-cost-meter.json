@@ -1,5 +1,5 @@
 {
-  "collected_at_vn": "2026-12-19T08:20:52.855797+07:00",
+  "collected_at_vn": "2026-12-20T22:15:33.534329+07:00",
   "target_url": "<LIVE_PILOT_VM_URL>",
   "health": {
     "status": "ok",
@@ -34,15 +34,15 @@
   },
   "cost_meter": {
     "month_key": "2026-12",
-    "total_packages": 5,
+    "total_packages": 55,
     "package_quota": 1000,
-    "total_llm_calls": 5,
+    "total_llm_calls": 46,
     "llm_call_quota": 2000,
-    "total_input_tokens": 17969,
-    "total_output_tokens": 1330,
-    "hold_count": 2,
+    "total_input_tokens": 163746,
+    "total_output_tokens": 16197,
+    "hold_count": 26,
     "error_count": 0,
-    "total_estimated_cost_vnd": 1478.85
+    "total_estimated_cost_vnd": 14511.92
   },
   "ops_summary": {
     "timezone": "Asia/Ho_Chi_Minh",

@@ -5,8 +5,8 @@
   "execution_scope": "live_http_stack (real FastAPI + DB + Redis)",
   "target_supervised_tag": "v0.3.0-g2-supervised",
   "tag_created": false,
-  "executed_at_vn": "2026-12-19T08:20:51.695639+07:00",
-  "elapsed_seconds": 0.745461,
+  "executed_at_vn": "2026-12-20T22:15:31.508661+07:00",
+  "elapsed_seconds": 1.150607,
   "total_checks": 3,
   "passed_checks": 3,
   "all_passed": true,
@@ -43,15 +43,15 @@
         "status_code": 200,
         "payload": {
           "month_key": "2026-12",
-          "total_packages": 5,
+          "total_packages": 55,
           "package_quota": 1000,
-          "total_llm_calls": 5,
+          "total_llm_calls": 46,
           "llm_call_quota": 2000,
-          "total_input_tokens": 17969,
-          "total_output_tokens": 1330,
-          "hold_count": 2,
+          "total_input_tokens": 163746,
+          "total_output_tokens": 16197,
+          "hold_count": 26,
           "error_count": 0,
-          "total_estimated_cost_vnd": 1478.85
+          "total_estimated_cost_vnd": 14511.92
         }
       }
     },
@@ -66,18 +66,18 @@
           "timezone": "Asia/Ho_Chi_Minh",
           "support_hours_start": "08:00",
           "support_hours_end": "17:00",
-          "within_support_window": true,
+          "within_support_window": false,
           "target_sla_percent": 99.5,
           "healthy": true,
           "components": {
             "database": true,
             "redis": true
           },
-          "total_probes": 21,
-          "healthy_probes": 21,
+          "total_probes": 541,
+          "healthy_probes": 541,
           "uptime_percent": 100.0,
           "sla_met": true,
-          "checked_at_vn": "2026-12-19T08:20:51.263707+07:00"
+          "checked_at_vn": "2026-12-20T22:15:30.768806+07:00"
         }
       }
     }

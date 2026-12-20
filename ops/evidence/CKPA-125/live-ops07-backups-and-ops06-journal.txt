@@ -1,0 +1,35 @@
+=== CKPA_BACKUPS_DIR ===
+total 1.4M
+-rw-r--r-- 1 azureuser azureuser 668K Dec 19 06:06 ckpa_pg_20261219_060605.dump
+-rw-r--r-- 1 azureuser azureuser  124 Dec 19 06:06 ckpa_pg_20261219_060605.dump.sha256
+-rw-rw-r-- 1 azureuser azureuser 677K Dec 19 06:49 ckpa_pg_20261219_064950.dump
+-rw-rw-r-- 1 azureuser azureuser  124 Dec 19 06:49 ckpa_pg_20261219_064950.dump.sha256
+drwxrwxr-x 2 azureuser azureuser 4.0K Dec 19 06:49 pre_p01_archive_20261219_064949
+=== OPS06_PROBE_RECENT_JOURNAL ===
+Dec 19 21:04:05 vm-ckpa-pilot-jp systemd[1]: ckpa-ops06-probe.service: Deactivated successfully.
+Dec 19 21:04:05 vm-ckpa-pilot-jp systemd[1]: Finished ckpa-ops06-probe.service - CKPA OPS 06 External HTTPS Uptime Probe (60s).
+Dec 19 21:05:10 vm-ckpa-pilot-jp systemd[1]: Starting ckpa-ops06-probe.service - CKPA OPS 06 External HTTPS Uptime Probe (60s)...
+Dec 19 21:05:10 vm-ckpa-pilot-jp systemd[1]: ckpa-ops06-probe.service: Deactivated successfully.
+Dec 19 21:05:10 vm-ckpa-pilot-jp systemd[1]: Finished ckpa-ops06-probe.service - CKPA OPS 06 External HTTPS Uptime Probe (60s).
+Dec 19 21:06:15 vm-ckpa-pilot-jp systemd[1]: Starting ckpa-ops06-probe.service - CKPA OPS 06 External HTTPS Uptime Probe (60s)...
+Dec 19 21:06:15 vm-ckpa-pilot-jp systemd[1]: ckpa-ops06-probe.service: Deactivated successfully.
+Dec 19 21:06:15 vm-ckpa-pilot-jp systemd[1]: Finished ckpa-ops06-probe.service - CKPA OPS 06 External HTTPS Uptime Probe (60s).
+Dec 19 21:07:20 vm-ckpa-pilot-jp systemd[1]: Starting ckpa-ops06-probe.service - CKPA OPS 06 External HTTPS Uptime Probe (60s)...
+Dec 19 21:07:20 vm-ckpa-pilot-jp systemd[1]: ckpa-ops06-probe.service: Deactivated successfully.
+Dec 19 21:07:20 vm-ckpa-pilot-jp systemd[1]: Finished ckpa-ops06-probe.service - CKPA OPS 06 External HTTPS Uptime Probe (60s).
+Dec 19 21:08:25 vm-ckpa-pilot-jp systemd[1]: Starting ckpa-ops06-probe.service - CKPA OPS 06 External HTTPS Uptime Probe (60s)...
+Dec 19 21:08:25 vm-ckpa-pilot-jp systemd[1]: ckpa-ops06-probe.service: Deactivated successfully.
+Dec 19 21:08:25 vm-ckpa-pilot-jp systemd[1]: Finished ckpa-ops06-probe.service - CKPA OPS 06 External HTTPS Uptime Probe (60s).
+Dec 19 21:09:30 vm-ckpa-pilot-jp systemd[1]: Starting ckpa-ops06-probe.service - CKPA OPS 06 External HTTPS Uptime Probe (60s)...
+Dec 19 21:09:30 vm-ckpa-pilot-jp systemd[1]: ckpa-ops06-probe.service: Deactivated successfully.
+Dec 19 21:09:30 vm-ckpa-pilot-jp systemd[1]: Finished ckpa-ops06-probe.service - CKPA OPS 06 External HTTPS Uptime Probe (60s).
+Dec 19 21:10:35 vm-ckpa-pilot-jp systemd[1]: Starting ckpa-ops06-probe.service - CKPA OPS 06 External HTTPS Uptime Probe (60s)...
+Dec 19 21:10:35 vm-ckpa-pilot-jp systemd[1]: ckpa-ops06-probe.service: Deactivated successfully.
+Dec 19 21:10:35 vm-ckpa-pilot-jp systemd[1]: Finished ckpa-ops06-probe.service - CKPA OPS 06 External HTTPS Uptime Probe (60s).
+=== OPS06_PROBE_LOG_FILES ===
+ls: cannot access '/home/azureuser/*ops06*': No such file or directory
+ls: cannot access '/home/azureuser/*probe*': No such file or directory
+ls: cannot access '/home/azureuser/ckpa-ops06*': No such file or directory
+=== BACKUP_UNIT_RETENTION ===
+cat: /home/azureuser/ckpa-backups/../run_daily_backup.sh: No such file or directory
+cat: '/usr/local/bin/*backup*': No such file or directory
