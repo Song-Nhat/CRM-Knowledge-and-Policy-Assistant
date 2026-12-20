@@ -1,0 +1,41 @@
+{
+  "issue": "CKPA-185",
+  "pr_merged": "https://github.com/Song-Nhat/CRM-Knowledge-and-Policy-Assistant/pull/121",
+  "merge_commit": "b4168b07230bb7ee301f11f7381f744741de6616",
+  "captured_at_vn": "2026-12-19T22:39:25.617013+07:00",
+  "database_counts": {
+    "documents": 11,
+    "policies": 3,
+    "policy_versions": 12,
+    "authority_matrix": 15,
+    "passages_active": 93,
+    "passages_tombstoned": 380,
+    "critical_fields_active": 40,
+    "quarantine_unresolved": 3,
+    "cf_pv_mismatches": 0
+  },
+  "passage_embeddings_by_model": {
+    "text-embedding-3-small": 90
+  },
+  "snapshot_age": {
+    "last_successful_import_at": "2026-12-19T22:33:07.429882+07:00",
+    "snapshot_age_hours": 0.1,
+    "snapshot_age_seconds": 378,
+    "staleness_threshold_hours": 25,
+    "is_stale": false
+  },
+  "ops_summary": {
+    "timezone": "Asia/Ho_Chi_Minh",
+    "answer_streaming_enabled": false,
+    "snapshot_staleness_threshold_hours": 25,
+    "cache_withdrawal_max_seconds": 300,
+    "pilot_max_named_users": 20,
+    "pilot_max_concurrent_sessions": 5,
+    "corpus_max_documents": 30,
+    "corpus_max_passages": 300,
+    "corpus_max_critical_fields": 50,
+    "active_passages_count": 90,
+    "indexed_passages_count": 90,
+    "embedding_provider_configured": true
+  }
+}
