@@ -2302,7 +2302,7 @@ test("Wave 2 UX: deduplicated VND unit/currency, full hold_reason referral, Alt+
   await expect(page.getByTestId("effort-bar")).toHaveCount(0);
   await expect(page.getByTestId("workspace-latency-badge")).toHaveCount(0);
   await expect(
-    page.getByRole("heading", { name: "Sẵn sàng tra cứu chính sách nội bộ" })
+    page.getByRole("heading", { name: "Trợ lý chính sách nội bộ" })
   ).toBeVisible();
   await expect(questionInput).toHaveText("");
 
