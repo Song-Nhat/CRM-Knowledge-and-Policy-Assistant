@@ -170,6 +170,9 @@ _TRANSACTION_SCOPE_ALIASES: dict[str, str] = {
     "historical_transaction": "historical_policy",
     "permissions_&_withdrawal": "permissions_withdrawal",
 }
+_TRANSACTION_SCOPE_PARENT_CHILDREN: dict[str, frozenset[str]] = {
+    "tier1_internal_routing": frozenset({"warranty_intake", "warranty_intake_docs"}),
+}
 _HIERARCHICAL_PARENTS: frozenset[str] = frozenset({"b2b", "b2c"})
 _B2B_CHILD_SEGMENTS: frozenset[str] = frozenset(
     {
@@ -354,6 +357,32 @@ def normalize_scope_value(key: str, value: str) -> str:
     if norm_key == "transaction_scope":
         return _TRANSACTION_SCOPE_ALIASES.get(norm_val, norm_val)
     return norm_val
+
+
+def scope_dim_value_matches(dim_key: str, request_val: str, policy_val: str) -> bool:
+    """Return True when policy_val covers request_val for a single 6D scope dimension."""
+    norm_key = _SCOPE_KEY_ALIASES.get(dim_key.strip().lower(), dim_key.strip().lower())
+    canon_policy = normalize_scope_value(norm_key, policy_val)
+    canon_request = normalize_scope_value(norm_key, request_val)
+    if canon_policy in SCOPE_WILDCARDS or canon_request in SCOPE_WILDCARDS:
+        return True
+    if canon_policy == canon_request:
+        return True
+    if norm_key == "customer_group":
+        return canon_policy in _HIERARCHICAL_PARENTS and (
+            canon_request.startswith(f"{canon_policy}_")
+            or _customer_segment_family(canon_request) == canon_policy
+        )
+    if norm_key == "product":
+        return _product_parent_covers(canon_policy, canon_request)
+    if norm_key == "role":
+        p_dept = _role_department_family(canon_policy)
+        r_dept = _role_department_family(canon_request)
+        return bool(p_dept and r_dept and p_dept == r_dept)
+    if norm_key == "transaction_scope":
+        children = _TRANSACTION_SCOPE_PARENT_CHILDREN.get(canon_policy)
+        return bool(children and canon_request in children)
+    return False
 
 
 @lru_cache(maxsize=512)
