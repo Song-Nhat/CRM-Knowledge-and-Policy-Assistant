@@ -1,9 +1,9 @@
 "use client";
 
 /**
- * AnswerPackageRenderer — 3-Layer Verified Policy Answer Workspace (Astryx)
+ * AnswerPackageRenderer — 3-Layer Verified Policy Answer Workspace (Astryx, Icon-First)
  * Layer 1: Tóm tắt hướng dẫn | Layer 2: Thông số trọng yếu | Layer 3: Trích dẫn nguyên văn liên kết
- * Preserves RFP contracts: ANS 01, ANS 03, ANS 04, KNW 01, KNW 02, VN 01, VN 03.
+ * Preserves RFP contracts: ANS 01, ANS 03, ANS 04, KNW 01, KNW 02, VN 01, VN 03, Principle I/III/IV/VI.
  */
 
 import { memo, useEffect, useRef, useState } from "react";
@@ -13,15 +13,25 @@ import { Blockquote } from "@astryxdesign/core/Blockquote";
 import { Button } from "@astryxdesign/core/Button";
 import { Card } from "@astryxdesign/core/Card";
 import { Code } from "@astryxdesign/core/Code";
+import { Collapsible } from "@astryxdesign/core/Collapsible";
 import { Divider } from "@astryxdesign/core/Divider";
 import { Grid } from "@astryxdesign/core/Grid";
 import { Heading } from "@astryxdesign/core/Heading";
 import { HStack } from "@astryxdesign/core/HStack";
 import { Icon } from "@astryxdesign/core/Icon";
-import { Link } from "@astryxdesign/core/Link";
+import { IconButton } from "@astryxdesign/core/IconButton";
+import { InfoTip } from "@astryxdesign/core/InfoTip";
+import { MetadataList, MetadataListItem } from "@astryxdesign/core/MetadataList";
 import { ScrollableArea } from "@astryxdesign/core/ScrollableArea";
 import { Selector } from "@astryxdesign/core/Selector";
-import { Table, TableBody, TableCell, TableHeader, TableHeaderCell, TableRow } from "@astryxdesign/core/Table";
+import {
+  Table,
+  TableBody,
+  TableCell,
+  TableHeader,
+  TableHeaderCell,
+  TableRow,
+} from "@astryxdesign/core/Table";
 import { Text } from "@astryxdesign/core/Text";
 import { TextArea } from "@astryxdesign/core/TextArea";
 import { Token } from "@astryxdesign/core/Token";
@@ -38,10 +48,12 @@ import {
 import type {
   AnswerCitation,
   AnswerPackage,
+  AnswerTelemetry,
   CriticalFieldItem,
   CustomerContextO1,
   FeedbackReason,
 } from "../types/answer";
+import { FlagIcon, RefreshIcon, SendIcon } from "./icons";
 import { StatusBadge, type StatusTone } from "./ui/StatusBadge";
 import { useToast } from "./ui/ToastProvider";
 
@@ -73,6 +85,7 @@ const REFERRAL_TARGET_LABELS: Record<string, string> = {
 const MAX_CITATIONS = 8;
 const MAX_CRITICAL_FIELDS = 8;
 const MAX_FIELD_CHARS = 6000;
+const UNAVAILABLE_LABEL = "Không khả dụng";
 
 type DisplayStatusKey =
   | "answered"
@@ -196,32 +209,27 @@ function getEmptyCitationMessage(status: AnswerPackage["status"]): string {
   return "Chưa có trích dẫn được xác minh cho câu trả lời này.";
 }
 
-// ---------------------------------------------------------------------------
-// Option O1 Compact Strip
-// ---------------------------------------------------------------------------
-function O1CompactStrip({
-  o1Enabled,
-  o1Record,
-}: {
-  o1Enabled: boolean;
-  o1Record?: CustomerContextO1 | null;
-}) {
-  if (!o1Enabled) {
-    return (
-      <Card variant="muted" padding={3} data-testid="o1-panel-locked">
-        <HStack justify="between" align="center" wrap="wrap" gap={2}>
-          <Text type="supporting" color="secondary">
-            <Text weight="semibold" color="primary">
-              Hồ sơ khách hàng (O1):
-            </Text>{" "}
-            Không đính kèm bản ghi CRM
-          </Text>
-          <Token label="Phạm vi chuẩn" size="sm" />
-        </HStack>
-      </Card>
-    );
-  }
+function formatBoolTelemetry(val: boolean | null | undefined): string {
+  if (val === null || val === undefined) return UNAVAILABLE_LABEL;
+  return val ? "Có (true)" : "Không (false)";
+}
 
+function formatStageTimings(timings: Record<string, number> | null | undefined): string {
+  if (!timings || Object.keys(timings).length === 0) return UNAVAILABLE_LABEL;
+  return Object.entries(timings)
+    .map(([stage, ms]) => `${stage}: ${Math.round(ms)}ms`)
+    .join(" · ");
+}
+
+function formatCostVnd(cost: number | null | undefined): string {
+  if (cost === null || cost === undefined || !Number.isFinite(cost)) return UNAVAILABLE_LABEL;
+  return `${cost.toLocaleString("vi-VN", { maximumFractionDigits: 2 })} ₫`;
+}
+
+// ---------------------------------------------------------------------------
+// Option O1 Compact Strip (ONLY rendered when Option O1 is actually ON)
+// ---------------------------------------------------------------------------
+function O1CompactStrip({ o1Record }: { o1Record?: CustomerContextO1 | null }) {
   return (
     <Card variant="green" padding={3} data-testid="o1-panel-active">
       <VStack gap={2}>
@@ -270,12 +278,8 @@ function Layer1GuidanceSummary({
   pkg: AnswerPackage;
   o1Enabled: boolean;
 }) {
-  const { showToast } = useToast();
-  const [copying, setCopying] = useState(false);
-
   const displayKey = resolveDisplayStatus(pkg);
   const statusMeta = DISPLAY_STATUS_META[displayKey];
-  const dims = parseScopeDimensions(pkg);
   const normalizedGuidance = normalizeVi(pkg.guidance_text);
   const wordCount =
     pkg.guidance_word_count != null && pkg.guidance_word_count > 0
@@ -288,31 +292,6 @@ function Layer1GuidanceSummary({
     ? normalizeVi(pkg.uncertainty_note)
     : resolveDefaultConfidenceNote(pkg);
   const isHoldState = pkg.status === "hold" || pkg.status === "hold_and_refer";
-  const isStale = pkg.status === "stale";
-
-  async function handleCopyInternalSummary() {
-    if (copying || isStale) return;
-    const text = buildInternalCopyText(pkg);
-    if (!text) return;
-    setCopying(true);
-    try {
-      if (!navigator.clipboard?.writeText) {
-        throw new Error("Trình duyệt không hỗ trợ sao chép nhanh.");
-      }
-      await navigator.clipboard.writeText(text);
-      showToast({
-        message: "Đã sao chép bản tóm tắt tham khảo nội bộ.",
-        tone: "success",
-      });
-    } catch {
-      showToast({
-        message: "Không thể sao chép tự động. Vui lòng chọn và sao chép thủ công.",
-        tone: "error",
-      });
-    } finally {
-      setCopying(false);
-    }
-  }
 
   return (
     <Card padding={4} aria-label="Lớp 1: Tóm tắt hướng dẫn">
@@ -327,39 +306,23 @@ function Layer1GuidanceSummary({
             />
           </HStack>
 
-          {!isStale && (
-            <Button
-              label={copying ? "Đang sao chép..." : "Sao chép tham khảo nội bộ"}
-              variant="secondary"
-              size="sm"
-              icon={<Icon icon="copy" size="sm" />}
-              isDisabled={copying}
-              data-testid="copy-internal-summary"
-              onClick={() => void handleCopyInternalSummary()}
-            />
-          )}
+          <HStack wrap="wrap" align="center" gap={1.5}>
+            <Token label={`Hiệu lực: ${formatVnDate(pkg.governing_date)} (VN)`} size="sm" />
+            {pkg.is_historical && <StatusBadge tone="crit" label="Tra cứu lịch sử" dot={false} />}
+            {pkg.is_future_preview && (
+              <StatusBadge tone="warn" label="Xem trước hiệu lực" dot={false} />
+            )}
+            {pkg.snapshot_age_hours != null && (
+              <StatusBadge
+                tone={pkg.snapshot_age_hours > 25 ? "err" : "ok"}
+                label={`Dữ liệu ${pkg.snapshot_age_hours}h${pkg.snapshot_age_hours > 25 ? " (>25h)" : ""}`}
+                dot={false}
+              />
+            )}
+          </HStack>
         </HStack>
 
-        <HStack wrap="wrap" align="center" gap={1.5}>
-          <Token label={`Ngày áp dụng: ${formatVnDate(pkg.governing_date)} (VN)`} size="sm" />
-          <Token label={`Mã ca: ${pkg.task_id}`} size="sm" />
-          <Token label={`Mã KQ: ${pkg.answer_id}`} size="sm" />
-          {pkg.is_historical && <StatusBadge tone="crit" label="Tra cứu lịch sử" dot={false} />}
-          {pkg.is_future_preview && (
-            <StatusBadge tone="warn" label="Xem trước hiệu lực" dot={false} />
-          )}
-          {pkg.snapshot_age_hours != null && (
-            <StatusBadge
-              tone={pkg.snapshot_age_hours > 25 ? "err" : "ok"}
-              label={`Dữ liệu ${pkg.snapshot_age_hours} giờ trước${
-                pkg.snapshot_age_hours > 25 ? " (>25h)" : ""
-              }`}
-              dot={false}
-            />
-          )}
-        </HStack>
-
-        <O1CompactStrip o1Enabled={o1Enabled} o1Record={pkg.o1_record} />
+        {o1Enabled && <O1CompactStrip o1Record={pkg.o1_record} />}
 
         {pkg.status === "stale" && (
           <Banner
@@ -397,25 +360,6 @@ function Layer1GuidanceSummary({
           />
         )}
 
-        <Blockquote>{normalizeVi(pkg.original_question)}</Blockquote>
-
-        <HStack wrap="wrap" gap={1.5} aria-label="Phạm vi áp dụng 6 chiều">
-          {SCOPE_DIMENSION_KEYS.map((key) => {
-            const rawVal = dims[key] ?? "unspecified";
-            const isMatched = rawVal !== "unspecified";
-            const dimLabel = SCOPE_DIMENSION_LABELS_VI[key] ?? key;
-            const valLabel = formatScopeValueVi(rawVal);
-            return (
-              <Token
-                key={key}
-                label={`${dimLabel}: ${valLabel}`}
-                size="sm"
-                color={isMatched ? "default" : "red"}
-              />
-            );
-          })}
-        </HStack>
-
         <VStack gap={2}>
           <HStack justify="between" align="center" wrap="wrap" gap={2}>
             <Text type="label" weight="semibold" color="secondary">
@@ -449,25 +393,19 @@ function Layer1GuidanceSummary({
           </Card>
         </VStack>
 
-        <Divider />
-
-        <Grid columns={{ minWidth: 220 }} gap={2}>
-          <Card variant="muted" padding={3} data-testid="confidence-note">
-            <Text type="supporting" color="secondary">
-              <Text weight="semibold" color="primary">
-                Độ tin cậy:
-              </Text>{" "}
-              {confidenceText}
-            </Text>
-          </Card>
-
-          <Card variant="blue" padding={3}>
-            <Text type="supporting">
-              <Text weight="semibold">Tuyến chuyển xử lý:</Text>{" "}
-              {formatReferralTarget(pkg.referral_target)}
-            </Text>
-          </Card>
-        </Grid>
+        <HStack justify="between" align="center" wrap="wrap" gap={2} data-testid="confidence-note">
+          <Text type="supporting" color="secondary">
+            <Text weight="semibold" color="primary">
+              Độ tin cậy:
+            </Text>{" "}
+            {confidenceText}
+          </Text>
+          <Token
+            label={`Tuyến xử lý: ${formatReferralTarget(pkg.referral_target)}`}
+            size="sm"
+            color={pkg.referral_target ? "blue" : "default"}
+          />
+        </HStack>
 
         {pkg.missing_facts.length > 0 && (
           <Banner
@@ -639,7 +577,7 @@ function Layer2CriticalFields({
 }
 
 // ---------------------------------------------------------------------------
-// Layer 3: Trích dẫn nguyên văn liên kết
+// Layer 3: Trích dẫn nguyên văn liên kết (Scannable Cards -> EvidenceDrawer)
 // ---------------------------------------------------------------------------
 const CitationCard = memo(function CitationCard({
   cit,
@@ -659,13 +597,14 @@ const CitationCard = memo(function CitationCard({
   return (
     <Card variant="muted" padding={3}>
       <VStack gap={2}>
-        <HStack justify="between" align="start" wrap="wrap" gap={2}>
+        <HStack justify="between" align="center" wrap="wrap" gap={2}>
           <HStack align="center" gap={1.5}>
             <Code>[{index + 1}]</Code>
             <Text weight="semibold">{normalizeVi(cit.title)}</Text>
+            <Token label={`${normalizeVi(cit.clause_ref)} · tr.${cit.page_number}`} size="sm" />
           </HStack>
 
-          <HStack align="center" gap={2}>
+          <HStack align="center" gap={1}>
             {onOpenEvidence && (
               <Button
                 label="Xem chứng cứ"
@@ -675,28 +614,27 @@ const CitationCard = memo(function CitationCard({
                 onClick={() => onOpenEvidence(cit.passage_id, cit.quoted_text)}
               />
             )}
-            <Link href={viewerHref} isStandalone>
-              Mở toàn trang →
-            </Link>
+            <IconButton
+              icon={<Icon icon="externalLink" size="sm" />}
+              variant="ghost"
+              size="sm"
+              href={viewerHref}
+              label={`Mở toàn trang ${normalizeVi(cit.title)} trong Kho nguồn`}
+              tooltip="Mở toàn trang trong Kho nguồn"
+            />
           </HStack>
         </HStack>
 
         <HStack wrap="wrap" gap={1.5}>
           <Token label={cit.document_id} size="sm" />
           <Token label={`v:${cit.document_version_id}`} size="sm" />
-          <Token label={`${normalizeVi(cit.clause_ref)} · tr.${cit.page_number}`} size="sm" />
           <Token
             label={`Hiệu lực: ${
               cit.effective_date ? formatVnDate(cit.effective_date) : "Theo ngày áp dụng"
             }`}
             size="sm"
           />
-          <Token
-            label={`Chủ sở hữu: ${
-              cit.owner ? normalizeVi(cit.owner) : "Chủ sở hữu chính sách"
-            }`}
-            size="sm"
-          />
+          {cit.owner && <Token label={`Chủ sở hữu: ${normalizeVi(cit.owner)}`} size="sm" />}
         </HStack>
 
         {cit.quoted_text && <Blockquote>{normalizeVi(cit.quoted_text)}</Blockquote>}
@@ -785,19 +723,151 @@ function Layer3Citations({
 }
 
 // ---------------------------------------------------------------------------
-// KNW 01 Flag Panel & Inline Referral Bar
+// Collapsible Technical Metadata & 9 X-CKPA-* Telemetry Headers Strip
 // ---------------------------------------------------------------------------
-function ActionFooterBar({
+function TelemetryMetadataCollapsible({
+  pkg,
+  o1Enabled,
+}: {
+  pkg: AnswerPackage;
+  o1Enabled: boolean;
+}) {
+  const dims = parseScopeDimensions(pkg);
+  const telemetry: AnswerTelemetry | undefined = pkg.telemetry;
+
+  return (
+    <Card variant="muted" padding={3}>
+      <Collapsible
+        defaultIsOpen={false}
+        data-testid="answer-telemetry-collapsible"
+        trigger={
+          <HStack align="center" wrap="wrap" gap={2}>
+            <Text type="supporting" weight="semibold">
+              Thông số kỹ thuật & Telemetry (X-CKPA-*)
+            </Text>
+            <Code color="secondary">{pkg.task_id}</Code>
+            {telemetry?.prompt_version && <Token label={telemetry.prompt_version} size="sm" />}
+            {telemetry?.silent_truncation === true && (
+              <StatusBadge tone="warn" label="Cắt ngắn nguồn" dot={false} />
+            )}
+          </HStack>
+        }
+      >
+        <VStack gap={3}>
+          <Divider />
+
+          <HStack wrap="wrap" align="center" gap={1.5} aria-label="Phạm vi áp dụng 6 chiều">
+            <Text type="supporting" weight="semibold" color="secondary">
+              Phạm vi 6 chiều:
+            </Text>
+            {SCOPE_DIMENSION_KEYS.map((key) => {
+              const rawVal = dims[key] ?? "unspecified";
+              const isMatched = rawVal !== "unspecified";
+              const dimLabel = SCOPE_DIMENSION_LABELS_VI[key] ?? key;
+              const valLabel = formatScopeValueVi(rawVal);
+              return (
+                <Token
+                  key={key}
+                  label={`${dimLabel}: ${valLabel}`}
+                  size="sm"
+                  color={isMatched ? "default" : "red"}
+                />
+              );
+            })}
+          </HStack>
+
+          {!o1Enabled && (
+            <HStack align="center" gap={1.5}>
+              <Text type="supporting" color="secondary">
+                Hồ sơ khách hàng (Option O1): Đang tắt (Phạm vi chuẩn · 0 hồ sơ CRM)
+              </Text>
+              <InfoTip
+                label="Giải thích chế độ Phạm vi chuẩn Base Scope"
+                content="Ở Phạm vi chuẩn (Base Scope), hệ thống không nhập hoặc đính kèm hồ sơ khách hàng từ CRM. Thẻ O1 chỉ hiển thị khi Option O1 được kích hoạt có kiểm soát."
+              />
+            </HStack>
+          )}
+
+          <MetadataList columns={2} label={{ position: "top" }}>
+            <MetadataListItem label="Mã ca / Mã kết quả">
+              <Code>
+                {pkg.task_id} · {pkg.answer_id}
+              </Code>
+            </MetadataListItem>
+            <MetadataListItem label="X-Request-ID / Lượt gọi LLM">
+              <Code>
+                {telemetry?.request_id ?? UNAVAILABLE_LABEL} · {pkg.llm_calls_used} lượt
+              </Code>
+            </MetadataListItem>
+            <MetadataListItem label="X-CKPA-Input-Tokens">
+              <Code>
+                {telemetry?.input_tokens != null
+                  ? telemetry.input_tokens.toLocaleString("vi-VN")
+                  : UNAVAILABLE_LABEL}
+              </Code>
+            </MetadataListItem>
+            <MetadataListItem label="X-CKPA-Output-Tokens">
+              <Code>
+                {telemetry?.output_tokens != null
+                  ? telemetry.output_tokens.toLocaleString("vi-VN")
+                  : UNAVAILABLE_LABEL}
+              </Code>
+            </MetadataListItem>
+            <MetadataListItem label="X-CKPA-Estimated-Cost-Vnd">
+              <Code>{formatCostVnd(telemetry?.estimated_cost_vnd)}</Code>
+            </MetadataListItem>
+            <MetadataListItem label="X-CKPA-Prompt-Version">
+              <Code>{telemetry?.prompt_version ?? UNAVAILABLE_LABEL}</Code>
+            </MetadataListItem>
+            <MetadataListItem label="X-CKPA-Guidance-Length-Status">
+              <Code>{telemetry?.guidance_length_status ?? UNAVAILABLE_LABEL}</Code>
+            </MetadataListItem>
+            <MetadataListItem label="X-CKPA-Silent-Truncation">
+              <Code>{formatBoolTelemetry(telemetry?.silent_truncation)}</Code>
+            </MetadataListItem>
+            <MetadataListItem label="X-CKPA-Repair-Attempted">
+              <Code>{formatBoolTelemetry(telemetry?.repair_attempted)}</Code>
+            </MetadataListItem>
+            <MetadataListItem label="X-CKPA-Dropped-Passages">
+              <Code>
+                {telemetry
+                  ? telemetry.dropped_passages.length > 0
+                    ? telemetry.dropped_passages.join(", ")
+                    : "0"
+                  : UNAVAILABLE_LABEL}
+              </Code>
+            </MetadataListItem>
+            <MetadataListItem label="X-CKPA-Stage-Timings-Ms">
+              <Code>{formatStageTimings(telemetry?.stage_timings_ms)}</Code>
+            </MetadataListItem>
+          </MetadataList>
+        </VStack>
+      </Collapsible>
+    </Card>
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Compact Icon Action Bar + Expandable KNW 01 Flag Panel
+// ---------------------------------------------------------------------------
+function CompactActionBar({
   pkg,
   onFlag,
   onReferral,
+  onRegenerate,
   referralSubmitting,
+  regenerating,
 }: {
   pkg: AnswerPackage;
   onFlag: (reason: FeedbackReason, comment: string) => Promise<void>;
   onReferral?: () => Promise<void>;
+  onRegenerate?: () => void;
   referralSubmitting?: boolean;
+  regenerating?: boolean;
 }) {
+  const { showToast } = useToast();
+  const [copied, setCopied] = useState(false);
+  const [copying, setCopying] = useState(false);
   const [flagOpen, setFlagOpen] = useState(false);
   const [reason, setReason] = useState<FeedbackReason>("missing_exception");
   const [comment, setComment] = useState("");
@@ -807,11 +877,19 @@ function ActionFooterBar({
 
   const flagBusyRef = useRef(false);
   const referralBusyRef = useRef(false);
+  const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
+    };
+  }, []);
 
   useEffect(() => {
     setFlagOpen(false);
     setComment("");
     setFlagError(null);
+    setCopied(false);
   }, [pkg.answer_id]);
 
   useEffect(() => {
@@ -826,6 +904,37 @@ function ActionFooterBar({
     window.addEventListener("keydown", handleKeyDown);
     return () => window.removeEventListener("keydown", handleKeyDown);
   }, [flagOpen]);
+
+  const isStale = pkg.status === "stale";
+  const isReferralBusy = Boolean(referralSubmitting) || localReferralBusy;
+  const flagPiiHits = comment.trim() ? detectSuspectedPii(comment) : [];
+
+  async function handleCopyInternalSummary() {
+    if (copying || isStale) return;
+    const text = buildInternalCopyText(pkg);
+    if (!text) return;
+    setCopying(true);
+    try {
+      if (!navigator.clipboard?.writeText) {
+        throw new Error("Trình duyệt không hỗ trợ sao chép nhanh.");
+      }
+      await navigator.clipboard.writeText(text);
+      setCopied(true);
+      if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
+      copyTimerRef.current = setTimeout(() => setCopied(false), 2000);
+      showToast({
+        message: "Đã sao chép bản tóm tắt tham khảo nội bộ.",
+        tone: "success",
+      });
+    } catch {
+      showToast({
+        message: "Không thể sao chép tự động. Vui lòng chọn và sao chép thủ công.",
+        tone: "error",
+      });
+    } finally {
+      setCopying(false);
+    }
+  }
 
   async function handleSubmitFlag() {
     if (flagBusyRef.current) return;
@@ -861,57 +970,85 @@ function ActionFooterBar({
     }
   }
 
-  const isReferralBusy = Boolean(referralSubmitting) || localReferralBusy;
-  const flagPiiHits = comment.trim() ? detectSuspectedPii(comment) : [];
-
   return (
-    <Card padding={4} aria-label="Phản hồi và chuyển xử lý nội bộ">
-      <VStack gap={3}>
-        <HStack justify="between" align="center" wrap="wrap" gap={3}>
-          <VStack gap={0.5}>
-            <Text weight="semibold">Cần bổ sung ngoại lệ hoặc chuyển đầu mối xử lý?</Text>
-            <Text type="supporting" color="secondary">
-              Gửi góp ý tới Quản lý tri thức hoặc tạo phiếu chuyển tuyến ngay từ ca này.
-            </Text>
-          </VStack>
-
-          <HStack align="center" wrap="wrap" gap={2}>
-            <Button
-              label={flagOpen ? "Đóng báo lỗi (Esc)" : "Báo lỗi nội dung"}
-              variant="secondary"
+    <VStack gap={2} aria-label="Thao tác nhanh trên câu trả lời">
+      <HStack justify="between" align="center" wrap="wrap" gap={2}>
+        <HStack align="center" gap={1}>
+          {!isStale && (
+            <IconButton
+              icon={<Icon icon={copied ? "checkDouble" : "copy"} size="sm" />}
+              variant="ghost"
               size="sm"
-              data-testid="knw01-flag-button"
-              aria-expanded={flagOpen}
-              onClick={() => {
-                setFlagOpen((prev) => !prev);
-                setFlagError(null);
-              }}
+              label="Sao chép tóm tắt tham khảo nội bộ"
+              tooltip={copied ? "Đã sao chép" : "Sao chép tóm tắt tham khảo nội bộ"}
+              isDisabled={copying}
+              data-testid="copy-internal-summary"
+              onClick={() => void handleCopyInternalSummary()}
             />
+          )}
 
-            {onReferral && (
-              <Button
-                label={
-                  isReferralBusy
-                    ? "Đang tạo phiếu..."
-                    : `Chuyển ${formatReferralTarget(pkg.referral_target ?? "policy_owner")}`
-                }
-                variant="primary"
-                size="sm"
-                data-testid="inline-referral-button"
-                isLoading={isReferralBusy}
-                isDisabled={isReferralBusy}
-                onClick={() => void handleReferralClick()}
-              />
-            )}
-          </HStack>
+          <IconButton
+            icon={<Icon icon={FlagIcon} size="sm" />}
+            variant={flagOpen ? "secondary" : "ghost"}
+            size="sm"
+            label={flagOpen ? "Đóng báo lỗi nội dung (Esc)" : "Báo lỗi nội dung (KNW 01)"}
+            tooltip={flagOpen ? "Đóng báo lỗi (Esc)" : "Báo lỗi nội dung (KNW 01)"}
+            data-testid="knw01-flag-button"
+            onClick={() => {
+              setFlagOpen((prev) => !prev);
+              setFlagError(null);
+            }}
+          />
+
+          {onReferral && (
+            <IconButton
+              icon={<Icon icon={SendIcon} size="sm" />}
+              variant="ghost"
+              size="sm"
+              label={`Chuyển xử lý tới ${formatReferralTarget(pkg.referral_target ?? "policy_owner")}`}
+              tooltip={`Chuyển xử lý (${formatReferralTarget(pkg.referral_target ?? "policy_owner")})`}
+              isLoading={isReferralBusy}
+              isDisabled={isReferralBusy}
+              data-testid="inline-referral-button"
+              onClick={() => void handleReferralClick()}
+            />
+          )}
+
+          {onRegenerate && (
+            <IconButton
+              icon={<Icon icon={RefreshIcon} size="sm" />}
+              variant="ghost"
+              size="sm"
+              label="Tạo lại câu trả lời với nguồn mới nhất"
+              tooltip="Tạo lại câu trả lời với nguồn mới nhất"
+              isLoading={Boolean(regenerating)}
+              isDisabled={Boolean(regenerating)}
+              data-testid="inline-regenerate-button"
+              onClick={onRegenerate}
+            />
+          )}
         </HStack>
 
-        {flagOpen && (
+        <HStack align="center" gap={1.5} aria-label="Lưu ý sử dụng nội bộ">
+          <Text type="supporting" color="secondary">
+            Chỉ dẫn nội bộ SongNhat — không gửi trực tiếp cho khách hàng.
+          </Text>
+          <InfoTip
+            label="Chi tiết quy định sử dụng nội bộ (KNW 02)"
+            content={
+              normalizeVi(pkg.internal_use_warning).trim() ||
+              "Tài liệu nội bộ SongNhat. Không gửi trực tiếp cho khách hàng; kiểm tra nguồn hiệu lực và thẩm quyền trước khi thực thi."
+            }
+          />
+        </HStack>
+      </HStack>
+
+      {flagOpen && (
+        <Card padding={3} aria-label="Biểu mẫu báo lỗi nội dung KNW 01">
           <VStack gap={3}>
-            <Divider />
             <Grid columns={{ minWidth: 220 }} gap={3}>
               <Selector
-                label="Lý do phản hồi"
+                label="Lý do phản hồi (KNW 01)"
                 options={KNW01_FLAG_OPTIONS}
                 value={reason}
                 isDisabled={sendingFlag}
@@ -972,9 +1109,9 @@ function ActionFooterBar({
               />
             </HStack>
           </VStack>
-        )}
-      </VStack>
-    </Card>
+        </Card>
+      )}
+    </VStack>
   );
 }
 
@@ -985,7 +1122,9 @@ export interface AnswerPackageRendererProps {
   pkg: AnswerPackage;
   onKNW01Flag: (reason: FeedbackReason, comment: string) => Promise<void>;
   onReferral?: () => Promise<void>;
+  onRegenerate?: () => void;
   referralSubmitting?: boolean;
+  regenerating?: boolean;
   onOpenEvidence?: (passageId: string, quotedText?: string) => void;
   /** Override to force-display O1 state; defaults to pkg.o1_enabled */
   showO1?: boolean;
@@ -995,14 +1134,16 @@ const AnswerPackageRenderer = memo(function AnswerPackageRenderer({
   pkg,
   onKNW01Flag,
   onReferral,
+  onRegenerate,
   referralSubmitting = false,
+  regenerating = false,
   onOpenEvidence,
   showO1,
 }: AnswerPackageRendererProps) {
   const o1Enabled = showO1 ?? Boolean(pkg.o1_enabled || pkg.o1_record);
 
   return (
-    <VStack as="article" gap={4} aria-label="Chi tiết câu trả lời">
+    <VStack as="article" gap={3} aria-label="Chi tiết câu trả lời">
       <Layer1GuidanceSummary pkg={pkg} o1Enabled={o1Enabled} />
 
       <Layer2CriticalFields
@@ -1019,21 +1160,16 @@ const AnswerPackageRenderer = memo(function AnswerPackageRenderer({
         onOpenEvidence={onOpenEvidence}
       />
 
-      <ActionFooterBar
+      <CompactActionBar
         pkg={pkg}
         onFlag={onKNW01Flag}
         onReferral={onReferral}
+        onRegenerate={onRegenerate}
         referralSubmitting={referralSubmitting}
+        regenerating={regenerating}
       />
 
-      <Banner
-        status="warning"
-        collapsible={false}
-        role="note"
-        aria-label="Lưu ý sử dụng nội bộ"
-        title="Lưu ý sử dụng nội bộ"
-        description={normalizeVi(pkg.internal_use_warning)}
-      />
+      <TelemetryMetadataCollapsible pkg={pkg} o1Enabled={o1Enabled} />
     </VStack>
   );
 });

@@ -1,19 +1,21 @@
 "use client";
 
-import { useEffect, useRef, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 
 import { Banner } from "@astryxdesign/core/Banner";
-import { Button } from "@astryxdesign/core/Button";
 import { Card } from "@astryxdesign/core/Card";
 import { Code } from "@astryxdesign/core/Code";
 import { Drawer, DrawerHeader } from "@astryxdesign/core/Drawer";
 import { Heading } from "@astryxdesign/core/Heading";
 import { HStack } from "@astryxdesign/core/HStack";
-import { Layout, LayoutContent, LayoutFooter } from "@astryxdesign/core/Layout";
+import { Icon } from "@astryxdesign/core/Icon";
+import { IconButton } from "@astryxdesign/core/IconButton";
+import { Layout, LayoutContent } from "@astryxdesign/core/Layout";
 import { MetadataList, MetadataListItem } from "@astryxdesign/core/MetadataList";
 import { Text } from "@astryxdesign/core/Text";
 import { Token } from "@astryxdesign/core/Token";
 import { VStack } from "@astryxdesign/core/VStack";
+import { useStaleRevalidation, type RevalidationContext } from "../hooks/useStaleRevalidation";
 import { ApiError, formatApiError, getPassageById } from "../lib/api";
 import {
   formatScopeValueVi,
@@ -25,8 +27,7 @@ import {
 import type { PassageSummary } from "../types/answer";
 import { SkeletonCard } from "./ui/Skeleton";
 import { StatusBadge } from "./ui/StatusBadge";
-
-const ACTIVE_VIEW_REFRESH_INTERVAL_MS = 60_000;
+import { useToast } from "./ui/ToastProvider";
 
 export interface EvidenceDrawerProps {
   passageId: string | null;
@@ -125,7 +126,8 @@ function renderHighlightedContent(
 
 /**
  * Accessible slide-over drawer built on Astryx Drawer for inspecting a cited policy passage
- * with safe verbatim quote highlighting and INV-06 fail-closed revalidation.
+ * with header icon actions (copy + open full page), safe verbatim quote highlighting,
+ * and shared INV-06 fail-closed revalidation.
  */
 export default function EvidenceDrawer({
   passageId,
@@ -133,13 +135,22 @@ export default function EvidenceDrawer({
   allowHistorical = false,
   onClose,
 }: EvidenceDrawerProps) {
+  const { showToast } = useToast();
   const [passage, setPassage] = useState<PassageSummary | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [terminalFailure, setTerminalFailure] = useState(false);
+  const [copied, setCopied] = useState(false);
   const firstMarkRef = useRef<HTMLElement | null>(null);
+  const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const isOpen = Boolean(passageId);
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
+    };
+  }, []);
 
   useEffect(() => {
     if (!passageId) {
@@ -147,6 +158,7 @@ export default function EvidenceDrawer({
       setError(null);
       setLoading(false);
       setTerminalFailure(false);
+      setCopied(false);
       return;
     }
 
@@ -155,6 +167,7 @@ export default function EvidenceDrawer({
     setError(null);
     setPassage(null);
     setTerminalFailure(false);
+    setCopied(false);
 
     getPassageById(passageId, allowHistorical)
       .then((data) => {
@@ -203,14 +216,12 @@ export default function EvidenceDrawer({
   }, [passageId, allowHistorical]);
 
   // INV-06 active-view revalidation while drawer stays open (60s + focus + visibilitychange).
-  useEffect(() => {
-    if (!isOpen || !passageId || terminalFailure) return;
-    let cancelled = false;
-
-    const revalidate = async () => {
+  const handleRevalidate = useCallback(
+    async (ctx: RevalidationContext) => {
+      if (!passageId) return;
       try {
         const latest = await getPassageById(passageId, allowHistorical);
-        if (cancelled) return;
+        if (ctx.isCancelled()) return;
         if (latest.status === "withdrawn" || latest.is_tombstoned) {
           setPassage(null);
           setTerminalFailure(true);
@@ -222,7 +233,7 @@ export default function EvidenceDrawer({
         setPassage(latest);
         setError(null);
       } catch (err: unknown) {
-        if (cancelled) return;
+        if (ctx.isCancelled()) return;
         setPassage(null);
         if (err instanceof ApiError) {
           if (err.status === 409) {
@@ -249,25 +260,14 @@ export default function EvidenceDrawer({
           )
         );
       }
-    };
+    },
+    [passageId, allowHistorical]
+  );
 
-    const onFocus = () => void revalidate();
-    const onVisibilityChange = () => {
-      if (document.visibilityState === "visible") {
-        void revalidate();
-      }
-    };
-    const intervalId = window.setInterval(() => void revalidate(), ACTIVE_VIEW_REFRESH_INTERVAL_MS);
-    window.addEventListener("focus", onFocus);
-    document.addEventListener("visibilitychange", onVisibilityChange);
-
-    return () => {
-      cancelled = true;
-      window.clearInterval(intervalId);
-      window.removeEventListener("focus", onFocus);
-      document.removeEventListener("visibilitychange", onVisibilityChange);
-    };
-  }, [isOpen, passageId, allowHistorical, terminalFailure]);
+  useStaleRevalidation({
+    enabled: Boolean(isOpen && passageId && !terminalFailure),
+    onRevalidate: handleRevalidate,
+  });
 
   // Auto-scroll the first highlighted quote span into center view.
   useEffect(() => {
@@ -283,12 +283,44 @@ export default function EvidenceDrawer({
     });
   }, [passage, highlightText]);
 
+  const hasValidPassage = Boolean(
+    passage && passage.status !== "withdrawn" && !passage.is_tombstoned
+  );
   const lifecycleMeta = passage ? LIFECYCLE_STATUS_META[passage.status] : null;
   const fullEvidenceHref = passageId
     ? `/evidence?passage_id=${encodeURIComponent(passageId)}${
         allowHistorical ? "&allow_historical=true" : ""
       }`
     : "/evidence";
+
+  async function handleCopyCitation() {
+    if (!passage || !hasValidPassage) return;
+    const citationText = [
+      `${normalizeVi(passage.title)} (${normalizeVi(passage.clause_ref)}, trang ${passage.page_number})`,
+      `Mã: ${passage.document_id} · v:${passage.document_version_id} · ${passage.passage_id}`,
+      "",
+      normalizeVi(passage.content),
+    ].join("\n");
+
+    try {
+      if (!navigator.clipboard?.writeText) {
+        throw new Error("Trình duyệt không hỗ trợ sao chép nhanh.");
+      }
+      await navigator.clipboard.writeText(citationText);
+      setCopied(true);
+      if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
+      copyTimerRef.current = setTimeout(() => setCopied(false), 2000);
+      showToast({
+        tone: "success",
+        message: "Đã sao chép nội dung trích dẫn nguồn.",
+      });
+    } catch {
+      showToast({
+        tone: "error",
+        message: "Không thể sao chép tự động. Vui lòng chọn và sao chép thủ công.",
+      });
+    }
+  }
 
   return (
     <Drawer
@@ -305,7 +337,31 @@ export default function EvidenceDrawer({
         header={
           <DrawerHeader
             title="Xem nhanh chứng cứ gốc"
+            subtitle={passageId ? <Code color="secondary">{passageId}</Code> : undefined}
             hasDivider
+            endContent={
+              <HStack align="center" gap={1}>
+                <IconButton
+                  icon={<Icon icon={copied ? "checkDouble" : "copy"} size="sm" />}
+                  variant="ghost"
+                  size="sm"
+                  label="Sao chép trích dẫn nguồn"
+                  tooltip={copied ? "Đã sao chép" : "Sao chép trích dẫn nguồn"}
+                  isDisabled={!hasValidPassage}
+                  data-testid="evidence-drawer-copy"
+                  onClick={() => void handleCopyCitation()}
+                />
+                <IconButton
+                  icon={<Icon icon="externalLink" size="sm" />}
+                  variant="ghost"
+                  size="sm"
+                  href={fullEvidenceHref}
+                  label="Mở toàn trang trong Kho nguồn"
+                  tooltip="Mở toàn trang trong Kho nguồn"
+                  data-testid="evidence-drawer-open-full"
+                />
+              </HStack>
+            }
             onOpenChange={(nextOpen) => {
               if (!nextOpen) onClose();
             }}
@@ -330,7 +386,7 @@ export default function EvidenceDrawer({
                 />
               )}
 
-              {passage && passage.status !== "withdrawn" && !passage.is_tombstoned && (
+              {hasValidPassage && passage && (
                 <VStack gap={4}>
                   <HStack justify="between" align="start" wrap="wrap" gap={2}>
                     <Heading level={3}>{normalizeVi(passage.title)}</Heading>
@@ -380,14 +436,6 @@ export default function EvidenceDrawer({
               )}
             </VStack>
           </LayoutContent>
-        }
-        footer={
-          <LayoutFooter hasDivider padding={4}>
-            <HStack justify="between" align="center" gap={2}>
-              <Code color="secondary">{passageId ?? ""}</Code>
-              <Button label="Mở toàn trang" variant="secondary" size="sm" href={fullEvidenceHref} />
-            </HStack>
-          </LayoutFooter>
         }
       />
     </Drawer>

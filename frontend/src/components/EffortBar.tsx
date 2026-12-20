@@ -6,12 +6,14 @@ import { Banner } from "@astryxdesign/core/Banner";
 import { Button } from "@astryxdesign/core/Button";
 import { Card } from "@astryxdesign/core/Card";
 import { Code } from "@astryxdesign/core/Code";
-import { Grid } from "@astryxdesign/core/Grid";
 import { HStack } from "@astryxdesign/core/HStack";
 import { Icon } from "@astryxdesign/core/Icon";
+import { IconButton } from "@astryxdesign/core/IconButton";
+import { Popover } from "@astryxdesign/core/Popover";
 import { StatusDot } from "@astryxdesign/core/StatusDot";
 import { Text } from "@astryxdesign/core/Text";
 import { TextInput } from "@astryxdesign/core/TextInput";
+import { Tooltip } from "@astryxdesign/core/Tooltip";
 import { VStack } from "@astryxdesign/core/VStack";
 import { createPilotEffortLog, formatApiError } from "../lib/api";
 import { detectSuspectedPii, formatDurationMmSs } from "../lib/format";
@@ -21,11 +23,18 @@ import { useToast } from "./ui/ToastProvider";
 
 const MAX_EFFORT_SECONDS = 7200;
 
-const OUTCOME_LABELS: Record<PilotEffortOutcome, string> = {
+const OUTCOME_FULL_LABELS: Record<PilotEffortOutcome, string> = {
   resolved: "Giải quyết được",
   needs_referral: "Cần chuyển Referral",
   manual_lookup_needed: "Phải tra tay thêm",
   unused_or_abandoned: "Chưa sử dụng",
+};
+
+const OUTCOME_SHORT_LABELS: Record<PilotEffortOutcome, string> = {
+  resolved: "Giải quyết",
+  needs_referral: "Chuyển xử lý",
+  manual_lookup_needed: "Tra tay thêm",
+  unused_or_abandoned: "Chưa dùng",
 };
 
 export interface EffortBarProps {
@@ -35,6 +44,7 @@ export interface EffortBarProps {
   verifySeconds: number;
   logged?: boolean;
   isStale?: boolean;
+  isIndependentEvaluator?: boolean;
   pilotArm?: PilotArm;
   onBeforeSubmit?: () => { lookupSeconds: number; verifySeconds: number };
   onLogged?: (item: PilotEffortLogItem) => void;
@@ -46,7 +56,10 @@ function clampSeconds(value: number): number {
   return Math.min(MAX_EFFORT_SECONDS, Math.max(0, Math.round(value)));
 }
 
-/** Compact pilot effort logging bar docked under the /chat answer workspace. */
+/**
+ * Compact single-row docked pilot effort pill bar under the /chat answer workspace.
+ * Preserves INV-06 stale guard and Principle V SoD guard for independent_evaluator.
+ */
 export function EffortBar({
   taskId,
   answerPackageId = null,
@@ -54,13 +67,13 @@ export function EffortBar({
   verifySeconds,
   logged = false,
   isStale = false,
+  isIndependentEvaluator = false,
   pilotArm = "arm_b_ckpa",
   onBeforeSubmit,
   onLogged,
   onResetCase,
 }: EffortBarProps) {
   const { showToast } = useToast();
-  const [extrasOpen, setExtrasOpen] = useState(false);
   const [reworkMinutes, setReworkMinutes] = useState("");
   const [note, setNote] = useState("");
   const [submitting, setSubmitting] = useState<PilotEffortOutcome | null>(null);
@@ -72,11 +85,29 @@ export function EffortBar({
     caseSeqRef.current += 1;
     submittingRef.current = false;
     setSavedLog(null);
-    setExtrasOpen(false);
     setReworkMinutes("");
     setNote("");
     setSubmitting(null);
   }, [taskId, answerPackageId]);
+
+  if (isIndependentEvaluator) {
+    return (
+      <Card
+        variant="muted"
+        padding={2}
+        aria-label="Phân tách nhiệm vụ đánh giá độc lập"
+        data-testid="effort-bar-sod-notice"
+      >
+        <HStack align="center" gap={2}>
+          <StatusDot variant="neutral" label="Phân tách nhiệm vụ SoD" />
+          <Text type="supporting" color="secondary">
+            Tài khoản Đánh giá độc lập (SoD): chỉ xem kết quả tra cứu, không ghi nhận nhật ký nỗ lực
+            ca.
+          </Text>
+        </HStack>
+      </Card>
+    );
+  }
 
   const piiHits = note.trim() ? detectSuspectedPii(note) : [];
   const hasPii = piiHits.length > 0;
@@ -85,6 +116,7 @@ export function EffortBar({
   const reworkInvalid =
     trimmedRework !== "" &&
     (!Number.isFinite(parsedRework) || parsedRework < 0 || parsedRework > 120);
+  const hasExtras = Boolean(trimmedRework || note.trim());
   const totalSeconds = clampSeconds(lookupSeconds) + clampSeconds(verifySeconds);
   const isSaved = Boolean(savedLog) || logged;
 
@@ -125,7 +157,7 @@ export function EffortBar({
       onLogged?.(saved);
       showToast({
         tone: "success",
-        message: `Đã ghi nhận ca (${OUTCOME_LABELS[outcome]}) · ${formatDurationMmSs(saved.total_seconds)}.`,
+        message: `Đã ghi nhận ca (${OUTCOME_FULL_LABELS[outcome]}) · ${formatDurationMmSs(saved.total_seconds)}.`,
       });
     } catch (err) {
       if (submitSeq !== caseSeqRef.current) return;
@@ -146,16 +178,16 @@ export function EffortBar({
     return (
       <Card
         variant="green"
-        padding={3}
+        padding={2}
         aria-label="Kết quả ghi nhận ca tra cứu"
         data-testid="effort-bar-saved"
       >
         <HStack justify="between" align="center" wrap="wrap" gap={2}>
           <HStack align="center" wrap="wrap" gap={2}>
             <Icon icon="success" color="success" size="sm" />
-            <Code>Đã ghi nhận ca · {formatDurationMmSs(displaySeconds)}</Code>
+            <Code>Đã ghi nhận · {formatDurationMmSs(displaySeconds)}</Code>
             {savedLog && (
-              <StatusBadge tone="ok" label={OUTCOME_LABELS[savedLog.outcome]} dot={false} />
+              <StatusBadge tone="ok" label={OUTCOME_FULL_LABELS[savedLog.outcome]} dot={false} />
             )}
           </HStack>
           {onResetCase && (
@@ -166,32 +198,154 @@ export function EffortBar({
     );
   }
 
+  const timerBreakdown = `Tra cứu ${formatDurationMmSs(lookupSeconds)} · Đối chiếu ${formatDurationMmSs(verifySeconds)}`;
+
   return (
     <Card
-      padding={4}
+      padding={2}
       aria-label="Ghi nhận thời lượng ca tra cứu"
       data-testid="effort-bar"
     >
-      <VStack gap={3}>
+      <VStack gap={2}>
         <HStack justify="between" align="center" wrap="wrap" gap={2}>
-          <VStack gap={0.5}>
-            <HStack align="center" gap={2}>
-              <StatusDot variant="accent" label="Đang tính giờ" isPulsing />
-              <Code>Đang tính giờ ca tra cứu · {formatDurationMmSs(totalSeconds)}</Code>
+          <Tooltip content={timerBreakdown}>
+            <HStack align="center" gap={1.5}>
+              <StatusDot variant="accent" label="Đang tính giờ ca tra cứu" isPulsing />
+              <Code>{formatDurationMmSs(totalSeconds)}</Code>
             </HStack>
-            <Text type="supporting" color="secondary" hasTabularNumbers>
-              Tra cứu {formatDurationMmSs(lookupSeconds)} · Đối chiếu{" "}
-              {formatDurationMmSs(verifySeconds)}
-            </Text>
-          </VStack>
+          </Tooltip>
 
-          <Button
-            label={extrasOpen ? "Ẩn ghi chú" : "Thêm thời gian tra tay / ghi chú"}
-            variant="ghost"
-            size="sm"
-            aria-expanded={extrasOpen}
-            onClick={() => setExtrasOpen((open) => !open)}
-          />
+          <HStack align="center" wrap="wrap" gap={1.5}>
+            <Button
+              label={submitting === "resolved" ? "Đang lưu..." : OUTCOME_SHORT_LABELS.resolved}
+              aria-label={OUTCOME_FULL_LABELS.resolved}
+              variant="primary"
+              size="sm"
+              isLoading={submitting === "resolved"}
+              isDisabled={Boolean(submitting) || hasPii || reworkInvalid || isStale}
+              tooltip={
+                isStale
+                  ? "Không thể ghi nhận giải quyết được khi câu trả lời đã hết hiệu lực."
+                  : OUTCOME_FULL_LABELS.resolved
+              }
+              onClick={() => void handleSubmit("resolved")}
+            />
+            <Button
+              label={
+                submitting === "needs_referral"
+                  ? "Đang lưu..."
+                  : OUTCOME_SHORT_LABELS.needs_referral
+              }
+              aria-label={OUTCOME_FULL_LABELS.needs_referral}
+              variant="secondary"
+              size="sm"
+              isLoading={submitting === "needs_referral"}
+              isDisabled={Boolean(submitting) || hasPii || reworkInvalid}
+              tooltip={OUTCOME_FULL_LABELS.needs_referral}
+              onClick={() => void handleSubmit("needs_referral")}
+            />
+            <Button
+              label={
+                submitting === "manual_lookup_needed"
+                  ? "Đang lưu..."
+                  : OUTCOME_SHORT_LABELS.manual_lookup_needed
+              }
+              aria-label={OUTCOME_FULL_LABELS.manual_lookup_needed}
+              variant="secondary"
+              size="sm"
+              isLoading={submitting === "manual_lookup_needed"}
+              isDisabled={Boolean(submitting) || hasPii || reworkInvalid}
+              tooltip={OUTCOME_FULL_LABELS.manual_lookup_needed}
+              onClick={() => void handleSubmit("manual_lookup_needed")}
+            />
+            <Button
+              label={
+                submitting === "unused_or_abandoned"
+                  ? "Đang lưu..."
+                  : OUTCOME_SHORT_LABELS.unused_or_abandoned
+              }
+              aria-label={OUTCOME_FULL_LABELS.unused_or_abandoned}
+              variant="ghost"
+              size="sm"
+              isLoading={submitting === "unused_or_abandoned"}
+              isDisabled={Boolean(submitting) || hasPii || reworkInvalid}
+              tooltip={OUTCOME_FULL_LABELS.unused_or_abandoned}
+              onClick={() => void handleSubmit("unused_or_abandoned")}
+            />
+
+            <Popover
+              label="Thêm thời gian tra tay và ghi chú ca tra cứu"
+              placement="above"
+              alignment="end"
+              presentation="adaptive"
+              width={360}
+              padding={4}
+              content={
+                <VStack gap={3}>
+                  <Text weight="semibold">Thời gian tra tay & ghi chú</Text>
+                  <Text type="supporting" color="secondary">
+                    {timerBreakdown}
+                  </Text>
+                  <TextInput
+                    label="Phút tra tay thêm (0–120)"
+                    inputMode="decimal"
+                    value={reworkMinutes}
+                    onChange={(val) => setReworkMinutes(val)}
+                    placeholder="0"
+                    isDisabled={Boolean(submitting)}
+                    status={
+                      reworkInvalid
+                        ? {
+                            type: "error",
+                            message: "Phải nằm trong khoảng 0 đến 120 phút.",
+                          }
+                        : undefined
+                    }
+                  />
+                  <TextInput
+                    label="Ghi chú ngắn (tối đa 300 ký tự)"
+                    value={note}
+                    onChange={(val) => setNote(val.slice(0, 300))}
+                    placeholder="Ví dụ: Đã đối chiếu lại điều khoản ngoại lệ..."
+                    isDisabled={Boolean(submitting)}
+                  />
+                  {reworkInvalid && (
+                    <Banner
+                      status="error"
+                      collapsible={false}
+                      role="alert"
+                      data-testid="effort-rework-error"
+                      title="Thời gian tra tay không hợp lệ"
+                      description="Thời gian tra tay thêm phải nằm trong khoảng từ 0 đến 120 phút."
+                    />
+                  )}
+                  {hasPii && (
+                    <Banner
+                      status="error"
+                      collapsible={false}
+                      role="alert"
+                      data-testid="effort-pii-warning"
+                      title={`Phát hiện thông tin nhạy cảm (${piiHits.join(", ")})`}
+                      description="Vui lòng xóa SĐT, email hoặc số CCCD/MST trong ghi chú trước khi lưu."
+                    />
+                  )}
+                </VStack>
+              }
+            >
+              <IconButton
+                icon={<Icon icon="moreHorizontal" size="sm" />}
+                variant={hasExtras || hasPii || reworkInvalid ? "secondary" : "ghost"}
+                size="sm"
+                label="Thêm thời gian tra tay và ghi chú"
+                tooltip={
+                  hasPii || reworkInvalid
+                    ? "Kiểm tra cảnh báo trong ghi chú / thời gian tra tay"
+                    : "Thêm thời gian tra tay & ghi chú"
+                }
+                data-testid="effort-extras-trigger"
+              />
+            </Popover>
+          </HStack>
         </HStack>
 
         {isStale && (
@@ -201,100 +355,18 @@ export function EffortBar({
             role="note"
             data-testid="effort-stale-notice"
             title="Câu trả lời đã hết hiệu lực"
-            description='Không thể ghi nhận kết quả "Giải quyết được". Hãy chọn kết quả phản ánh đúng thực tế xử lý hoặc tạo lại câu trả lời mới.'
+            description='Không thể ghi nhận "Giải quyết được". Hãy chọn kết quả thực tế hoặc tạo lại câu trả lời mới.'
           />
         )}
 
-        <HStack wrap="wrap" gap={2}>
-          <Button
-            label={submitting === "resolved" ? "Đang lưu..." : "Giải quyết được"}
-            variant="primary"
-            size="sm"
-            isLoading={submitting === "resolved"}
-            isDisabled={Boolean(submitting) || hasPii || reworkInvalid || isStale}
-            tooltip={
-              isStale
-                ? "Không thể ghi nhận giải quyết được khi câu trả lời đã hết hiệu lực."
-                : undefined
-            }
-            onClick={() => void handleSubmit("resolved")}
+        {hasPii && (
+          <Banner
+            status="error"
+            collapsible={false}
+            role="alert"
+            title={`Ghi chú chứa dữ liệu nhạy cảm (${piiHits.join(", ")})`}
+            description="Mở biểu tượng tùy chọn để xóa SĐT, email hoặc CCCD/MST trước khi lưu."
           />
-          <Button
-            label={submitting === "needs_referral" ? "Đang lưu..." : "Cần chuyển Referral"}
-            variant="secondary"
-            size="sm"
-            isLoading={submitting === "needs_referral"}
-            isDisabled={Boolean(submitting) || hasPii || reworkInvalid}
-            onClick={() => void handleSubmit("needs_referral")}
-          />
-          <Button
-            label={submitting === "manual_lookup_needed" ? "Đang lưu..." : "Phải tra tay thêm"}
-            variant="secondary"
-            size="sm"
-            isLoading={submitting === "manual_lookup_needed"}
-            isDisabled={Boolean(submitting) || hasPii || reworkInvalid}
-            onClick={() => void handleSubmit("manual_lookup_needed")}
-          />
-          <Button
-            label={submitting === "unused_or_abandoned" ? "Đang lưu..." : "Chưa sử dụng"}
-            variant="ghost"
-            size="sm"
-            isLoading={submitting === "unused_or_abandoned"}
-            isDisabled={Boolean(submitting) || hasPii || reworkInvalid}
-            onClick={() => void handleSubmit("unused_or_abandoned")}
-          />
-        </HStack>
-
-        {extrasOpen && (
-          <VStack gap={3}>
-            <Grid columns={{ minWidth: 220 }} gap={3}>
-              <TextInput
-                label="Phút tra tay thêm (0–120)"
-                inputMode="decimal"
-                value={reworkMinutes}
-                onChange={(val) => setReworkMinutes(val)}
-                placeholder="0"
-                isDisabled={Boolean(submitting)}
-                status={
-                  reworkInvalid
-                    ? {
-                        type: "error",
-                        message: "Phải nằm trong khoảng 0 đến 120 phút.",
-                      }
-                    : undefined
-                }
-              />
-              <TextInput
-                label="Ghi chú ngắn (tối đa 300 ký tự)"
-                value={note}
-                onChange={(val) => setNote(val.slice(0, 300))}
-                placeholder="Ví dụ: Đã đối chiếu lại điều khoản ngoại lệ..."
-                isDisabled={Boolean(submitting)}
-              />
-            </Grid>
-
-            {reworkInvalid && (
-              <Banner
-                status="error"
-                collapsible={false}
-                role="alert"
-                data-testid="effort-rework-error"
-                title="Thời gian tra tay không hợp lệ"
-                description="Thời gian tra tay thêm phải nằm trong khoảng từ 0 đến 120 phút."
-              />
-            )}
-
-            {hasPii && (
-              <Banner
-                status="error"
-                collapsible={false}
-                role="alert"
-                data-testid="effort-pii-warning"
-                title={`Phát hiện thông tin nhạy cảm (${piiHits.join(", ")})`}
-                description="Vui lòng xóa SĐT, email hoặc số CCCD/MST trong ghi chú trước khi lưu."
-              />
-            )}
-          </VStack>
         )}
       </VStack>
     </Card>
