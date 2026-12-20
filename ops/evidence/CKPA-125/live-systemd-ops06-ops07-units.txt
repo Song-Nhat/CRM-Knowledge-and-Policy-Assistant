@@ -1,0 +1,33 @@
+=== BACKUP_UNIT ===
+[Unit]
+Description=CKPA OPS 07 Daily PostgreSQL Backup (35-day retention)
+After=docker.service
+
+[Service]
+Type=oneshot
+User=azureuser
+ExecStart=/home/azureuser/ckpa-ops/run_daily_backup.sh
+=== PROBE_UNIT ===
+[Unit]
+Description=CKPA OPS 06 External HTTPS Uptime Probe (60s)
+After=network-online.target docker.service
+
+[Service]
+Type=oneshot
+User=azureuser
+ExecStart=/home/azureuser/ckpa-ops/run_ops06_probe.sh
+=== BACKUP_SCRIPT ===
+SCRIPT_PATH=/home/azureuser/ckpa-ops/run_daily_backup.sh
+#!/usr/bin/env bash
+set -euo pipefail
+cd /home/azureuser/ckpa
+set -a
+source .env
+set +a
+TS="$(TZ=Asia/Ho_Chi_Minh date +%Y%m%d_%H%M%S)"
+OUT="/home/azureuser/ckpa-backups/ckpa_pg_${TS}.dump"
+docker compose exec -T db pg_dump -U "${POSTGRES_USER}" -d "${POSTGRES_DB}" -Fc > "${OUT}"
+test -s "${OUT}"
+sha256sum "${OUT}" > "${OUT}.sha256"
+find /home/azureuser/ckpa-backups -type f \( -name 'ckpa_pg_*.dump' -o -name 'ckpa_pg_*.dump.sha256' \) -mtime +35 -delete
+echo "BACKUP_OK ${OUT} ($(stat -c%s "${OUT}") bytes)"

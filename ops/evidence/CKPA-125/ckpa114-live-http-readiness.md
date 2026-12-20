@@ -3,9 +3,9 @@
 - **Jira Ticket:** `CKPA-114` (`G2-AC03, G2-AC08`)
 - **Chế độ chạy (`mode`):** `http`
 - **Phạm vi đo (`execution_scope`):** `live_http_stack (real FastAPI + DB + Redis)`
-- **Thời điểm kiểm chứng (`Asia/Ho_Chi_Minh`):** `2026-12-19T08:20:51.695639+07:00`
+- **Thời điểm kiểm chứng (`Asia/Ho_Chi_Minh`):** `2026-12-20T09:55:58.540310+07:00`
 - **Tag dự kiến sau khi qua G2:** `v0.3.0-g2-supervised` (chỉ khóa tag sau khi `[P1]`/`[P5]`/`[S1]` nghiệm thu G2)
-- **Kết luận tổng thể:** **PASS — SẴN SÀNG TIỀN VẬN HÀNH** (`3/3` hạng mục đạt, thời gian chạy `0.745461s`)
+- **Kết luận tổng thể:** **PASS — SẴN SÀNG TIỀN VẬN HÀNH** (`3/3` hạng mục đạt, thời gian chạy `1.172534s`)
 
 ## Chi Tiết Các Hạng Mục Kiểm Chứng
 ### http_admin_ops_summary — PASS
@@ -16,12 +16,12 @@
 ### http_ops08_cost_meter — PASS
 - **Yêu cầu:** OPS 08 live monthly 1,000 packages / 2,000 calls meter
 - **Kết quả:** GET /api/v1/audit/cost-meter -> HTTP 200
-- **Thông số đo được:** `{"status_code": 200, "payload": {"month_key": "2026-12", "total_packages": 5, "package_quota": 1000, "total_llm_calls": 5, "llm_call_quota": 2000, "total_input_tokens": 17969, "total_output_tokens": 1330, "hold_count": 2, "error_count": 0, "total_estimated_cost_vnd": 1478.85}}`
+- **Thông số đo được:** `{"status_code": 200, "payload": {"month_key": "2026-12", "total_packages": 30, "package_quota": 1000, "total_llm_calls": 27, "llm_call_quota": 2000, "total_input_tokens": 95845, "total_output_tokens": 9917, "hold_count": 14, "error_count": 0, "total_estimated_cost_vnd": 8605.07}}`
 
 ### http_ops06_uptime_probe — PASS
 - **Yêu cầu:** OPS 06 live uptime probe (>= 99.5%, 08:00-17:00 VN)
 - **Kết quả:** GET /api/v1/admin/uptime-probe -> HTTP 200
-- **Thông số đo được:** `{"status_code": 200, "payload": {"timezone": "Asia/Ho_Chi_Minh", "support_hours_start": "08:00", "support_hours_end": "17:00", "within_support_window": true, "target_sla_percent": 99.5, "healthy": true, "components": {"database": true, "redis": true}, "total_probes": 21, "healthy_probes": 21, "uptime_percent": 100.0, "sla_met": true, "checked_at_vn": "2026-12-19T08:20:51.263707+07:00"}}`
+- **Thông số đo được:** `{"status_code": 200, "payload": {"timezone": "Asia/Ho_Chi_Minh", "support_hours_start": "08:00", "support_hours_end": "17:00", "within_support_window": true, "target_sla_percent": 99.5, "healthy": true, "components": {"database": true, "redis": true}, "total_probes": 115, "healthy_probes": 115, "uptime_percent": 100.0, "sla_met": true, "checked_at_vn": "2026-12-20T09:55:57.443596+07:00"}}`
 
 ## Xác Nhận Phối Hợp Trước G3
 - `[S5]` Nguyễn Ngọc Duy: Hoàn tất smoke test đồng hồ đếm `1.000/2.000`, trần `6.000/900` tokens và probe `60s` (`OPS 06`).
