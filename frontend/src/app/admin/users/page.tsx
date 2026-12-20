@@ -16,6 +16,8 @@ import { Dialog, DialogHeader } from "@astryxdesign/core/Dialog";
 import { Grid } from "@astryxdesign/core/Grid";
 import { Heading } from "@astryxdesign/core/Heading";
 import { HStack } from "@astryxdesign/core/HStack";
+import { Icon } from "@astryxdesign/core/Icon";
+import { IconButton } from "@astryxdesign/core/IconButton";
 import { Layout, LayoutContent, LayoutFooter } from "@astryxdesign/core/Layout";
 import { ProgressBar } from "@astryxdesign/core/ProgressBar";
 import { ScrollableArea } from "@astryxdesign/core/ScrollableArea";
@@ -33,6 +35,7 @@ import { TextInput } from "@astryxdesign/core/TextInput";
 import { Token } from "@astryxdesign/core/Token";
 import { VStack } from "@astryxdesign/core/VStack";
 
+import { EditIcon, RefreshIcon, ShieldIcon, UserIcon } from "../../../components/icons";
 import { ConfirmDialog } from "../../../components/ui/ConfirmDialog";
 import { EmptyState } from "../../../components/ui/EmptyState";
 import { SkeletonCard } from "../../../components/ui/Skeleton";
@@ -376,11 +379,13 @@ export default function AdminUsersPage() {
           </Text>
         </VStack>
         <HStack gap={2} align="center">
-          <Button
-            label="Làm mới"
+          <IconButton
+            label="Làm mới danh bạ"
+            tooltip="Làm mới danh bạ tài khoản IAM"
+            icon={<Icon icon={RefreshIcon} />}
             variant="secondary"
             size="sm"
-            isDisabled={loading}
+            isLoading={loading}
             onClick={() => void loadUsers()}
           />
           {isAdministrator && (
@@ -540,21 +545,26 @@ export default function AdminUsersPage() {
                       </TableCell>
                       {isAdministrator && (
                         <TableCell>
-                          <HStack gap={1.5} wrap="wrap">
-                            <Button
-                              label="Sửa"
+                          <HStack gap={1} wrap="nowrap">
+                            <IconButton
+                              label="Sửa tài khoản"
+                              tooltip="Sửa thông tin tài khoản"
+                              icon={<Icon icon={EditIcon} />}
                               variant="secondary"
                               size="sm"
                               onClick={() => openEditDialog(user)}
                             />
-                            <Button
-                              label="Phân quyền"
+                            <IconButton
+                              label="Phân quyền vai trò"
+                              tooltip="Phân quyền vai trò RBAC"
+                              icon={<Icon icon={ShieldIcon} />}
                               variant="secondary"
                               size="sm"
                               onClick={() => openRolesDialog(user)}
                             />
-                            <Button
+                            <IconButton
                               label={user.is_active ? "Vô hiệu hóa" : "Kích hoạt lại"}
+                              icon={<Icon icon={user.is_active ? "eyeSlash" : UserIcon} />}
                               variant={user.is_active ? "ghost" : "primary"}
                               size="sm"
                               isDisabled={
@@ -563,7 +573,9 @@ export default function AdminUsersPage() {
                               tooltip={
                                 user.is_active && user.user_id === profile?.user_id
                                   ? "Không thể tự vô hiệu hóa tài khoản đang đăng nhập"
-                                  : undefined
+                                  : user.is_active
+                                    ? "Vô hiệu hóa tài khoản"
+                                    : "Kích hoạt lại tài khoản"
                               }
                               onClick={() => {
                                 setStatusError(null);
