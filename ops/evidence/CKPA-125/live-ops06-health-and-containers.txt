@@ -1,0 +1,23 @@
+=== DATE_VN ===
+2026-12-19 21:10:45 +07
+=== UPTIME ===
+ 21:10:45 up 15:19,  1 user,  load average: 0.54, 0.38, 0.30
+=== DOCKER_PS ===
+ckpa-backend-1	Up 15 hours (healthy)
+ckpa-beat-1	Up 15 hours
+ckpa-db-1	Up 15 hours (healthy)
+ckpa-frontend-1	Up 15 hours (healthy)
+ckpa-nginx-1	Up 15 hours (healthy)
+ckpa-redis-1	Up 15 hours (healthy)
+ckpa-worker-1	Up 15 hours (healthy)
+=== PROBE_TIMER_STATUS ===
+● ckpa-ops06-probe.timer - Run CKPA OPS 06 External Uptime Probe every 60 seconds
+     Loaded: loaded (/etc/systemd/system/ckpa-ops06-probe.timer; enabled; preset: enabled)
+     Active: active (waiting) since Sat 2026-12-19 06:06:05 +07; 15h ago
+    Trigger: Sat 2026-12-19 21:11:35 +07; 49s left
+   Triggers: ● ckpa-ops06-probe.service
+
+Dec 19 06:06:05 vm-ckpa-pilot-jp systemd[1]: Started ckpa-ops06-probe.timer - Run CKPA OPS 06 External Uptime Probe every 60 seconds.
+=== HEALTH_LOCAL ===
+curl: (52) Empty reply from server
+{"error_code":"NOT_FOUND","detail":"Not Found","request_id":"b5573f2f3c2f4f0b"}

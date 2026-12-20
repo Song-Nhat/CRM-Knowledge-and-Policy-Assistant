@@ -1,0 +1,54 @@
+                ?column?                
+----------------------------------------
+ === OPS08_USAGE_COST_METER_2026_12 ===
+(1 row)
+
+ month_key | total_packages | hold_packages | error_packages | total_llm_calls | total_input_tokens | total_output_tokens | max_input_tokens | max_output_tokens | max_calls_per_package | total_estimated_cost_vnd 
+-----------+----------------+---------------+----------------+-----------------+--------------------+---------------------+------------------+-------------------+-----------------------+--------------------------
+ 2026-12   |             23 |            10 |              0 |              22 |              78200 |                7813 |             3823 |               525 |                     1 |                  6950.20
+(1 row)
+
+             ?column?              
+-----------------------------------
+ === ANSWER_PACKAGES_BY_STATUS ===
+(1 row)
+
+          status          | cnt |          first_vn          |          last_vn           
+--------------------------+-----+----------------------------+----------------------------
+ answered_with_conditions |  13 | 2026-12-19 07:14:57.459783 | 2026-12-19 14:27:22.3481
+ hold                     |  10 | 2026-12-19 07:13:33.667972 | 2026-12-19 19:09:56.695206
+(2 rows)
+
+            ?column?             
+---------------------------------
+ === SEC07_AUDIT_LOG_SUMMARY ===
+(1 row)
+
+ total_logs |          first_vn          |          last_vn           | security_events 
+------------+----------------------------+----------------------------+-----------------
+        416 | 2026-12-19 06:04:54.182661 | 2026-12-19 19:10:01.925026 |               0
+(1 row)
+
+             ?column?              
+-----------------------------------
+ === SEC07_AUDIT_ACTIONS_TOP20 ===
+(1 row)
+
+                 action                  |         outcome          | cnt 
+-----------------------------------------+--------------------------+-----
+ answer_execute_pipeline                 | answered_with_conditions | 144
+ answer_execute_pipeline                 | hold                     | 134
+ iam.token_exchange                      | success                  |  62
+ iam.logout                              | success                  |  45
+ answer_execute_pipeline                 | refused_out_of_scope     |  30
+ knowledge.reindex_embeddings_dispatched | dispatched               |   1
+(6 rows)
+
+                ?column?                 
+-----------------------------------------
+ === SEC07_EMERGENCY_OR_ERROR_EVENTS ===
+(1 row)
+
+ id | actor_id | actor_role | action | resource_type | resource_id | outcome | created_vn 
+----+----------+------------+--------+---------------+-------------+---------+------------
+(0 rows)

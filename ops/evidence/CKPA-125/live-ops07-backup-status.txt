@@ -1,0 +1,42 @@
+=== DATE_VN ===
+2026-12-19 21:10:44 +07
+=== SYSTEMCTL_TIMERS_CKPA ===
+NEXT                            LEFT LAST                              PASSED UNIT                           ACTIVATES
+Sat 2026-12-19 21:11:35 +07      51s Sat 2026-12-19 21:10:35 +07       8s ago ckpa-ops06-probe.timer         ckpa-ops06-probe.service
+Sun 2026-12-20 00:00:00 +07 2h 49min -                                      - dpkg-db-backup.timer           dpkg-db-backup.service
+Sun 2026-12-20 02:00:00 +07 4h 49min -                                      - ckpa-ops07-backup.timer        ckpa-ops07-backup.service
+=== BACKUP_TIMER_STATUS ===
+● ckpa-ops07-backup.timer - Run CKPA OPS 07 Daily PostgreSQL Backup at 02:00 Asia/Ho_Chi_Minh
+     Loaded: loaded (/etc/systemd/system/ckpa-ops07-backup.timer; enabled; preset: enabled)
+     Active: active (waiting) since Sat 2026-12-19 06:06:05 +07; 15h ago
+    Trigger: Sun 2026-12-20 02:00:00 +07; 4h 49min left
+   Triggers: ● ckpa-ops07-backup.service
+
+Dec 19 06:06:05 vm-ckpa-pilot-jp systemd[1]: Started ckpa-ops07-backup.timer - Run CKPA OPS 07 Daily PostgreSQL Backup at 02:00 Asia/Ho_Chi_Minh.
+=== BACKUP_SERVICE_STATUS ===
+○ ckpa-ops07-backup.service - CKPA OPS 07 Daily PostgreSQL Backup (35-day retention)
+     Loaded: loaded (/etc/systemd/system/ckpa-ops07-backup.service; static)
+     Active: inactive (dead) since Sat 2026-12-19 06:06:05 +07; 15h ago
+TriggeredBy: ● ckpa-ops07-backup.timer
+   Main PID: 9622 (code=exited, status=0/SUCCESS)
+        CPU: 132ms
+
+Dec 19 06:06:05 vm-ckpa-pilot-jp systemd[1]: Starting ckpa-ops07-backup.service - CKPA OPS 07 Daily PostgreSQL Backup (35-day retention)...
+Dec 19 06:06:05 vm-ckpa-pilot-jp run_daily_backup.sh[9622]: BACKUP_OK /home/azureuser/ckpa-backups/ckpa_pg_20261219_060605.dump (683459 bytes)
+Dec 19 06:06:05 vm-ckpa-pilot-jp systemd[1]: ckpa-ops07-backup.service: Deactivated successfully.
+Dec 19 06:06:05 vm-ckpa-pilot-jp systemd[1]: Finished ckpa-ops07-backup.service - CKPA OPS 07 Daily PostgreSQL Backup (35-day retention).
+=== BACKUP_DIRS ===
+ls: cannot access '/opt/ckpa/backups': No such file or directory
+ls: cannot access '/var/backups/ckpa': No such file or directory
+ls: cannot access '/home/azureuser/backups': No such file or directory
+=== CRONTAB_USER ===
+no crontab for azureuser
+=== SYSTEMD_UNITS ===
+/etc/systemd/system/ckpa-ops06-probe.service
+/etc/systemd/system/ckpa-ops06-probe.service
+/etc/systemd/system/ckpa-ops06-probe.timer
+/etc/systemd/system/ckpa-ops06-probe.timer
+/etc/systemd/system/ckpa-ops07-backup.service
+/etc/systemd/system/ckpa-ops07-backup.service
+/etc/systemd/system/ckpa-ops07-backup.timer
+/etc/systemd/system/ckpa-ops07-backup.timer

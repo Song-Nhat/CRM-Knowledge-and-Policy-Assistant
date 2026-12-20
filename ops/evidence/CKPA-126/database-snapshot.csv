@@ -1,0 +1,10 @@
+observed_at_local,resource,count,limit,within_limit
+2026-12-18T19:28:22.245983+07:00,documents,11,30,true
+2026-12-18T19:28:22.245983+07:00,document_versions,26,,not_applicable
+2026-12-18T19:28:22.245983+07:00,passages,93,300,true
+2026-12-18T19:28:22.245983+07:00,critical_fields,40,50,true
+2026-12-18T19:28:22.245983+07:00,import_batches,2,,not_applicable
+2026-12-18T19:28:22.245983+07:00,quarantine_rows,3,,not_applicable
+2026-12-18T19:28:22.245983+07:00,answer_packages,0,,not_applicable
+2026-12-18T19:28:22.245983+07:00,answer_citations,0,,not_applicable
+2026-12-18T19:28:22.245983+07:00,citations_to_withdrawn_scheduled_or_future_policies,0,,not_applicable

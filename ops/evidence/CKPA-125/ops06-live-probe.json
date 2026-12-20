@@ -1,0 +1,22 @@
+{
+  "collected_at_vn": "2026-12-20T22:15:33.065433+07:00",
+  "target_url": "<LIVE_PILOT_VM_URL>",
+  "probe_exit_code": 0,
+  "probe_result": {
+    "timezone": "Asia/Ho_Chi_Minh",
+    "support_hours_start": "08:00",
+    "support_hours_end": "17:00",
+    "within_support_window": false,
+    "target_sla_percent": 99.5,
+    "healthy": true,
+    "components": {
+      "database": true,
+      "redis": true
+    },
+    "total_probes": 541,
+    "healthy_probes": 541,
+    "uptime_percent": 100.0,
+    "sla_met": true,
+    "checked_at_vn": "2026-12-20T22:15:32.314743+07:00"
+  }
+}
