@@ -327,7 +327,7 @@ erDiagram
 | `collaboration/referral` | `local_referrals` | Index `task_id`, `answer_package_id`, `requester_id`, `target_owner`, `status`, `owner_role`, `hold_reason` (`20261127_01`). |
 | `collaboration/feedback` | `feedback_candidates` | Index `task_id`, `answer_package_id`, `reporter_id`, `reason`; mặc định `auto_applied=False`. |
 | `audit` | `audit_logs`, `usage_cost_meters`, `pilot_effort_logs` | Index `actor_id`, `action`, `month_key`, `task_id`; bảng `pilot_effort_logs` (`20261207_01`, Gate G3 Telemetry) có 5 index (`task_id`, `answer_package_id`, `actor_id`, `outcome`, `is_lost_effort`). |
-| `audit/evaluation` | `evaluation_runs`, `evaluation_case_results` | Index `release_gate`, `partition`, `run_id`, `case_id` tách biệt `real_200` (`dev_60/val_40/sealed_100`) và `challenges_80`. |
+| `evaluation` | `evaluation_runs`, `evaluation_case_results` | Index `release_gate`, `partition`, `run_id`, `case_id` tách biệt `real_200` (`dev_60/val_40/sealed_100`) và `challenges_80`. |
 
 *(Lưu ý: Toàn bộ 25 bảng đều kế thừa `TimestampMixin` với cột `created_at` và `updated_at` kiểu `DateTime(timezone=True)`; hiện chưa bật PostgreSQL Row-Level Security — phân quyền thực thi bằng SQL/Python tầng ứng dụng và Layer 5 re-fetch.)*
 

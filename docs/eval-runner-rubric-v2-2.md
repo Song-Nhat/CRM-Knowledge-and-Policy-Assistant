@@ -1,6 +1,6 @@
 # Evaluation Runner Alignment: RUBRIC-G2-SEALED-V2.2 & Offline Layer B
 
-This document defines the exact field mapping between `RUBRIC-G2-SEALED-V2.2` (`CKPA-107` / `CKPA-108`) and the offline evaluation runner (`backend/src/modules/audit/evaluation/` and `worker/src/tasks/eval_task.py`), along with the official Layer A and Layer B offline execution entrypoints.
+This document defines the exact field mapping between `RUBRIC-G2-SEALED-V2.2` (`CKPA-107` / `CKPA-108`) and the offline evaluation runner (`backend/src/modules/evaluation/` and `worker/src/tasks/eval_task.py`), along with the official Layer A and Layer B offline execution entrypoints.
 
 ---
 
@@ -51,7 +51,7 @@ The runner writes strict 20+1 records to `<partition>_cases_v2_2_sanitized.jsonl
 ### Layer A — Retrieval-Only (`0` LLM calls, `e2e_thresholds_evaluated: false`)
 
 ```bash
-python -m src.modules.audit.evaluation.cli \
+python -m src.modules.evaluation.cli \
   --partition dev_60 \
   --dataset data/eval/60_dev_tasks_nonleaking_clean_pii.csv \
   --corpus data/g1/full/Policy_Corpus_G1_Full.csv \
@@ -62,7 +62,7 @@ python -m src.modules.audit.evaluation.cli \
 ### Layer B — End-to-End (`in_process`, offline local OpenAI-compatible LLM)
 
 ```bash
-PYTHONPATH=backend python -m src.modules.audit.evaluation.cli \
+PYTHONPATH=backend python -m src.modules.evaluation.cli \
   --partition val_40 \
   --dataset <val_or_eval_csv_or_json> \
   --corpus data/g1/full/Policy_Corpus_G1_Full.csv \
@@ -84,7 +84,7 @@ for zero data retention and no training. Set `CKPA_EVAL_LLM_API_KEY` in the
 host environment before running:
 
 ```bash
-PYTHONPATH=backend python -m src.modules.audit.evaluation.cli \
+PYTHONPATH=backend python -m src.modules.evaluation.cli \
   --partition val_40 \
   --dataset <val_or_eval_csv_or_json> \
   --corpus data/g1/full/Policy_Corpus_G1_Full.csv \
@@ -101,7 +101,7 @@ PYTHONPATH=backend python -m src.modules.audit.evaluation.cli \
 ### Layer B — End-to-End (`http`, local backend API on evaluator host)
 
 ```bash
-python -m src.modules.audit.evaluation.cli \
+python -m src.modules.evaluation.cli \
   --partition val_40 \
   --dataset <val_or_eval_csv_or_json> \
   --corpus data/g1/full/Policy_Corpus_G1_Full.csv \
