@@ -32,15 +32,16 @@ from sqlalchemy.exc import TimeoutError as SATimeoutError
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from src.ai_gateway.local_onnx import CudaProbeError, ModelIntegrityError
+from src.bootstrap import register_default_ports
 from src.config import settings
 from src.db import AsyncSessionLocal
 from src.modules.answer.router import router as answer_router
 from src.modules.answer.router import service as answer_service
 from src.modules.answer.validation.router import router as validation_router
-from src.modules.audit.evaluation.router import router as evaluation_router
 from src.modules.audit.router import router as audit_router
 from src.modules.collaboration.feedback.router import router as feedback_router
 from src.modules.collaboration.referral.router import router as referral_router
+from src.modules.evaluation.router import router as evaluation_router
 from src.modules.identity.router import router as identity_router
 from src.modules.knowledge.ingestion.router import router as ingestion_router
 from src.modules.knowledge.retrieval.router import router as retrieval_router
@@ -454,6 +455,7 @@ async def _probe_runtime_dependencies() -> dict[str, str]:
 
 def create_app(app_env: str | None = None) -> FastAPI:
     """Build the FastAPI application with SEC 06 runtime headers and docs controls."""
+    register_default_ports()
     _configure_logging()
     docs_urls = _build_app_docs_urls(app_env if app_env is not None else settings.APP_ENV)
     application = FastAPI(
@@ -472,6 +474,19 @@ def create_app(app_env: str | None = None) -> FastAPI:
         allow_credentials=True,
         allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE"],
         allow_headers=["Authorization", "Content-Type"],
+        expose_headers=[
+            "X-CKPA-Input-Tokens",
+            "X-CKPA-Output-Tokens",
+            "X-CKPA-Stage-Timings-Ms",
+            "X-CKPA-Silent-Truncation",
+            "X-CKPA-Prompt-Version",
+            "X-CKPA-Dropped-Passages",
+            "X-CKPA-Guidance-Length-Status",
+            "X-CKPA-Repair-Attempted",
+            "X-CKPA-Estimated-Cost-Vnd",
+            "X-Request-ID",
+            "X-CKPA-Export-SHA256",
+        ],
     )
 
     @application.middleware("http")

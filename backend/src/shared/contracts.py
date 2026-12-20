@@ -1,16 +1,24 @@
 """Shared 5-layer architecture value objects and runtime-checkable module ports."""
 
+from __future__ import annotations
+
 from collections.abc import Sequence
 from dataclasses import dataclass
-from datetime import date
-from typing import Protocol, runtime_checkable
+from datetime import date, datetime
+from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from src.modules.answer.schemas import AnswerCitation, AnswerPackage
-from src.modules.knowledge.schemas import PassageSummary
-from src.modules.policy.schemas import ApplicabilityCandidate, CriticalFieldItem
 from src.shared.auth import AuthenticatedUser
+from src.shared.dto import (
+    AnswerCitation,
+    ApplicabilityCandidate,
+    CriticalFieldItem,
+    PassageSummary,
+)
+
+if TYPE_CHECKING:
+    from src.modules.answer.schemas import AnswerPackage
 
 
 @dataclass(frozen=True, slots=True)
@@ -206,6 +214,20 @@ class AuditMeterPort(Protocol):
 
 
 @runtime_checkable
+class UptimeProbeAuditPort(Protocol):
+    """OPS 06 persistent uptime-probe storage port (atomic flush -> count -> commit)."""
+
+    async def record_and_count_uptime_probes(
+        self,
+        db: AsyncSession,
+        *,
+        day_key: str,
+        record_sample: bool,
+        healthy: bool,
+    ) -> tuple[int, int]: ...
+
+
+@runtime_checkable
 class IndexingDispatchPort(Protocol):
     """Port for best-effort async semantic indexing dispatch after accepted ingestion."""
 
@@ -248,3 +270,139 @@ def register_default_answer_stale_port(port: AnswerStalePort) -> None:
 def get_default_answer_stale_port() -> AnswerStalePort | None:
     """Return the registered AnswerStalePort implementation if initialized."""
     return _DEFAULT_ANSWER_STALE_PORT
+
+
+_DEFAULT_AUDIT_METER_PORT: AuditMeterPort | None = None
+
+
+def register_default_audit_meter_port(port: AuditMeterPort) -> None:
+    """Register the Audit BC implementation of AuditMeterPort without upward imports."""
+    global _DEFAULT_AUDIT_METER_PORT
+    _DEFAULT_AUDIT_METER_PORT = port
+
+
+def get_default_audit_meter_port() -> AuditMeterPort | None:
+    """Return the registered AuditMeterPort implementation if initialized."""
+    return _DEFAULT_AUDIT_METER_PORT
+
+
+@dataclass(frozen=True, slots=True)
+class CriticalFieldRowSnapshot:
+    """Read-only critical field row snapshot returned across bounded-context ports."""
+
+    id: str
+    policy_id: str
+    policy_version_id: str
+    document_version_id: str
+    field_name: str
+    field_type: str
+    operator: str
+    value: str
+    unit: str | None
+    currency: str | None
+    approval_role: str
+    time_limit: str | None
+    exception_condition: str | None
+    required_documents: str | None
+    source_clause: str
+    scope: str
+    audience: str
+    status: str
+
+
+@runtime_checkable
+class CriticalFieldReadPort(Protocol):
+    """Port for reading critical fields by document versions without Policy ORM coupling."""
+
+    async def fetch_for_document_versions(
+        self,
+        db: object,
+        document_version_ids: Sequence[str],
+        *,
+        include_withdrawn: bool = False,
+    ) -> list[CriticalFieldRowSnapshot]: ...
+
+
+_DEFAULT_CRITICAL_FIELD_READ_PORT: CriticalFieldReadPort | None = None
+
+
+def register_default_critical_field_read_port(port: CriticalFieldReadPort) -> None:
+    """Register the Policy BC implementation of CriticalFieldReadPort."""
+    global _DEFAULT_CRITICAL_FIELD_READ_PORT
+    _DEFAULT_CRITICAL_FIELD_READ_PORT = port
+
+
+def get_default_critical_field_read_port() -> CriticalFieldReadPort | None:
+    """Return the registered CriticalFieldReadPort implementation if initialized."""
+    return _DEFAULT_CRITICAL_FIELD_READ_PORT
+
+
+@runtime_checkable
+class PolicyIngestionPort(Protocol):
+    """Port for Knowledge ingestion persistence into Policy BC tables without ORM coupling."""
+
+    async def list_active_critical_field_ids(self, db: AsyncSession) -> set[str]: ...
+
+    async def fetch_critical_fields_by_ids(
+        self,
+        db: AsyncSession,
+        record_ids: Sequence[str],
+    ) -> dict[str, Any]: ...
+
+    async def fetch_all_critical_fields(self, db: AsyncSession) -> list[Any]: ...
+
+    async def fetch_existing_policy_ids(
+        self,
+        db: AsyncSession,
+        policy_ids: Sequence[str],
+    ) -> set[str]: ...
+
+    async def fetch_existing_policy_version_ids(
+        self,
+        db: AsyncSession,
+        policy_version_ids: Sequence[str],
+    ) -> set[str]: ...
+
+    async def ensure_policy_and_version(
+        self,
+        db: AsyncSession,
+        *,
+        policy_id: str,
+        policy_version_id: str,
+        document_version_id: str,
+        title: str,
+        policy_family: str,
+        scope: str,
+        audience: str,
+        status: str,
+        effective_from: datetime,
+        effective_to: datetime | None,
+        recorded_at: datetime,
+        owner: str,
+        approver: str | None,
+        seen_policies: set[str],
+        seen_policy_versions: set[str],
+    ) -> None: ...
+
+    def upsert_critical_field(
+        self,
+        db: AsyncSession,
+        *,
+        record_id: str,
+        current: Any | None,
+        payload: dict[str, Any],
+    ) -> Any: ...
+
+
+_DEFAULT_POLICY_INGESTION_PORT: PolicyIngestionPort | None = None
+
+
+def register_default_policy_ingestion_port(port: PolicyIngestionPort) -> None:
+    """Register the Policy BC implementation of PolicyIngestionPort."""
+    global _DEFAULT_POLICY_INGESTION_PORT
+    _DEFAULT_POLICY_INGESTION_PORT = port
+
+
+def get_default_policy_ingestion_port() -> PolicyIngestionPort | None:
+    """Return the registered PolicyIngestionPort implementation if initialized."""
+    return _DEFAULT_POLICY_INGESTION_PORT
