@@ -25,12 +25,12 @@ async function selectAstryxOption(
 
 /** Return the Astryx ChatComposer editable textbox (contenteditable role="textbox"). */
 function getChatComposerInput(page: Page): Locator {
-  return page.getByRole("textbox", { name: "Message input" });
+  return page.getByRole("textbox", { name: "Ô nhập tin nhắn" });
 }
 
 /** Submit the current question inside Astryx ChatComposer. */
 async function submitChatComposer(page: Page) {
-  const sendBtn = page.getByRole("button", { name: /^Send$/i });
+  const sendBtn = page.getByRole("button", { name: /^Gửi$/i });
   if ((await sendBtn.count()) > 0) {
     await sendBtn.first().click();
     return;
@@ -1135,7 +1135,7 @@ test("Login page exchanges SSO assertion, supports collapsed Dev Accounts, and r
 }) => {
   await page.goto("/login");
 
-  await expect(page.getByRole("heading", { name: "Đăng nhập SongNhat CKPA" })).toBeVisible();
+  await expect(page.getByRole("heading", { name: "Đăng nhập hệ thống" })).toBeVisible();
   // Dev accounts are collapsed by default in dev builds and intentionally hidden in production builds (SEC 06)
   const devAccountsTrigger = page.getByText("Tài khoản thử nghiệm (Dev / Pilot)");
   if (await devAccountsTrigger.isVisible()) {
@@ -1444,7 +1444,7 @@ test("Evidence page supports master-detail, 7-state lifecycle filters, CriticalF
 
   const filterGroup = page.getByTestId("evidence-status-filters");
   await expect(filterGroup).toBeVisible();
-  await expect(filterGroup.getByRole("button")).toHaveCount(8);
+  await expect(filterGroup.getByRole("button")).toHaveCount(9);
 
   const effectiveChip = filterGroup.getByRole("button", { name: "Đang hiệu lực" });
   await effectiveChip.click();
@@ -2281,9 +2281,9 @@ test("Wave 2 UX: deduplicated VND unit/currency, full hold_reason referral, Alt+
   await submitChatComposer(page);
 
   const cfTable = page.getByRole("table");
-  await expect(cfTable).toContainText(">= 1000000000 VND");
+  await expect(cfTable).toContainText("≥ 1000000000 VND");
   await expect(cfTable).not.toContainText(/VND\s+VND/i);
-  await expect(cfTable).toContainText("<= 500000 /ngày VND");
+  await expect(cfTable).toContainText("≤ 500000 /ngày VND");
 
   const referralReqPromise = page.waitForRequest(
     (req) => req.method() === "POST" && req.url().includes("/api/v1/referral")

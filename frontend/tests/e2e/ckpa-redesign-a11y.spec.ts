@@ -385,7 +385,7 @@ test("Referrals: Annex B create dialog, ReferralDetailDrawer (?id=), and Feedbac
   await expect(drawer).toBeVisible();
   await expect(drawer).toContainText("REF-101");
   await expect(drawer).toContainText("HOLD_ANS07");
-  await drawer.getByRole("button", { name: "Đóng", exact: true }).click();
+  await drawer.getByRole("button", { name: "Đóng", exact: true }).last().click();
   await expect(drawer).toBeHidden();
 
   // 3. Feedback tab -> export PII-redacted curation JSON
@@ -502,7 +502,7 @@ test("INV-03 SyncVerificationStepper (non-streaming), MobileNav at 390px, and Ic
 
   // Trigger query and assert SyncVerificationStepper appears before response resolves
   await page.getByRole("button", { name: "Chiết khấu 12% B2B" }).click();
-  await page.getByRole("textbox", { name: "Message input" }).focus();
+  await page.getByRole("textbox", { name: "Ô nhập tin nhắn" }).focus();
   await page.keyboard.press("Control+Enter");
   await expect(page.getByTestId("verification-stepper")).toBeVisible();
 
