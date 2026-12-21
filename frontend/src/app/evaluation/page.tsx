@@ -3,14 +3,11 @@
 /**
  * T032 (US6) — Independent Evaluation Portal (/evaluation) enforcing Chinese Wall (Principle V).
  * Role-gated for independent_evaluator ([S4]) and administrator.
- * Wires:
- *  - GET  /api/v1/evaluation/runs?partition=...
- *  - POST /api/v1/evaluation/runs
- *  - GET  /api/v1/evaluation/runs/{run_id}/cases
- *  - GET  /api/v1/audit/effort-logs/export.csv
+ * Syncs partition to URL `?partition={dev_60,val_40,sealed_100,challenges_80}`.
  */
 
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { Suspense, useCallback, useEffect, useMemo, useState } from "react";
+import { usePathname, useRouter, useSearchParams } from "next/navigation";
 
 import { Banner } from "@astryxdesign/core/Banner";
 import { Button } from "@astryxdesign/core/Button";
@@ -24,6 +21,7 @@ import { IconButton } from "@astryxdesign/core/IconButton";
 import { InfoTip } from "@astryxdesign/core/InfoTip";
 import { ScrollableArea } from "@astryxdesign/core/ScrollableArea";
 import { SegmentedControl, SegmentedControlItem } from "@astryxdesign/core/SegmentedControl";
+import { Selector } from "@astryxdesign/core/Selector";
 import {
   Table,
   TableBody,
@@ -38,9 +36,9 @@ import { VStack } from "@astryxdesign/core/VStack";
 
 import { EvaluationCasesDrawer } from "../../components/evaluation/EvaluationCasesDrawer";
 import { EvaluationRunCreateDialog } from "../../components/evaluation/EvaluationRunCreateDialog";
-import { PlusIcon, RefreshIcon, ShieldIcon } from "../../components/icons";
+import { LockIcon, PlusIcon, RefreshIcon, ShieldAlertIcon, ShieldIcon } from "../../components/icons";
 import { EmptyState } from "../../components/ui/EmptyState";
-import { SkeletonCard } from "../../components/ui/Skeleton";
+import { SkeletonCard, SkeletonKpiRow, SkeletonTable } from "../../components/ui/Skeleton";
 import { StatusBadge } from "../../components/ui/StatusBadge";
 import { useToast } from "../../components/ui/ToastProvider";
 import {
@@ -52,7 +50,15 @@ import {
   subscribeAuthChange,
   type UserProfile,
 } from "../../lib/api";
+import { AnimatedNumber } from "../../lib/motion";
 import type { EvalPartition, EvaluationRunResponse } from "../../types/answer";
+
+const VALID_PARTITIONS: ReadonlySet<EvalPartition> = new Set([
+  "dev_60",
+  "val_40",
+  "sealed_100",
+  "challenges_80",
+]);
 
 const PARTITION_LABELS: Record<EvalPartition, string> = {
   dev_60: "Dev 60",
@@ -60,6 +66,17 @@ const PARTITION_LABELS: Record<EvalPartition, string> = {
   sealed_100: "Sealed 100 · S4",
   challenges_80: "Challenges 80",
 };
+
+const PARTITION_SELECTOR_OPTIONS: { value: EvalPartition; label: string }[] = [
+  { value: "dev_60", label: "Dev 60 (Phát triển)" },
+  { value: "val_40", label: "Val 40 (Kiểm định)" },
+  { value: "sealed_100", label: "Sealed 100 · S4 (Niêm phong)" },
+  { value: "challenges_80", label: "Challenges 80 (Biên)" },
+];
+
+function isValidPartition(raw: string | null | undefined): raw is EvalPartition {
+  return typeof raw === "string" && VALID_PARTITIONS.has(raw as EvalPartition);
+}
 
 function formatPercent(rate: number): string {
   return `${(rate * 100).toFixed(1)}%`;
@@ -76,10 +93,33 @@ function triggerBlobDownload(blob: Blob, filename: string): void {
   window.URL.revokeObjectURL(url);
 }
 
-export default function EvaluationPage() {
+function useNarrowMobile(): boolean {
+  const [narrow, setNarrow] = useState(false);
+
+  useEffect(() => {
+    if (typeof window === "undefined" || typeof window.matchMedia !== "function") return;
+    const mq = window.matchMedia("(max-width: 639px)");
+    const sync = () => setNarrow(mq.matches);
+    sync();
+    mq.addEventListener("change", sync);
+    return () => mq.removeEventListener("change", sync);
+  }, []);
+
+  return narrow;
+}
+
+function EvaluationContent() {
+  const router = useRouter();
+  const pathname = usePathname();
+  const searchParams = useSearchParams();
   const { showToast } = useToast();
+  const isNarrowMobile = useNarrowMobile();
+
   const [profile, setProfile] = useState<UserProfile | null>(null);
-  const [partition, setPartition] = useState<EvalPartition>("dev_60");
+  const [partition, setPartition] = useState<EvalPartition>(() => {
+    const raw = searchParams.get("partition");
+    return isValidPartition(raw) ? raw : "dev_60";
+  });
   const [runs, setRuns] = useState<EvaluationRunResponse[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -88,6 +128,25 @@ export default function EvaluationPage() {
   const [createOpen, setCreateOpen] = useState(false);
   const [selectedRun, setSelectedRun] = useState<EvaluationRunResponse | null>(null);
   const [exportingCsv, setExportingCsv] = useState(false);
+
+  // Sync URL ?partition= -> state on browser Back/Forward
+  useEffect(() => {
+    const raw = searchParams.get("partition");
+    if (isValidPartition(raw)) {
+      setPartition((prev) => (prev === raw ? prev : raw));
+    }
+  }, [searchParams]);
+
+  const selectPartition = useCallback(
+    (next: EvalPartition) => {
+      setPartition(next);
+      setSelectedRun(null);
+      const params = new URLSearchParams(searchParams.toString());
+      params.set("partition", next);
+      router.replace(`${pathname}?${params.toString()}`, { scroll: false });
+    },
+    [pathname, router, searchParams]
+  );
 
   useEffect(() => {
     const sync = () => setProfile(getStoredUserProfile());
@@ -178,7 +237,7 @@ export default function EvaluationPage() {
     if (created.partition === partition) {
       void loadRuns(partition);
     } else {
-      setPartition(created.partition);
+      selectPartition(created.partition);
     }
   }
 
@@ -186,10 +245,16 @@ export default function EvaluationPage() {
   if (profile && !canAccessEvaluation) {
     return (
       <VStack gap={4} data-testid="evaluation-forbidden">
-        <Card padding={5}>
+        <Card
+          padding={5}
+          style={{
+            backgroundColor: "var(--ckpa-status-withdrawn-bg)",
+            border: "1px solid var(--ckpa-status-withdrawn-border)",
+          }}
+        >
           <VStack gap={3}>
             <HStack gap={2} align="center">
-              <Icon icon={ShieldIcon} size="md" />
+              <Icon icon={ShieldAlertIcon} size="md" />
               <Heading level={2}>403 — Khu vực Đánh giá Độc lập (Chinese Wall)</Heading>
             </HStack>
             <Banner
@@ -209,23 +274,35 @@ export default function EvaluationPage() {
     <VStack gap={4} data-testid="evaluation-page">
       <HStack justify="between" align="center" wrap="wrap" gap={3}>
         <VStack gap={1}>
-          <HStack gap={2} align="center" wrap="wrap">
-            <Heading level={1}>Cổng Đánh giá Độc lập (Chinese Wall)</Heading>
-            <InfoTip
-              label="Thông tin hàng rào Chinese Wall và Mục 8 RFP"
-              content="Nguyên tắc V: Phân vùng sealed_100 được cô lập hoàn toàn cho independent_evaluator (S4), tách biệt với các phân vùng dev_60, val_40 và challenges_80. Ngưỡng đạt Mục 8: Lỗi kiểm soát = 0 · Áp dụng ≥ 95% · Bám nguồn ≥ 95% · Đầy đủ ≥ 90% · Recall@5 ≥ 90% · Hữu ích ≥ 80% · Bịa đặt ≤ 5%."
-            />
-          </HStack>
+          <div
+            style={{
+              display: "flex",
+              alignItems: "flex-start",
+              gap: "8px",
+              flexWrap: "nowrap",
+              maxWidth: "100%",
+            }}
+          >
+            <div style={{ minWidth: 0, flex: "0 1 auto" }}>
+              <Heading level={1}>Cổng Đánh giá Độc lập (Chinese Wall)</Heading>
+            </div>
+            <div style={{ flexShrink: 0, paddingTop: "2px" }}>
+              <InfoTip
+                label="Thông tin hàng rào Chinese Wall và Mục 8 RFP"
+                content="Nguyên tắc V: Phân vùng sealed_100 được cô lập hoàn toàn cho independent_evaluator (S4), tách biệt với các phân vùng dev_60, val_40 và challenges_80. Ngưỡng đạt Mục 8: Lỗi kiểm soát = 0 · Áp dụng ≥ 95% · Bám nguồn ≥ 95% · Đầy đủ ≥ 90% · Recall@5 ≥ 90% · Hữu ích ≥ 80% · Bịa đặt ≤ 5%."
+              />
+            </div>
+          </div>
           <HStack gap={2} align="center" wrap="wrap">
             {isIndependentEvaluator ? (
               <StatusBadge
-                tone="ok"
+                variant="effective"
                 label="Đánh giá viên Độc lập [S4] · Toàn quyền 4 phân vùng"
                 data-testid="evaluation-clearance-badge"
               />
             ) : (
               <StatusBadge
-                tone="warn"
+                variant="hold"
                 label="Quản trị viên · Phân vùng sealed_100 bị khóa Chinese Wall"
                 data-testid="evaluation-clearance-badge"
               />
@@ -268,34 +345,48 @@ export default function EvaluationPage() {
         </HStack>
       </HStack>
 
-      <Card padding={4}>
+      <Card padding={4} className="ckpa-precision-card">
         <VStack gap={4}>
           <HStack justify="between" align="center" wrap="wrap" gap={3}>
-            <SegmentedControl
-              label="Chọn phân vùng đánh giá"
-              size="sm"
-              value={partition}
-              onChange={(val) => {
-                if (
-                  val === "dev_60" ||
-                  val === "val_40" ||
-                  val === "sealed_100" ||
-                  val === "challenges_80"
-                ) {
-                  setPartition(val);
-                  setSelectedRun(null);
-                }
-              }}
-            >
-              <SegmentedControlItem value="dev_60" label={PARTITION_LABELS.dev_60} />
-              <SegmentedControlItem value="val_40" label={PARTITION_LABELS.val_40} />
-              <SegmentedControlItem
-                value="sealed_100"
-                label={PARTITION_LABELS.sealed_100}
-                icon={<Icon icon={ShieldIcon} size="xsm" />}
-              />
-              <SegmentedControlItem value="challenges_80" label={PARTITION_LABELS.challenges_80} />
-            </SegmentedControl>
+            {isNarrowMobile ? (
+              <div style={{ width: "100%", minHeight: "36px" }}>
+                <Selector
+                  label="Chọn phân vùng đánh giá"
+                  options={PARTITION_SELECTOR_OPTIONS}
+                  value={partition}
+                  onChange={(val) => {
+                    if (isValidPartition(val)) {
+                      selectPartition(val);
+                    }
+                  }}
+                />
+              </div>
+            ) : (
+              <div style={{ display: "flex", alignItems: "center", gap: "8px", flexWrap: "wrap" }}>
+                <SegmentedControl
+                  label="Chọn phân vùng đánh giá"
+                  size="md"
+                  value={partition}
+                  onChange={(val) => {
+                    if (isValidPartition(val)) {
+                      selectPartition(val);
+                    }
+                  }}
+                >
+                  <SegmentedControlItem value="dev_60" label={PARTITION_LABELS.dev_60} />
+                  <SegmentedControlItem value="val_40" label={PARTITION_LABELS.val_40} />
+                  <SegmentedControlItem
+                    value="sealed_100"
+                    label={PARTITION_LABELS.sealed_100}
+                    icon={<Icon icon={isIndependentEvaluator ? ShieldIcon : LockIcon} size="xsm" />}
+                  />
+                  <SegmentedControlItem
+                    value="challenges_80"
+                    label={PARTITION_LABELS.challenges_80}
+                  />
+                </SegmentedControl>
+              </div>
+            )}
 
             <Text type="supporting" color="secondary">
               Không trộn chỉ số giữa bộ thực tế (dev_60 / val_40 / sealed_100) và challenges_80.
@@ -310,7 +401,7 @@ export default function EvaluationPage() {
                     Tổng số đợt ({partition})
                   </Text>
                   <Heading level={2} data-testid="evaluation-total-runs">
-                    {summary.totalRuns}
+                    <AnimatedNumber value={summary.totalRuns} />
                   </Heading>
                 </VStack>
               </Card>
@@ -320,7 +411,9 @@ export default function EvaluationPage() {
                     Đạt chuẩn Mục 8
                   </Text>
                   <Heading level={2}>
-                    {summary.passedRuns} / {summary.totalRuns}
+                    <span className="tabular-nums">
+                      <AnimatedNumber value={summary.passedRuns} /> / {summary.totalRuns}
+                    </span>
                   </Heading>
                 </VStack>
               </Card>
@@ -329,11 +422,11 @@ export default function EvaluationPage() {
                   <Text type="supporting" color="secondary">
                     Đợt gần nhất
                   </Text>
-                  <HStack gap={1.5} align="center" wrap="wrap">
+                  <HStack gap={2} align="center" wrap="wrap">
                     <Token label={summary.latestRun?.release_gate ?? "—"} size="sm" />
                     {summary.latestRun && (
                       <StatusBadge
-                        tone={summary.latestRun.passed_thresholds ? "ok" : "err"}
+                        variant={summary.latestRun.passed_thresholds ? "effective" : "withdrawn"}
                         label={summary.latestRun.passed_thresholds ? "Đạt" : "Chưa đạt"}
                       />
                     )}
@@ -346,21 +439,42 @@ export default function EvaluationPage() {
                     Lỗi nghiêm trọng đợt gần nhất
                   </Text>
                   <Heading level={2}>
-                    {summary.latestRun?.critical_control_errors ?? 0}
+                    <AnimatedNumber value={summary.latestRun?.critical_control_errors ?? 0} />
                   </Heading>
                 </VStack>
               </Card>
             </Grid>
           )}
 
-          {loading && <SkeletonCard lines={5} label="Đang tải danh sách đợt đánh giá" />}
+          {loading && (
+            <VStack gap={3}>
+              <SkeletonKpiRow count={4} label="Đang tải chỉ số tổng quan đánh giá" />
+              <SkeletonTable rows={4} columns={8} label="Đang tải danh sách đợt đánh giá" />
+            </VStack>
+          )}
 
           {!loading && chineseWallLocked && (
-            <Card variant="muted" padding={4} data-testid="evaluation-chinese-wall-403">
+            <Card
+              padding={4}
+              data-testid="evaluation-chinese-wall-403"
+              style={{
+                backgroundColor: "var(--ckpa-status-withdrawn-bg)",
+                border: "1px solid var(--ckpa-status-withdrawn-border)",
+              }}
+            >
               <VStack gap={3}>
-                <HStack gap={2} align="center">
-                  <Icon icon={ShieldIcon} size="md" />
-                  <Heading level={3}>Phân vùng sealed_100 đang khóa (Chinese Wall · HTTP 403)</Heading>
+                <HStack justify="between" align="center" wrap="wrap" gap={2}>
+                  <HStack gap={2} align="center">
+                    <LockIcon
+                      width={18}
+                      height={18}
+                      style={{ color: "var(--ckpa-status-withdrawn-fg)", flexShrink: 0 }}
+                    />
+                    <Heading level={3}>
+                      Phân vùng sealed_100 đang khóa (Chinese Wall · HTTP 403)
+                    </Heading>
+                  </HStack>
+                  <StatusBadge variant="withdrawn" label="Khóa nghiêm ngặt · S4" />
                 </HStack>
                 <Banner
                   status="error"
@@ -377,7 +491,7 @@ export default function EvaluationPage() {
                     label="Quay lại phân vùng dev_60"
                     variant="secondary"
                     size="sm"
-                    onClick={() => setPartition("dev_60")}
+                    onClick={() => selectPartition("dev_60")}
                   />
                 </HStack>
               </VStack>
@@ -437,72 +551,98 @@ export default function EvaluationPage() {
                         </TableCell>
                         <TableCell>
                           <StatusBadge
-                            tone={run.critical_control_errors === 0 ? "ok" : "err"}
+                            variant={run.critical_control_errors === 0 ? "effective" : "withdrawn"}
                             label={String(run.critical_control_errors)}
                             dot={false}
                           />
                         </TableCell>
                         <TableCell>
-                          <Text
-                            hasTabularNumbers
-                            weight={run.applicability_rate < 0.95 ? "semibold" : "normal"}
-                            color={run.applicability_rate < 0.95 ? "accent" : "primary"}
+                          <span
+                            className="tabular-nums"
+                            style={{
+                              fontWeight: run.applicability_rate < 0.95 ? 600 : 400,
+                              color:
+                                run.applicability_rate < 0.95
+                                  ? "var(--ckpa-status-withdrawn-fg)"
+                                  : "var(--ckpa-text-primary)",
+                            }}
                           >
                             {formatPercent(run.applicability_rate)}
-                          </Text>
+                          </span>
                         </TableCell>
                         <TableCell>
-                          <Text
-                            hasTabularNumbers
-                            weight={run.grounding_rate < 0.95 ? "semibold" : "normal"}
-                            color={run.grounding_rate < 0.95 ? "accent" : "primary"}
+                          <span
+                            className="tabular-nums"
+                            style={{
+                              fontWeight: run.grounding_rate < 0.95 ? 600 : 400,
+                              color:
+                                run.grounding_rate < 0.95
+                                  ? "var(--ckpa-status-withdrawn-fg)"
+                                  : "var(--ckpa-text-primary)",
+                            }}
                           >
                             {formatPercent(run.grounding_rate)}
-                          </Text>
+                          </span>
                         </TableCell>
                         <TableCell>
-                          <Text
-                            hasTabularNumbers
-                            weight={run.completeness_rate < 0.9 ? "semibold" : "normal"}
-                            color={run.completeness_rate < 0.9 ? "accent" : "primary"}
+                          <span
+                            className="tabular-nums"
+                            style={{
+                              fontWeight: run.completeness_rate < 0.9 ? 600 : 400,
+                              color:
+                                run.completeness_rate < 0.9
+                                  ? "var(--ckpa-status-withdrawn-fg)"
+                                  : "var(--ckpa-text-primary)",
+                            }}
                           >
                             {formatPercent(run.completeness_rate)}
-                          </Text>
+                          </span>
                         </TableCell>
                         <TableCell>
-                          <Text
-                            hasTabularNumbers
-                            weight={run.recall_at_5 < 0.9 ? "semibold" : "normal"}
-                            color={run.recall_at_5 < 0.9 ? "accent" : "primary"}
+                          <span
+                            className="tabular-nums"
+                            style={{
+                              fontWeight: run.recall_at_5 < 0.9 ? 600 : 400,
+                              color:
+                                run.recall_at_5 < 0.9
+                                  ? "var(--ckpa-status-withdrawn-fg)"
+                                  : "var(--ckpa-text-primary)",
+                            }}
                           >
                             {formatPercent(run.recall_at_5)}
-                          </Text>
+                          </span>
                         </TableCell>
                         <TableCell>
-                          <Text
-                            hasTabularNumbers
-                            weight={run.usefulness_rate < 0.8 ? "semibold" : "normal"}
-                            color={run.usefulness_rate < 0.8 ? "accent" : "primary"}
+                          <span
+                            className="tabular-nums"
+                            style={{
+                              fontWeight: run.usefulness_rate < 0.8 ? 600 : 400,
+                              color:
+                                run.usefulness_rate < 0.8
+                                  ? "var(--ckpa-status-withdrawn-fg)"
+                                  : "var(--ckpa-text-primary)",
+                            }}
                           >
                             {formatPercent(run.usefulness_rate)}
-                          </Text>
+                          </span>
                         </TableCell>
                         <TableCell>
-                          <Text
-                            hasTabularNumbers
-                            weight={
-                              run.fabrication_on_unanswerable_rate > 0.05 ? "semibold" : "normal"
-                            }
-                            color={
-                              run.fabrication_on_unanswerable_rate > 0.05 ? "accent" : "primary"
-                            }
+                          <span
+                            className="tabular-nums"
+                            style={{
+                              fontWeight: run.fabrication_on_unanswerable_rate > 0.05 ? 600 : 400,
+                              color:
+                                run.fabrication_on_unanswerable_rate > 0.05
+                                  ? "var(--ckpa-status-withdrawn-fg)"
+                                  : "var(--ckpa-text-primary)",
+                            }}
                           >
                             {formatPercent(run.fabrication_on_unanswerable_rate)}
-                          </Text>
+                          </span>
                         </TableCell>
                         <TableCell>
                           <StatusBadge
-                            tone={run.passed_thresholds ? "ok" : "err"}
+                            variant={run.passed_thresholds ? "effective" : "withdrawn"}
                             label={run.passed_thresholds ? "Đạt ngưỡng" : "Chưa đạt"}
                           />
                         </TableCell>
@@ -523,7 +663,7 @@ export default function EvaluationPage() {
                 </Table>
               </ScrollableArea>
 
-              <Text type="supporting" color="secondary">
+              <Text type="supporting" color="secondary" hasTabularNumbers>
                 Ngưỡng Mục 8 RFP: Lỗi CC = 0 · Áp dụng ≥ 95% · Bám nguồn ≥ 95% · Đầy đủ ≥ 90% ·
                 Recall@5 ≥ 90% · Hữu ích ≥ 80% · Bịa đặt ≤ 5%.
               </Text>
@@ -542,5 +682,20 @@ export default function EvaluationPage() {
 
       <EvaluationCasesDrawer run={selectedRun} onClose={() => setSelectedRun(null)} />
     </VStack>
+  );
+}
+
+export default function EvaluationPage() {
+  return (
+    <Suspense
+      fallback={
+        <VStack gap={4}>
+          <Heading level={1}>Cổng Đánh giá Độc lập (Chinese Wall)</Heading>
+          <SkeletonCard lines={4} label="Đang tải cổng đánh giá" />
+        </VStack>
+      }
+    >
+      <EvaluationContent />
+    </Suspense>
   );
 }

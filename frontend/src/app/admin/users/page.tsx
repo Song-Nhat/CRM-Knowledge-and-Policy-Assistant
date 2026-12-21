@@ -3,8 +3,10 @@
 /**
  * Identity & RBAC User Governance (/admin/users) — Single Source of Truth PostgreSQL IAM.
  * SEC 01 (zero passwords), RULE-11-04/05 (SoD), 20-user cap, anti-lockout, INV-06 revocation.
+ * Optimized 5-column table layout eliminates 1341px desktop horizontal overflow.
  */
 
+import { motion, useReducedMotion } from "motion/react";
 import { useCallback, useEffect, useMemo, useState, type FormEvent } from "react";
 
 import { Banner } from "@astryxdesign/core/Banner";
@@ -19,7 +21,6 @@ import { HStack } from "@astryxdesign/core/HStack";
 import { Icon } from "@astryxdesign/core/Icon";
 import { IconButton } from "@astryxdesign/core/IconButton";
 import { Layout, LayoutContent, LayoutFooter } from "@astryxdesign/core/Layout";
-import { ProgressBar } from "@astryxdesign/core/ProgressBar";
 import { ScrollableArea } from "@astryxdesign/core/ScrollableArea";
 import { Selector } from "@astryxdesign/core/Selector";
 import {
@@ -33,12 +34,13 @@ import {
 import { Text } from "@astryxdesign/core/Text";
 import { TextInput } from "@astryxdesign/core/TextInput";
 import { Token } from "@astryxdesign/core/Token";
+import { Tooltip } from "@astryxdesign/core/Tooltip";
 import { VStack } from "@astryxdesign/core/VStack";
 
-import { EditIcon, RefreshIcon, ShieldIcon, UserIcon } from "../../../components/icons";
+import { EditIcon, PlusIcon, RefreshIcon, ShieldIcon, UserIcon } from "../../../components/icons";
 import { ConfirmDialog } from "../../../components/ui/ConfirmDialog";
 import { EmptyState } from "../../../components/ui/EmptyState";
-import { SkeletonCard } from "../../../components/ui/Skeleton";
+import { SkeletonTable } from "../../../components/ui/Skeleton";
 import { StatusBadge } from "../../../components/ui/StatusBadge";
 import { useToast } from "../../../components/ui/ToastProvider";
 import {
@@ -52,6 +54,7 @@ import {
   updateIdentityUserRoles,
   type UserProfile,
 } from "../../../lib/api";
+import { AnimatedNumber, EASE_PRECISION } from "../../../lib/motion";
 import type { IdentityUserItem, SystemUserRole } from "../../../types/answer";
 
 const ALL_SYSTEM_ROLES: { value: SystemUserRole; label: string; description: string }[] = [
@@ -82,6 +85,8 @@ const STATUS_FILTER_OPTIONS = [
   { value: "active", label: "Đang hoạt động" },
   { value: "inactive", label: "Đã vô hiệu hóa" },
 ];
+
+const MAX_VISIBLE_AUDIENCES = 2;
 
 function validateCompatibleRolesClient(roles: SystemUserRole[]): { valid: boolean; reason?: string } {
   const unique = Array.from(new Set(roles));
@@ -127,6 +132,7 @@ function parseAudiencesInput(raw: string, roles: SystemUserRole[]): string[] {
 
 export default function AdminUsersPage() {
   const { showToast } = useToast();
+  const prefersReduced = useReducedMotion();
   const [profile, setProfile] = useState<UserProfile | null>(null);
   const [users, setUsers] = useState<IdentityUserItem[]>([]);
   const [activeCount, setActiveCount] = useState(0);
@@ -367,6 +373,13 @@ export default function AdminUsersPage() {
   }
 
   const capReached = activeCount >= maxNamedUsers;
+  const quotaRatio = Math.min(1, Math.max(0, activeCount / Math.max(1, maxNamedUsers)));
+  const quotaPct = Math.round(quotaRatio * 100);
+  const barColor = capReached
+    ? "var(--ckpa-status-withdrawn-fg)"
+    : quotaPct >= 80
+      ? "var(--ckpa-status-hold-fg)"
+      : "var(--ckpa-accent)";
 
   return (
     <VStack gap={4} data-testid="admin-users-page">
@@ -393,6 +406,7 @@ export default function AdminUsersPage() {
               label="Tạo tài khoản"
               variant="primary"
               size="sm"
+              icon={<Icon icon={PlusIcon} size="sm" />}
               data-testid="create-user-button"
               isDisabled={capReached}
               tooltip={
@@ -425,35 +439,79 @@ export default function AdminUsersPage() {
         />
       )}
 
-      <Grid columns={{ minWidth: 220 }} gap={3}>
-        <Card padding={4}>
+      <Grid columns={{ minWidth: 240 }} gap={3}>
+        <Card padding={4} className="ckpa-precision-card">
           <VStack gap={2}>
-            <Text type="supporting" color="secondary">
-              Định mức tài khoản hoạt động
-            </Text>
+            <HStack justify="between" align="center" gap={2}>
+              <Text type="supporting" color="secondary">
+                Định mức tài khoản hoạt động
+              </Text>
+              <span
+                className="tabular-nums"
+                style={{
+                  fontSize: "12px",
+                  fontWeight: 600,
+                  color: "var(--ckpa-text-secondary)",
+                }}
+              >
+                {quotaPct}%
+              </span>
+            </HStack>
             <Heading level={2} data-testid="active-users-kpi">
-              {activeCount} / {maxNamedUsers}
+              <span className="tabular-nums">
+                <AnimatedNumber value={activeCount} /> / {maxNamedUsers}
+              </span>
             </Heading>
-            <ProgressBar
-              label="Định mức 20 named users"
-              value={Math.min(100, Math.round((activeCount / Math.max(1, maxNamedUsers)) * 100))}
-            />
+            <div
+              role="progressbar"
+              aria-label={`Định mức ${maxNamedUsers} named users`}
+              aria-valuemin={0}
+              aria-valuemax={maxNamedUsers}
+              aria-valuenow={activeCount}
+              style={{
+                position: "relative",
+                width: "100%",
+                height: "8px",
+                borderRadius: "999px",
+                overflow: "hidden",
+                backgroundColor: "var(--ckpa-surface-subtle)",
+                border: "1px solid var(--ckpa-border-hairline)",
+              }}
+            >
+              <motion.div
+                initial={false}
+                animate={{ scaleX: quotaRatio }}
+                transition={
+                  prefersReduced
+                    ? { duration: 0.01 }
+                    : { duration: 0.44, ease: EASE_PRECISION }
+                }
+                style={{
+                  width: "100%",
+                  height: "100%",
+                  transformOrigin: "left center",
+                  backgroundColor: barColor,
+                }}
+              />
+            </div>
           </VStack>
         </Card>
-        <Card padding={4}>
+        <Card padding={4} className="ckpa-precision-card">
           <VStack gap={2}>
             <Text type="supporting" color="secondary">
               Kết quả đang hiển thị
             </Text>
-            <Heading level={2}>{filteredUsers.length}</Heading>
-            <Text type="supporting" color="secondary">
+            <Heading level={2}>
+              <AnimatedNumber value={filteredUsers.length} />
+            </Heading>
+            <Text type="supporting" color="secondary" hasTabularNumbers>
               Tổng danh bạ (bao gồm đã vô hiệu hóa): {users.length}
             </Text>
           </VStack>
         </Card>
       </Grid>
 
-      <Card padding={4}>
+      <Card padding={4} className="ckpa-precision-card">
         <VStack gap={4}>
           <Grid columns={{ minWidth: 200 }} gap={3}>
             <TextInput
@@ -491,7 +549,11 @@ export default function AdminUsersPage() {
           )}
 
           {loading ? (
-            <SkeletonCard />
+            <SkeletonTable
+              rows={5}
+              columns={isAdministrator ? 5 : 4}
+              label="Đang tải bảng danh bạ tài khoản IAM"
+            />
           ) : filteredUsers.length === 0 ? (
             <EmptyState
               title="Không có tài khoản phù hợp"
@@ -499,96 +561,190 @@ export default function AdminUsersPage() {
             />
           ) : (
             <ScrollableArea axis="inline" label="Bảng danh bạ tài khoản IAM">
-              <Table data-testid="iam-users-table" hasHover isStriped>
-                <TableHeader>
-                  <TableRow>
-                    <TableHeaderCell>Tài khoản</TableHeaderCell>
-                    <TableHeaderCell>Email &amp; Đơn vị</TableHeaderCell>
-                    <TableHeaderCell>Vai trò RBAC</TableHeaderCell>
-                    <TableHeaderCell>Phạm vi Audience</TableHeaderCell>
-                    <TableHeaderCell>Trạng thái</TableHeaderCell>
-                    {isAdministrator && <TableHeaderCell>Thao tác</TableHeaderCell>}
-                  </TableRow>
-                </TableHeader>
-                <TableBody>
-                  {filteredUsers.map((user) => (
-                    <TableRow key={user.user_id} data-testid={`user-row-${user.user_id}`}>
-                      <TableCell>
-                        <VStack gap={0.5}>
-                          <Text weight="semibold">{user.full_name}</Text>
-                          <Code>{user.user_id}</Code>
-                        </VStack>
-                      </TableCell>
-                      <TableCell>
-                        <VStack gap={0.5}>
-                          <Text>{user.email}</Text>
-                          <Text type="supporting" color="secondary">
-                            {user.company} · Chi nhánh: {user.branch} · {user.department}
-                          </Text>
-                        </VStack>
-                      </TableCell>
-                      <TableCell>
-                        <HStack gap={1} wrap="wrap">
-                          {user.roles.map((r) => (
-                            <Token key={r} label={r} size="sm" />
-                          ))}
-                        </HStack>
-                      </TableCell>
-                      <TableCell>
-                        <Code>{user.allowed_audiences.join(", ")}</Code>
-                      </TableCell>
-                      <TableCell>
-                        <StatusBadge
-                          tone={user.is_active ? "ok" : "neutral"}
-                          label={user.is_active ? "Hoạt động" : "Vô hiệu"}
-                        />
-                      </TableCell>
-                      {isAdministrator && (
-                        <TableCell>
-                          <HStack gap={1} wrap="nowrap">
-                            <IconButton
-                              label="Sửa tài khoản"
-                              tooltip="Sửa thông tin tài khoản"
-                              icon={<Icon icon={EditIcon} />}
-                              variant="secondary"
-                              size="sm"
-                              onClick={() => openEditDialog(user)}
-                            />
-                            <IconButton
-                              label="Phân quyền vai trò"
-                              tooltip="Phân quyền vai trò RBAC"
-                              icon={<Icon icon={ShieldIcon} />}
-                              variant="secondary"
-                              size="sm"
-                              onClick={() => openRolesDialog(user)}
-                            />
-                            <IconButton
-                              label={user.is_active ? "Vô hiệu hóa" : "Kích hoạt lại"}
-                              icon={<Icon icon={user.is_active ? "eyeSlash" : UserIcon} />}
-                              variant={user.is_active ? "ghost" : "primary"}
-                              size="sm"
-                              isDisabled={
-                                user.is_active && user.user_id === profile?.user_id
-                              }
-                              tooltip={
-                                user.is_active && user.user_id === profile?.user_id
-                                  ? "Không thể tự vô hiệu hóa tài khoản đang đăng nhập"
-                                  : user.is_active
-                                    ? "Vô hiệu hóa tài khoản"
-                                    : "Kích hoạt lại tài khoản"
-                              }
-                              onClick={() => {
-                                setStatusError(null);
-                                setStatusTarget(user);
-                              }}
-                            />
-                          </HStack>
-                        </TableCell>
-                      )}
+              <div style={{ width: "100%", maxWidth: "100%" }}>
+                <Table data-testid="iam-users-table" hasHover isStriped>
+                  <TableHeader>
+                    <TableRow>
+                      <TableHeaderCell>Nhân sự &amp; Đơn vị</TableHeaderCell>
+                      <TableHeaderCell>Vai trò RBAC</TableHeaderCell>
+                      <TableHeaderCell>Audience</TableHeaderCell>
+                      <TableHeaderCell>Trạng thái</TableHeaderCell>
+                      {isAdministrator && <TableHeaderCell>Thao tác</TableHeaderCell>}
                     </TableRow>
-                  ))}
-                </TableBody>
-              </Table>
+                  </TableHeader>
+                  <TableBody>
+                    {filteredUsers.map((user) => {
+                      const visibleAudiences = user.allowed_audiences.slice(
+                        0,
+                        MAX_VISIBLE_AUDIENCES
+                      );
+                      const hiddenCount = Math.max(
+                        0,
+                        user.allowed_audiences.length - visibleAudiences.length
+                      );
+                      const fullAudienceList = user.allowed_audiences.join(", ");
+
+                      return (
+                        <TableRow key={user.user_id} data-testid={`user-row-${user.user_id}`}>
+                          <TableCell>
+                            <div
+                              style={{
+                                display: "flex",
+                                flexDirection: "column",
+                                gap: "3px",
+                                maxWidth: "280px",
+                                minWidth: "180px",
+                                overflowWrap: "anywhere",
+                              }}
+                            >
+                              <HStack gap={2} align="center" wrap="wrap">
+                                <Text weight="semibold" size="sm">
+                                  {user.full_name}
+                                </Text>
+                                <Code>{user.user_id}</Code>
+                              </HStack>
+                              <Text size="xsm" color="secondary">
+                                {user.email}
+                              </Text>
+                              <Text size="xsm" color="secondary">
+                                {user.company} · CN: {user.branch} · {user.department}
+                              </Text>
+                            </div>
+                          </TableCell>
+                          <TableCell>
+                            <div
+                              style={{
+                                display: "flex",
+                                flexWrap: "wrap",
+                                gap: "6px",
+                                maxWidth: "240px",
+                              }}
+                            >
+                              {user.roles.map((r) => (
+                                <Token key={r} label={r} size="sm" />
+                              ))}
+                            </div>
+                          </TableCell>
+                          <TableCell>
+                            <Tooltip
+                              content={`Phạm vi Audience đầy đủ: ${fullAudienceList || "—"}`}
+                              placement="above"
+                            >
+                              <div
+                                style={{
+                                  display: "flex",
+                                  flexWrap: "wrap",
+                                  alignItems: "center",
+                                  gap: "4px",
+                                  maxWidth: "190px",
+                                  overflowWrap: "anywhere",
+                                }}
+                                aria-label={`Audience: ${fullAudienceList || "Không có"}`}
+                              >
+                                {visibleAudiences.map((aud) => (
+                                  <span
+                                    key={aud}
+                                    className="ckpa-mono"
+                                    style={{
+                                      display: "inline-block",
+                                      maxWidth: "100%",
+                                      overflow: "hidden",
+                                      textOverflow: "ellipsis",
+                                      whiteSpace: "nowrap",
+                                      padding: "1px 6px",
+                                      borderRadius: "4px",
+                                      fontSize: "11px",
+                                      lineHeight: "16px",
+                                      backgroundColor: "var(--ckpa-surface-subtle)",
+                                      border: "1px solid var(--ckpa-border-hairline)",
+                                      color: "var(--ckpa-text-primary)",
+                                    }}
+                                  >
+                                    {aud}
+                                  </span>
+                                ))}
+                                {hiddenCount > 0 && (
+                                  <span
+                                    className="tabular-nums"
+                                    style={{
+                                      display: "inline-block",
+                                      padding: "1px 6px",
+                                      borderRadius: "999px",
+                                      fontSize: "11px",
+                                      fontWeight: 600,
+                                      lineHeight: "16px",
+                                      backgroundColor: "var(--ckpa-accent-soft)",
+                                      border: "1px solid var(--ckpa-accent-border)",
+                                      color: "var(--ckpa-accent-text)",
+                                    }}
+                                  >
+                                    +{hiddenCount}
+                                  </span>
+                                )}
+                              </div>
+                            </Tooltip>
+                          </TableCell>
+                          <TableCell>
+                            <StatusBadge
+                              variant={user.is_active ? "effective" : "draft"}
+                              label={user.is_active ? "Hoạt động" : "Vô hiệu"}
+                            />
+                          </TableCell>
+                          {isAdministrator && (
+                            <TableCell>
+                              <div
+                                style={{
+                                  display: "flex",
+                                  alignItems: "center",
+                                  gap: "8px",
+                                  flexWrap: "nowrap",
+                                }}
+                              >
+                                <IconButton
+                                  label="Sửa tài khoản"
+                                  tooltip="Sửa thông tin tài khoản"
+                                  icon={<Icon icon={EditIcon} />}
+                                  variant="secondary"
+                                  size="sm"
+                                  onClick={() => openEditDialog(user)}
+                                />
+                                <IconButton
+                                  label="Phân quyền vai trò"
+                                  tooltip="Phân quyền vai trò RBAC"
+                                  icon={<Icon icon={ShieldIcon} />}
+                                  variant="secondary"
+                                  size="sm"
+                                  onClick={() => openRolesDialog(user)}
+                                />
+                                <IconButton
+                                  label={user.is_active ? "Vô hiệu hóa" : "Kích hoạt lại"}
+                                  icon={<Icon icon={user.is_active ? "eyeSlash" : UserIcon} />}
+                                  variant={user.is_active ? "ghost" : "primary"}
+                                  size="sm"
+                                  isDisabled={
+                                    user.is_active && user.user_id === profile?.user_id
+                                  }
+                                  tooltip={
+                                    user.is_active && user.user_id === profile?.user_id
+                                      ? "Không thể tự vô hiệu hóa tài khoản đang đăng nhập"
+                                      : user.is_active
+                                        ? "Vô hiệu hóa tài khoản"
+                                        : "Kích hoạt lại tài khoản"
+                                  }
+                                  onClick={() => {
+                                    setStatusError(null);
+                                    setStatusTarget(user);
+                                  }}
+                                />
+                              </div>
+                            </TableCell>
+                          )}
+                        </TableRow>
+                      );
+                    })}
+                  </TableBody>
+                </Table>
+              </div>
             </ScrollableArea>
           )}
         </VStack>

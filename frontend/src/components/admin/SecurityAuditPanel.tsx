@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 
 import { Card } from "@astryxdesign/core/Card";
 import { Code } from "@astryxdesign/core/Code";
@@ -26,10 +26,11 @@ import { VStack } from "@astryxdesign/core/VStack";
 
 import { RefreshIcon, ShieldIcon } from "../icons";
 import { EmptyState } from "../ui/EmptyState";
-import { SkeletonCard } from "../ui/Skeleton";
-import { StatusBadge } from "../ui/StatusBadge";
+import { SkeletonKpiRow, SkeletonTable } from "../ui/Skeleton";
+import { StatusBadge, type StatusBadgeVariant } from "../ui/StatusBadge";
 import { formatApiError, getIamStatus, listAuditLogs } from "../../lib/api";
 import { formatVnDateTime } from "../../lib/format";
+import { AnimatedNumber } from "../../lib/motion";
 import type { AuditLogItem, IamEnvironmentStatusResponse } from "../../types/answer";
 
 export interface SecurityAuditPanelProps {
@@ -43,14 +44,34 @@ const AUDIT_LIMIT_OPTIONS = [
   { value: "500", label: "500 bản ghi (tối đa)" },
 ];
 
-function outcomeTone(outcome: string): "ok" | "warn" | "err" | "neutral" {
+const OUTCOME_FILTER_OPTIONS = [
+  { value: "all", label: "Tất cả kết quả" },
+  { value: "allow", label: "Thành công / Allow" },
+  { value: "deny", label: "Bị chặn / Lỗi" },
+  { value: "warn", label: "Cảnh báo / Hold" },
+];
+
+function outcomeCategory(outcome: string): "allow" | "deny" | "warn" | "other" {
   const lower = outcome.toLowerCase();
-  if (lower.includes("allow") || lower.includes("success") || lower === "ok") return "ok";
-  if (lower.includes("deny") || lower.includes("fail") || lower.includes("error") || lower.includes("block")) {
-    return "err";
+  if (lower.includes("allow") || lower.includes("success") || lower === "ok") return "allow";
+  if (
+    lower.includes("deny") ||
+    lower.includes("fail") ||
+    lower.includes("error") ||
+    lower.includes("block")
+  ) {
+    return "deny";
   }
   if (lower.includes("warn") || lower.includes("hold")) return "warn";
-  return "neutral";
+  return "other";
+}
+
+function outcomeVariant(outcome: string): StatusBadgeVariant {
+  const cat = outcomeCategory(outcome);
+  if (cat === "allow") return "effective";
+  if (cat === "deny") return "withdrawn";
+  if (cat === "warn") return "hold";
+  return "draft";
 }
 
 export function SecurityAuditPanel({ onError }: SecurityAuditPanelProps) {
@@ -58,6 +79,7 @@ export function SecurityAuditPanel({ onError }: SecurityAuditPanelProps) {
   const [iamLoading, setIamLoading] = useState(false);
 
   const [auditLimit, setAuditLimit] = useState("100");
+  const [outcomeFilter, setOutcomeFilter] = useState("all");
   const [auditLogs, setAuditLogs] = useState<AuditLogItem[]>([]);
   const [auditLoading, setAuditLoading] = useState(false);
   const [auditLoaded, setAuditLoaded] = useState(false);
@@ -97,8 +119,16 @@ export function SecurityAuditPanel({ onError }: SecurityAuditPanelProps) {
     void loadAuditLogs(auditLimit);
   }, [loadIamStatus, loadAuditLogs, auditLimit]);
 
+  const filteredLogs = useMemo(() => {
+    if (outcomeFilter === "all") return auditLogs;
+    return auditLogs.filter((row) => outcomeCategory(row.outcome) === outcomeFilter);
+  }, [auditLogs, outcomeFilter]);
+
   const userRatio = iamStatus
-    ? Math.min(100, Math.round((iamStatus.named_users_count / Math.max(1, iamStatus.max_named_users)) * 100))
+    ? Math.min(
+        100,
+        Math.round((iamStatus.named_users_count / Math.max(1, iamStatus.max_named_users)) * 100)
+      )
     : 0;
   const sessionRatio = iamStatus
     ? Math.min(
@@ -112,7 +142,7 @@ export function SecurityAuditPanel({ onError }: SecurityAuditPanelProps) {
   return (
     <VStack gap={4} data-testid="security-audit-panel">
       {/* 1. IAM & Test/Prod Isolation Status (SEC 04 / SEC 06) */}
-      <Card padding={4} data-testid="iam-status-card">
+      <Card padding={4} data-testid="iam-status-card" className="ckpa-precision-card">
         <VStack gap={3}>
           <HStack justify="between" align="center" wrap="wrap" gap={2}>
             <HStack gap={2} align="center">
@@ -131,10 +161,10 @@ export function SecurityAuditPanel({ onError }: SecurityAuditPanelProps) {
           </HStack>
 
           {iamLoading && !iamStatus ? (
-            <SkeletonCard lines={3} label="Đang tải trạng thái IAM" />
+            <SkeletonKpiRow count={3} label="Đang tải trạng thái IAM" />
           ) : iamStatus ? (
             <VStack gap={3}>
-              <Grid columns={{ minWidth: 200 }} gap={3}>
+              <Grid columns={{ minWidth: 220 }} gap={3}>
                 <Card variant="muted" padding={3}>
                   <VStack gap={1.5}>
                     <Text size="xsm" weight="semibold" color="secondary">
@@ -143,7 +173,7 @@ export function SecurityAuditPanel({ onError }: SecurityAuditPanelProps) {
                     <HStack gap={2} align="center" wrap="wrap">
                       <Code>{iamStatus.app_env}</Code>
                       <StatusBadge
-                        tone={iamStatus.isolated_from_production ? "ok" : "warn"}
+                        variant={iamStatus.isolated_from_production ? "effective" : "hold"}
                         label={
                           iamStatus.isolated_from_production ? "Cô lập an toàn" : "Chưa cô lập"
                         }
@@ -168,15 +198,15 @@ export function SecurityAuditPanel({ onError }: SecurityAuditPanelProps) {
                     </Text>
                     <HStack gap={1.5} wrap="wrap">
                       <StatusBadge
-                        tone={iamStatus.llm_allow_training ? "crit" : "ok"}
+                        variant={iamStatus.llm_allow_training ? "withdrawn" : "effective"}
                         label={iamStatus.llm_allow_training ? "Training: BẬT" : "Training: KHÓA"}
                       />
                       <StatusBadge
-                        tone={iamStatus.llm_zero_data_retention ? "ok" : "warn"}
+                        variant={iamStatus.llm_zero_data_retention ? "effective" : "hold"}
                         label={iamStatus.llm_zero_data_retention ? "Zero Data Retention" : "ZDR: OFF"}
                       />
                       <StatusBadge
-                        tone={iamStatus.llm_telemetry_enabled ? "warn" : "ok"}
+                        variant={iamStatus.llm_telemetry_enabled ? "hold" : "effective"}
                         label={iamStatus.llm_telemetry_enabled ? "Telemetry: BẬT" : "Telemetry: TẮT"}
                       />
                     </HStack>
@@ -188,17 +218,19 @@ export function SecurityAuditPanel({ onError }: SecurityAuditPanelProps) {
                     <Text size="xsm" weight="semibold" color="secondary">
                       Định mức Tài khoản &amp; Phiên đồng thời
                     </Text>
-                    <Text size="sm" weight="semibold">
-                      Tài khoản: {iamStatus.named_users_count} / {iamStatus.max_named_users}
+                    <Text size="sm" weight="semibold" hasTabularNumbers>
+                      Tài khoản: <AnimatedNumber value={iamStatus.named_users_count} /> /{" "}
+                      {iamStatus.max_named_users}
                     </Text>
                     <ProgressBar label="Định mức tài khoản" value={userRatio} />
-                    <Text size="sm" weight="semibold">
-                      Phiên đồng thời: {iamStatus.active_sessions_count} /{" "}
+                    <Text size="sm" weight="semibold" hasTabularNumbers>
+                      Phiên đồng thời: <AnimatedNumber value={iamStatus.active_sessions_count} /> /{" "}
                       {iamStatus.max_concurrent_sessions}
                     </Text>
                     <ProgressBar label="Phiên đồng thời" value={sessionRatio} />
-                    <Text size="xsm" color="secondary">
-                      Tổng sự kiện kiểm toán đã ghi: {iamStatus.audit_events_count}
+                    <Text size="xsm" color="secondary" hasTabularNumbers>
+                      Tổng sự kiện kiểm toán đã ghi:{" "}
+                      <AnimatedNumber value={iamStatus.audit_events_count} />
                     </Text>
                   </VStack>
                 </Card>
@@ -223,7 +255,7 @@ export function SecurityAuditPanel({ onError }: SecurityAuditPanelProps) {
       </Card>
 
       {/* 2. Access-Restricted Audit Trail (SEC 08) */}
-      <Card padding={4} data-testid="audit-logs-card">
+      <Card padding={4} data-testid="audit-logs-card" className="ckpa-precision-card">
         <VStack gap={3}>
           <HStack justify="between" align="center" wrap="wrap" gap={2}>
             <VStack gap={0.5}>
@@ -232,7 +264,13 @@ export function SecurityAuditPanel({ onError }: SecurityAuditPanelProps) {
                 Chỉ hiển thị cho <Code>privacy_security_owner</Code> và <Code>administrator</Code>.
               </Text>
             </VStack>
-            <HStack gap={2} align="end">
+            <HStack gap={2} align="end" wrap="wrap">
+              <Selector
+                label="Kết quả"
+                options={OUTCOME_FILTER_OPTIONS}
+                value={outcomeFilter}
+                onChange={(val) => setOutcomeFilter(val)}
+              />
               <Selector
                 label="Số bản ghi"
                 options={AUDIT_LIMIT_OPTIONS}
@@ -252,11 +290,11 @@ export function SecurityAuditPanel({ onError }: SecurityAuditPanelProps) {
           </HStack>
 
           {auditLoading && !auditLoaded ? (
-            <SkeletonCard lines={4} label="Đang tải nhật ký kiểm toán" />
-          ) : auditLogs.length === 0 ? (
+            <SkeletonTable rows={5} columns={6} label="Đang tải nhật ký kiểm toán" />
+          ) : filteredLogs.length === 0 ? (
             <EmptyState
-              title="Chưa có bản ghi kiểm toán"
-              description="Chưa có sự kiện kiểm toán nào được ghi nhận."
+              title="Chưa có bản ghi kiểm toán phù hợp"
+              description="Thử mở rộng số bản ghi hoặc đặt lại bộ lọc kết quả."
             />
           ) : (
             <ScrollableArea axis="inline" label="Bảng nhật ký kiểm toán SEC 08">
@@ -272,9 +310,11 @@ export function SecurityAuditPanel({ onError }: SecurityAuditPanelProps) {
                   </TableRow>
                 </TableHeader>
                 <TableBody>
-                  {auditLogs.map((row) => (
+                  {filteredLogs.map((row) => (
                     <TableRow key={row.id}>
-                      <TableCell>{formatVnDateTime(row.created_at)}</TableCell>
+                      <TableCell>
+                        <span className="tabular-nums">{formatVnDateTime(row.created_at)}</span>
+                      </TableCell>
                       <TableCell>
                         <VStack gap={0.5}>
                           <Code>{row.actor_id}</Code>
@@ -287,16 +327,20 @@ export function SecurityAuditPanel({ onError }: SecurityAuditPanelProps) {
                         <Code>{row.action}</Code>
                       </TableCell>
                       <TableCell>
-                        <VStack gap={0.5}>
-                          <Text size="sm">{row.resource_type}</Text>
-                          <Code>{row.resource_id}</Code>
-                        </VStack>
+                        <div style={{ maxWidth: "200px", overflowWrap: "anywhere" }}>
+                          <VStack gap={0.5}>
+                            <Text size="sm">{row.resource_type}</Text>
+                            <Code>{row.resource_id}</Code>
+                          </VStack>
+                        </div>
                       </TableCell>
                       <TableCell>
-                        <StatusBadge tone={outcomeTone(row.outcome)} label={row.outcome} />
+                        <StatusBadge variant={outcomeVariant(row.outcome)} label={row.outcome} />
                       </TableCell>
                       <TableCell>
-                        <Text size="sm">{row.detail ?? "—"}</Text>
+                        <div style={{ maxWidth: "260px", overflowWrap: "anywhere" }}>
+                          <Text size="sm">{row.detail ?? "—"}</Text>
+                        </div>
                       </TableCell>
                     </TableRow>
                   ))}

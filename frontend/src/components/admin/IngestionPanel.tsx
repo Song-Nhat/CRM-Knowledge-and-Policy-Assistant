@@ -1,5 +1,6 @@
 "use client";
 
+import { motion, useReducedMotion } from "motion/react";
 import { useCallback, useEffect, useState, type DragEvent } from "react";
 
 import { Banner } from "@astryxdesign/core/Banner";
@@ -28,19 +29,26 @@ import { TextInput } from "@astryxdesign/core/TextInput";
 import { Token } from "@astryxdesign/core/Token";
 import { VStack } from "@astryxdesign/core/VStack";
 
-import { RefreshIcon, ShieldIcon } from "../icons";
+import { DatabaseIcon, LockIcon, RefreshIcon, ShieldIcon } from "../icons";
 import { EmptyState } from "../ui/EmptyState";
-import { SkeletonCard } from "../ui/Skeleton";
+import { SkeletonTable } from "../ui/Skeleton";
 import { StatusBadge } from "../ui/StatusBadge";
 import {
   ApiError,
   formatApiError,
+  getSnapshotAge,
   importCsvBatch,
   listQuarantineItems,
   probeO1ContextImport,
   validateCsv,
 } from "../../lib/api";
-import type { CsvValidationReport, QuarantineItem } from "../../types/answer";
+import { formatVnDateTime } from "../../lib/format";
+import { AnimatedNumber } from "../../lib/motion";
+import type {
+  CsvValidationReport,
+  QuarantineItem,
+  SnapshotAgeResponse,
+} from "../../types/answer";
 
 export interface IngestionPanelProps {
   onSuccess: (message: string) => void;
@@ -57,7 +65,59 @@ const BATCH_TYPE_OPTIONS = [
   { value: "delta", label: "Cập nhật bổ sung (delta)" },
 ];
 
+function useSwitchAriaLabel(label: string) {
+  return useCallback(
+    (el: HTMLInputElement | null) => {
+      if (el) {
+        el.setAttribute("aria-label", label);
+      }
+    },
+    [label]
+  );
+}
+
+function CalmPulseDot({ color, label }: { color: string; label: string }) {
+  const prefersReduced = useReducedMotion();
+  return (
+    <span
+      role="img"
+      aria-label={label}
+      title={label}
+      style={{
+        display: "inline-flex",
+        alignItems: "center",
+        justifyContent: "center",
+        width: "10px",
+        height: "10px",
+        flexShrink: 0,
+      }}
+    >
+      <motion.span
+        animate={
+          prefersReduced
+            ? { opacity: 1, scale: 1 }
+            : { opacity: [1, 0.38, 1], scale: [1, 1.16, 1] }
+        }
+        transition={
+          prefersReduced
+            ? { duration: 0.01 }
+            : { duration: 2.8, repeat: Infinity, ease: "easeInOut" }
+        }
+        style={{
+          width: "7px",
+          height: "7px",
+          borderRadius: "999px",
+          backgroundColor: color,
+          display: "block",
+        }}
+      />
+    </span>
+  );
+}
+
 export function IngestionPanel({ onSuccess, onError }: IngestionPanelProps) {
+  const unresolvedSwitchRef = useSwitchAriaLabel("Chỉ hiện chưa xử lý");
+
   const [sourceType, setSourceType] = useState<"passages" | "critical_fields">("passages");
   const [batchType, setBatchType] = useState<"full_snapshot" | "delta">("full_snapshot");
   const [idempotencyKey, setIdempotencyKey] = useState("");
@@ -71,6 +131,8 @@ export function IngestionPanel({ onSuccess, onError }: IngestionPanelProps) {
   const [reportMode, setReportMode] = useState<"validate" | "import" | null>(null);
   const [report, setReport] = useState<CsvValidationReport | null>(null);
 
+  const [snapshotAge, setSnapshotAge] = useState<SnapshotAgeResponse | null>(null);
+
   const [unresolvedOnly, setUnresolvedOnly] = useState(true);
   const [quarantine, setQuarantine] = useState<QuarantineItem[]>([]);
   const [quarantineLoading, setQuarantineLoading] = useState(false);
@@ -82,6 +144,14 @@ export function IngestionPanel({ onSuccess, onError }: IngestionPanelProps) {
     httpStatus: number;
     detail: string;
   } | null>(null);
+
+  const loadSnapshotAge = useCallback(async () => {
+    try {
+      setSnapshotAge(await getSnapshotAge());
+    } catch {
+      // Keep UI honest with unavailable snapshot age indicator (no toast spam)
+    }
+  }, []);
 
   const loadQuarantine = useCallback(
     async (onlyUnresolved: boolean) => {
@@ -100,8 +170,9 @@ export function IngestionPanel({ onSuccess, onError }: IngestionPanelProps) {
   );
 
   useEffect(() => {
+    void loadSnapshotAge();
     void loadQuarantine(unresolvedOnly);
-  }, [loadQuarantine, unresolvedOnly]);
+  }, [loadQuarantine, loadSnapshotAge, unresolvedOnly]);
 
   function parseExpectedRows(): number | undefined {
     const trimmed = expectedRowsInput.trim();
@@ -187,7 +258,7 @@ export function IngestionPanel({ onSuccess, onError }: IngestionPanelProps) {
       onSuccess(
         `Đã nhập chính thức (${res.source_type} · ${res.batch_type}): chấp nhận ${res.accepted_rows}/${res.received_rows} dòng, cách ly ${res.quarantined_rows} dòng.`
       );
-      await loadQuarantine(unresolvedOnly);
+      await Promise.all([loadQuarantine(unresolvedOnly), loadSnapshotAge()]);
     } catch (err) {
       onError(formatApiError(err, "Không thể nhập dữ liệu CSV chính thức."));
     } finally {
@@ -224,11 +295,223 @@ export function IngestionPanel({ onSuccess, onError }: IngestionPanelProps) {
   }
 
   const issues = report?.quarantine_issues ?? [];
+  const o1Enabled = o1ProbeStatus?.locked === false;
+  const unresolvedQuarantineCount = quarantine.filter((item) => !item.resolved).length;
+  const displaySnapshotHours =
+    typeof report?.snapshot_age_seconds === "number" && Number.isFinite(report.snapshot_age_seconds)
+      ? report.snapshot_age_seconds / 3600
+      : snapshotAge?.snapshot_age_hours ?? null;
 
   return (
     <VStack gap={4} data-testid="ingestion-panel">
-      {/* 1. CSV Dry-run Validate & Official Import */}
-      <Card padding={4}>
+      {/* 0. Supported Schemas Overview: 2 Base CSV Schemas + Conditional 3rd O1 Schema (DAT-02) */}
+      <Card padding={4} className="ckpa-precision-card">
+        <VStack gap={3}>
+          <HStack justify="between" align="center" wrap="wrap" gap={2}>
+            <HStack gap={2} align="center">
+              <DatabaseIcon width={16} height={16} style={{ color: "var(--ckpa-accent)" }} />
+              <Heading level={2}>Lược đồ CSV được hỗ trợ (DAT 02 · OPS 01)</Heading>
+            </HStack>
+            <StatusBadge
+              variant="owner_reviewed"
+              label="Trần lô ngày: ≤ 500 dòng / 30 phút"
+              dot={false}
+            />
+          </HStack>
+
+          <Grid columns={{ minWidth: 230 }} gap={3}>
+            <Card variant="muted" padding={3}>
+              <VStack gap={1.5}>
+                <HStack justify="between" align="center" wrap="wrap" gap={1.5}>
+                  <Code>
+                    <span style={{ whiteSpace: "nowrap" }}>passages.csv</span>
+                  </Code>
+                  <StatusBadge variant="effective" label="Base 1/2" dot={false} />
+                </HStack>
+                <Text size="sm" weight="semibold">
+                  Trích đoạn chính sách &amp; SOP
+                </Text>
+                <Text size="xsm" color="secondary" hasTabularNumbers>
+                  Trần kho Base: ≤ 50 tài liệu · ≤ 500 đoạn · UTF-8 + Manifest đối chiếu.
+                </Text>
+              </VStack>
+            </Card>
+
+            <Card variant="muted" padding={3}>
+              <VStack gap={1.5}>
+                <HStack justify="between" align="center" wrap="wrap" gap={1.5}>
+                  <Code>
+                    <span style={{ whiteSpace: "nowrap" }}>critical_fields.csv</span>
+                  </Code>
+                  <StatusBadge variant="effective" label="Base 2/2" dot={false} />
+                </HStack>
+                <Text size="sm" weight="semibold">
+                  Trường trọng yếu (0% LLM)
+                </Text>
+                <Text size="xsm" color="secondary" hasTabularNumbers>
+                  Tham số ngưỡng định lượng, thời hạn, thẩm quyền duyệt &amp; hồ sơ bắt buộc.
+                </Text>
+              </VStack>
+            </Card>
+
+            {o1Enabled ? (
+              <Card
+                padding={3}
+                style={{
+                  backgroundColor: "var(--ckpa-accent-soft)",
+                  border: "1px solid var(--ckpa-accent-border)",
+                }}
+              >
+                <VStack gap={1.5}>
+                  <HStack justify="between" align="center" wrap="wrap" gap={1.5}>
+                    <Code>
+                      <span style={{ whiteSpace: "nowrap" }}>customer_context_o1.csv</span>
+                    </Code>
+                    <StatusBadge variant="scheduled" label="O1 đang bật" dot={false} />
+                  </HStack>
+                  <Text size="sm" weight="semibold">
+                    Lược đồ thứ 3 — Ngữ cảnh KH (Option O1)
+                  </Text>
+                  <Text size="xsm" color="secondary" hasTabularNumbers>
+                    Giới hạn O1: 2.000 khởi tạo / 5.000 lưu giữ (chỉ hiển thị mở khi cờ O1 bật).
+                  </Text>
+                </VStack>
+              </Card>
+            ) : (
+              <Card
+                padding={3}
+                style={{
+                  backgroundColor: "var(--ckpa-surface-subtle)",
+                  border: "1px dashed var(--ckpa-border-strong)",
+                }}
+              >
+                <VStack gap={1.5}>
+                  <HStack justify="between" align="center" wrap="wrap" gap={1.5}>
+                    <Code>
+                      <span style={{ whiteSpace: "nowrap" }}>customer_context_o1.csv</span>
+                    </Code>
+                    <StatusBadge variant="draft" label="Khóa cứng Base" dot={false} />
+                  </HStack>
+                  <HStack gap={1.5} align="center">
+                    <LockIcon width={13} height={13} style={{ color: "var(--ckpa-text-muted)" }} />
+                    <Text size="sm" weight="semibold" color="secondary">
+                      Lược đồ thứ 3 (chỉ mở khi bật O1)
+                    </Text>
+                  </HStack>
+                  <Text size="xsm" color="secondary" hasTabularNumbers>
+                    Định mức dự kiến khi bật O1: 2.000 khởi tạo / 5.000 lưu giữ. Hiện đang khóa HTTP
+                    403.
+                  </Text>
+                </VStack>
+              </Card>
+            )}
+          </Grid>
+        </VStack>
+      </Card>
+
+      {/* 1. Reconciliation Dashboard Cards (Always Visible) */}
+      <Grid columns={{ minWidth: 175 }} gap={3}>
+        <Card padding={3} className="ckpa-precision-card">
+          <VStack gap={1}>
+            <Text size="xsm" color="secondary" weight="semibold">
+              Dự kiến (Expected)
+            </Text>
+            <Heading level={3}>
+              {report ? (
+                <AnimatedNumber value={report.expected_rows} />
+              ) : parseExpectedRows() !== undefined ? (
+                <AnimatedNumber value={parseExpectedRows() ?? 0} />
+              ) : (
+                "—"
+              )}
+            </Heading>
+            <Text size="xsm" color="secondary">
+              {report ? "Theo lô vừa kiểm/nhập" : "Nhập expected_rows"}
+            </Text>
+          </VStack>
+        </Card>
+
+        <Card padding={3} className="ckpa-precision-card">
+          <VStack gap={1}>
+            <Text size="xsm" color="secondary" weight="semibold">
+              Chấp nhận (Accepted)
+            </Text>
+            <Heading level={3}>
+              {report ? <AnimatedNumber value={report.accepted_rows} /> : "—"}
+            </Heading>
+            <Text size="xsm" color="secondary">
+              {report ? `Nhận tổng: ${report.received_rows} dòng` : "Chưa chạy lô nào"}
+            </Text>
+          </VStack>
+        </Card>
+
+        <Card padding={3} className="ckpa-precision-card">
+          <VStack gap={1}>
+            <Text size="xsm" color="secondary" weight="semibold">
+              Cách ly (Quarantined)
+            </Text>
+            <Heading level={3}>
+              <AnimatedNumber
+                value={report ? report.quarantined_rows : unresolvedQuarantineCount}
+              />
+            </Heading>
+            <Text size="xsm" color="secondary">
+              {report ? "Trong lô gần nhất" : "Đang chờ xử lý"}
+            </Text>
+          </VStack>
+        </Card>
+
+        <Card padding={3} className="ckpa-precision-card">
+          <VStack gap={1}>
+            <Text size="xsm" color="secondary" weight="semibold">
+              Tombstone (Thu hồi)
+            </Text>
+            <Heading level={3}>
+              {batchType === "full_snapshot" ? "Theo Manifest" : "Delta"}
+            </Heading>
+            <Text size="xsm" color="secondary">
+              {report
+                ? `Từ chối: ${report.rejected_rows} · chưa tách count`
+                : "API không trả số riêng"}
+            </Text>
+          </VStack>
+        </Card>
+
+        <Card padding={3} className="ckpa-precision-card">
+          <VStack gap={1}>
+            <HStack gap={1.5} align="center">
+              <CalmPulseDot
+                color={
+                  snapshotAge?.is_stale
+                    ? "var(--ckpa-status-hold-fg)"
+                    : "var(--ckpa-status-effective-fg)"
+                }
+                label="Tuổi bản chụp kho tri thức"
+              />
+              <Text size="xsm" color="secondary" weight="semibold">
+                Snapshot Age
+              </Text>
+            </HStack>
+            <Heading level={3}>
+              {displaySnapshotHours != null ? (
+                <span className="tabular-nums">
+                  <AnimatedNumber value={displaySnapshotHours} decimals={1} /> giờ
+                </span>
+              ) : (
+                "Chưa có"
+              )}
+            </Heading>
+            <Text size="xsm" color="secondary" hasTabularNumbers>
+              {snapshotAge?.last_successful_import_at
+                ? formatVnDateTime(snapshotAge.last_successful_import_at)
+                : "Chưa có đợt nhập"}
+            </Text>
+          </VStack>
+        </Card>
+      </Grid>
+
+      {/* 2. CSV Dry-run Validate & Official Import */}
+      <Card padding={4} className="ckpa-precision-card">
         <VStack gap={4}>
           <HStack justify="between" align="center" wrap="wrap" gap={2}>
             <VStack gap={0.5}>
@@ -238,6 +521,7 @@ export function IngestionPanel({ onSuccess, onError }: IngestionPanelProps) {
                 thức (<Code>csv/import</Code>).
               </Text>
             </VStack>
+            <Token label="≤ 500 dòng / 30 phút" size="sm" />
           </HStack>
 
           <Grid columns={{ minWidth: 200 }} gap={3}>
@@ -353,7 +637,9 @@ export function IngestionPanel({ onSuccess, onError }: IngestionPanelProps) {
                       <TableBody>
                         {issues.map((issue, idx) => (
                           <TableRow key={`${issue.row_number}-${issue.reason_code}-${idx}`}>
-                            <TableCell>{issue.row_number}</TableCell>
+                            <TableCell>
+                              <span className="tabular-nums">{issue.row_number}</span>
+                            </TableCell>
                             <TableCell>
                               <Code>{issue.record_id ?? "—"}</Code>
                             </TableCell>
@@ -373,13 +659,14 @@ export function IngestionPanel({ onSuccess, onError }: IngestionPanelProps) {
         </VStack>
       </Card>
 
-      {/* 2. Quarantine Queue with unresolved_only Switch */}
-      <Card padding={4}>
+      {/* 3. Quarantine Queue with unresolved_only Switch */}
+      <Card padding={4} className="ckpa-precision-card">
         <VStack gap={3}>
           <HStack justify="between" align="center" wrap="wrap" gap={2}>
             <Heading level={2}>Hàng đợi cách ly (Quarantine)</Heading>
             <HStack gap={3} align="center">
               <Switch
+                ref={unresolvedSwitchRef}
                 label="Chỉ hiện chưa xử lý"
                 value={unresolvedOnly}
                 size="sm"
@@ -399,7 +686,7 @@ export function IngestionPanel({ onSuccess, onError }: IngestionPanelProps) {
           </HStack>
 
           {quarantineLoading && !quarantineLoaded ? (
-            <SkeletonCard lines={3} label="Đang tải hàng đợi cách ly" />
+            <SkeletonTable rows={4} columns={6} label="Đang tải hàng đợi cách ly" />
           ) : quarantine.length === 0 ? (
             <EmptyState
               title="Hàng đợi cách ly trống"
@@ -428,7 +715,9 @@ export function IngestionPanel({ onSuccess, onError }: IngestionPanelProps) {
                       <TableCell>
                         <Code>{item.batch_id}</Code>
                       </TableCell>
-                      <TableCell>{item.row_number}</TableCell>
+                      <TableCell>
+                        <span className="tabular-nums">{item.row_number}</span>
+                      </TableCell>
                       <TableCell>
                         <Code>{item.record_id ?? "—"}</Code>
                       </TableCell>
@@ -438,7 +727,7 @@ export function IngestionPanel({ onSuccess, onError }: IngestionPanelProps) {
                       <TableCell>{item.reason_detail}</TableCell>
                       <TableCell>
                         <StatusBadge
-                          tone={item.resolved ? "ok" : "warn"}
+                          variant={item.resolved ? "effective" : "hold"}
                           label={item.resolved ? "Đã xử lý" : "Chờ xử lý"}
                         />
                       </TableCell>
@@ -451,15 +740,18 @@ export function IngestionPanel({ onSuccess, onError }: IngestionPanelProps) {
         </VStack>
       </Card>
 
-      {/* 3. Option O1 Base Scope Hard-Lock Verification Card */}
-      <Card padding={4} data-testid="o1-lock-card">
+      {/* 4. Option O1 Base Scope Hard-Lock Verification Card */}
+      <Card padding={4} data-testid="o1-lock-card" className="ckpa-precision-card">
         <VStack gap={3}>
           <HStack justify="between" align="center" wrap="wrap" gap={2}>
             <HStack gap={2} align="center">
               <Icon icon={ShieldIcon} />
               <Heading level={2}>Option O1 — Khóa cứng Base Scope (HTTP 403)</Heading>
             </HStack>
-            <StatusBadge tone="neutral" label="Khóa cứng Base Scope" />
+            <StatusBadge
+              variant={o1Enabled ? "hold" : "draft"}
+              label={o1Enabled ? "Phát hiện O1 mở" : "Khóa cứng Base Scope"}
+            />
           </HStack>
           <Text size="sm" color="secondary">
             Theo Principle III, Phạm vi chuẩn (Base Scope) tuyệt đối không nhập hồ sơ khách hàng

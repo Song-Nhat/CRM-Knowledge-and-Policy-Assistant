@@ -28,10 +28,10 @@ import { TextInput } from "@astryxdesign/core/TextInput";
 import { Token } from "@astryxdesign/core/Token";
 import { VStack } from "@astryxdesign/core/VStack";
 
-import { RefreshIcon } from "../icons";
+import { LockIcon, RefreshIcon } from "../icons";
 import { EmptyState } from "../ui/EmptyState";
-import { SkeletonCard } from "../ui/Skeleton";
-import { StatusBadge, type StatusTone } from "../ui/StatusBadge";
+import { SkeletonKpiRow, SkeletonTable } from "../ui/Skeleton";
+import { StatusBadge, type StatusBadgeVariant } from "../ui/StatusBadge";
 import {
   downloadOpenExportBundle,
   downloadPilotEffortCsv,
@@ -43,6 +43,7 @@ import {
   type PilotEffortFilterParams,
 } from "../../lib/api";
 import { formatDurationMmSs, formatVnDateTime, toIsoDateString } from "../../lib/format";
+import { AnimatedNumber } from "../../lib/motion";
 import type {
   CostMeterSummary,
   OpenExportBundle,
@@ -72,11 +73,14 @@ const PILOT_ARM_OPTIONS = [
   { value: "arm_b_ckpa", label: "Nhánh B (CKPA)" },
 ];
 
-const EFFORT_OUTCOME_META: Record<PilotEffortOutcome, { label: string; tone: StatusTone }> = {
-  resolved: { label: "Giải quyết được", tone: "ok" },
-  needs_referral: { label: "Cần chuyển Referral", tone: "warn" },
-  manual_lookup_needed: { label: "Phải tra tay thêm", tone: "err" },
-  unused_or_abandoned: { label: "Chưa sử dụng", tone: "neutral" },
+const EFFORT_OUTCOME_META: Record<
+  PilotEffortOutcome,
+  { label: string; variant: StatusBadgeVariant }
+> = {
+  resolved: { label: "Giải quyết được", variant: "effective" },
+  needs_referral: { label: "Cần chuyển Referral", variant: "hold" },
+  manual_lookup_needed: { label: "Phải tra tay thêm", variant: "withdrawn" },
+  unused_or_abandoned: { label: "Chưa sử dụng", variant: "draft" },
 };
 
 const PILOT_ARM_LABELS: Record<PilotArm, string> = {
@@ -248,12 +252,17 @@ export function CostHandoverPanel({
 
   return (
     <VStack gap={4} data-testid="cost-handover-panel">
-      {/* 1. Monthly Cost Meter (OPS 06) */}
+      {/* 1. Monthly Cost Meter (OPS 06) + Honest RFP Guardrails */}
       {canViewCostMeter && (
-        <Card padding={4} data-testid="cost-meter-card">
+        <Card padding={4} data-testid="cost-meter-card" className="ckpa-precision-card">
           <VStack gap={3}>
             <HStack justify="between" align="center" wrap="wrap" gap={2}>
-              <Heading level={2}>Định mức &amp; Chi phí Tháng (OPS 06)</Heading>
+              <VStack gap={0.5}>
+                <Heading level={2}>Định mức &amp; Chi phí Tháng (OPS 06)</Heading>
+                <Text size="xsm" color="secondary">
+                  Số liệu thực tế từ API <Code>/audit/cost-meter</Code> — không tự ước tính ROI.
+                </Text>
+              </VStack>
               <HStack gap={2} align="end">
                 <TextInput
                   label="Tháng (YYYY-MM)"
@@ -275,17 +284,20 @@ export function CostHandoverPanel({
             </HStack>
 
             {costLoading && !costMeter ? (
-              <SkeletonCard lines={3} label="Đang tải định mức chi phí" />
+              <SkeletonKpiRow count={3} label="Đang tải định mức chi phí" />
             ) : costMeter ? (
               <VStack gap={3}>
-                <Grid columns={{ minWidth: 200 }} gap={3}>
+                <Grid columns={{ minWidth: 210 }} gap={3}>
                   <Card variant="muted" padding={3}>
                     <VStack gap={1.5}>
                       <Text size="xsm" color="secondary" weight="semibold">
                         Gói trả lời ({costMeter.month_key})
                       </Text>
                       <Heading level={3}>
-                        {costMeter.total_packages} / {costMeter.package_quota}
+                        <span className="tabular-nums">
+                          <AnimatedNumber value={costMeter.total_packages} /> /{" "}
+                          {costMeter.package_quota}
+                        </span>
                       </Heading>
                       <ProgressBar
                         label="Định mức gói trả lời"
@@ -301,7 +313,10 @@ export function CostHandoverPanel({
                         Lượt gọi LLM
                       </Text>
                       <Heading level={3}>
-                        {costMeter.total_llm_calls} / {costMeter.llm_call_quota}
+                        <span className="tabular-nums">
+                          <AnimatedNumber value={costMeter.total_llm_calls} /> /{" "}
+                          {costMeter.llm_call_quota}
+                        </span>
                       </Heading>
                       <ProgressBar
                         label="Định mức lượt gọi LLM"
@@ -317,9 +332,11 @@ export function CostHandoverPanel({
                         Chi phí ước tính (VND)
                       </Text>
                       <Heading level={3} data-testid="cost-meter-vnd">
-                        {formatVnd(costMeter.total_estimated_cost_vnd)}
+                        <span className="tabular-nums">
+                          {formatVnd(costMeter.total_estimated_cost_vnd)}
+                        </span>
                       </Heading>
-                      <Text size="xsm" color="secondary">
+                      <Text size="xsm" color="secondary" hasTabularNumbers>
                         In: {costMeter.total_input_tokens.toLocaleString("vi-VN")} · Out:{" "}
                         {costMeter.total_output_tokens.toLocaleString("vi-VN")} · Hold:{" "}
                         {costMeter.hold_count} · Lỗi: {costMeter.error_count}
@@ -329,15 +346,104 @@ export function CostHandoverPanel({
                 </Grid>
               </VStack>
             ) : (
-              <EmptyState title="Chưa có dữ liệu định mức" description="Chọn tháng YYYY-MM và làm mới." />
+              <EmptyState
+                title="Chưa có dữ liệu định mức"
+                description="Chọn tháng YYYY-MM và làm mới."
+              />
             )}
+
+            {/* RFP Technical Guardrail Envelope (Explicitly labeled as design limits) */}
+            <div
+              style={{
+                paddingTop: "12px",
+                borderTop: "1px solid var(--ckpa-border-hairline)",
+                display: "flex",
+                flexDirection: "column",
+                gap: "8px",
+              }}
+            >
+              <HStack justify="between" align="center" wrap="wrap" gap={2}>
+                <Text size="xsm" weight="semibold" color="secondary">
+                  NGƯỠNG KỸ THUẬT RFP (OPS 02 · THAM CHIẾU THIẾT KẾ)
+                </Text>
+                <StatusBadge variant="effective" label="Chế độ fail-closed" dot={false} />
+              </HStack>
+              <Grid columns={{ minWidth: 165 }} gap={2}>
+                <Card variant="muted" padding={2}>
+                  <VStack gap={0.5}>
+                    <Text size="xsm" color="secondary">
+                      Gói truy vấn tối đa
+                    </Text>
+                    <Text size="sm" weight="semibold" hasTabularNumbers>
+                      ≤ 1.000 / tháng
+                    </Text>
+                  </VStack>
+                </Card>
+                <Card variant="muted" padding={2}>
+                  <VStack gap={0.5}>
+                    <Text size="xsm" color="secondary">
+                      Lượt gọi mô hình
+                    </Text>
+                    <Text size="sm" weight="semibold" hasTabularNumbers>
+                      ≤ 2/gói · ≤ 2.000/tháng
+                    </Text>
+                  </VStack>
+                </Card>
+                <Card variant="muted" padding={2}>
+                  <VStack gap={0.5}>
+                    <Text size="xsm" color="secondary">
+                      Trần Token / gói
+                    </Text>
+                    <Text size="sm" weight="semibold" hasTabularNumbers>
+                      6.000 in / 900 out
+                    </Text>
+                  </VStack>
+                </Card>
+                <Card variant="muted" padding={2}>
+                  <VStack gap={0.5}>
+                    <Text size="xsm" color="secondary">
+                      Trích đoạn tối đa
+                    </Text>
+                    <Text size="sm" weight="semibold" hasTabularNumbers>
+                      ≤ 8 đoạn / gói
+                    </Text>
+                  </VStack>
+                </Card>
+                <Card variant="muted" padding={2}>
+                  <VStack gap={0.5}>
+                    <Text size="xsm" color="secondary">
+                      Độ trễ mục tiêu
+                    </Text>
+                    <Text size="sm" weight="semibold" hasTabularNumbers>
+                      p95 ≤ 25s
+                    </Text>
+                    <Text size="xsm" color="secondary">
+                      API chưa trả p95 thực
+                    </Text>
+                  </VStack>
+                </Card>
+                <Card variant="muted" padding={2}>
+                  <VStack gap={0.5}>
+                    <HStack gap={1} align="center">
+                      <LockIcon width={12} height={12} style={{ color: "var(--ckpa-accent)" }} />
+                      <Text size="xsm" color="secondary">
+                        Cơ chế bảo vệ
+                      </Text>
+                    </HStack>
+                    <Text size="sm" weight="semibold">
+                      Fail-closed khi vượt trần
+                    </Text>
+                  </VStack>
+                </Card>
+              </Grid>
+            </div>
           </VStack>
         </Card>
       )}
 
       {/* 2. Open Handover Manifest Preview & ZIP Bundle (OPS 08 / DEL 04) */}
       {canExportHandover && (
-        <Card padding={4} data-testid="open-handover-card">
+        <Card padding={4} data-testid="open-handover-card" className="ckpa-precision-card">
           <VStack gap={3}>
             <HStack justify="between" align="center" wrap="wrap" gap={2}>
               <VStack gap={0.5}>
@@ -370,7 +476,7 @@ export function CostHandoverPanel({
             {handoverDownload && (
               <Card variant="muted" padding={3} data-testid="handover-download-summary">
                 <VStack gap={1}>
-                  <Text size="sm" weight="semibold">
+                  <Text size="sm" weight="semibold" hasTabularNumbers>
                     Tệp vừa xuất: <Code>{handoverDownload.filename}</Code> (
                     {formatByteSize(handoverDownload.sizeBytes)})
                   </Text>
@@ -412,7 +518,7 @@ export function CostHandoverPanel({
       )}
 
       {/* 3. Pilot Effort Logs & CSV Export (Gate G3) */}
-      <Card padding={4} data-testid="pilot-effort-card">
+      <Card padding={4} data-testid="pilot-effort-card" className="ckpa-precision-card">
         <VStack gap={3}>
           <HStack justify="between" align="center" wrap="wrap" gap={2}>
             <Heading level={2}>Nhật ký Nỗ lực Pilot (Gate G3)</Heading>
@@ -462,20 +568,32 @@ export function CostHandoverPanel({
               data-testid="effort-pilot-arm-filter"
               onChange={(val) => setEffortPilotArm(val === "all" ? "" : (val as PilotArm))}
             />
-            <Button type="submit" label="Lọc" variant="primary" size="sm" isLoading={effortLoading} />
+            <Button
+              type="submit"
+              label="Lọc"
+              variant="primary"
+              size="sm"
+              isLoading={effortLoading}
+            />
           </HStack>
 
           {effortLoading && !effortData ? (
-            <SkeletonCard lines={3} label="Đang tải nhật ký nỗ lực Pilot" />
+            <VStack gap={3}>
+              <SkeletonKpiRow count={4} label="Đang tải chỉ số nỗ lực Pilot" />
+              <SkeletonTable rows={4} columns={6} label="Đang tải nhật ký nỗ lực Pilot" />
+            </VStack>
           ) : effortData ? (
             <VStack gap={3}>
-              <Grid columns={{ minWidth: 160 }} gap={2}>
+              <Grid columns={{ minWidth: 165 }} gap={2}>
                 <Card variant="muted" padding={3}>
                   <Text size="xsm" color="secondary">
                     Tổng bản ghi / Ca
                   </Text>
                   <Heading level={3}>
-                    {effortData.summary.total_logs} / {effortData.summary.distinct_tasks}
+                    <span className="tabular-nums">
+                      <AnimatedNumber value={effortData.summary.total_logs} /> /{" "}
+                      {effortData.summary.distinct_tasks}
+                    </span>
                   </Heading>
                 </Card>
                 <Card variant="muted" padding={3}>
@@ -483,7 +601,13 @@ export function CostHandoverPanel({
                     Tỷ lệ giải quyết (Resolved)
                   </Text>
                   <Heading level={3}>
-                    {(effortData.summary.resolved_rate * 100).toFixed(1)}%
+                    <span className="tabular-nums">
+                      <AnimatedNumber
+                        value={effortData.summary.resolved_rate * 100}
+                        decimals={1}
+                        suffix="%"
+                      />
+                    </span>
                   </Heading>
                 </Card>
                 <Card variant="muted" padding={3}>
@@ -491,14 +615,18 @@ export function CostHandoverPanel({
                     Thời gian trung bình
                   </Text>
                   <Heading level={3}>
-                    {formatDurationMmSs(Math.round(effortData.summary.avg_total_seconds))}
+                    <span className="tabular-nums">
+                      {formatDurationMmSs(Math.round(effortData.summary.avg_total_seconds))}
+                    </span>
                   </Heading>
                 </Card>
                 <Card variant="muted" padding={3}>
                   <Text size="xsm" color="secondary">
                     Ca mất nỗ lực (Lost Effort)
                   </Text>
-                  <Heading level={3}>{effortData.summary.lost_effort_count}</Heading>
+                  <Heading level={3}>
+                    <AnimatedNumber value={effortData.summary.lost_effort_count} />
+                  </Heading>
                 </Card>
               </Grid>
 
@@ -525,7 +653,11 @@ export function CostHandoverPanel({
                         const meta = EFFORT_OUTCOME_META[item.outcome];
                         return (
                           <TableRow key={item.id}>
-                            <TableCell>{formatVnDateTime(item.created_at)}</TableCell>
+                            <TableCell>
+                              <span className="tabular-nums">
+                                {formatVnDateTime(item.created_at)}
+                              </span>
+                            </TableCell>
                             <TableCell>
                               <VStack gap={0.5}>
                                 <Code>{item.actor_id}</Code>
@@ -536,9 +668,13 @@ export function CostHandoverPanel({
                             </TableCell>
                             <TableCell>{PILOT_ARM_LABELS[item.pilot_arm]}</TableCell>
                             <TableCell>
-                              <StatusBadge tone={meta.tone} label={meta.label} />
+                              <StatusBadge variant={meta.variant} label={meta.label} />
                             </TableCell>
-                            <TableCell>{formatDurationMmSs(item.total_seconds)}</TableCell>
+                            <TableCell>
+                              <span className="tabular-nums">
+                                {formatDurationMmSs(item.total_seconds)}
+                              </span>
+                            </TableCell>
                             <TableCell>{item.note ?? "—"}</TableCell>
                           </TableRow>
                         );

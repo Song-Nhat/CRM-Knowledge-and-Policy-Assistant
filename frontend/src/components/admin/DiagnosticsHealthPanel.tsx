@@ -20,7 +20,7 @@ import { VStack } from "@astryxdesign/core/VStack";
 
 import { RefreshIcon, ShieldIcon } from "../icons";
 import { EmptyState } from "../ui/EmptyState";
-import { SkeletonCard } from "../ui/Skeleton";
+import { SkeletonKpiRow } from "../ui/Skeleton";
 import { StatusBadge } from "../ui/StatusBadge";
 import {
   checkIdentityPermission,
@@ -33,6 +33,7 @@ import {
   runDeterministicSelection,
 } from "../../lib/api";
 import { formatVnDateTime } from "../../lib/format";
+import { AnimatedNumber } from "../../lib/motion";
 import type {
   HealthLiveResponse,
   HealthReadyResponse,
@@ -47,8 +48,29 @@ export interface DiagnosticsHealthPanelProps {
   onError: (message: string) => void;
 }
 
+interface ProbeFailureItem {
+  endpoint: string;
+  message: string;
+}
+
+function useSwitchAriaLabel(label: string) {
+  return useCallback(
+    (el: HTMLInputElement | null) => {
+      if (el) {
+        el.setAttribute("aria-label", label);
+      }
+    },
+    [label]
+  );
+}
+
 export function DiagnosticsHealthPanel({ onSuccess, onError }: DiagnosticsHealthPanelProps) {
+  const recordSampleRef = useSwitchAriaLabel("Ghi nhận mẫu đo (record_sample)");
+  const allowHistoricalRef = useSwitchAriaLabel("Cho phép tra cứu lịch sử");
+  const allowFutureRef = useSwitchAriaLabel("Xem trước bản tương lai");
+
   const [probesLoading, setProbesLoading] = useState(false);
+  const [probeFailures, setProbeFailures] = useState<ProbeFailureItem[]>([]);
   const [healthLive, setHealthLive] = useState<HealthLiveResponse | null>(null);
   const [healthReady, setHealthReady] = useState<HealthReadyResponse | null>(null);
   const [healthReadyAlias, setHealthReadyAlias] = useState<HealthReadyResponse | null>(null);
@@ -56,6 +78,7 @@ export function DiagnosticsHealthPanel({ onSuccess, onError }: DiagnosticsHealth
 
   const [recordSample, setRecordSample] = useState(false);
   const [uptimeLoading, setUptimeLoading] = useState(false);
+  const [uptimeError, setUptimeError] = useState<string | null>(null);
   const [uptimeProbe, setUptimeProbe] = useState<UptimeProbeResponse | null>(null);
 
   const [audiencesInput, setAudiencesInput] = useState("reader");
@@ -74,6 +97,7 @@ export function DiagnosticsHealthPanel({ onSuccess, onError }: DiagnosticsHealth
   const [selBusy, setSelBusy] = useState(false);
   const [selResult, setSelResult] = useState<SelectionResult | null>(null);
 
+  // Aggregate all rejected probes into ONE inline status banner instead of toast flooding
   const loadHealthProbes = useCallback(async () => {
     setProbesLoading(true);
     try {
@@ -83,36 +107,54 @@ export function DiagnosticsHealthPanel({ onSuccess, onError }: DiagnosticsHealth
         getHealthReadyAlias(),
         getSelectionHealth(),
       ]);
-      if (liveRes.status === "fulfilled") setHealthLive(liveRes.value);
-      if (readyRes.status === "fulfilled") setHealthReady(readyRes.value);
-      if (aliasRes.status === "fulfilled") setHealthReadyAlias(aliasRes.value);
-      if (selRes.status === "fulfilled") setSelectionHealth(selRes.value);
 
-      const firstRejected = [liveRes, readyRes, aliasRes, selRes].find(
-        (r): r is PromiseRejectedResult => r.status === "rejected"
-      );
-      if (firstRejected) {
-        onError(formatApiError(firstRejected.reason, "Một số probe tình trạng hệ thống thất bại."));
-      }
+      const failures: ProbeFailureItem[] = [];
+      if (liveRes.status === "fulfilled") setHealthLive(liveRes.value);
+      else
+        failures.push({
+          endpoint: "/health",
+          message: formatApiError(liveRes.reason, "Không phản hồi"),
+        });
+
+      if (readyRes.status === "fulfilled") setHealthReady(readyRes.value);
+      else
+        failures.push({
+          endpoint: "/ready",
+          message: formatApiError(readyRes.reason, "Không phản hồi"),
+        });
+
+      if (aliasRes.status === "fulfilled") setHealthReadyAlias(aliasRes.value);
+      else
+        failures.push({
+          endpoint: "/health/ready",
+          message: formatApiError(aliasRes.reason, "Không phản hồi"),
+        });
+
+      if (selRes.status === "fulfilled") setSelectionHealth(selRes.value);
+      else
+        failures.push({
+          endpoint: "/selection/health",
+          message: formatApiError(selRes.reason, "Không phản hồi"),
+        });
+
+      setProbeFailures(failures);
     } finally {
       setProbesLoading(false);
     }
-  }, [onError]);
+  }, []);
 
-  const loadUptimeProbe = useCallback(
-    async (shouldRecord: boolean) => {
-      setUptimeLoading(true);
-      try {
-        const res = await getUptimeProbe(shouldRecord);
-        setUptimeProbe(res);
-      } catch (err) {
-        onError(formatApiError(err, "Không thể tải Uptime SLA Probe (OPS 06)."));
-      } finally {
-        setUptimeLoading(false);
-      }
-    },
-    [onError]
-  );
+  const loadUptimeProbe = useCallback(async (shouldRecord: boolean) => {
+    setUptimeLoading(true);
+    setUptimeError(null);
+    try {
+      const res = await getUptimeProbe(shouldRecord);
+      setUptimeProbe(res);
+    } catch (err) {
+      setUptimeError(formatApiError(err, "Không thể tải Uptime SLA Probe (OPS 06)."));
+    } finally {
+      setUptimeLoading(false);
+    }
+  }, []);
 
   useEffect(() => {
     void loadHealthProbes();
@@ -174,7 +216,7 @@ export function DiagnosticsHealthPanel({ onSuccess, onError }: DiagnosticsHealth
   return (
     <VStack gap={4} data-testid="diagnostics-health-panel">
       {/* 1. Root Liveness/Readiness & Selection Health Probes */}
-      <Card padding={4} data-testid="health-probes-card">
+      <Card padding={4} data-testid="health-probes-card" className="ckpa-precision-card">
         <VStack gap={3}>
           <HStack justify="between" align="center" wrap="wrap" gap={2}>
             <Heading level={2}>Tình trạng Dịch vụ &amp; Probes (/health, /ready)</Heading>
@@ -189,13 +231,26 @@ export function DiagnosticsHealthPanel({ onSuccess, onError }: DiagnosticsHealth
             />
           </HStack>
 
+          {probeFailures.length > 0 && (
+            <Banner
+              status="error"
+              collapsible={false}
+              role="alert"
+              data-testid="probe-failures-banner"
+              title={`${probeFailures.length}/4 probe gặp lỗi kết nối`}
+              description={probeFailures
+                .map((f) => `${f.endpoint}: ${f.message}`)
+                .join(" · ")}
+            />
+          )}
+
           {probesLoading && !healthLive && !healthReady ? (
-            <SkeletonCard lines={2} label="Đang kiểm tra các health probes" />
+            <SkeletonKpiRow count={4} label="Đang kiểm tra các health probes" />
           ) : (
             <Grid columns={{ minWidth: 220 }} gap={3}>
               <Card variant="muted" padding={3}>
                 <VStack gap={1.5}>
-                  <HStack justify="between" align="center">
+                  <HStack justify="between" align="center" gap={2}>
                     <Text size="xsm" weight="semibold" color="secondary">
                       GET /health (Liveness)
                     </Text>
@@ -204,12 +259,12 @@ export function DiagnosticsHealthPanel({ onSuccess, onError }: DiagnosticsHealth
                       label={healthLive?.status ?? "unknown"}
                     />
                   </HStack>
-                  <Text size="sm" weight="semibold">
+                  <Text size="sm" weight="semibold" hasTabularNumbers>
                     {healthLive ? `${healthLive.status} · v${healthLive.version}` : "Chưa có dữ liệu"}
                   </Text>
                   {healthLive && (
-                    <Text size="xsm" color="secondary">
-                      Modules: {healthLive.mounted_modules} · Stream:{" "}
+                    <Text size="xsm" color="secondary" hasTabularNumbers>
+                      Modules: <AnimatedNumber value={healthLive.mounted_modules} /> · Stream:{" "}
                       {healthLive.streaming_enabled ? "ON" : "OFF (INV-03)"} · {healthLive.timezone}
                     </Text>
                   )}
@@ -218,7 +273,7 @@ export function DiagnosticsHealthPanel({ onSuccess, onError }: DiagnosticsHealth
 
               <Card variant="muted" padding={3}>
                 <VStack gap={1.5}>
-                  <HStack justify="between" align="center">
+                  <HStack justify="between" align="center" gap={2}>
                     <Text size="xsm" weight="semibold" color="secondary">
                       GET /ready (Readiness)
                     </Text>
@@ -243,7 +298,7 @@ export function DiagnosticsHealthPanel({ onSuccess, onError }: DiagnosticsHealth
 
               <Card variant="muted" padding={3}>
                 <VStack gap={1.5}>
-                  <HStack justify="between" align="center">
+                  <HStack justify="between" align="center" gap={2}>
                     <Text size="xsm" weight="semibold" color="secondary">
                       GET /health/ready (K8s Alias)
                     </Text>
@@ -265,7 +320,7 @@ export function DiagnosticsHealthPanel({ onSuccess, onError }: DiagnosticsHealth
 
               <Card variant="muted" padding={3}>
                 <VStack gap={1.5}>
-                  <HStack justify="between" align="center">
+                  <HStack justify="between" align="center" gap={2}>
                     <Text size="xsm" weight="semibold" color="secondary">
                       GET /selection/health
                     </Text>
@@ -275,7 +330,9 @@ export function DiagnosticsHealthPanel({ onSuccess, onError }: DiagnosticsHealth
                     />
                   </HStack>
                   <Text size="sm" weight="semibold">
-                    {selectionHealth ? `${selectionHealth.status} (${selectionHealth.module})` : "Chưa có dữ liệu"}
+                    {selectionHealth
+                      ? `${selectionHealth.status} (${selectionHealth.module})`
+                      : "Chưa có dữ liệu"}
                   </Text>
                   {selectionHealth && (
                     <Text size="xsm" color="secondary">
@@ -289,13 +346,14 @@ export function DiagnosticsHealthPanel({ onSuccess, onError }: DiagnosticsHealth
         </VStack>
       </Card>
 
-      {/* 2. Uptime SLA Probe (OPS 06) */}
-      <Card padding={4} data-testid="uptime-probe-card">
+      {/* 2. Uptime SLA Probe (OPS 06) — Fixed "Đạt S..." badge truncation */}
+      <Card padding={4} data-testid="uptime-probe-card" className="ckpa-precision-card">
         <VStack gap={3}>
           <HStack justify="between" align="center" wrap="wrap" gap={2}>
             <Heading level={2}>Uptime SLA Probe (OPS 06 · ≥ 99.5%)</Heading>
-            <HStack gap={3} align="center">
+            <HStack gap={3} align="center" wrap="wrap">
               <Switch
+                ref={recordSampleRef}
                 label="Ghi nhận mẫu đo (record_sample)"
                 value={recordSample}
                 size="sm"
@@ -314,61 +372,93 @@ export function DiagnosticsHealthPanel({ onSuccess, onError }: DiagnosticsHealth
             </HStack>
           </HStack>
 
+          {uptimeError && (
+            <Banner
+              status="error"
+              collapsible={false}
+              role="alert"
+              title="Không thể truy vấn Uptime SLA Probe"
+              description={uptimeError}
+            />
+          )}
+
           {uptimeLoading && !uptimeProbe ? (
-            <SkeletonCard lines={2} label="Đang tải Uptime Probe" />
+            <SkeletonKpiRow count={2} label="Đang tải Uptime Probe" />
           ) : uptimeProbe ? (
-            <VStack gap={2}>
-              <Grid columns={{ minWidth: 160 }} gap={2}>
+            <VStack gap={3}>
+              <Grid columns={{ minWidth: 240 }} gap={3}>
                 <Card variant="muted" padding={3}>
-                  <Text size="xsm" color="secondary">
-                    Uptime thực tế / Mục tiêu
-                  </Text>
-                  <HStack gap={2} align="center">
-                    <Heading level={3}>{uptimeProbe.uptime_percent.toFixed(2)}%</Heading>
-                    <StatusBadge
-                      tone={uptimeProbe.sla_met ? "ok" : "err"}
-                      label={uptimeProbe.sla_met ? "Đạt SLA" : "Chưa đạt SLA"}
-                    />
-                  </HStack>
-                  <Text size="xsm" color="secondary">
-                    Mục tiêu ≥ {uptimeProbe.target_sla_percent}% ({uptimeProbe.support_hours_start}–
-                    {uptimeProbe.support_hours_end} {uptimeProbe.timezone})
-                  </Text>
+                  <VStack gap={1.5}>
+                    <Text size="xsm" color="secondary" weight="semibold">
+                      Uptime thực tế / Mục tiêu
+                    </Text>
+                    <div
+                      style={{
+                        display: "flex",
+                        alignItems: "center",
+                        flexWrap: "wrap",
+                        gap: "8px",
+                      }}
+                    >
+                      <Heading level={3}>
+                        <span className="tabular-nums">
+                          {uptimeProbe.uptime_percent.toFixed(2)}%
+                        </span>
+                      </Heading>
+                      <div style={{ flexShrink: 0 }}>
+                        <StatusBadge
+                          variant={uptimeProbe.sla_met ? "effective" : "withdrawn"}
+                          label={uptimeProbe.sla_met ? "Đạt SLA" : "Chưa đạt SLA"}
+                        />
+                      </div>
+                    </div>
+                    <Text size="xsm" color="secondary" hasTabularNumbers>
+                      Mục tiêu ≥ {uptimeProbe.target_sla_percent}% ({uptimeProbe.support_hours_start}
+                      –{uptimeProbe.support_hours_end} {uptimeProbe.timezone})
+                    </Text>
+                  </VStack>
                 </Card>
 
                 <Card variant="muted" padding={3}>
-                  <Text size="xsm" color="secondary">
-                    Mẫu đo hợp lệ / Tổng mẫu
-                  </Text>
-                  <Heading level={3}>
-                    {uptimeProbe.healthy_probes} / {uptimeProbe.total_probes}
-                  </Heading>
-                  <Text size="xsm" color="secondary">
-                    {uptimeProbe.within_support_window ? "Trong giờ hỗ trợ" : "Ngoài giờ hỗ trợ"} ·{" "}
-                    {formatVnDateTime(uptimeProbe.checked_at_vn)}
-                  </Text>
+                  <VStack gap={1.5}>
+                    <Text size="xsm" color="secondary" weight="semibold">
+                      Mẫu đo hợp lệ / Tổng mẫu
+                    </Text>
+                    <Heading level={3}>
+                      <span className="tabular-nums">
+                        <AnimatedNumber value={uptimeProbe.healthy_probes} /> /{" "}
+                        {uptimeProbe.total_probes}
+                      </span>
+                    </Heading>
+                    <Text size="xsm" color="secondary" hasTabularNumbers>
+                      {uptimeProbe.within_support_window ? "Trong giờ hỗ trợ" : "Ngoài giờ hỗ trợ"} ·{" "}
+                      {formatVnDateTime(uptimeProbe.checked_at_vn)}
+                    </Text>
+                  </VStack>
                 </Card>
               </Grid>
 
-              <HStack gap={1.5} wrap="wrap">
+              <HStack gap={2} wrap="wrap">
                 {Object.entries(uptimeProbe.components ?? {}).map(([comp, ok]) => (
                   <StatusBadge
                     key={comp}
-                    tone={ok ? "ok" : "err"}
+                    variant={ok ? "effective" : "withdrawn"}
                     label={`${comp}: ${ok ? "OK" : "FAIL"}`}
                   />
                 ))}
               </HStack>
             </VStack>
           ) : (
-            <EmptyState title="Chưa có dữ liệu Uptime Probe" description="Nhấn làm mới để đo." />
+            !uptimeError && (
+              <EmptyState title="Chưa có dữ liệu Uptime Probe" description="Nhấn làm mới để đo." />
+            )
           )}
         </VStack>
       </Card>
 
       {/* 3. Interactive Diagnostics: Check Permission & Deterministic Selection Run */}
       <Grid columns={{ minWidth: 320 }} gap={4}>
-        <Card padding={4} data-testid="check-permission-card">
+        <Card padding={4} data-testid="check-permission-card" className="ckpa-precision-card">
           <VStack as="form" gap={3} onSubmit={handleCheckPermission}>
             <HStack gap={2} align="center">
               <Icon icon={ShieldIcon} />
@@ -394,14 +484,18 @@ export function DiagnosticsHealthPanel({ onSuccess, onError }: DiagnosticsHealth
               <Banner
                 status={permResult.allowed ? "success" : "warning"}
                 collapsible={false}
-                title={permResult.allowed ? "Được phép truy cập (allowed=true)" : "Bị chặn (allowed=false)"}
+                title={
+                  permResult.allowed
+                    ? "Được phép truy cập (allowed=true)"
+                    : "Bị chặn (allowed=false)"
+                }
                 description={`user_id: ${permResult.user_id} · effective_roles: ${permResult.effective_roles.join(", ")}`}
               />
             )}
           </VStack>
         </Card>
 
-        <Card padding={4} data-testid="selection-run-card">
+        <Card padding={4} data-testid="selection-run-card" className="ckpa-precision-card">
           <VStack as="form" gap={3} onSubmit={handleSelectionRun}>
             <Heading level={2}>Chạy thử Tuyển chọn 0% LLM (selection/run)</Heading>
             <Grid columns={{ minWidth: 140 }} gap={2}>
@@ -444,12 +538,14 @@ export function DiagnosticsHealthPanel({ onSuccess, onError }: DiagnosticsHealth
             />
             <HStack gap={4} wrap="wrap">
               <Switch
+                ref={allowHistoricalRef}
                 label="Cho phép tra cứu lịch sử"
                 value={selAllowHistorical}
                 size="sm"
                 onChange={(checked) => setSelAllowHistorical(checked)}
               />
               <Switch
+                ref={allowFutureRef}
                 label="Xem trước bản tương lai"
                 value={selAllowFuturePreview}
                 size="sm"
@@ -470,22 +566,22 @@ export function DiagnosticsHealthPanel({ onSuccess, onError }: DiagnosticsHealth
             {selResult && (
               <Card variant="muted" padding={3} data-testid="selection-run-result">
                 <VStack gap={1.5}>
-                  <HStack justify="between" align="center" wrap="wrap">
+                  <HStack justify="between" align="center" wrap="wrap" gap={2}>
                     <Text size="sm" weight="semibold">
                       Task: <Code>{selResult.task_id}</Code>
                     </Text>
-                    <HStack gap={1}>
+                    <HStack gap={1.5}>
                       <StatusBadge
-                        tone={selResult.llm_used ? "err" : "ok"}
+                        variant={selResult.llm_used ? "withdrawn" : "effective"}
                         label={selResult.llm_used ? "LLM: USED" : "0% LLM"}
                       />
                       <StatusBadge
-                        tone={selResult.hold_decision.must_hold ? "warn" : "ok"}
+                        variant={selResult.hold_decision.must_hold ? "hold" : "effective"}
                         label={selResult.hold_decision.must_hold ? "HOLD" : "PASS"}
                       />
                     </HStack>
                   </HStack>
-                  <Text size="xsm" color="secondary">
+                  <Text size="xsm" color="secondary" hasTabularNumbers>
                     Ngày hiệu lực: <Code>{selResult.governing_date_result.governing_date}</Code> (
                     {selResult.governing_date_result.timezone}) · Phiên bản áp dụng:{" "}
                     {selResult.applicable_version_ids.length > 0

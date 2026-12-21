@@ -30,7 +30,7 @@ import type {
   EvaluationRunResponse,
   ReleaseGate,
 } from "../../types/answer";
-import { ShieldIcon } from "../icons";
+import { LockIcon, ShieldIcon } from "../icons";
 import { StatusBadge } from "../ui/StatusBadge";
 
 export interface EvaluationRunCreateDialogProps {
@@ -280,14 +280,36 @@ export function EvaluationRunCreateDialog({
               </Grid>
 
               {isSealedLockedForUser && (
-                <Banner
-                  status="warning"
-                  collapsible={false}
+                <Card
+                  padding={3}
                   role="status"
                   data-testid="create-dialog-sealed-warning"
-                  title="Phân vùng sealed_100 được bảo vệ bởi hàng rào Chinese Wall"
-                  description="Tài khoản hiện tại không có vai trò independent_evaluator (S4). Backend sẽ từ chối (HTTP 403) mọi thao tác ghi trên phân vùng niêm phong sealed_100."
-                />
+                  style={{
+                    backgroundColor: "var(--ckpa-status-hold-bg)",
+                    border: "1px solid var(--ckpa-status-hold-border)",
+                  }}
+                >
+                  <HStack gap={2} align="start">
+                    <LockIcon
+                      width={16}
+                      height={16}
+                      style={{
+                        color: "var(--ckpa-status-hold-fg)",
+                        flexShrink: 0,
+                        marginTop: "2px",
+                      }}
+                    />
+                    <VStack gap={0.5}>
+                      <Text weight="semibold" size="sm">
+                        Phân vùng sealed_100 được bảo vệ bởi hàng rào Chinese Wall
+                      </Text>
+                      <Text size="xsm" color="secondary">
+                        Tài khoản hiện tại không có vai trò independent_evaluator (S4). Backend sẽ
+                        từ chối (HTTP 403) mọi thao tác ghi trên phân vùng niêm phong sealed_100.
+                      </Text>
+                    </VStack>
+                  </HStack>
+                </Card>
               )}
 
               <Grid columns={{ minWidth: 220 }} gap={3}>
@@ -403,7 +425,19 @@ export function EvaluationRunCreateDialog({
                 </Grid>
               </VStack>
 
-              <Card variant="muted" padding={3}>
+              <Card
+                padding={3}
+                style={{
+                  backgroundColor:
+                    thresholdFailures.length === 0
+                      ? "var(--ckpa-status-effective-bg)"
+                      : "var(--ckpa-status-withdrawn-bg)",
+                  border:
+                    thresholdFailures.length === 0
+                      ? "1px solid var(--ckpa-status-effective-border)"
+                      : "1px solid var(--ckpa-status-withdrawn-border)",
+                }}
+              >
                 <VStack gap={2}>
                   <HStack justify="between" align="center" wrap="wrap" gap={2}>
                     <HStack gap={1.5} align="center">
@@ -413,7 +447,7 @@ export function EvaluationRunCreateDialog({
                       </Text>
                     </HStack>
                     <StatusBadge
-                      tone={thresholdFailures.length === 0 ? "ok" : "err"}
+                      variant={thresholdFailures.length === 0 ? "effective" : "withdrawn"}
                       label={
                         thresholdFailures.length === 0
                           ? "Đạt toàn bộ ngưỡng Mục 8"
