@@ -14,7 +14,11 @@
   "dependencies": {
     "@astryxdesign/core": "0.7.22",
     "@astryxdesign/theme-neutral": "0.7.22",
+    "@fontsource/be-vietnam-pro": "^5.3.1",
+    "@fontsource/jetbrains-mono": "^5.3.1",
     "@stylexjs/stylex": "^0.19.0",
+    "lucide-react": "^1.94.0",
+    "motion": "^15.0.3",
     "next": "^15.3.0",
     "react": "^19.0.0",
     "react-dom": "^19.0.0",

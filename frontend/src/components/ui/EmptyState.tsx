@@ -1,10 +1,19 @@
 "use client";
 
-import type { ReactNode } from "react";
+import type { ComponentType, ReactNode, SVGProps } from "react";
 
 import { Button } from "@astryxdesign/core/Button";
-import { EmptyState as AstryxEmptyState } from "@astryxdesign/core/EmptyState";
-import { Icon } from "@astryxdesign/core/Icon";
+import { Heading } from "@astryxdesign/core/Heading";
+import { Text } from "@astryxdesign/core/Text";
+import { VStack } from "@astryxdesign/core/VStack";
+import { PrecisionFade } from "../../lib/motion";
+import {
+  ClockIcon,
+  FileTextIcon,
+  LayersIcon,
+  SearchIcon,
+  ShieldIcon,
+} from "../icons";
 
 export type EmptyStateIcon = "search" | "document" | "inbox" | "shield" | "clock";
 
@@ -17,15 +26,15 @@ export interface EmptyStateProps {
   action?: ReactNode;
 }
 
-const ICON_MAP = {
-  search: "search",
-  document: "info",
-  inbox: "info",
-  shield: "warning",
-  clock: "clock",
-} as const;
+const ICON_MAP: Record<EmptyStateIcon, ComponentType<SVGProps<SVGSVGElement>>> = {
+  search: SearchIcon,
+  document: FileTextIcon,
+  inbox: LayersIcon,
+  shield: ShieldIcon,
+  clock: ClockIcon,
+};
 
-/** Minimal empty state built on Astryx EmptyState. */
+/** Composed Industrial Precision empty state with framed Lucide icon. */
 export function EmptyState({
   icon = "inbox",
   title,
@@ -34,6 +43,7 @@ export function EmptyState({
   onAction,
   action,
 }: EmptyStateProps) {
+  const IconComp = ICON_MAP[icon] ?? LayersIcon;
   const resolvedActions =
     action ??
     (actionLabel && onAction ? (
@@ -41,12 +51,22 @@ export function EmptyState({
     ) : undefined);
 
   return (
-    <AstryxEmptyState
-      icon={<Icon icon={ICON_MAP[icon]} size="lg" />}
-      title={title}
-      description={description}
-      actions={resolvedActions}
-    />
+    <PrecisionFade y={6}>
+      <div className="ckpa-empty-state">
+        <span className="ckpa-empty-icon-frame" aria-hidden="true">
+          <IconComp width={20} height={20} />
+        </span>
+        <VStack gap={1} align="center" maxWidth={420}>
+          <Heading level={3}>{title}</Heading>
+          {description && (
+            <Text as="p" color="secondary">
+              {description}
+            </Text>
+          )}
+        </VStack>
+        {resolvedActions}
+      </div>
+    </PrecisionFade>
   );
 }
 
