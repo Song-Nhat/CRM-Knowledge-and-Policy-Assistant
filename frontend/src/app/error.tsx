@@ -18,22 +18,19 @@ interface RouteErrorProps {
 export default function RouteError({ error, reset }: RouteErrorProps) {
   return (
     <Center padding={6}>
-      <Card maxWidth={640} width="100%" padding={6} role="alert">
+      <Card maxWidth={640} width="100%" padding={6} role="alert" className="ckpa-precision-card">
         <VStack gap={4}>
-          <HStack>
-            <Badge variant="error" label="Chế độ an toàn (Fail-Closed)" />
+          <HStack gap={2} align="center">
+            <Badge variant="error" label="Chế độ bảo vệ an toàn" />
           </HStack>
           <VStack gap={2}>
             <Heading level={1}>Đã xảy ra sự cố hiển thị màn hình</Heading>
             <Text as="p" color="secondary">
-              Hệ thống tạm dừng hiển thị màn hình hiện tại để tránh thông tin không chính xác. Bạn
-              có thể thử tải lại hoặc chuyển sang tra cứu thủ công tại Kho nguồn / tạo phiếu Chuyển
-              xử lý.
+              Hệ thống tạm dừng hiển thị màn hình hiện tại để tránh cung cấp thông tin chưa xác
+              minh. Bạn có thể tải lại trang, mở Kho nguồn thủ công hoặc tạo phiếu Chuyển xử lý.
             </Text>
           </VStack>
-          {error?.digest ? (
-            <Code>Mã sự cố: {error.digest}</Code>
-          ) : null}
+          {error?.digest ? <Code>Mã sự cố: {error.digest}</Code> : null}
           <HStack gap={2} wrap="wrap">
             <Button label="Thử tải lại" variant="primary" onClick={() => reset()} />
             <Button label="Mở Kho nguồn thủ công" variant="secondary" href="/evidence" />

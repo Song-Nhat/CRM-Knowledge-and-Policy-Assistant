@@ -6,19 +6,18 @@ import { Suspense, useEffect, useState, type FormEvent } from "react";
 import { Banner } from "@astryxdesign/core/Banner";
 import { Button } from "@astryxdesign/core/Button";
 import { Card } from "@astryxdesign/core/Card";
-import { Center } from "@astryxdesign/core/Center";
 import { Collapsible } from "@astryxdesign/core/Collapsible";
 import { Heading } from "@astryxdesign/core/Heading";
 import { HStack } from "@astryxdesign/core/HStack";
 import { Icon } from "@astryxdesign/core/Icon";
 import { Link } from "@astryxdesign/core/Link";
 import { SegmentedControl, SegmentedControlItem } from "@astryxdesign/core/SegmentedControl";
-import { Spinner } from "@astryxdesign/core/Spinner";
 import { Text } from "@astryxdesign/core/Text";
 import { TextInput } from "@astryxdesign/core/TextInput";
 import { VStack } from "@astryxdesign/core/VStack";
 
-import { UserIcon } from "../../components/icons";
+import { LayersIcon, ShieldIcon, UserIcon } from "../../components/icons";
+import { SkeletonCard } from "../../components/ui/Skeleton";
 import { StatusBadge } from "../../components/ui/StatusBadge";
 import {
   exchangeToken,
@@ -29,6 +28,7 @@ import {
   subscribeAuthChange,
 } from "../../lib/api";
 import { formatShortDisplayName } from "../../lib/format";
+import { PrecisionFade, SpotlightSurface } from "../../lib/motion";
 import type { DevUserItem } from "../../types/answer";
 
 const SHOW_DEV_LOGIN =
@@ -164,142 +164,166 @@ function LoginPageContent() {
   const activeDevAccounts = devGroup === "roles" ? ROLE_DEV_ACCOUNTS : teamAccounts;
 
   return (
-    <VStack width="100%" maxWidth={520} gap={4}>
-      <Card padding={6} width="100%" elevation="low">
-        <VStack gap={4}>
-          <VStack gap={2}>
-            <HStack justify="between" align="center" gap={2}>
-              <Icon icon="info" color="accent" size="lg" />
-              <StatusBadge tone="crit" label="Hệ thống nội bộ" dot={false} />
-            </HStack>
+    <PrecisionFade y={12}>
+      <VStack width="100%" maxWidth={500} gap={4}>
+        <SpotlightSurface>
+          <Card padding={6} width="100%" elevation="low" className="ckpa-precision-card">
+            <VStack gap={5}>
+              <VStack gap={3}>
+                <HStack justify="between" align="center" gap={2}>
+                  <HStack gap={2} align="center">
+                    <span className="ckpa-brand-mark ckpa-brand-mark-lg" aria-hidden="true">
+                      <LayersIcon width={20} height={20} />
+                    </span>
+                    <VStack gap={0}>
+                      <Text type="label" weight="semibold">
+                        SongNhat CKPA
+                      </Text>
+                      <Text type="supporting" color="secondary" className="ckpa-mono">
+                        CRM Policy Assistant
+                      </Text>
+                    </VStack>
+                  </HStack>
+                  <StatusBadge variant="owner_reviewed" label="Hệ thống nội bộ" dot={false} />
+                </HStack>
 
-            <Heading level={1}>Đăng nhập SongNhat CKPA</Heading>
-            <Text as="p" color="secondary">
-              Dùng mã xác thực SSO / OIDC nội bộ để tra cứu chính sách và quy trình CRM. Hệ thống áp
-              dụng giới hạn phiên hoạt động đồng thời theo cấu hình Pilot nội bộ.
-            </Text>
-          </VStack>
+                <VStack gap={1}>
+                  <Heading level={1}>Đăng nhập hệ thống</Heading>
+                  <Text as="p" color="secondary">
+                    Sử dụng mã xác thực SSO / OIDC nội bộ để tra cứu chính sách, ngưỡng phê duyệt và
+                    quy trình CRM SongNhat.
+                  </Text>
+                </VStack>
+              </VStack>
 
-          {isSessionExpired && !signedInEmail && (
-            <Banner
-              status="warning"
-              collapsible={false}
-              role="alert"
-              data-testid="session-expired-banner"
-              title="Phiên đăng nhập trước đã hết hạn hoặc bị thu hồi"
-              description="Vui lòng đăng nhập lại để tiếp tục."
-            />
-          )}
+              {isSessionExpired && !signedInEmail && (
+                <Banner
+                  status="warning"
+                  collapsible={false}
+                  role="alert"
+                  data-testid="session-expired-banner"
+                  title="Phiên đăng nhập trước đã hết hạn hoặc bị thu hồi"
+                  description="Vui lòng đăng nhập lại để tiếp tục."
+                />
+              )}
 
-          {signedInEmail && (
-            <Banner
-              status="success"
-              collapsible={false}
-              title={`Đang đăng nhập: ${signedInEmail}`}
-              description={
-                <Text color="inherit">
-                  Mở ngay{" "}
-                  <Link href="/chat" hasUnderline color="inherit">
-                    Tra cứu chính sách
-                  </Link>{" "}
-                  hoặc đổi sang tài khoản khác bên dưới.
-                </Text>
-              }
-            />
-          )}
-
-          <VStack as="form" gap={4} onSubmit={handleSubmit}>
-            <TextInput
-              type="password"
-              label="Mã xác thực SSO / OIDC"
-              value={idToken}
-              onChange={(val) => setIdToken(val.slice(0, 4096))}
-              placeholder={
-                SHOW_DEV_LOGIN
-                  ? "Nhập mã SSO hoặc mở mục Tài khoản thử nghiệm bên dưới"
-                  : "Nhập mã xác thực SSO / OIDC do hệ thống cấp"
-              }
-              autoComplete="off"
-              isDisabled={loading}
-              status={error ? { type: "error", message: error } : undefined}
-            />
-
-            {error && (
-              <Banner
-                status="error"
-                collapsible={false}
-                role="alert"
-                title="Xác thực không thành công"
-                description={error}
-              />
-            )}
-
-            <Button
-              type="submit"
-              label={loading ? "Đang xác thực..." : "Đăng nhập"}
-              variant="primary"
-              width="100%"
-              isLoading={loading}
-              isDisabled={loading || idToken.trim().length < 16}
-            />
-          </VStack>
-        </VStack>
-      </Card>
-
-      {SHOW_DEV_LOGIN && (
-        <Card padding={4} width="100%">
-          <Collapsible
-            defaultIsOpen={false}
-            data-testid="dev-accounts-collapsible"
-            trigger={
-              <HStack gap={2} align="center">
-                <Icon icon={UserIcon} size="sm" color="secondary" />
-                <Text type="label" weight="semibold" color="secondary">
-                  Tài khoản thử nghiệm (Dev / Pilot)
-                </Text>
-              </HStack>
-            }
-          >
-            <VStack gap={3} padding={2}>
-              <SegmentedControl
-                value={devGroup}
-                onChange={(val) => setDevGroup(val as DevAccountGroup)}
-                label="Chọn nhóm tài khoản thử nghiệm"
-                size="sm"
-                layout="fill"
-              >
-                <SegmentedControlItem value="roles" label="7 Vai trò" />
-                <SegmentedControlItem
-                  value="team"
-                  label={
-                    dbDevUsers.length > 0 ? `${dbDevUsers.length} Thành viên` : "10 Thành viên"
+              {signedInEmail && (
+                <Banner
+                  status="success"
+                  collapsible={false}
+                  title={`Đang đăng nhập: ${signedInEmail}`}
+                  description={
+                    <Text color="inherit">
+                      Mở ngay{" "}
+                      <Link href="/chat" hasUnderline color="inherit">
+                        Tra cứu chính sách
+                      </Link>{" "}
+                      hoặc đổi sang tài khoản khác bên dưới.
+                    </Text>
                   }
                 />
-              </SegmentedControl>
+              )}
 
-              <HStack wrap="wrap" gap={2}>
-                {activeDevAccounts.map((acc) => (
-                  <Button
-                    key={acc.id}
-                    label={acc.label}
-                    variant="secondary"
-                    size="sm"
-                    isDisabled={loading}
-                    tooltip={`sso:songnhat:${acc.id} (${acc.role})`}
-                    data-testid={`dev-login-${acc.id}`}
-                    onClick={() => {
-                      const assertion = `sso:songnhat:${acc.id}`;
-                      setIdToken(assertion);
-                      void doLogin(assertion);
-                    }}
+              <VStack as="form" gap={4} onSubmit={handleSubmit}>
+                <TextInput
+                  type="password"
+                  label="Mã xác thực SSO / OIDC"
+                  value={idToken}
+                  onChange={(val) => {
+                    setIdToken(val.slice(0, 4096));
+                    if (error) setError(null);
+                  }}
+                  placeholder="Nhập mã xác thực SSO / OIDC..."
+                  autoComplete="off"
+                  isDisabled={loading}
+                  aria-invalid={error ? true : undefined}
+                />
+
+                {error && (
+                  <Banner
+                    status="error"
+                    collapsible={false}
+                    role="alert"
+                    title="Xác thực không thành công"
+                    description={error.replace(/^Xác thực không thành công:\s*/i, "")}
                   />
-                ))}
+                )}
+
+                <Button
+                  type="submit"
+                  label={loading ? "Đang xác thực..." : "Đăng nhập"}
+                  variant="primary"
+                  width="100%"
+                  isLoading={loading}
+                  isDisabled={loading || idToken.trim().length < 16}
+                />
+              </VStack>
+
+              <HStack gap={2} align="center">
+                <Icon icon={ShieldIcon} size="xsm" color="secondary" />
+                <Text type="supporting" color="secondary">
+                  Hướng dẫn nội bộ — không thay thế phê duyệt hay thực thi giao dịch.
+                </Text>
               </HStack>
             </VStack>
-          </Collapsible>
-        </Card>
-      )}
-    </VStack>
+          </Card>
+        </SpotlightSurface>
+
+        {SHOW_DEV_LOGIN && (
+          <Card padding={4} width="100%" className="ckpa-precision-card">
+            <Collapsible
+              defaultIsOpen={false}
+              data-testid="dev-accounts-collapsible"
+              trigger={
+                <HStack gap={2} align="center">
+                  <Icon icon={UserIcon} size="sm" color="secondary" />
+                  <Text type="label" weight="semibold" color="secondary">
+                    Tài khoản thử nghiệm (Dev / Pilot)
+                  </Text>
+                </HStack>
+              }
+            >
+              <VStack gap={3} padding={2}>
+                <SegmentedControl
+                  value={devGroup}
+                  onChange={(val) => setDevGroup(val as DevAccountGroup)}
+                  label="Chọn nhóm tài khoản thử nghiệm"
+                  size="sm"
+                  layout="fill"
+                >
+                  <SegmentedControlItem value="roles" label="7 Vai trò" />
+                  <SegmentedControlItem
+                    value="team"
+                    label={
+                      dbDevUsers.length > 0 ? `${dbDevUsers.length} Thành viên` : "10 Thành viên"
+                    }
+                  />
+                </SegmentedControl>
+
+                <HStack wrap="wrap" gap={2}>
+                  {activeDevAccounts.map((acc) => (
+                    <Button
+                      key={acc.id}
+                      label={acc.label}
+                      variant="secondary"
+                      size="sm"
+                      isDisabled={loading}
+                      tooltip={`sso:songnhat:${acc.id} (${acc.role})`}
+                      data-testid={`dev-login-${acc.id}`}
+                      onClick={() => {
+                        const assertion = `sso:songnhat:${acc.id}`;
+                        setIdToken(assertion);
+                        void doLogin(assertion);
+                      }}
+                    />
+                  ))}
+                </HStack>
+              </VStack>
+            </Collapsible>
+          </Card>
+        )}
+      </VStack>
+    </PrecisionFade>
   );
 }
 
@@ -307,12 +331,9 @@ export default function LoginPage() {
   return (
     <Suspense
       fallback={
-        <Center padding={6}>
-          <HStack gap={2} align="center">
-            <Spinner label="Đang tải trang đăng nhập..." />
-            <Text color="secondary">Đang tải trang đăng nhập...</Text>
-          </HStack>
-        </Center>
+        <VStack width="100%" maxWidth={500} gap={3}>
+          <SkeletonCard lines={4} label="Đang tải trang đăng nhập" />
+        </VStack>
       }
     >
       <LoginPageContent />

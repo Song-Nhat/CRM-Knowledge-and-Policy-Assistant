@@ -19,14 +19,20 @@ interface GlobalErrorProps {
 
 export default function GlobalError({ error, reset }: GlobalErrorProps) {
   return (
-    <html lang="vi">
+    <html lang="vi" data-theme="light">
       <body>
-        <Theme theme={themes[defaultThemeSlug]}>
+        <Theme theme={themes[defaultThemeSlug]} mode="light">
           <Center minHeight="100dvh" padding={6}>
-            <Card maxWidth={620} width="100%" padding={6} role="alert">
+            <Card
+              maxWidth={620}
+              width="100%"
+              padding={6}
+              role="alert"
+              className="ckpa-precision-card"
+            >
               <VStack gap={4}>
-                <HStack>
-                  <Badge variant="error" label="SongNhat CKPA · Chế độ an toàn (Fail-Closed)" />
+                <HStack gap={2} align="center">
+                  <Badge variant="error" label="SongNhat CKPA · Chế độ bảo vệ an toàn" />
                 </HStack>
                 <VStack gap={2}>
                   <Heading level={1}>Ứng dụng gặp sự cố không mong muốn</Heading>

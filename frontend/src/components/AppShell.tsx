@@ -1,5 +1,6 @@
 "use client";
 
+import { motion } from "motion/react";
 import { usePathname, useRouter } from "next/navigation";
 import { useEffect, useRef, useState, type ReactNode } from "react";
 
@@ -10,11 +11,11 @@ import { Banner } from "@astryxdesign/core/Banner";
 import { Center } from "@astryxdesign/core/Center";
 import { DropdownMenu } from "@astryxdesign/core/DropdownMenu";
 import { HStack } from "@astryxdesign/core/HStack";
+import { Icon } from "@astryxdesign/core/Icon";
 import { IconButton } from "@astryxdesign/core/IconButton";
 import { Link } from "@astryxdesign/core/Link";
 import { MobileNav } from "@astryxdesign/core/MobileNav";
 import { SideNav, SideNavHeading, SideNavItem, SideNavSection } from "@astryxdesign/core/SideNav";
-import { Spinner } from "@astryxdesign/core/Spinner";
 import { StatusDot } from "@astryxdesign/core/StatusDot";
 import { Text } from "@astryxdesign/core/Text";
 import { Token } from "@astryxdesign/core/Token";
@@ -33,9 +34,23 @@ import {
   type UserProfile,
 } from "../lib/api";
 import { formatVnDateTime } from "../lib/format";
+import { SPRING_SNAPPY } from "../lib/motion";
 import type { EmergencyDisableState, HealthReadyResponse } from "../types/answer";
-import { BookIcon, LogoutIcon, ShieldIcon, UserIcon } from "./icons";
+import { useThemeMode } from "./AstryxProviders";
+import { CommandPalette } from "./CommandPalette";
+import {
+  BookIcon,
+  ClockIcon,
+  LogoutIcon,
+  MoonIcon,
+  SearchIcon,
+  ShieldIcon,
+  SlidersIcon,
+  SunIcon,
+  UserIcon,
+} from "./icons";
 import { ManualCsvFallbackPopover } from "./ManualCsvFallbackPopover";
+import { SkeletonCard } from "./ui/Skeleton";
 import { StatusBadge } from "./ui/StatusBadge";
 
 const ADMIN_NAV_ROLES = new Set([
@@ -65,6 +80,7 @@ const EMERGENCY_POLL_INTERVAL_MS = 15_000;
 export default function AppShell({ children }: { children: ReactNode }) {
   const pathname = usePathname() || "/";
   const router = useRouter();
+  const { mode, toggleMode } = useThemeMode();
   const [authReady, setAuthReady] = useState(false);
   const [profile, setProfile] = useState<UserProfile | null>(null);
   const [hasToken, setHasToken] = useState(false);
@@ -73,6 +89,9 @@ export default function AppShell({ children }: { children: ReactNode }) {
   const [emergencyCheckFailed, setEmergencyCheckFailed] = useState(false);
   const [healthReady, setHealthReady] = useState<HealthReadyResponse | null>(null);
   const [pendingReferralCount, setPendingReferralCount] = useState<number>(0);
+  const [commandOpen, setCommandOpen] = useState(false);
+  const [isSideCollapsed, setIsSideCollapsed] = useState(false);
+  const [mobileNavOpen, setMobileNavOpen] = useState(false);
 
   const isLoggingOutRef = useRef(false);
   const emergencyInFlightRef = useRef<Promise<void> | null>(null);
@@ -95,12 +114,44 @@ export default function AppShell({ children }: { children: ReactNode }) {
     return subscribeAuthChange(syncAuth);
   }, []);
 
+  // Close mobile drawer automatically on route navigation
+  useEffect(() => {
+    setMobileNavOpen(false);
+  }, [pathname]);
+
+  // Auto-collapse desktop sidebar on short landscape phone viewports (e.g., 812x375)
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const syncLandscape = () => {
+      if (window.innerHeight <= 480 && window.innerWidth <= 920) {
+        setIsSideCollapsed(true);
+      }
+    };
+    syncLandscape();
+    window.addEventListener("resize", syncLandscape);
+    return () => window.removeEventListener("resize", syncLandscape);
+  }, []);
+
+  // Global Ctrl+K / Cmd+K shortcut for Command Palette
+  useEffect(() => {
+    if (!authReady || !hasToken) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "k") {
+        event.preventDefault();
+        setCommandOpen((prev) => !prev);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [authReady, hasToken]);
+
   useEffect(() => {
     if (!authReady || !hasToken) {
       setEmergencyStatus(null);
       setEmergencyCheckFailed(false);
       setHealthReady(null);
       setPendingReferralCount(0);
+      setCommandOpen(false);
       emergencyInFlightRef.current = null;
       emergencyInFlightIsForcedRef.current = false;
       return;
@@ -248,9 +299,23 @@ export default function AppShell({ children }: { children: ReactNode }) {
     }
   }
 
+  const themeToggleLabel =
+    mode === "light" ? "Chuyển sang giao diện tối" : "Chuyển sang giao diện sáng";
+
   if (isLoginRoute && !hasToken) {
     return (
       <AstryxAppShell height="fill" contentPadding={4}>
+        <div className="ckpa-login-theme-slot">
+          <IconButton
+            label={themeToggleLabel}
+            tooltip={themeToggleLabel}
+            variant="secondary"
+            size="sm"
+            data-testid="theme-mode-toggle"
+            icon={<Icon icon={mode === "light" ? MoonIcon : SunIcon} size="sm" />}
+            onClick={toggleMode}
+          />
+        </div>
         <Center minHeight="100%">{children}</Center>
       </AstryxAppShell>
     );
@@ -260,8 +325,8 @@ export default function AppShell({ children }: { children: ReactNode }) {
     return (
       <AstryxAppShell height="fill" contentPadding={4}>
         <Center minHeight="100%">
-          <VStack gap={3} align="center">
-            <Spinner label="Đang chuyển tới trang đăng nhập..." />
+          <VStack gap={3} align="center" width="100%" maxWidth={420}>
+            <SkeletonCard lines={2} showHeader label="Đang chuyển tới trang đăng nhập" />
             <Text color="secondary">Đang chuyển tới trang đăng nhập...</Text>
           </VStack>
         </Center>
@@ -306,68 +371,107 @@ export default function AppShell({ children }: { children: ReactNode }) {
     return pathname === href || pathname.startsWith(`${href}/`);
   };
 
-  const navSections = (
-    <>
-      <SideNavSection title="Không gian làm việc">
-        <SideNavItem
-          href="/chat"
-          label="Tra cứu AI"
-          icon="search"
-          isSelected={isSelected("/chat")}
-        />
-        <SideNavItem
-          href="/evidence"
-          label="Kho nguồn"
-          icon={BookIcon}
-          isSelected={isSelected("/evidence")}
-        />
-        <SideNavItem
-          href="/referrals"
-          label="Chuyển xử lý"
-          icon="clock"
-          isSelected={isSelected("/referrals")}
-          endContent={
-            pendingReferralCount > 0 ? (
-              <Badge variant="warning" label={pendingReferralCount} />
-            ) : undefined
-          }
-        />
-      </SideNavSection>
+  const renderNavSections = (includeMotionIndicator: boolean) => {
+    const wrapItem = (href: string, node: ReactNode) => {
+      const active = isSelected(href);
+      return (
+        <div className="ckpa-nav-item-wrap">
+          {includeMotionIndicator && active && (
+            <motion.span
+              layoutId="ckpa-active-nav-rail"
+              transition={SPRING_SNAPPY}
+              className="ckpa-nav-active-rail"
+              aria-hidden="true"
+            />
+          )}
+          {node}
+        </div>
+      );
+    };
 
-      {hasGovernanceItems && (
-        <SideNavSection title="Quản trị & Đánh giá">
-          {canAccessEvaluation && (
+    return (
+      <>
+        <SideNavSection title="Không gian làm việc">
+          {wrapItem(
+            "/chat",
             <SideNavItem
-              href="/evaluation"
-              label="Đánh giá độc lập"
-              icon={ShieldIcon}
-              isSelected={isSelected("/evaluation")}
+              href="/chat"
+              label="Tra cứu AI"
+              icon={SearchIcon}
+              isSelected={isSelected("/chat")}
             />
           )}
-          {canAccessAdmin && (
+          {wrapItem(
+            "/evidence",
             <SideNavItem
-              href="/admin"
-              label="Quản trị vận hành"
-              icon="wrench"
-              isSelected={isSelected("/admin")}
+              href="/evidence"
+              label="Kho nguồn"
+              icon={BookIcon}
+              isSelected={isSelected("/evidence")}
             />
           )}
-          {canAccessUsers && (
+          {wrapItem(
+            "/referrals",
             <SideNavItem
-              href="/admin/users"
-              label="Tài khoản & Quyền"
-              icon={UserIcon}
-              isSelected={isSelected("/admin/users")}
+              href="/referrals"
+              label="Chuyển xử lý"
+              icon={ClockIcon}
+              isSelected={isSelected("/referrals")}
+              endContent={
+                pendingReferralCount > 0 ? (
+                  <Badge variant="warning" label={pendingReferralCount} />
+                ) : undefined
+              }
             />
           )}
         </SideNavSection>
-      )}
-    </>
-  );
+
+        {hasGovernanceItems && (
+          <SideNavSection title="Quản trị & Đánh giá">
+            {canAccessEvaluation &&
+              wrapItem(
+                "/evaluation",
+                <SideNavItem
+                  href="/evaluation"
+                  label="Đánh giá độc lập"
+                  icon={ShieldIcon}
+                  isSelected={isSelected("/evaluation")}
+                />
+              )}
+            {canAccessAdmin &&
+              wrapItem(
+                "/admin",
+                <SideNavItem
+                  href="/admin"
+                  label="Quản trị vận hành"
+                  icon={SlidersIcon}
+                  isSelected={isSelected("/admin")}
+                />
+              )}
+            {canAccessUsers &&
+              wrapItem(
+                "/admin/users",
+                <SideNavItem
+                  href="/admin/users"
+                  label="Tài khoản & Quyền"
+                  icon={UserIcon}
+                  isSelected={isSelected("/admin/users")}
+                />
+              )}
+          </SideNavSection>
+        )}
+      </>
+    );
+  };
 
   const sideNav = (
     <SideNav
       aria-label="Điều hướng chính"
+      collapsible={{
+        isCollapsed: isSideCollapsed,
+        onCollapsedChange: setIsSideCollapsed,
+        buttonLabel: isSideCollapsed ? "Mở rộng điều hướng" : "Thu gọn điều hướng",
+      }}
       header={
         <SideNavHeading
           heading="SongNhat CKPA"
@@ -376,18 +480,8 @@ export default function AppShell({ children }: { children: ReactNode }) {
         />
       }
     >
-      {navSections}
+      {renderNavSections(true)}
     </SideNav>
-  );
-
-  const mobileNav = (
-    <MobileNav
-      label="Điều hướng chính"
-      header="SongNhat CKPA"
-      data-testid="mobile-nav-drawer"
-    >
-      {navSections}
-    </MobileNav>
   );
 
   const isReadyDegraded = Boolean(healthReady && healthReady.status !== "ready");
@@ -397,13 +491,13 @@ export default function AppShell({ children }: { children: ReactNode }) {
 
   const systemStatusControl = emergencyStatus?.disabled ? (
     <StatusBadge
-      tone="err"
+      variant="withdrawn"
       label="Đang tạm khóa khẩn cấp"
       data-testid="topbar-system-status"
     />
   ) : emergencyCheckFailed || !emergencyStatus || isReadyDegraded ? (
     <StatusBadge
-      tone="warn"
+      variant="hold"
       label={isReadyDegraded ? "Hệ thống suy giảm" : "Chưa xác minh trạng thái"}
       data-testid="topbar-system-status"
     />
@@ -421,14 +515,34 @@ export default function AppShell({ children }: { children: ReactNode }) {
   const topNav = (
     <TopNav
       label="Thanh tiêu đề ứng dụng"
-      startContent={
-        <Text type="label" weight="semibold">
+      heading={
+        <Text type="label" weight="semibold" className="ckpa-topbar-title">
           {title}
         </Text>
       }
       endContent={
-        <HStack gap={2} align="center">
-          {systemStatusControl}
+        <HStack gap={2} align="center" className="ckpa-topbar-actions">
+          <button
+            type="button"
+            className="ckpa-cmdk-trigger"
+            aria-label="Mở bảng lệnh nhanh (Ctrl+K)"
+            data-testid="command-palette-trigger"
+            onClick={() => setCommandOpen(true)}
+          >
+            <SearchIcon width={14} height={14} />
+            <span className="ckpa-desktop-only">Tìm nhanh...</span>
+            <kbd className="ckpa-kbd ckpa-desktop-only">Ctrl K</kbd>
+          </button>
+          <span className="ckpa-desktop-only">{systemStatusControl}</span>
+          <IconButton
+            label={themeToggleLabel}
+            tooltip={themeToggleLabel}
+            variant="ghost"
+            size="sm"
+            data-testid="theme-mode-toggle"
+            icon={<Icon icon={mode === "light" ? MoonIcon : SunIcon} size="sm" />}
+            onClick={toggleMode}
+          />
           <ManualCsvFallbackPopover />
           {authReady && hasToken && (
             <DropdownMenu
@@ -483,15 +597,50 @@ export default function AppShell({ children }: { children: ReactNode }) {
   );
 
   return (
-    <AstryxAppShell
-      height="fill"
-      contentPadding={4}
-      banner={emergencyBanner}
-      sideNav={sideNav}
-      mobileNav={mobileNav}
-      topNav={topNav}
-    >
-      {children}
-    </AstryxAppShell>
+    <>
+      <AstryxAppShell
+        height="fill"
+        contentPadding={4}
+        banner={emergencyBanner}
+        sideNav={sideNav}
+        mobileNav={{
+          hasToggle: true,
+          isOpen: mobileNavOpen,
+          onOpenChange: setMobileNavOpen,
+          breakpoint: "md",
+          content: (
+            <MobileNav
+              isOpen={mobileNavOpen}
+              onOpenChange={setMobileNavOpen}
+              label="Điều hướng chính"
+              header="SongNhat CKPA"
+              data-testid="mobile-nav-drawer"
+            >
+              {renderNavSections(false)}
+            </MobileNav>
+          ),
+        }}
+        topNav={topNav}
+      >
+        <div
+          className="ckpa-knw02-ribbon"
+          role="note"
+          aria-label="Lưu ý hướng dẫn nội bộ KNW-02"
+          data-testid="knw02-ribbon"
+        >
+          <span className="ckpa-knw02-ribbon-text">
+            <ShieldIcon width={14} height={14} />
+            <span>Hướng dẫn nội bộ — không thay thế phê duyệt hay thực thi giao dịch</span>
+          </span>
+          <span className="ckpa-knw02-ribbon-tag">KNW-02</span>
+        </div>
+        {children}
+      </AstryxAppShell>
+      <CommandPalette
+        isOpen={commandOpen}
+        onClose={() => setCommandOpen(false)}
+        roles={roles}
+      />
+    </>
   );
 }

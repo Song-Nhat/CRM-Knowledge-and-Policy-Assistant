@@ -10,16 +10,16 @@ import { VStack } from "@astryxdesign/core/VStack";
 export default function NotFound() {
   return (
     <Center padding={6}>
-      <Card maxWidth={600} width="100%" padding={6}>
+      <Card maxWidth={600} width="100%" padding={6} className="ckpa-precision-card">
         <VStack gap={4}>
-          <HStack>
-            <Badge variant="neutral" label="404 · Không tìm thấy trang" />
+          <HStack gap={2} align="center">
+            <Badge variant="info" label="404 · Không tìm thấy trang" />
           </HStack>
           <VStack gap={2}>
             <Heading level={1}>Đường dẫn bạn yêu cầu không tồn tại</Heading>
             <Text as="p" color="secondary">
-              Vui lòng quay lại khu vực Tra cứu chính sách, mở Kho nguồn hoặc kiểm tra danh sách
-              Chuyển xử lý.
+              Liên kết có thể đã thay đổi hoặc nhập chưa đúng. Bạn có thể quay lại khu vực Tra cứu
+              chính sách, mở Kho nguồn hoặc xem danh sách Chuyển xử lý.
             </Text>
           </VStack>
           <HStack gap={2} wrap="wrap">
