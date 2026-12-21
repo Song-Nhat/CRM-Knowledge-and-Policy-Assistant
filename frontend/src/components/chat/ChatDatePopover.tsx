@@ -10,6 +10,7 @@ import { Popover } from "@astryxdesign/core/Popover";
 import { Text } from "@astryxdesign/core/Text";
 import { VStack } from "@astryxdesign/core/VStack";
 import { formatVnDate, toIsoDateString } from "../../lib/format";
+import { CalendarIcon } from "../icons";
 
 export interface ChatDatePopoverProps {
   governingDate: string;
@@ -68,20 +69,22 @@ export function ChatDatePopover({
           />
 
           <Text type="supporting" color="secondary">
-            Múi giờ chuẩn: Asia/Ho_Chi_Minh (UTC+7).
+            Múi giờ chuẩn: Asia/Ho_Chi_Minh (UTC+7). Chọn ngày quá khứ sẽ gắn nhãn Tra cứu lịch sử.
           </Text>
         </VStack>
       }
     >
-      <IconButton
-        icon={<Icon icon="calendar" size="sm" />}
-        variant={hasCustomDate ? "secondary" : "ghost"}
-        size="sm"
-        label={triggerLabel}
-        tooltip={triggerLabel}
-        isDisabled={isDisabled}
-        data-testid="chat-date-popover-trigger"
-      />
+      <span className="ckpa-chat-tool-slot">
+        <IconButton
+          icon={<Icon icon={CalendarIcon} size="sm" />}
+          variant={hasCustomDate ? "secondary" : "ghost"}
+          size="sm"
+          label={triggerLabel}
+          tooltip={triggerLabel}
+          isDisabled={isDisabled}
+          data-testid="chat-date-popover-trigger"
+        />
+      </span>
     </Popover>
   );
 }

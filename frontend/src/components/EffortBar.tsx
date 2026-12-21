@@ -5,12 +5,10 @@ import { useEffect, useRef, useState } from "react";
 import { Banner } from "@astryxdesign/core/Banner";
 import { Button } from "@astryxdesign/core/Button";
 import { Card } from "@astryxdesign/core/Card";
-import { Code } from "@astryxdesign/core/Code";
 import { HStack } from "@astryxdesign/core/HStack";
 import { Icon } from "@astryxdesign/core/Icon";
 import { IconButton } from "@astryxdesign/core/IconButton";
 import { Popover } from "@astryxdesign/core/Popover";
-import { StatusDot } from "@astryxdesign/core/StatusDot";
 import { Text } from "@astryxdesign/core/Text";
 import { TextInput } from "@astryxdesign/core/TextInput";
 import { Tooltip } from "@astryxdesign/core/Tooltip";
@@ -18,6 +16,7 @@ import { VStack } from "@astryxdesign/core/VStack";
 import { createPilotEffortLog, formatApiError } from "../lib/api";
 import { detectSuspectedPii, formatDurationMmSs } from "../lib/format";
 import type { PilotArm, PilotEffortLogItem, PilotEffortOutcome } from "../types/answer";
+import { CheckCircleIcon, ClockIcon, LockIcon } from "./icons";
 import { StatusBadge } from "./ui/StatusBadge";
 import { useToast } from "./ui/ToastProvider";
 
@@ -57,7 +56,7 @@ function clampSeconds(value: number): number {
 }
 
 /**
- * Compact single-row docked pilot effort pill bar under the /chat answer workspace.
+ * Compact precision pilot effort dock under the /chat answer workspace.
  * Preserves INV-06 stale guard and Principle V SoD guard for independent_evaluator.
  */
 export function EffortBar({
@@ -93,16 +92,19 @@ export function EffortBar({
   if (isIndependentEvaluator) {
     return (
       <Card
-        variant="muted"
-        padding={2}
+        padding={3}
         aria-label="Phân tách nhiệm vụ đánh giá độc lập"
         data-testid="effort-bar-sod-notice"
+        style={{
+          backgroundColor: "var(--ckpa-surface-subtle)",
+          border: "1px solid var(--ckpa-border-hairline)",
+          borderRadius: 10,
+        }}
       >
         <HStack align="center" gap={2}>
-          <StatusDot variant="neutral" label="Phân tách nhiệm vụ SoD" />
+          <LockIcon width={14} height={14} style={{ color: "var(--ckpa-text-secondary)", flexShrink: 0 }} />
           <Text type="supporting" color="secondary">
-            Tài khoản Đánh giá độc lập (SoD): chỉ xem kết quả tra cứu, không ghi nhận nhật ký nỗ lực
-            ca.
+            Tài khoản Đánh giá độc lập (SoD): chỉ xem kết quả tra cứu, không ghi nhận nhật ký nỗ lực ca.
           </Text>
         </HStack>
       </Card>
@@ -177,17 +179,38 @@ export function EffortBar({
     const displaySeconds = savedLog?.total_seconds ?? totalSeconds;
     return (
       <Card
-        variant="green"
-        padding={2}
+        padding={3}
         aria-label="Kết quả ghi nhận ca tra cứu"
         data-testid="effort-bar-saved"
+        style={{
+          backgroundColor: "var(--ckpa-status-effective-bg)",
+          border: "1px solid var(--ckpa-status-effective-border)",
+          borderRadius: 10,
+        }}
       >
         <HStack justify="between" align="center" wrap="wrap" gap={2}>
           <HStack align="center" wrap="wrap" gap={2}>
-            <Icon icon="success" color="success" size="sm" />
-            <Code>Đã ghi nhận · {formatDurationMmSs(displaySeconds)}</Code>
+            <CheckCircleIcon
+              width={15}
+              height={15}
+              style={{ color: "var(--ckpa-status-effective-fg)", flexShrink: 0 }}
+            />
+            <span
+              className="ckpa-mono tabular-nums"
+              style={{
+                fontSize: 12,
+                fontWeight: 600,
+                color: "var(--ckpa-status-effective-fg)",
+              }}
+            >
+              Đã ghi nhận · {formatDurationMmSs(displaySeconds)}
+            </span>
             {savedLog && (
-              <StatusBadge tone="ok" label={OUTCOME_FULL_LABELS[savedLog.outcome]} dot={false} />
+              <StatusBadge
+                variant="effective"
+                label={OUTCOME_FULL_LABELS[savedLog.outcome]}
+                dot={false}
+              />
             )}
           </HStack>
           {onResetCase && (
@@ -202,20 +225,44 @@ export function EffortBar({
 
   return (
     <Card
-      padding={2}
+      padding={3}
       aria-label="Ghi nhận thời lượng ca tra cứu"
       data-testid="effort-bar"
+      style={{
+        backgroundColor: "var(--ckpa-surface-base)",
+        border: "1px solid var(--ckpa-border-hairline)",
+        borderRadius: 10,
+      }}
     >
       <VStack gap={2}>
         <HStack justify="between" align="center" wrap="wrap" gap={2}>
           <Tooltip content={timerBreakdown}>
-            <HStack align="center" gap={1.5}>
-              <StatusDot variant="accent" label="Đang tính giờ ca tra cứu" isPulsing />
-              <Code>{formatDurationMmSs(totalSeconds)}</Code>
+            <HStack align="center" gap={2}>
+              <span
+                className="ckpa-mono tabular-nums"
+                style={{
+                  display: "inline-flex",
+                  alignItems: "center",
+                  gap: 6,
+                  padding: "3px 8px",
+                  borderRadius: 6,
+                  backgroundColor: "var(--ckpa-accent-soft)",
+                  border: "1px solid var(--ckpa-accent-border)",
+                  color: "var(--ckpa-accent-text)",
+                  fontSize: 12,
+                  fontWeight: 600,
+                }}
+              >
+                <ClockIcon width={12} height={12} />
+                {formatDurationMmSs(totalSeconds)}
+              </span>
+              <Text type="supporting" color="secondary">
+                Ghi nhận nỗ lực ca
+              </Text>
             </HStack>
           </Tooltip>
 
-          <HStack align="center" wrap="wrap" gap={1.5}>
+          <HStack align="center" wrap="wrap" gap={2}>
             <Button
               label={submitting === "resolved" ? "Đang lưu..." : OUTCOME_SHORT_LABELS.resolved}
               aria-label={OUTCOME_FULL_LABELS.resolved}
@@ -332,31 +379,40 @@ export function EffortBar({
                 </VStack>
               }
             >
-              <IconButton
-                icon={<Icon icon="moreHorizontal" size="sm" />}
-                variant={hasExtras || hasPii || reworkInvalid ? "secondary" : "ghost"}
-                size="sm"
-                label="Thêm thời gian tra tay và ghi chú"
-                tooltip={
-                  hasPii || reworkInvalid
-                    ? "Kiểm tra cảnh báo trong ghi chú / thời gian tra tay"
-                    : "Thêm thời gian tra tay & ghi chú"
-                }
-                data-testid="effort-extras-trigger"
-              />
+              <span className="ckpa-chat-tool-slot">
+                <IconButton
+                  icon={<Icon icon="moreHorizontal" size="sm" />}
+                  variant={hasExtras || hasPii || reworkInvalid ? "secondary" : "ghost"}
+                  size="sm"
+                  label="Thêm thời gian tra tay và ghi chú"
+                  tooltip={
+                    hasPii || reworkInvalid
+                      ? "Kiểm tra cảnh báo trong ghi chú / thời gian tra tay"
+                      : "Thêm thời gian tra tay & ghi chú"
+                  }
+                  data-testid="effort-extras-trigger"
+                />
+              </span>
             </Popover>
           </HStack>
         </HStack>
 
         {isStale && (
-          <Banner
-            status="warning"
-            collapsible={false}
+          <div
             role="note"
             data-testid="effort-stale-notice"
-            title="Câu trả lời đã hết hiệu lực"
-            description='Không thể ghi nhận "Giải quyết được". Hãy chọn kết quả thực tế hoặc tạo lại câu trả lời mới.'
-          />
+            style={{
+              padding: "8px 10px",
+              borderRadius: 8,
+              border: "1px solid var(--ckpa-status-hold-border)",
+              backgroundColor: "var(--ckpa-status-hold-bg)",
+              color: "var(--ckpa-status-hold-fg)",
+              fontSize: 12,
+              lineHeight: "17px",
+            }}
+          >
+            <strong>Câu trả lời đã hết hiệu lực:</strong> Không thể ghi nhận &ldquo;Giải quyết được&rdquo;. Hãy chọn kết quả thực tế hoặc tạo lại câu trả lời mới.
+          </div>
         )}
 
         {hasPii && (

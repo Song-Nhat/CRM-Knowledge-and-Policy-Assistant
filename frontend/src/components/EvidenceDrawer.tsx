@@ -24,9 +24,10 @@ import {
   LIFECYCLE_STATUS_META,
   normalizeVi,
 } from "../lib/format";
-import type { PassageSummary } from "../types/answer";
+import type { PassageSummary, PolicyLifecycleStatus } from "../types/answer";
+import { CheckCircleIcon, CopyIcon, ExternalLinkIcon, FileTextIcon } from "./icons";
 import { SkeletonCard } from "./ui/Skeleton";
-import { StatusBadge } from "./ui/StatusBadge";
+import { StatusBadge, type StatusBadgeVariant } from "./ui/StatusBadge";
 import { useToast } from "./ui/ToastProvider";
 
 export interface EvidenceDrawerProps {
@@ -39,6 +40,29 @@ export interface EvidenceDrawerProps {
 function formatEffectiveDate(iso?: string | null): string {
   if (!iso) return "-";
   return iso.includes("T") ? formatVnDateTime(iso) : formatVnDate(iso);
+}
+
+function mapLifecycleToBadgeVariant(status: PolicyLifecycleStatus): StatusBadgeVariant {
+  switch (status) {
+    case "effective":
+      return "effective";
+    case "scheduled":
+      return "scheduled";
+    case "superseded":
+      return "superseded";
+    case "withdrawn":
+      return "withdrawn";
+    case "draft":
+      return "draft";
+    case "owner_reviewed":
+      return "owner_reviewed";
+    case "approved":
+      return "approved";
+    case "quarantined":
+      return "conflict";
+    case "feedback_candidate":
+      return "hold";
+  }
 }
 
 /**
@@ -109,9 +133,11 @@ function renderHighlightedContent(
         key={`hl-${idx}-${markCount}`}
         ref={isFirst ? firstMarkRef : undefined}
         style={{
-          backgroundColor: "var(--color-accent-muted)",
-          color: "var(--color-text-primary)",
-          borderRadius: "var(--radius-element)",
+          backgroundColor: "var(--ckpa-accent-soft)",
+          color: "var(--ckpa-text-primary)",
+          borderRadius: 4,
+          boxShadow: "inset 0 0 0 1px var(--ckpa-accent-border)",
+          paddingInline: 2,
         }}
       >
         {normalizedContent.slice(idx, matchEnd)}
@@ -125,9 +151,9 @@ function renderHighlightedContent(
 }
 
 /**
- * Accessible slide-over drawer built on Astryx Drawer for inspecting a cited policy passage
- * with header icon actions (copy + open full page), safe verbatim quote highlighting,
- * and shared INV-06 fail-closed revalidation.
+ * Accessible slide-over drawer built on Astryx Drawer for deep-inspecting a cited policy passage
+ * with header icon actions (copy with date/version metadata + open full page),
+ * safe verbatim quote highlighting, and shared INV-06 fail-closed revalidation.
  */
 export default function EvidenceDrawer({
   passageId,
@@ -296,8 +322,13 @@ export default function EvidenceDrawer({
   async function handleCopyCitation() {
     if (!passage || !hasValidPassage) return;
     const citationText = [
+      "[TRÍCH DẪN NGUỒN NỘI BỘ CKPA]",
       `${normalizeVi(passage.title)} (${normalizeVi(passage.clause_ref)}, trang ${passage.page_number})`,
-      `Mã: ${passage.document_id} · v:${passage.document_version_id} · ${passage.passage_id}`,
+      `Mã: ${passage.document_id} · Phiên bản: ${passage.document_version_id} · Đoạn: ${passage.passage_id}`,
+      `Hiệu lực từ: ${formatEffectiveDate(passage.effective_from)}${
+        passage.effective_to ? ` · đến ${formatEffectiveDate(passage.effective_to)}` : " (đang áp dụng)"
+      }`,
+      "Lưu ý: Hướng dẫn nội bộ — không thay thế phê duyệt hay thực thi giao dịch.",
       "",
       normalizeVi(passage.content),
     ].join("\n");
@@ -312,7 +343,7 @@ export default function EvidenceDrawer({
       copyTimerRef.current = setTimeout(() => setCopied(false), 2000);
       showToast({
         tone: "success",
-        message: "Đã sao chép nội dung trích dẫn nguồn.",
+        message: "Đã sao chép trích dẫn kèm ngày hiệu lực và phiên bản nguồn.",
       });
     } catch {
       showToast({
@@ -340,19 +371,19 @@ export default function EvidenceDrawer({
             subtitle={passageId ? <Code color="secondary">{passageId}</Code> : undefined}
             hasDivider
             endContent={
-              <HStack align="center" gap={1}>
+              <HStack align="center" gap={2}>
                 <IconButton
-                  icon={<Icon icon={copied ? "checkDouble" : "copy"} size="sm" />}
+                  icon={<Icon icon={copied ? CheckCircleIcon : CopyIcon} size="sm" />}
                   variant="ghost"
                   size="sm"
                   label="Sao chép trích dẫn nguồn"
-                  tooltip={copied ? "Đã sao chép" : "Sao chép trích dẫn nguồn"}
+                  tooltip={copied ? "Đã sao chép" : "Sao chép trích dẫn kèm phiên bản"}
                   isDisabled={!hasValidPassage}
                   data-testid="evidence-drawer-copy"
                   onClick={() => void handleCopyCitation()}
                 />
                 <IconButton
-                  icon={<Icon icon="externalLink" size="sm" />}
+                  icon={<Icon icon={ExternalLinkIcon} size="sm" />}
                   variant="ghost"
                   size="sm"
                   href={fullEvidenceHref}
@@ -391,11 +422,14 @@ export default function EvidenceDrawer({
                   <HStack justify="between" align="start" wrap="wrap" gap={2}>
                     <Heading level={3}>{normalizeVi(passage.title)}</Heading>
                     {lifecycleMeta && (
-                      <StatusBadge tone={lifecycleMeta.tone} label={lifecycleMeta.label} />
+                      <StatusBadge
+                        variant={mapLifecycleToBadgeVariant(passage.status)}
+                        label={lifecycleMeta.label}
+                      />
                     )}
                   </HStack>
 
-                  <HStack wrap="wrap" gap={1.5}>
+                  <HStack wrap="wrap" gap={2}>
                     <Token label={passage.document_id} size="sm" />
                     <Token label={`v:${passage.document_version_id}`} size="sm" />
                     <Token
@@ -427,11 +461,50 @@ export default function EvidenceDrawer({
                     </MetadataListItem>
                   </MetadataList>
 
-                  <Card variant="muted" padding={4}>
-                    <Text as="p" style={{ whiteSpace: "pre-wrap" }}>
+                  <figure
+                    aria-label="Nội dung trích dẫn nguyên văn từ nguồn gốc"
+                    style={{
+                      margin: 0,
+                      padding: "14px 16px",
+                      borderRadius: "0 10px 10px 0",
+                      borderInlineStart: "3px solid var(--ckpa-accent)",
+                      borderTop: "1px solid var(--ckpa-border-hairline)",
+                      borderRight: "1px solid var(--ckpa-border-hairline)",
+                      borderBottom: "1px solid var(--ckpa-border-hairline)",
+                      backgroundColor: "var(--ckpa-surface-subtle)",
+                    }}
+                  >
+                    <figcaption
+                      className="ckpa-mono tabular-nums"
+                      style={{
+                        display: "flex",
+                        alignItems: "center",
+                        gap: 6,
+                        marginBottom: 8,
+                        fontSize: 11,
+                        lineHeight: "16px",
+                        fontWeight: 600,
+                        color: "var(--ckpa-accent-text)",
+                      }}
+                    >
+                      <FileTextIcon width={12} height={12} />
+                      <span>
+                        {normalizeVi(passage.clause_ref)} · tr.{passage.page_number} · v:
+                        {passage.document_version_id}
+                      </span>
+                    </figcaption>
+                    <p
+                      style={{
+                        margin: 0,
+                        whiteSpace: "pre-wrap",
+                        fontSize: 14,
+                        lineHeight: 1.65,
+                        color: "var(--ckpa-text-primary)",
+                      }}
+                    >
                       {renderHighlightedContent(passage.content, highlightText, firstMarkRef)}
-                    </Text>
-                  </Card>
+                    </p>
+                  </figure>
                 </VStack>
               )}
             </VStack>

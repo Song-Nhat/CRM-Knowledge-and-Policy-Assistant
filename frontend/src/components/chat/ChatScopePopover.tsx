@@ -13,6 +13,7 @@ import { Text } from "@astryxdesign/core/Text";
 import { TextInput } from "@astryxdesign/core/TextInput";
 import { VStack } from "@astryxdesign/core/VStack";
 import { formatScopeValueVi } from "../../lib/format";
+import { SlidersIcon } from "../icons";
 
 export type ScopeDimKey =
   | "company"
@@ -67,8 +68,9 @@ export function ChatScopePopover({
   isDisabled = false,
 }: ChatScopePopoverProps) {
   const hasActiveFilter = activeFilterCount > 0 || allowFuture;
+  const activeTotal = activeFilterCount + (allowFuture ? 1 : 0);
   const triggerLabel = hasActiveFilter
-    ? `Lọc phạm vi 6 chiều (${activeFilterCount + (allowFuture ? 1 : 0)} đang bật)`
+    ? `Lọc phạm vi 6 chiều (${activeTotal} đang bật)`
     : "Lọc phạm vi 6 chiều";
 
   return (
@@ -149,15 +151,41 @@ export function ChatScopePopover({
         </VStack>
       }
     >
-      <IconButton
-        icon={<Icon icon="funnel" size="sm" />}
-        variant={hasActiveFilter ? "secondary" : "ghost"}
-        size="sm"
-        label={triggerLabel}
-        tooltip={triggerLabel}
-        isDisabled={isDisabled}
-        data-testid="chat-scope-popover-trigger"
-      />
+      <span className="ckpa-chat-tool-slot" style={{ position: "relative" }}>
+        <IconButton
+          icon={<Icon icon={SlidersIcon} size="sm" />}
+          variant={hasActiveFilter ? "secondary" : "ghost"}
+          size="sm"
+          label={triggerLabel}
+          tooltip={triggerLabel}
+          isDisabled={isDisabled}
+          data-testid="chat-scope-popover-trigger"
+        />
+        {hasActiveFilter && (
+          <span
+            aria-hidden="true"
+            className="ckpa-mono tabular-nums"
+            style={{
+              position: "absolute",
+              top: 0,
+              right: 0,
+              minWidth: 15,
+              height: 15,
+              paddingInline: 3,
+              borderRadius: 999,
+              backgroundColor: "var(--ckpa-accent)",
+              color: "var(--ckpa-on-accent)",
+              fontSize: 10,
+              lineHeight: "15px",
+              fontWeight: 700,
+              textAlign: "center",
+              pointerEvents: "none",
+            }}
+          >
+            {activeTotal}
+          </span>
+        )}
+      </span>
     </Popover>
   );
 }

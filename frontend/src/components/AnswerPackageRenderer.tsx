@@ -1,15 +1,17 @@
 "use client";
 
 /**
- * AnswerPackageRenderer — 3-Layer Verified Policy Answer Workspace (Astryx, Icon-First)
- * Layer 1: Tóm tắt hướng dẫn | Layer 2: Thông số trọng yếu | Layer 3: Trích dẫn nguyên văn liên kết
- * Preserves RFP contracts: ANS 01, ANS 03, ANS 04, KNW 01, KNW 02, VN 01, VN 03, Principle I/III/IV/VI.
+ * AnswerPackageRenderer — 3-Layer Verified Policy Answer Workspace (SongNhat CKPA)
+ * Layer 1: Tóm tắt hướng dẫn (100–250 từ, citation chips, KNW-02 internal notice)
+ * Layer 2: DeterministicPolicyPlate (0% AI locked quantitative fields, tabular-nums)
+ * Layer 3: Trích dẫn nguyên văn liên kết (synchronized w/ Evidence Inspector & Drawer)
+ * Preserves RFP contracts: ANS 01/03/04, KNW 01/02/04, VN 01/03, Principle I/III/IV/VI.
  */
 
-import { memo, useEffect, useRef, useState } from "react";
+import { motion, useReducedMotion } from "motion/react";
+import { memo, useEffect, useMemo, useRef, useState } from "react";
 
 import { Banner } from "@astryxdesign/core/Banner";
-import { Blockquote } from "@astryxdesign/core/Blockquote";
 import { Button } from "@astryxdesign/core/Button";
 import { Card } from "@astryxdesign/core/Card";
 import { Code } from "@astryxdesign/core/Code";
@@ -45,6 +47,7 @@ import {
   normalizeVi,
   SCOPE_DIMENSION_LABELS_VI,
 } from "../lib/format";
+import { EASE_PRECISION, PrecisionFade, SPRING_SNAPPY, SpotlightSurface } from "../lib/motion";
 import type {
   AnswerCitation,
   AnswerPackage,
@@ -53,8 +56,21 @@ import type {
   CustomerContextO1,
   FeedbackReason,
 } from "../types/answer";
-import { FlagIcon, RefreshIcon, SendIcon } from "./icons";
-import { StatusBadge, type StatusTone } from "./ui/StatusBadge";
+import {
+  AlertTriangleIcon,
+  CalendarIcon,
+  CheckCircleIcon,
+  CopyIcon,
+  ExternalLinkIcon,
+  FileTextIcon,
+  FlagIcon,
+  HistoryIcon,
+  LockIcon,
+  RefreshIcon,
+  SendIcon,
+  ShieldAlertIcon,
+} from "./icons";
+import { StatusBadge, type StatusBadgeVariant } from "./ui/StatusBadge";
 import { useToast } from "./ui/ToastProvider";
 
 /** 5 exact Backend FeedbackReason values (KNW 01 / KNW 07). */
@@ -97,15 +113,30 @@ type DisplayStatusKey =
   | "stale"
   | "refused_out_of_scope";
 
-const DISPLAY_STATUS_META: Record<DisplayStatusKey, { label: string; tone: StatusTone }> = {
-  answered: { label: "Đã trả lời", tone: "ok" },
-  answered_with_conditions: { label: "Trả lời có điều kiện", tone: "warn" },
-  hold_and_refer: { label: "Tạm dừng & Chuyển xử lý", tone: "err" },
-  hold: { label: "Tạm dừng", tone: "warn" },
-  clarification_required: { label: "Cần làm rõ", tone: "warn" },
-  referred: { label: "Đã chuyển xử lý", tone: "crit" },
-  stale: { label: "Đã hết hiệu lực", tone: "err" },
-  refused_out_of_scope: { label: "Từ chối ngoài phạm vi", tone: "neutral" },
+const DISPLAY_STATUS_META: Record<
+  DisplayStatusKey,
+  { label: string; variant: StatusBadgeVariant }
+> = {
+  answered: { label: "Đã trả lời", variant: "effective" },
+  answered_with_conditions: { label: "Trả lời có điều kiện", variant: "hold" },
+  hold_and_refer: { label: "Tạm dừng & Chuyển xử lý", variant: "hold" },
+  hold: { label: "Tạm dừng", variant: "hold" },
+  clarification_required: { label: "Cần làm rõ", variant: "hold" },
+  referred: { label: "Đã chuyển xử lý", variant: "owner_reviewed" },
+  stale: { label: "Đã hết hiệu lực", variant: "withdrawn" },
+  refused_out_of_scope: { label: "Từ chối ngoài phạm vi", variant: "draft" },
+};
+
+const OPERATOR_DISPLAY: Record<string, string> = {
+  "<=": "≤",
+  ">=": "≥",
+  "==": "=",
+  "=": "=",
+  "<": "<",
+  ">": ">",
+  in: "in",
+  between: "between",
+  required: "required",
 };
 
 function countWords(text: string): number {
@@ -115,6 +146,21 @@ function countWords(text: string): number {
 function formatReferralTarget(target?: string | null): string {
   if (!target) return "Không cần chuyển tuyến (đủ căn cứ)";
   return REFERRAL_TARGET_LABELS[target] ?? normalizeVi(target);
+}
+
+function hasConflictSignal(holdReason?: string | null): boolean {
+  if (!holdReason) return false;
+  const lower = normalizeVi(holdReason).toLocaleLowerCase("vi-VN");
+  return (
+    lower.includes("xung đột") ||
+    lower.includes("mâu thuẫn") ||
+    lower.includes("conflict") ||
+    lower.includes("chú thích") ||
+    lower.includes("phụ lục") ||
+    lower.includes("footnote") ||
+    lower.includes("dat05") ||
+    lower.includes("dat08")
+  );
 }
 
 function parseScopeDimensions(pkg: AnswerPackage): Record<string, string> {
@@ -226,16 +272,43 @@ function formatCostVnd(cost: number | null | undefined): string {
   return `${cost.toLocaleString("vi-VN", { maximumFractionDigits: 2 })} ₫`;
 }
 
+/** Build internal copy text guaranteed to include governing date & version metadata. */
+function buildVersionedInternalCopyText(pkg: AnswerPackage): string {
+  const base = buildInternalCopyText(pkg);
+  if (!base) return "";
+  const versionLines = pkg.citations.slice(0, MAX_CITATIONS).map(
+    (cit, idx) =>
+      `  [${idx + 1}] ${cit.document_id} · v:${cit.document_version_id} · ${normalizeVi(cit.clause_ref)} (tr.${cit.page_number})`
+  );
+  const metaFooter = [
+    "",
+    "Siêu dữ liệu kiểm chứng:",
+    `- Mã kết quả: ${pkg.answer_id}`,
+    `- Ngày hiệu lực áp dụng: ${formatVnDate(pkg.governing_date)} (UTC+7)`,
+    `- Phạm vi: ${pkg.scope}`,
+    ...(versionLines.length > 0 ? ["- Phiên bản nguồn đối chiếu:", ...versionLines] : []),
+  ];
+  return [base, ...metaFooter].join("\n");
+}
+
 // ---------------------------------------------------------------------------
 // Option O1 Compact Strip (ONLY rendered when Option O1 is actually ON)
 // ---------------------------------------------------------------------------
 function O1CompactStrip({ o1Record }: { o1Record?: CustomerContextO1 | null }) {
   return (
-    <Card variant="green" padding={3} data-testid="o1-panel-active">
+    <Card
+      padding={3}
+      data-testid="o1-panel-active"
+      style={{
+        backgroundColor: "var(--ckpa-status-effective-bg)",
+        border: "1px solid var(--ckpa-status-effective-border)",
+        borderRadius: 10,
+      }}
+    >
       <VStack gap={2}>
-        <HStack justify="between" align="center" gap={2}>
+        <HStack justify="between" align="center" gap={2} wrap="wrap">
           <Text weight="semibold">Hồ sơ khách hàng (O1 · 1/1)</Text>
-          <StatusBadge tone="ok" label="Đang đính kèm" dot={false} />
+          <StatusBadge variant="effective" label="Đang đính kèm" dot={false} />
         </HStack>
         {!o1Record ? (
           <Text type="supporting" color="secondary">
@@ -269,14 +342,125 @@ function O1CompactStrip({ o1Record }: { o1Record?: CustomerContextO1 | null }) {
 }
 
 // ---------------------------------------------------------------------------
+// Synchronized Citation Chips (links left guidance ↔ right Evidence Inspector)
+// ---------------------------------------------------------------------------
+function CitationChipStrip({
+  citations,
+  selectedPassageId,
+  onSelectCitation,
+  onHoverCitation,
+}: {
+  citations: AnswerCitation[];
+  selectedPassageId?: string | null;
+  onSelectCitation?: (cit: AnswerCitation) => void;
+  onHoverCitation?: (passageId: string | null) => void;
+}) {
+  const prefersReduced = useReducedMotion();
+  if (citations.length === 0) return null;
+
+  return (
+    <div
+      role="group"
+      aria-label="Liên kết trích dẫn điều khoản"
+      style={{
+        display: "flex",
+        alignItems: "center",
+        flexWrap: "wrap",
+        gap: 8,
+      }}
+    >
+      <span
+        style={{
+          fontSize: 12,
+          fontWeight: 500,
+          color: "var(--ckpa-text-secondary)",
+        }}
+      >
+        Trích dẫn:
+      </span>
+      {citations.slice(0, MAX_CITATIONS).map((cit, idx) => {
+        const isActive = selectedPassageId === cit.passage_id;
+        return (
+          <button
+            key={`${cit.passage_id}-${idx}`}
+            type="button"
+            onClick={() => onSelectCitation?.(cit)}
+            onMouseEnter={() => onHoverCitation?.(cit.passage_id)}
+            onMouseLeave={() => onHoverCitation?.(null)}
+            onFocus={() => onHoverCitation?.(cit.passage_id)}
+            onBlur={() => onHoverCitation?.(null)}
+            aria-pressed={isActive}
+            data-testid={`citation-chip-${cit.passage_id}`}
+            style={{
+              position: "relative",
+              display: "inline-flex",
+              alignItems: "center",
+              gap: 5,
+              minHeight: 28,
+              padding: "3px 9px",
+              borderRadius: 999,
+              border: `1px solid ${
+                isActive ? "var(--ckpa-accent-border)" : "var(--ckpa-border-hairline)"
+              }`,
+              backgroundColor: isActive ? "var(--ckpa-accent-soft)" : "var(--ckpa-surface-base)",
+              color: isActive ? "var(--ckpa-accent-text)" : "var(--ckpa-text-primary)",
+              fontSize: 12,
+              lineHeight: "16px",
+              fontWeight: 600,
+              cursor: "pointer",
+              transition: prefersReduced
+                ? "none"
+                : "border-color 200ms cubic-bezier(0.22, 1, 0.36, 1), background-color 200ms cubic-bezier(0.22, 1, 0.36, 1)",
+            }}
+          >
+            {isActive && (
+              <motion.span
+                layoutId="ckpa-active-citation-chip"
+                transition={prefersReduced ? { duration: 0.01 } : SPRING_SNAPPY}
+                aria-hidden="true"
+                style={{
+                  position: "absolute",
+                  inset: -1,
+                  borderRadius: 999,
+                  border: "1.5px solid var(--ckpa-accent)",
+                  pointerEvents: "none",
+                }}
+              />
+            )}
+            <span className="ckpa-mono tabular-nums">[{idx + 1}]</span>
+            <span>{normalizeVi(cit.clause_ref)}</span>
+            <span
+              className="ckpa-mono tabular-nums"
+              style={{ fontSize: 11, fontWeight: 500, color: "var(--ckpa-text-muted)" }}
+            >
+              tr.{cit.page_number}
+            </span>
+          </button>
+        );
+      })}
+    </div>
+  );
+}
+
+// ---------------------------------------------------------------------------
 // Layer 1: Tóm tắt hướng dẫn
 // ---------------------------------------------------------------------------
 function Layer1GuidanceSummary({
   pkg,
   o1Enabled,
+  selectedPassageId,
+  onSelectCitation,
+  onHoverCitation,
+  onReferral,
+  referralSubmitting,
 }: {
   pkg: AnswerPackage;
   o1Enabled: boolean;
+  selectedPassageId?: string | null;
+  onSelectCitation?: (cit: AnswerCitation) => void;
+  onHoverCitation?: (passageId: string | null) => void;
+  onReferral?: () => Promise<void>;
+  referralSubmitting?: boolean;
 }) {
   const displayKey = resolveDisplayStatus(pkg);
   const statusMeta = DISPLAY_STATUS_META[displayKey];
@@ -291,30 +475,79 @@ function Layer1GuidanceSummary({
   const confidenceText = pkg.uncertainty_note
     ? normalizeVi(pkg.uncertainty_note)
     : resolveDefaultConfidenceNote(pkg);
-  const isHoldState = pkg.status === "hold" || pkg.status === "hold_and_refer";
+  const isStale = pkg.status === "stale";
+  const isHoldState =
+    pkg.status === "hold" ||
+    pkg.status === "hold_and_refer" ||
+    pkg.status === "clarification_required";
+  const isConflict = isHoldState && hasConflictSignal(pkg.hold_reason);
+  const badgeVariant: StatusBadgeVariant = isConflict ? "conflict" : statusMeta.variant;
 
   return (
-    <Card padding={4} aria-label="Lớp 1: Tóm tắt hướng dẫn">
+    <Card
+      padding={4}
+      aria-label="Lớp 1: Tóm tắt hướng dẫn"
+      className="ckpa-precision-card"
+      style={{ borderRadius: 12 }}
+    >
       <VStack gap={3}>
         <HStack justify="between" align="center" wrap="wrap" gap={2}>
           <HStack align="center" wrap="wrap" gap={2}>
             <Heading level={2}>Tóm tắt hướng dẫn</Heading>
             <StatusBadge
-              tone={statusMeta.tone}
+              variant={badgeVariant}
               label={statusMeta.label}
               data-testid="answer-status-badge"
             />
           </HStack>
 
-          <HStack wrap="wrap" align="center" gap={1.5}>
-            <Token label={`Hiệu lực: ${formatVnDate(pkg.governing_date)} (VN)`} size="sm" />
-            {pkg.is_historical && <StatusBadge tone="crit" label="Tra cứu lịch sử" dot={false} />}
+          <HStack wrap="wrap" align="center" gap={2}>
+            <span
+              className="ckpa-mono tabular-nums"
+              style={{
+                display: "inline-flex",
+                alignItems: "center",
+                gap: 5,
+                padding: "3px 8px",
+                borderRadius: 6,
+                border: `1px solid ${
+                  pkg.is_historical
+                    ? "var(--ckpa-status-superseded-border)"
+                    : pkg.is_future_preview
+                      ? "var(--ckpa-status-scheduled-border)"
+                      : "var(--ckpa-border-hairline)"
+                }`,
+                backgroundColor: pkg.is_historical
+                  ? "var(--ckpa-status-superseded-bg)"
+                  : pkg.is_future_preview
+                    ? "var(--ckpa-status-scheduled-bg)"
+                    : "var(--ckpa-surface-subtle)",
+                color: pkg.is_historical
+                  ? "var(--ckpa-status-superseded-fg)"
+                  : pkg.is_future_preview
+                    ? "var(--ckpa-status-scheduled-fg)"
+                    : "var(--ckpa-text-secondary)",
+                fontSize: 12,
+                fontWeight: 600,
+              }}
+            >
+              {pkg.is_historical ? (
+                <HistoryIcon width={12} height={12} />
+              ) : (
+                <CalendarIcon width={12} height={12} />
+              )}
+              {formatVnDate(pkg.governing_date)} (UTC+7)
+            </span>
+
+            {pkg.is_historical && (
+              <StatusBadge variant="superseded" label="Tra cứu lịch sử" />
+            )}
             {pkg.is_future_preview && (
-              <StatusBadge tone="warn" label="Xem trước hiệu lực" dot={false} />
+              <StatusBadge variant="scheduled" label="Chờ hiệu lực · Xem trước" />
             )}
             {pkg.snapshot_age_hours != null && (
               <StatusBadge
-                tone={pkg.snapshot_age_hours > 25 ? "err" : "ok"}
+                variant={pkg.snapshot_age_hours > 25 ? "withdrawn" : "effective"}
                 label={`Dữ liệu ${pkg.snapshot_age_hours}h${pkg.snapshot_age_hours > 25 ? " (>25h)" : ""}`}
                 dot={false}
               />
@@ -324,30 +557,121 @@ function Layer1GuidanceSummary({
 
         {o1Enabled && <O1CompactStrip o1Record={pkg.o1_record} />}
 
-        {pkg.status === "stale" && (
-          <Banner
-            status="error"
-            collapsible={false}
+        {/* Withdrawn / Stale fail-closed alert (ZERO bouncy spring) */}
+        {isStale && (
+          <div
             role="alert"
-            title="Hết hiệu lực"
-            description={`Nguồn chính sách liên quan đã thay đổi hoặc bị thu hồi. Không sử dụng hướng dẫn cũ; vui lòng tra cứu lại để cập nhật phiên bản mới nhất.${
-              pkg.hold_reason ? ` (${normalizeVi(pkg.hold_reason)})` : ""
-            }`}
-          />
+            data-testid="stale-fail-closed-banner"
+            style={{
+              padding: "12px 14px",
+              borderRadius: 10,
+              border: "1px solid var(--ckpa-status-withdrawn-border)",
+              backgroundColor: "var(--ckpa-status-withdrawn-bg)",
+              color: "var(--ckpa-status-withdrawn-fg)",
+            }}
+          >
+            <VStack gap={2}>
+              <HStack align="center" gap={2} wrap="wrap">
+                <ShieldAlertIcon width={16} height={16} />
+                <strong style={{ fontSize: 14 }}>
+                  Hết hiệu lực / Đã thu hồi (Fail-closed)
+                </strong>
+                <StatusBadge variant="withdrawn" label="Ngưng sử dụng" dot={false} />
+              </HStack>
+              <p style={{ margin: 0, fontSize: 13, lineHeight: 1.55 }}>
+                Nguồn chính sách liên quan đã thay đổi hoặc bị thu hồi. Không sử dụng hướng dẫn cũ;
+                vui lòng tạo lại câu trả lời để kiểm tra phiên bản hiệu lực hiện tại.
+                {pkg.hold_reason ? ` (${normalizeVi(pkg.hold_reason)})` : ""}
+              </p>
+            </VStack>
+          </div>
         )}
 
+        {/* Sharp Amber Hold / Conflict / Missing Footnote Card (ZERO bouncy spring) */}
         {isHoldState && (
-          <Banner
-            status={pkg.status === "hold_and_refer" ? "error" : "warning"}
-            collapsible={false}
+          <div
             role="alert"
-            title="Tạm dừng kết luận"
-            description={
-              pkg.hold_reason
-                ? normalizeVi(pkg.hold_reason)
-                : "Chưa đủ căn cứ chính sách hiệu lực cho phạm vi này. Vui lòng bổ sung thông tin hoặc chuyển xử lý nội bộ."
-            }
-          />
+            data-testid="hold-conflict-card"
+            style={{
+              padding: "14px 16px",
+              borderRadius: 10,
+              border: `1.5px solid ${
+                isConflict
+                  ? "var(--ckpa-status-conflict-border)"
+                  : "var(--ckpa-status-hold-border)"
+              }`,
+              backgroundColor: isConflict
+                ? "var(--ckpa-status-conflict-bg)"
+                : "var(--ckpa-status-hold-bg)",
+              color: isConflict
+                ? "var(--ckpa-status-conflict-fg)"
+                : "var(--ckpa-status-hold-fg)",
+            }}
+          >
+            <VStack gap={2}>
+              <HStack justify="between" align="center" wrap="wrap" gap={2}>
+                <HStack align="center" gap={2}>
+                  <AlertTriangleIcon width={16} height={16} />
+                  <strong style={{ fontSize: 14 }}>
+                    {isConflict
+                      ? "Tạm dừng — Xung đột nguồn hoặc thiếu chú thích"
+                      : "Tạm dừng kết luận (Không suy đoán)"}
+                  </strong>
+                </HStack>
+                <StatusBadge
+                  variant={isConflict ? "conflict" : "hold"}
+                  label={isConflict ? "Cần phân xử nguồn" : "Chờ bổ sung / Chuyển tuyến"}
+                  dot={false}
+                />
+              </HStack>
+
+              <p style={{ margin: 0, fontSize: 13, lineHeight: 1.55 }}>
+                {pkg.hold_reason
+                  ? normalizeVi(pkg.hold_reason)
+                  : "Chưa đủ căn cứ chính sách hiệu lực cho phạm vi này. Vui lòng bổ sung thông tin hoặc chuyển xử lý nội bộ."}
+              </p>
+
+              {pkg.citations.length > 0 && (
+                <VStack gap={1}>
+                  <span style={{ fontSize: 12, fontWeight: 600 }}>
+                    Nguồn được phép đối chiếu liên quan:
+                  </span>
+                  <ul style={{ margin: 0, paddingInlineStart: 18, fontSize: 12, lineHeight: 1.6 }}>
+                    {pkg.citations.slice(0, MAX_CITATIONS).map((cit) => (
+                      <li key={cit.passage_id}>
+                        <span className="ckpa-mono">{cit.document_id}</span> ·{" "}
+                        {normalizeVi(cit.title)} ({normalizeVi(cit.clause_ref)}, tr.{cit.page_number})
+                      </li>
+                    ))}
+                  </ul>
+                </VStack>
+              )}
+
+              <HStack align="center" wrap="wrap" gap={2}>
+                {onReferral ? (
+                  <Button
+                    label="Mở Chuyển xử lý nội bộ"
+                    variant="secondary"
+                    size="sm"
+                    icon={<Icon icon={SendIcon} size="xsm" />}
+                    isLoading={Boolean(referralSubmitting)}
+                    isDisabled={Boolean(referralSubmitting)}
+                    data-testid="hold-card-referral-button"
+                    onClick={() => void onReferral()}
+                  />
+                ) : (
+                  <Button
+                    label="Mở Chuyển xử lý nội bộ"
+                    variant="secondary"
+                    size="sm"
+                    icon={<Icon icon={ExternalLinkIcon} size="xsm" />}
+                    href="/referrals"
+                    data-testid="hold-card-referral-button"
+                  />
+                )}
+              </HStack>
+            </VStack>
+          </div>
         )}
 
         {pkg.pii_warning && (
@@ -378,42 +702,84 @@ function Layer1GuidanceSummary({
               )}
           </HStack>
 
-          <Card
-            variant={isPositiveAnswer ? "green" : "yellow"}
-            padding={4}
+          <div
             data-testid="ai-guidance-box"
+            style={{
+              padding: "14px 16px",
+              borderRadius: 10,
+              border: `1px solid ${
+                isStale
+                  ? "var(--ckpa-status-withdrawn-border)"
+                  : isPositiveAnswer
+                    ? "var(--ckpa-border-hairline)"
+                    : "var(--ckpa-status-hold-border)"
+              }`,
+              backgroundColor: isStale
+                ? "var(--ckpa-surface-subtle)"
+                : isPositiveAnswer
+                  ? "var(--ckpa-surface-subtle)"
+                  : "var(--ckpa-status-hold-bg)",
+            }}
           >
-            <Text as="p" style={{ whiteSpace: "pre-wrap" }}>
+            <p
+              style={{
+                margin: 0,
+                maxWidth: "68ch",
+                whiteSpace: "pre-wrap",
+                fontSize: 14.5,
+                lineHeight: 1.65,
+                color: "var(--ckpa-text-primary)",
+              }}
+            >
               {normalizedGuidance.trim()
                 ? normalizedGuidance
                 : pkg.hold_reason
                   ? `Hệ thống tạm dừng kết luận tự động (${normalizeVi(pkg.hold_reason)}). Vui lòng tra cứu trực tiếp tại Kho nguồn hoặc chuyển Chủ sở hữu chính sách.`
                   : "Chưa có hướng dẫn tự động từ kho chính sách hiệu lực cho yêu cầu này. Vui lòng đối chiếu Kho nguồn hoặc tạo phiếu chuyển xử lý."}
-            </Text>
-          </Card>
+            </p>
+          </div>
+
+          {!isStale && pkg.citations.length > 0 && (
+            <CitationChipStrip
+              citations={pkg.citations}
+              selectedPassageId={selectedPassageId}
+              onSelectCitation={onSelectCitation}
+              onHoverCitation={onHoverCitation}
+            />
+          )}
         </VStack>
 
+        {/* Escalation route & uncertainty indicator */}
         <HStack justify="between" align="center" wrap="wrap" gap={2} data-testid="confidence-note">
           <Text type="supporting" color="secondary">
             <Text weight="semibold" color="primary">
-              Độ tin cậy:
+              Mức độ chắc chắn:
             </Text>{" "}
             {confidenceText}
           </Text>
           <Token
-            label={`Tuyến xử lý: ${formatReferralTarget(pkg.referral_target)}`}
+            label={`Tuyến leo thang: ${formatReferralTarget(pkg.referral_target)}`}
             size="sm"
             color={pkg.referral_target ? "blue" : "default"}
           />
         </HStack>
 
         {pkg.missing_facts.length > 0 && (
-          <Banner
-            status="warning"
-            collapsible={false}
-            title="Thông tin cần bổ sung"
-            description={pkg.missing_facts.map((fact) => normalizeVi(fact)).join(" · ")}
-          />
+          <div
+            role="note"
+            style={{
+              padding: "10px 12px",
+              borderRadius: 8,
+              border: "1px solid var(--ckpa-status-hold-border)",
+              backgroundColor: "var(--ckpa-status-hold-bg)",
+              color: "var(--ckpa-status-hold-fg)",
+              fontSize: 13,
+              lineHeight: 1.5,
+            }}
+          >
+            <strong>Điều kiện / thông tin cần bổ sung:</strong>{" "}
+            {pkg.missing_facts.map((fact) => normalizeVi(fact)).join(" · ")}
+          </div>
         )}
       </VStack>
     </Card>
@@ -421,10 +787,15 @@ function Layer1GuidanceSummary({
 }
 
 // ---------------------------------------------------------------------------
-// Layer 2: Thông số trọng yếu (Deterministic Critical Fields — ONLY <table> on /chat)
+// Layer 2: DeterministicPolicyPlate (Code-locked 0% AI structured thresholds)
 // ---------------------------------------------------------------------------
+function formatOperatorSymbol(operator: string): string {
+  const trimmed = normalizeVi(operator).trim();
+  return OPERATOR_DISPLAY[trimmed] ?? trimmed;
+}
+
 function formatCriticalFieldValue(cf: CriticalFieldItem): string {
-  const operator = normalizeVi(cf.operator).trim();
+  const operator = formatOperatorSymbol(cf.operator);
   const value = normalizeVi(cf.value).trim();
   const unit = normalizeVi(cf.unit ?? "").trim();
   const currency = normalizeVi(cf.currency ?? "").trim();
@@ -457,7 +828,15 @@ function formatCriticalFieldValue(cf: CriticalFieldItem): string {
   return [operator, value, ...finalSuffixes].filter(Boolean).join(" ") || "—";
 }
 
-function CriticalFieldRow({ cf }: { cf: CriticalFieldItem }) {
+function CriticalFieldRow({
+  cf,
+  matchedCitation,
+  onSelectCitation,
+}: {
+  cf: CriticalFieldItem;
+  matchedCitation?: AnswerCitation;
+  onSelectCitation?: (cit: AnswerCitation) => void;
+}) {
   const charCount = criticalFieldUnicodeLength(cf);
   const exceedsLimit = charCount > MAX_FIELD_CHARS;
   const valueParts = formatCriticalFieldValue(cf);
@@ -467,12 +846,15 @@ function CriticalFieldRow({ cf }: { cf: CriticalFieldItem }) {
       <TableCell>
         <VStack gap={0.5}>
           <Text weight="semibold">{normalizeVi(cf.field_name)}</Text>
-          <Code color="secondary">
+          <span
+            className="ckpa-mono tabular-nums"
+            style={{ fontSize: 11, color: "var(--ckpa-text-muted)" }}
+          >
             {cf.field_type} · {cf.field_id}
-          </Code>
+          </span>
           {exceedsLimit && (
             <StatusBadge
-              tone="err"
+              variant="withdrawn"
               label={`Vượt giới hạn ${MAX_FIELD_CHARS} ký tự (${charCount})`}
               dot={false}
             />
@@ -480,13 +862,32 @@ function CriticalFieldRow({ cf }: { cf: CriticalFieldItem }) {
         </VStack>
       </TableCell>
       <TableCell>
-        <Code>{valueParts || "—"}</Code>
+        <span
+          className="ckpa-mono tabular-nums"
+          title={`Toán tử gốc: ${cf.operator}`}
+          style={{
+            display: "inline-flex",
+            alignItems: "center",
+            padding: "2px 7px",
+            borderRadius: 6,
+            backgroundColor: "var(--ckpa-accent-soft)",
+            border: "1px solid var(--ckpa-accent-border)",
+            color: "var(--ckpa-accent-text)",
+            fontSize: 12,
+            fontWeight: 600,
+            whiteSpace: "nowrap",
+          }}
+        >
+          {valueParts || "—"}
+        </span>
       </TableCell>
       <TableCell>
         <Text>{normalizeVi(cf.approval_role)}</Text>
       </TableCell>
       <TableCell>
-        <Code>{cf.time_limit ? normalizeVi(cf.time_limit) : "—"}</Code>
+        <span className="ckpa-mono tabular-nums" style={{ fontSize: 12 }}>
+          {cf.time_limit ? normalizeVi(cf.time_limit) : "—"}
+        </span>
       </TableCell>
       <TableCell>
         <Text>{cf.exception_condition ? normalizeVi(cf.exception_condition) : "—"}</Text>
@@ -499,95 +900,186 @@ function CriticalFieldRow({ cf }: { cf: CriticalFieldItem }) {
         </Text>
       </TableCell>
       <TableCell>
-        <Code>{normalizeVi(cf.source_clause)}</Code>
+        {matchedCitation && onSelectCitation ? (
+          <button
+            type="button"
+            onClick={() => onSelectCitation(matchedCitation)}
+            className="ckpa-mono tabular-nums"
+            style={{
+              padding: "2px 7px",
+              borderRadius: 6,
+              border: "1px solid var(--ckpa-border-hairline)",
+              backgroundColor: "var(--ckpa-surface-subtle)",
+              color: "var(--ckpa-accent-text)",
+              fontSize: 12,
+              fontWeight: 600,
+              cursor: "pointer",
+              whiteSpace: "nowrap",
+            }}
+          >
+            {normalizeVi(cf.source_clause)}
+          </button>
+        ) : (
+          <Code>{normalizeVi(cf.source_clause)}</Code>
+        )}
       </TableCell>
     </TableRow>
   );
 }
 
-function Layer2CriticalFields({
+function DeterministicPolicyPlate({
   fields,
+  citations,
   capWarning,
   isStale,
+  onSelectCitation,
 }: {
   fields: CriticalFieldItem[];
+  citations: AnswerCitation[];
   capWarning?: string | null;
   isStale: boolean;
+  onSelectCitation?: (cit: AnswerCitation) => void;
 }) {
   const safeFields = isStale ? [] : fields;
   const shown = safeFields.slice(0, MAX_CRITICAL_FIELDS);
   const overflow = safeFields.length > MAX_CRITICAL_FIELDS;
 
+  const citationByClause = useMemo(() => {
+    const map = new Map<string, AnswerCitation>();
+    for (const cit of citations) {
+      map.set(normalizeVi(cit.clause_ref).trim().toLocaleLowerCase("vi-VN"), cit);
+    }
+    return map;
+  }, [citations]);
+
   return (
-    <Card padding={4} aria-label="Lớp 2: Thông số trọng yếu">
-      <VStack gap={3}>
-        <HStack justify="between" align="center" wrap="wrap" gap={2}>
-          <HStack align="center" wrap="wrap" gap={2}>
-            <Heading level={2}>Thông số trọng yếu</Heading>
-            <StatusBadge tone="crit" label="Dữ liệu chuẩn hóa (không qua AI)" />
+    <SpotlightSurface
+      className="ckpa-precision-card"
+      style={{
+        borderRadius: 12,
+        padding: 16,
+      }}
+    >
+      <section aria-label="Lớp 2: Thông số trọng yếu" data-testid="deterministic-policy-plate">
+        <VStack gap={3}>
+          <HStack justify="between" align="center" wrap="wrap" gap={2}>
+            <HStack align="center" wrap="wrap" gap={2}>
+              <span
+                aria-hidden="true"
+                style={{
+                  display: "inline-flex",
+                  alignItems: "center",
+                  justifyContent: "center",
+                  width: 24,
+                  height: 24,
+                  borderRadius: 6,
+                  backgroundColor: "var(--ckpa-surface-subtle)",
+                  border: "1px solid var(--ckpa-border-strong)",
+                  color: "var(--ckpa-text-primary)",
+                }}
+              >
+                <LockIcon width={13} height={13} />
+              </span>
+              <Heading level={2}>Thông số trọng yếu</Heading>
+              <StatusBadge variant="approved" label="Khóa định lượng · 0% AI" />
+            </HStack>
+            <span
+              className="ckpa-mono tabular-nums"
+              style={{
+                fontSize: 11,
+                fontWeight: 600,
+                padding: "2px 8px",
+                borderRadius: 999,
+                backgroundColor: "var(--ckpa-surface-subtle)",
+                border: "1px solid var(--ckpa-border-hairline)",
+                color: "var(--ckpa-text-secondary)",
+              }}
+            >
+              {shown.length}/{MAX_CRITICAL_FIELDS} thông số
+            </span>
           </HStack>
-          <Token label={`${shown.length}/${MAX_CRITICAL_FIELDS} thông số`} size="sm" />
-        </HStack>
 
-        {!isStale && (capWarning || overflow) && (
-          <Banner
-            status="warning"
-            collapsible={false}
-            role="alert"
-            title="Giới hạn hiển thị thông số"
-            description={
-              capWarning
-                ? normalizeVi(capWarning)
-                : `Số thông số (${safeFields.length}) vượt giới hạn hiển thị ${MAX_CRITICAL_FIELDS}.`
-            }
-          />
-        )}
-
-        {shown.length === 0 ? (
-          <Text color="secondary">
-            {isStale
-              ? "Thông số trọng yếu đã được gỡ bỏ vì nguồn chính sách liên quan đã hết hiệu lực hoặc bị thu hồi."
-              : "Không có thông số hoặc ngưỡng phê duyệt chuẩn hóa áp dụng cho câu hỏi này."}
+          <Text type="supporting" color="secondary">
+            Giá trị ngưỡng, toán tử, đơn vị tiền tệ, thẩm quyền duyệt, SLA, hồ sơ và ngoại lệ được
+            trích xuất nguyên bản từ cấu trúc chính sách (không qua suy luận AI).
           </Text>
-        ) : (
-          <ScrollableArea axis="inline" label="Bảng thông số trọng yếu chuẩn hóa">
-            <Table density="compact" aria-label="Bảng thông số trọng yếu chuẩn hóa">
-              <TableHeader>
-                <TableRow>
-                  <TableHeaderCell>Thông số</TableHeaderCell>
-                  <TableHeaderCell>Ngưỡng · Giá trị</TableHeaderCell>
-                  <TableHeaderCell>Thẩm quyền duyệt</TableHeaderCell>
-                  <TableHeaderCell>Thời hạn</TableHeaderCell>
-                  <TableHeaderCell>Ngoại lệ</TableHeaderCell>
-                  <TableHeaderCell>Hồ sơ yêu cầu</TableHeaderCell>
-                  <TableHeaderCell>Điều khoản</TableHeaderCell>
-                </TableRow>
-              </TableHeader>
-              <TableBody>
-                {shown.map((cf) => (
-                  <CriticalFieldRow key={cf.field_id} cf={cf} />
-                ))}
-              </TableBody>
-            </Table>
-          </ScrollableArea>
-        )}
-      </VStack>
-    </Card>
+
+          {!isStale && (capWarning || overflow) && (
+            <Banner
+              status="warning"
+              collapsible={false}
+              role="alert"
+              title="Giới hạn hiển thị thông số"
+              description={
+                capWarning
+                  ? normalizeVi(capWarning)
+                  : `Số thông số (${safeFields.length}) vượt giới hạn hiển thị ${MAX_CRITICAL_FIELDS}.`
+              }
+            />
+          )}
+
+          {shown.length === 0 ? (
+            <Text color="secondary">
+              {isStale
+                ? "Thông số trọng yếu đã được gỡ bỏ vì nguồn chính sách liên quan đã hết hiệu lực hoặc bị thu hồi."
+                : "Không có thông số hoặc ngưỡng phê duyệt chuẩn hóa áp dụng cho câu hỏi này."}
+            </Text>
+          ) : (
+            <ScrollableArea axis="inline" label="Bảng thông số trọng yếu chuẩn hóa">
+              <Table density="compact" aria-label="Bảng thông số trọng yếu chuẩn hóa">
+                <TableHeader>
+                  <TableRow>
+                    <TableHeaderCell>Thông số</TableHeaderCell>
+                    <TableHeaderCell>Ngưỡng · Toán tử</TableHeaderCell>
+                    <TableHeaderCell>Thẩm quyền duyệt</TableHeaderCell>
+                    <TableHeaderCell>Thời hạn SLA</TableHeaderCell>
+                    <TableHeaderCell>Điều kiện ngoại lệ</TableHeaderCell>
+                    <TableHeaderCell>Hồ sơ yêu cầu</TableHeaderCell>
+                    <TableHeaderCell>Điều khoản</TableHeaderCell>
+                  </TableRow>
+                </TableHeader>
+                <TableBody>
+                  {shown.map((cf) => {
+                    const matched = citationByClause.get(
+                      normalizeVi(cf.source_clause).trim().toLocaleLowerCase("vi-VN")
+                    );
+                    return (
+                      <CriticalFieldRow
+                        key={cf.field_id}
+                        cf={cf}
+                        matchedCitation={matched}
+                        onSelectCitation={onSelectCitation}
+                      />
+                    );
+                  })}
+                </TableBody>
+              </Table>
+            </ScrollableArea>
+          )}
+        </VStack>
+      </section>
+    </SpotlightSurface>
   );
 }
 
 // ---------------------------------------------------------------------------
-// Layer 3: Trích dẫn nguyên văn liên kết (Scannable Cards -> EvidenceDrawer)
+// Layer 3: Trích dẫn nguyên văn liên kết (Scannable Cards -> Inspector / Drawer)
 // ---------------------------------------------------------------------------
 const CitationCard = memo(function CitationCard({
   cit,
   index,
   isHistorical,
+  isSelected,
+  onSelectCitation,
+  onHoverCitation,
   onOpenEvidence,
 }: {
   cit: AnswerCitation;
   index: number;
   isHistorical?: boolean;
+  isSelected?: boolean;
+  onSelectCitation?: (cit: AnswerCitation) => void;
+  onHoverCitation?: (passageId: string | null) => void;
   onOpenEvidence?: (passageId: string, quotedText?: string) => void;
 }) {
   const viewerHref = `/evidence?passage_id=${encodeURIComponent(cit.passage_id)}${
@@ -595,13 +1087,66 @@ const CitationCard = memo(function CitationCard({
   }`;
 
   return (
-    <Card variant="muted" padding={3}>
+    <div
+      onMouseEnter={() => onHoverCitation?.(cit.passage_id)}
+      onMouseLeave={() => onHoverCitation?.(null)}
+      style={{
+        position: "relative",
+        padding: "12px 14px",
+        borderRadius: 10,
+        border: `1px solid ${
+          isSelected ? "var(--ckpa-accent-border)" : "var(--ckpa-border-hairline)"
+        }`,
+        backgroundColor: isSelected ? "var(--ckpa-accent-soft)" : "var(--ckpa-surface-base)",
+        transition: "border-color 200ms cubic-bezier(0.22, 1, 0.36, 1), background-color 200ms cubic-bezier(0.22, 1, 0.36, 1)",
+      }}
+    >
       <VStack gap={2}>
         <HStack justify="between" align="center" wrap="wrap" gap={2}>
-          <HStack align="center" gap={1.5}>
-            <Code>[{index + 1}]</Code>
-            <Text weight="semibold">{normalizeVi(cit.title)}</Text>
-            <Token label={`${normalizeVi(cit.clause_ref)} · tr.${cit.page_number}`} size="sm" />
+          <HStack align="center" gap={2} wrap="wrap">
+            <button
+              type="button"
+              onClick={() => onSelectCitation?.(cit)}
+              style={{
+                display: "inline-flex",
+                alignItems: "center",
+                gap: 6,
+                padding: 0,
+                border: "none",
+                background: "transparent",
+                color: "var(--ckpa-text-primary)",
+                fontWeight: 600,
+                fontSize: 13.5,
+                cursor: onSelectCitation ? "pointer" : "default",
+                textAlign: "start",
+              }}
+            >
+              <span
+                className="ckpa-mono tabular-nums"
+                style={{
+                  color: "var(--ckpa-accent-text)",
+                  fontSize: 12,
+                  fontWeight: 700,
+                }}
+              >
+                [{index + 1}]
+              </span>
+              <span>{normalizeVi(cit.title)}</span>
+            </button>
+            <span
+              className="ckpa-mono tabular-nums"
+              style={{
+                fontSize: 11,
+                fontWeight: 600,
+                padding: "2px 6px",
+                borderRadius: 5,
+                backgroundColor: "var(--ckpa-surface-subtle)",
+                border: "1px solid var(--ckpa-border-hairline)",
+                color: "var(--ckpa-text-secondary)",
+              }}
+            >
+              {normalizeVi(cit.clause_ref)} · tr.{cit.page_number}
+            </span>
           </HStack>
 
           <HStack align="center" gap={1}>
@@ -615,7 +1160,7 @@ const CitationCard = memo(function CitationCard({
               />
             )}
             <IconButton
-              icon={<Icon icon="externalLink" size="sm" />}
+              icon={<Icon icon={ExternalLinkIcon} size="sm" />}
               variant="ghost"
               size="sm"
               href={viewerHref}
@@ -626,20 +1171,78 @@ const CitationCard = memo(function CitationCard({
         </HStack>
 
         <HStack wrap="wrap" gap={1.5}>
-          <Token label={cit.document_id} size="sm" />
-          <Token label={`v:${cit.document_version_id}`} size="sm" />
-          <Token
-            label={`Hiệu lực: ${
-              cit.effective_date ? formatVnDate(cit.effective_date) : "Theo ngày áp dụng"
-            }`}
-            size="sm"
-          />
-          {cit.owner && <Token label={`Chủ sở hữu: ${normalizeVi(cit.owner)}`} size="sm" />}
+          <span
+            className="ckpa-mono tabular-nums"
+            style={{
+              fontSize: 11,
+              padding: "1px 6px",
+              borderRadius: 4,
+              backgroundColor: "var(--ckpa-surface-subtle)",
+              color: "var(--ckpa-text-secondary)",
+            }}
+          >
+            {cit.document_id} · v:{cit.document_version_id}
+          </span>
+          <span
+            className="ckpa-mono tabular-nums"
+            style={{
+              fontSize: 11,
+              padding: "1px 6px",
+              borderRadius: 4,
+              backgroundColor: "var(--ckpa-surface-subtle)",
+              color: "var(--ckpa-text-secondary)",
+            }}
+          >
+            Hiệu lực: {cit.effective_date ? formatVnDate(cit.effective_date) : "Theo ngày áp dụng"}
+          </span>
+          {cit.owner && (
+            <Token label={`Chủ sở hữu: ${normalizeVi(cit.owner)}`} size="sm" />
+          )}
         </HStack>
 
-        {cit.quoted_text && <Blockquote>{normalizeVi(cit.quoted_text)}</Blockquote>}
+        {cit.quoted_text && (
+          <figure
+            style={{
+              margin: 0,
+              padding: "9px 12px",
+              borderRadius: "0 8px 8px 0",
+              borderInlineStart: `3px solid ${
+                isSelected ? "var(--ckpa-accent)" : "var(--ckpa-border-strong)"
+              }`,
+              backgroundColor: "var(--ckpa-surface-subtle)",
+            }}
+          >
+            <figcaption
+              className="ckpa-mono tabular-nums"
+              style={{
+                display: "flex",
+                alignItems: "center",
+                gap: 5,
+                marginBottom: 4,
+                fontSize: 10.5,
+                fontWeight: 600,
+                color: "var(--ckpa-text-muted)",
+              }}
+            >
+              <FileTextIcon width={11} height={11} />
+              <span>
+                NGUYÊN VĂN · {normalizeVi(cit.clause_ref)} · tr.{cit.page_number}
+              </span>
+            </figcaption>
+            <p
+              style={{
+                margin: 0,
+                fontSize: 13,
+                lineHeight: 1.55,
+                color: "var(--ckpa-text-primary)",
+              }}
+            >
+              {normalizeVi(cit.quoted_text)}
+            </p>
+          </figure>
+        )}
       </VStack>
-    </Card>
+    </div>
   );
 });
 
@@ -648,12 +1251,18 @@ function Layer3Citations({
   verbatimQuotes,
   status,
   isHistorical,
+  selectedPassageId,
+  onSelectCitation,
+  onHoverCitation,
   onOpenEvidence,
 }: {
   citations: AnswerCitation[];
   verbatimQuotes: string[];
   status: AnswerPackage["status"];
   isHistorical: boolean;
+  selectedPassageId?: string | null;
+  onSelectCitation?: (cit: AnswerCitation) => void;
+  onHoverCitation?: (passageId: string | null) => void;
   onOpenEvidence?: (passageId: string, quotedText?: string) => void;
 }) {
   const isStale = status === "stale";
@@ -671,7 +1280,12 @@ function Layer3Citations({
         .filter((q) => q.trim().length > 0 && !citationQuoteSet.has(q.trim()));
 
   return (
-    <Card padding={4} aria-label="Lớp 3: Trích dẫn nguyên văn liên kết">
+    <Card
+      padding={4}
+      aria-label="Lớp 3: Trích dẫn nguyên văn liên kết"
+      className="ckpa-precision-card"
+      style={{ borderRadius: 12 }}
+    >
       <VStack gap={3}>
         <HStack justify="between" align="center" gap={2}>
           <Heading level={2}>Trích dẫn nguyên văn liên kết</Heading>
@@ -700,6 +1314,9 @@ function Layer3Citations({
                 cit={cit}
                 index={idx}
                 isHistorical={isHistorical}
+                isSelected={selectedPassageId === cit.passage_id}
+                onSelectCitation={onSelectCitation}
+                onHoverCitation={onHoverCitation}
                 onOpenEvidence={onOpenEvidence}
               />
             ))}
@@ -713,7 +1330,18 @@ function Layer3Citations({
               Đoạn trích nguyên văn bổ sung (không chỉnh sửa câu chữ)
             </Text>
             {extraQuotes.map((quote, idx) => (
-              <Blockquote key={idx}>{quote}</Blockquote>
+              <figure
+                key={idx}
+                style={{
+                  margin: 0,
+                  padding: "10px 12px",
+                  borderRadius: "0 8px 8px 0",
+                  borderInlineStart: "3px solid var(--ckpa-border-strong)",
+                  backgroundColor: "var(--ckpa-surface-subtle)",
+                }}
+              >
+                <p style={{ margin: 0, fontSize: 13, lineHeight: 1.55 }}>{quote}</p>
+              </figure>
             ))}
           </VStack>
         )}
@@ -736,7 +1364,14 @@ function TelemetryMetadataCollapsible({
   const telemetry: AnswerTelemetry | undefined = pkg.telemetry;
 
   return (
-    <Card variant="muted" padding={3}>
+    <Card
+      padding={3}
+      style={{
+        backgroundColor: "var(--ckpa-surface-subtle)",
+        border: "1px solid var(--ckpa-border-hairline)",
+        borderRadius: 10,
+      }}
+    >
       <Collapsible
         defaultIsOpen={false}
         data-testid="answer-telemetry-collapsible"
@@ -748,7 +1383,7 @@ function TelemetryMetadataCollapsible({
             <Code color="secondary">{pkg.task_id}</Code>
             {telemetry?.prompt_version && <Token label={telemetry.prompt_version} size="sm" />}
             {telemetry?.silent_truncation === true && (
-              <StatusBadge tone="warn" label="Cắt ngắn nguồn" dot={false} />
+              <StatusBadge variant="hold" label="Cắt ngắn nguồn" dot={false} />
             )}
           </HStack>
         }
@@ -848,7 +1483,7 @@ function TelemetryMetadataCollapsible({
 }
 
 // ---------------------------------------------------------------------------
-// Compact Icon Action Bar + Expandable KNW 01 Flag Panel
+// Compact Icon Action Bar + Expandable KNW 01 Flag Panel (NO forbidden CTAs)
 // ---------------------------------------------------------------------------
 function CompactActionBar({
   pkg,
@@ -911,7 +1546,7 @@ function CompactActionBar({
 
   async function handleCopyInternalSummary() {
     if (copying || isStale) return;
-    const text = buildInternalCopyText(pkg);
+    const text = buildVersionedInternalCopyText(pkg);
     if (!text) return;
     setCopying(true);
     try {
@@ -923,7 +1558,7 @@ function CompactActionBar({
       if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
       copyTimerRef.current = setTimeout(() => setCopied(false), 2000);
       showToast({
-        message: "Đã sao chép bản tóm tắt tham khảo nội bộ.",
+        message: "Đã sao chép bản tóm tắt nội bộ kèm ngày và phiên bản nguồn.",
         tone: "success",
       });
     } catch {
@@ -973,65 +1608,73 @@ function CompactActionBar({
   return (
     <VStack gap={2} aria-label="Thao tác nhanh trên câu trả lời">
       <HStack justify="between" align="center" wrap="wrap" gap={2}>
-        <HStack align="center" gap={1}>
+        <HStack align="center" gap={2}>
           {!isStale && (
-            <IconButton
-              icon={<Icon icon={copied ? "checkDouble" : "copy"} size="sm" />}
-              variant="ghost"
-              size="sm"
-              label="Sao chép tóm tắt tham khảo nội bộ"
-              tooltip={copied ? "Đã sao chép" : "Sao chép tóm tắt tham khảo nội bộ"}
-              isDisabled={copying}
-              data-testid="copy-internal-summary"
-              onClick={() => void handleCopyInternalSummary()}
-            />
+            <span className="ckpa-chat-tool-slot">
+              <IconButton
+                icon={<Icon icon={copied ? CheckCircleIcon : CopyIcon} size="sm" />}
+                variant="ghost"
+                size="sm"
+                label="Sao chép tóm tắt tham khảo nội bộ"
+                tooltip={copied ? "Đã sao chép kèm phiên bản" : "Sao chép kèm ngày & phiên bản"}
+                isDisabled={copying}
+                data-testid="copy-internal-summary"
+                onClick={() => void handleCopyInternalSummary()}
+              />
+            </span>
           )}
 
-          <IconButton
-            icon={<Icon icon={FlagIcon} size="sm" />}
-            variant={flagOpen ? "secondary" : "ghost"}
-            size="sm"
-            label={flagOpen ? "Đóng báo lỗi nội dung (Esc)" : "Báo lỗi nội dung (KNW 01)"}
-            tooltip={flagOpen ? "Đóng báo lỗi (Esc)" : "Báo lỗi nội dung (KNW 01)"}
-            data-testid="knw01-flag-button"
-            onClick={() => {
-              setFlagOpen((prev) => !prev);
-              setFlagError(null);
-            }}
-          />
+          <span className="ckpa-chat-tool-slot">
+            <IconButton
+              icon={<Icon icon={FlagIcon} size="sm" />}
+              variant={flagOpen ? "secondary" : "ghost"}
+              size="sm"
+              label={flagOpen ? "Đóng báo lỗi nội dung (Esc)" : "Báo lỗi nội dung (KNW 01)"}
+              tooltip={flagOpen ? "Đóng báo lỗi (Esc)" : "Báo lỗi nội dung (KNW 01)"}
+              data-testid="knw01-flag-button"
+              onClick={() => {
+                setFlagOpen((prev) => !prev);
+                setFlagError(null);
+              }}
+            />
+          </span>
 
           {onReferral && (
-            <IconButton
-              icon={<Icon icon={SendIcon} size="sm" />}
-              variant="ghost"
-              size="sm"
-              label={`Chuyển xử lý tới ${formatReferralTarget(pkg.referral_target ?? "policy_owner")}`}
-              tooltip={`Chuyển xử lý (${formatReferralTarget(pkg.referral_target ?? "policy_owner")})`}
-              isLoading={isReferralBusy}
-              isDisabled={isReferralBusy}
-              data-testid="inline-referral-button"
-              onClick={() => void handleReferralClick()}
-            />
+            <span className="ckpa-chat-tool-slot">
+              <IconButton
+                icon={<Icon icon={SendIcon} size="sm" />}
+                variant="ghost"
+                size="sm"
+                label={`Chuyển xử lý tới ${formatReferralTarget(pkg.referral_target ?? "policy_owner")}`}
+                tooltip={`Chuyển xử lý (${formatReferralTarget(pkg.referral_target ?? "policy_owner")})`}
+                isLoading={isReferralBusy}
+                isDisabled={isReferralBusy}
+                data-testid="inline-referral-button"
+                onClick={() => void handleReferralClick()}
+              />
+            </span>
           )}
 
           {onRegenerate && (
-            <IconButton
-              icon={<Icon icon={RefreshIcon} size="sm" />}
-              variant="ghost"
-              size="sm"
-              label="Tạo lại câu trả lời với nguồn mới nhất"
-              tooltip="Tạo lại câu trả lời với nguồn mới nhất"
-              isLoading={Boolean(regenerating)}
-              isDisabled={Boolean(regenerating)}
-              data-testid="inline-regenerate-button"
-              onClick={onRegenerate}
-            />
+            <span className="ckpa-chat-tool-slot">
+              <IconButton
+                icon={<Icon icon={RefreshIcon} size="sm" />}
+                variant="ghost"
+                size="sm"
+                label="Tạo lại câu trả lời với nguồn mới nhất"
+                tooltip="Tạo lại câu trả lời với nguồn mới nhất"
+                isLoading={Boolean(regenerating)}
+                isDisabled={Boolean(regenerating)}
+                data-testid="inline-regenerate-button"
+                onClick={onRegenerate}
+              />
+            </span>
           )}
         </HStack>
 
         <HStack align="center" gap={1.5} aria-label="Lưu ý sử dụng nội bộ">
           <Text type="supporting" color="secondary">
-            Chỉ dẫn nội bộ SongNhat — không gửi trực tiếp cho khách hàng.
+            Hướng dẫn nội bộ — không thay thế phê duyệt hay thực thi giao dịch.
           </Text>
           <InfoTip
             label="Chi tiết quy định sử dụng nội bộ (KNW 02)"
@@ -1044,7 +1687,12 @@ function CompactActionBar({
       </HStack>
 
       {flagOpen && (
-        <Card padding={3} aria-label="Biểu mẫu báo lỗi nội dung KNW 01">
+        <Card
+          padding={3}
+          aria-label="Biểu mẫu báo lỗi nội dung KNW 01"
+          className="ckpa-precision-card"
+          style={{ borderRadius: 10 }}
+        >
           <VStack gap={3}>
             <Grid columns={{ minWidth: 220 }} gap={3}>
               <Selector
@@ -1126,6 +1774,10 @@ export interface AnswerPackageRendererProps {
   referralSubmitting?: boolean;
   regenerating?: boolean;
   onOpenEvidence?: (passageId: string, quotedText?: string) => void;
+  /** Currently selected citation passage ID for synchronized split-pane highlighting */
+  selectedPassageId?: string | null;
+  onSelectCitation?: (cit: AnswerCitation) => void;
+  onHoverCitation?: (passageId: string | null) => void;
   /** Override to force-display O1 state; defaults to pkg.o1_enabled */
   showO1?: boolean;
 }
@@ -1138,18 +1790,34 @@ const AnswerPackageRenderer = memo(function AnswerPackageRenderer({
   referralSubmitting = false,
   regenerating = false,
   onOpenEvidence,
+  selectedPassageId = null,
+  onSelectCitation,
+  onHoverCitation,
   showO1,
 }: AnswerPackageRendererProps) {
+  const prefersReduced = useReducedMotion();
   const o1Enabled = showO1 ?? Boolean(pkg.o1_enabled || pkg.o1_record);
+  const isSevereState =
+    pkg.status === "stale" || pkg.status === "hold" || pkg.status === "hold_and_refer";
 
-  return (
+  const content = (
     <VStack as="article" gap={3} aria-label="Chi tiết câu trả lời">
-      <Layer1GuidanceSummary pkg={pkg} o1Enabled={o1Enabled} />
+      <Layer1GuidanceSummary
+        pkg={pkg}
+        o1Enabled={o1Enabled}
+        selectedPassageId={selectedPassageId}
+        onSelectCitation={onSelectCitation}
+        onHoverCitation={onHoverCitation}
+        onReferral={onReferral}
+        referralSubmitting={referralSubmitting}
+      />
 
-      <Layer2CriticalFields
+      <DeterministicPolicyPlate
         fields={pkg.status === "stale" ? [] : pkg.critical_fields}
+        citations={pkg.status === "stale" ? [] : pkg.citations}
         capWarning={pkg.status === "stale" ? null : pkg.critical_field_cap_warning}
         isStale={pkg.status === "stale"}
+        onSelectCitation={onSelectCitation}
       />
 
       <Layer3Citations
@@ -1157,6 +1825,9 @@ const AnswerPackageRenderer = memo(function AnswerPackageRenderer({
         verbatimQuotes={pkg.verbatim_quotes}
         status={pkg.status}
         isHistorical={pkg.is_historical}
+        selectedPassageId={selectedPassageId}
+        onSelectCitation={onSelectCitation}
+        onHoverCitation={onHoverCitation}
         onOpenEvidence={onOpenEvidence}
       />
 
@@ -1171,6 +1842,27 @@ const AnswerPackageRenderer = memo(function AnswerPackageRenderer({
 
       <TelemetryMetadataCollapsible pkg={pkg} o1Enabled={o1Enabled} />
     </VStack>
+  );
+
+  // Severe alerts (withdrawn/stale/hold) fade cleanly with zero vertical bounce.
+  if (isSevereState) {
+    return (
+      <motion.div
+        key={pkg.answer_id}
+        initial={{ opacity: 0 }}
+        animate={{ opacity: 1 }}
+        transition={{ duration: prefersReduced ? 0.01 : 0.22, ease: EASE_PRECISION }}
+      >
+        {content}
+      </motion.div>
+    );
+  }
+
+  // KNW-04: Unified post-verification reveal as one block (zero streaming tokens).
+  return (
+    <PrecisionFade key={pkg.answer_id} y={8} duration={0.38}>
+      {content}
+    </PrecisionFade>
   );
 });
 
