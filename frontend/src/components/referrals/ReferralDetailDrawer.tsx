@@ -7,6 +7,7 @@
  * self-update guard (requester_id !== currentUserId).
  */
 
+import { motion, useReducedMotion } from "motion/react";
 import { useCallback, useEffect, useMemo, useState } from "react";
 
 import { Banner } from "@astryxdesign/core/Banner";
@@ -29,32 +30,379 @@ import { VStack } from "@astryxdesign/core/VStack";
 
 import { formatApiError, getReferralDetail, updateLocalReferral } from "../../lib/api";
 import { detectSuspectedPii, formatVnDateTime, normalizeVi } from "../../lib/format";
+import { PrecisionFade, SPRING_DRAWER, SPRING_SNAPPY } from "../../lib/motion";
 import type { PolicyFamily, ReferralItem, ReferralStatus } from "../../types/answer";
-import { EditIcon, RefreshIcon } from "../icons";
+import { CheckCircleIcon, CopyIcon, EditIcon, LockIcon, RefreshIcon, SendIcon } from "../icons";
 import { SkeletonCard } from "../ui/Skeleton";
-import { StatusBadge, type StatusTone } from "../ui/StatusBadge";
+import { StatusBadge, type StatusBadgeVariant, type StatusTone } from "../ui/StatusBadge";
 
 const REFERRAL_STATUS_META: Record<
   ReferralStatus,
-  { label: string; tone: StatusTone; priorityCue?: string; priorityTone?: StatusTone }
+  {
+    label: string;
+    tone: StatusTone;
+    variant: StatusBadgeVariant;
+    priorityCue?: string;
+    priorityTone?: StatusTone;
+  }
 > = {
   referred: {
     label: "Chờ xử lý",
     tone: "warn",
+    variant: "hold",
     priorityCue: "Cần xử lý",
     priorityTone: "warn",
   },
   owner_responded: {
     label: "Chủ chính sách đã phản hồi",
     tone: "crit",
+    variant: "owner_reviewed",
     priorityCue: "Chờ xác nhận đóng",
     priorityTone: "crit",
   },
   closed: {
     label: "Đã đóng",
     tone: "ok",
+    variant: "effective",
   },
 };
+
+export interface ReferralLifecycleTrackerProps {
+  referral: ReferralItem;
+  compact?: boolean;
+}
+
+/**
+ * Separated 3-stage local referral tracker (KNW-05):
+ *   01: Chuyển tiếp nội bộ (referral)
+ *   02: Đã ghi nhận phản hồi owner (owner response recorded)
+ *   03: Đóng hồ sơ (closure)
+ * Strictly internal tracking — zero external messaging or CRM task creation.
+ */
+export function ReferralLifecycleTracker({
+  referral,
+  compact = false,
+}: ReferralLifecycleTrackerProps) {
+  const prefersReducedMotion = useReducedMotion();
+  const stageIndex =
+    referral.status === "closed" ? 2 : referral.status === "owner_responded" ? 1 : 0;
+
+  const steps = [
+    {
+      index: 0,
+      code: "01",
+      title: "Chuyển tiếp nội bộ (referral)",
+      shortTitle: "Chuyển tiếp nội bộ",
+      icon: SendIcon,
+      detail: `${referral.requester_id} · ${formatVnDateTime(referral.created_at)}`,
+      isDone: stageIndex > 0,
+      isCurrent: stageIndex === 0,
+    },
+    {
+      index: 1,
+      code: "02",
+      title: "Đã ghi nhận phản hồi owner (owner response recorded)",
+      shortTitle: "Đã ghi nhận phản hồi owner",
+      icon: CheckCircleIcon,
+      detail:
+        referral.responded_by || referral.owner_responded_at
+          ? [
+              referral.responded_by ?? null,
+              referral.owner_responded_at ? formatVnDateTime(referral.owner_responded_at) : null,
+            ]
+              .filter(Boolean)
+              .join(" · ")
+          : "Chờ owner ghi nhận phản hồi nội bộ",
+      isDone: stageIndex > 1,
+      isCurrent: stageIndex === 1,
+    },
+    {
+      index: 2,
+      code: "03",
+      title: "Đóng hồ sơ (closure)",
+      shortTitle: "Đóng hồ sơ",
+      icon: LockIcon,
+      detail:
+        referral.closed_by || referral.closed_at
+          ? [
+              referral.closed_by ?? null,
+              referral.closed_at ? formatVnDateTime(referral.closed_at) : null,
+            ]
+              .filter(Boolean)
+              .join(" · ")
+          : "Chờ xác nhận hoàn tất & đóng hồ sơ",
+      isDone: stageIndex === 2,
+      isCurrent: stageIndex === 2,
+    },
+  ];
+
+  const progressRatio = stageIndex === 2 ? 1 : stageIndex === 1 ? 0.5 : 0.14;
+
+  if (compact) {
+    return (
+      <div
+        role="group"
+        aria-label={`Tiến trình 3 bước phiếu ${referral.id}`}
+        data-testid={`referral-tracker-${referral.id}`}
+        style={{
+          border: "1px solid var(--ckpa-border-hairline)",
+          borderRadius: 10,
+          backgroundColor: "var(--ckpa-surface-subtle)",
+          padding: "8px 10px",
+          display: "flex",
+          flexDirection: "column",
+          gap: 8,
+        }}
+      >
+        <div
+          style={{
+            position: "relative",
+            height: 3,
+            borderRadius: 999,
+            backgroundColor: "var(--ckpa-border-hairline)",
+            overflow: "hidden",
+          }}
+        >
+          <motion.div
+            initial={false}
+            animate={{ scaleX: progressRatio }}
+            transition={prefersReducedMotion ? { duration: 0.01 } : SPRING_DRAWER}
+            style={{
+              transformOrigin: "left center",
+              height: "100%",
+              width: "100%",
+              borderRadius: 999,
+              backgroundColor:
+                stageIndex === 2
+                  ? "var(--ckpa-status-effective-fg)"
+                  : "var(--ckpa-accent)",
+            }}
+          />
+        </div>
+        <div
+          style={{
+            display: "flex",
+            flexWrap: "wrap",
+            gap: 8,
+            alignItems: "center",
+          }}
+        >
+          {steps.map((step) => {
+            const StepIcon = step.icon;
+            const fg = step.isDone
+              ? "var(--ckpa-status-effective-fg)"
+              : step.isCurrent
+                ? "var(--ckpa-accent-text)"
+                : "var(--ckpa-text-muted)";
+            const bg = step.isDone
+              ? "var(--ckpa-status-effective-bg)"
+              : step.isCurrent
+                ? "var(--ckpa-accent-soft)"
+                : "transparent";
+            const border = step.isDone
+              ? "var(--ckpa-status-effective-border)"
+              : step.isCurrent
+                ? "var(--ckpa-accent-border)"
+                : "var(--ckpa-border-hairline)";
+            return (
+              <span
+                key={step.code}
+                aria-current={step.isCurrent ? "step" : undefined}
+                style={{
+                  display: "inline-flex",
+                  alignItems: "center",
+                  gap: 6,
+                  padding: "3px 8px",
+                  borderRadius: 999,
+                  border: `1px solid ${border}`,
+                  backgroundColor: bg,
+                  color: fg,
+                  fontSize: 12,
+                  fontWeight: step.isCurrent || step.isDone ? 600 : 500,
+                  lineHeight: "16px",
+                }}
+              >
+                <span className="ckpa-mono tabular-nums" style={{ fontSize: 11, fontWeight: 700 }}>
+                  {step.code}
+                </span>
+                <StepIcon width={12} height={12} />
+                <span>{step.shortTitle}</span>
+              </span>
+            );
+          })}
+        </div>
+      </div>
+    );
+  }
+
+  return (
+    <div
+      role="group"
+      aria-label={`Theo dõi 3 bước chuyển xử lý nội bộ (KNW-05) cho phiếu ${referral.id}`}
+      data-testid={`drawer-referral-tracker-${referral.id}`}
+      style={{
+        border: "1px solid var(--ckpa-border-hairline)",
+        borderRadius: 12,
+        backgroundColor: "var(--ckpa-surface-subtle)",
+        padding: 12,
+        display: "flex",
+        flexDirection: "column",
+        gap: 10,
+      }}
+    >
+      <div
+        style={{
+          display: "flex",
+          justifyContent: "space-between",
+          alignItems: "center",
+          flexWrap: "wrap",
+          gap: 8,
+        }}
+      >
+        <Text type="supporting" weight="semibold">
+          Tiến trình 3 bước nội bộ (KNW-05)
+        </Text>
+        <span
+          className="ckpa-mono tabular-nums"
+          style={{
+            fontSize: 11,
+            fontWeight: 600,
+            color: "var(--ckpa-text-secondary)",
+          }}
+        >
+          Bước {stageIndex + 1}/3 · Nội bộ
+        </span>
+      </div>
+
+      <div
+        style={{
+          position: "relative",
+          height: 4,
+          borderRadius: 999,
+          backgroundColor: "var(--ckpa-border-hairline)",
+          overflow: "hidden",
+        }}
+      >
+        <motion.div
+          initial={false}
+          animate={{ scaleX: progressRatio }}
+          transition={prefersReducedMotion ? { duration: 0.01 } : SPRING_SNAPPY}
+          style={{
+            transformOrigin: "left center",
+            height: "100%",
+            width: "100%",
+            borderRadius: 999,
+            backgroundColor:
+              stageIndex === 2 ? "var(--ckpa-status-effective-fg)" : "var(--ckpa-accent)",
+          }}
+        />
+      </div>
+
+      <VStack gap={2}>
+        {steps.map((step) => {
+          const StepIcon = step.icon;
+          const fg = step.isDone
+            ? "var(--ckpa-status-effective-fg)"
+            : step.isCurrent
+              ? "var(--ckpa-accent-text)"
+              : "var(--ckpa-text-muted)";
+          const bg = step.isDone
+            ? "var(--ckpa-status-effective-bg)"
+            : step.isCurrent
+              ? "var(--ckpa-accent-soft)"
+              : "var(--ckpa-surface-base)";
+          const border = step.isDone
+            ? "var(--ckpa-status-effective-border)"
+            : step.isCurrent
+              ? "var(--ckpa-accent-border)"
+              : "var(--ckpa-border-hairline)";
+          const stateLabel = step.isDone
+            ? "Hoàn tất"
+            : step.isCurrent
+              ? "Hiện tại"
+              : "Chờ xử lý";
+
+          return (
+            <div
+              key={step.code}
+              aria-current={step.isCurrent ? "step" : undefined}
+              style={{
+                display: "flex",
+                alignItems: "flex-start",
+                gap: 10,
+                padding: "9px 10px",
+                borderRadius: 9,
+                border: `1px solid ${border}`,
+                backgroundColor: bg,
+              }}
+            >
+              <span
+                className="ckpa-mono tabular-nums"
+                style={{
+                  display: "inline-flex",
+                  alignItems: "center",
+                  justifyContent: "center",
+                  minWidth: 28,
+                  height: 28,
+                  borderRadius: 7,
+                  border: `1px solid ${border}`,
+                  backgroundColor: "var(--ckpa-surface-base)",
+                  color: fg,
+                  fontSize: 11,
+                  fontWeight: 700,
+                  flexShrink: 0,
+                }}
+              >
+                {step.code}
+              </span>
+              <div style={{ display: "flex", flexDirection: "column", gap: 2, minWidth: 0, flex: 1 }}>
+                <div
+                  style={{
+                    display: "flex",
+                    alignItems: "center",
+                    justifyContent: "space-between",
+                    flexWrap: "wrap",
+                    gap: 8,
+                  }}
+                >
+                  <span
+                    style={{
+                      display: "inline-flex",
+                      alignItems: "center",
+                      gap: 6,
+                      color: step.isDone || step.isCurrent ? "var(--ckpa-text-primary)" : "var(--ckpa-text-secondary)",
+                      fontSize: 13,
+                      fontWeight: step.isDone || step.isCurrent ? 600 : 500,
+                    }}
+                  >
+                    <StepIcon width={14} height={14} style={{ color: fg, flexShrink: 0 }} />
+                    <span>{step.title}</span>
+                  </span>
+                  <span
+                    className="ckpa-mono tabular-nums"
+                    style={{ fontSize: 11, fontWeight: 600, color: fg }}
+                  >
+                    {stateLabel}
+                  </span>
+                </div>
+                <span
+                  className="tabular-nums"
+                  style={{ fontSize: 12, color: "var(--ckpa-text-secondary)" }}
+                >
+                  {step.detail}
+                </span>
+              </div>
+            </div>
+          );
+        })}
+      </VStack>
+
+      <Text type="supporting" color="secondary">
+        Chỉ theo dõi nội bộ · Không gửi thông điệp ra ngoài · Không tạo tác vụ CRM.
+      </Text>
+    </div>
+  );
+}
 
 const POLICY_FAMILY_LABEL: Record<PolicyFamily, string> = {
   commercial_quoting_approval: "Báo giá & Phê duyệt thương mại",
@@ -229,6 +577,7 @@ export default function ReferralDetailDrawer({
     ? (REFERRAL_STATUS_META[referral.status] ?? {
         label: referral.status,
         tone: "neutral" as StatusTone,
+        variant: "draft" as StatusBadgeVariant,
       })
     : null;
 
@@ -253,9 +602,9 @@ export default function ReferralDetailDrawer({
               if (!nextOpen) onClose();
             }}
             endContent={
-              <HStack align="center" gap={1}>
+              <HStack align="center" gap={2}>
                 <IconButton
-                  icon={<Icon icon={copiedLink ? "checkDouble" : "copy"} />}
+                  icon={<Icon icon={copiedLink ? "checkDouble" : CopyIcon} />}
                   label="Sao chép liên kết phiếu"
                   tooltip={copiedLink ? "Đã sao chép liên kết" : "Sao chép liên kết trực tiếp (?id=)"}
                   variant="ghost"
@@ -309,9 +658,10 @@ export default function ReferralDetailDrawer({
               )}
 
               {referral && statusMeta && (
+                <PrecisionFade key={referral.id} y={8} duration={0.28}>
                 <VStack gap={4}>
                   <HStack justify="between" align="center" wrap="wrap" gap={2}>
-                    <HStack align="center" wrap="wrap" gap={1.5}>
+                    <HStack align="center" wrap="wrap" gap={2}>
                       <Code>{referral.id}</Code>
                       <Token
                         label={
@@ -327,8 +677,14 @@ export default function ReferralDetailDrawer({
                         />
                       )}
                     </HStack>
-                    <StatusBadge tone={statusMeta.tone} label={statusMeta.label} />
+                    <StatusBadge
+                      variant={statusMeta.variant}
+                      tone={statusMeta.tone}
+                      label={statusMeta.label}
+                    />
                   </HStack>
+
+                  <ReferralLifecycleTracker referral={referral} />
 
                   <Card variant="muted" padding={3}>
                     <VStack gap={1}>
@@ -366,7 +722,7 @@ export default function ReferralDetailDrawer({
                     <Banner
                       status="warning"
                       collapsible={false}
-                      title="Lý do tạm dừng (Hold)"
+                      title="Lý do tạm dừng"
                       description={normalizeVi(referral.hold_reason)}
                     />
                   )}
@@ -534,6 +890,7 @@ export default function ReferralDetailDrawer({
                     </VStack>
                   )}
                 </VStack>
+                </PrecisionFade>
               )}
             </VStack>
           </LayoutContent>

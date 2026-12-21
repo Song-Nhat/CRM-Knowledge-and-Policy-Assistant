@@ -9,7 +9,6 @@ import { useEffect, useState, type FormEvent } from "react";
 
 import { Banner } from "@astryxdesign/core/Banner";
 import { Button } from "@astryxdesign/core/Button";
-import { Code } from "@astryxdesign/core/Code";
 import { Heading } from "@astryxdesign/core/Heading";
 import { HStack } from "@astryxdesign/core/HStack";
 import { Icon } from "@astryxdesign/core/Icon";
@@ -24,6 +23,8 @@ import { VStack } from "@astryxdesign/core/VStack";
 
 import { checkPolicyThreshold, formatApiError } from "../../lib/api";
 import { normalizeVi } from "../../lib/format";
+import { PrecisionFade } from "../../lib/motion";
+import { SlidersIcon } from "../icons";
 import type { ComparisonOperator, ThresholdCheckResponse } from "../../types/answer";
 
 export interface ThresholdPreset {
@@ -53,10 +54,10 @@ const OPERATOR_OPTIONS: { value: ComparisonOperator; label: string }[] = [
 ];
 
 function getThresholdPlaceholder(operator: ComparisonOperator): string {
-  if (operator === "between") return "Ví dụ: 10;15 (thấp;cao)";
-  if (operator === "in") return "Ví dụ: 5;10;15";
-  if (operator === "required") return "Ví dụ: 1";
-  return "Ví dụ: 15";
+  if (operator === "between") return "VD: 10;15";
+  if (operator === "in") return "VD: 5;10;15";
+  if (operator === "required") return "VD: 1";
+  return "VD: 15";
 }
 
 export function ThresholdCheckPopover({
@@ -126,15 +127,25 @@ export function ThresholdCheckPopover({
   const popoverContent = (
     <VStack as="form" onSubmit={handleCheck} gap={3} data-testid="threshold-check-form">
       <HStack justify="between" align="center" gap={2}>
-        <Heading level={4}>Kiểm tra ngưỡng</Heading>
+        <VStack gap={0.5}>
+          <Heading level={4}>Kiểm tra ngưỡng</Heading>
+          <span
+            className="ckpa-mono tabular-nums"
+            style={{ fontSize: 11, color: "var(--ckpa-text-muted)" }}
+          >
+            0% LLM · OPS 04
+          </span>
+        </VStack>
         <InfoTip
           label="Thông tin kiểm tra ngưỡng xác định"
+          size="md"
+          style={{ minWidth: 28, minHeight: 28, padding: 4 }}
           content="Phép so sánh được tính toán chính xác bằng mã nguồn tại máy chủ (0% LLM, OPS 04). Dùng dấu chấm phẩy (;) cho toán tử trong khoảng hoặc danh sách."
         />
       </HStack>
 
       {preset?.fieldName && (
-        <HStack gap={1.5} wrap="wrap" align="center">
+        <HStack gap={2} wrap="wrap" align="center">
           <Token label={normalizeVi(preset.fieldName)} size="sm" color="blue" />
           {unitLabel && <Token label={normalizeVi(unitLabel)} size="sm" />}
         </HStack>
@@ -158,7 +169,8 @@ export function ThresholdCheckPopover({
         size="sm"
         value={actualValue}
         onChange={(val) => setActualValue(val)}
-        placeholder="Ví dụ: 12.5"
+        placeholder="VD: 12.5"
+        controlStyle={{ fontFamily: "var(--ckpa-font-mono)", fontVariantNumeric: "tabular-nums" }}
         hasClear
       />
 
@@ -168,6 +180,7 @@ export function ThresholdCheckPopover({
         value={thresholdValue}
         onChange={(val) => setThresholdValue(val)}
         placeholder={getThresholdPlaceholder(operator)}
+        controlStyle={{ fontFamily: "var(--ckpa-font-mono)", fontVariantNumeric: "tabular-nums" }}
         hasClear
       />
 
@@ -200,21 +213,38 @@ export function ThresholdCheckPopover({
       )}
 
       {result && (
-        <Banner
-          status={result.satisfied ? "success" : "warning"}
-          collapsible={false}
-          role="status"
-          data-testid="threshold-check-result"
-          title={result.satisfied ? "Đạt ngưỡng cho phép" : "Vượt hoặc không đạt ngưỡng"}
-          description={
-            <HStack gap={1.5} wrap="wrap" align="center">
-              <Text type="supporting">Biểu thức:</Text>
-              <Code>
-                {String(result.actual_value)} {result.operator} {result.threshold_value}
-              </Code>
-            </HStack>
-          }
-        />
+        <PrecisionFade y={4} duration={0.22}>
+          <Banner
+            status={result.satisfied ? "success" : "warning"}
+            collapsible={false}
+            role="status"
+            data-testid="threshold-check-result"
+            title={result.satisfied ? "Đạt ngưỡng cho phép" : "Vượt hoặc không đạt ngưỡng"}
+            description={
+              <HStack gap={2} wrap="wrap" align="center">
+                <Text type="supporting">Biểu thức:</Text>
+                <span
+                  className="ckpa-mono tabular-nums"
+                  style={{
+                    display: "inline-flex",
+                    alignItems: "center",
+                    gap: 6,
+                    padding: "2px 8px",
+                    borderRadius: 6,
+                    border: "1px solid var(--ckpa-border-hairline)",
+                    backgroundColor: "var(--ckpa-surface-base)",
+                    fontWeight: 600,
+                    fontSize: 12,
+                  }}
+                >
+                  <span>{String(result.actual_value)}</span>
+                  <span style={{ color: "var(--ckpa-accent-text)" }}>{result.operator}</span>
+                  <span>{result.threshold_value}</span>
+                </span>
+              </HStack>
+            }
+          />
+        </PrecisionFade>
       )}
     </VStack>
   );
@@ -224,7 +254,7 @@ export function ThresholdCheckPopover({
       label="Kiểm tra ngưỡng định lượng"
       placement="below"
       alignment="end"
-      width={360}
+      width={340}
       padding={4}
       isOpen={isOpen}
       onOpenChange={onOpenChange}
@@ -234,7 +264,7 @@ export function ThresholdCheckPopover({
         <IconButton
           label="Kiểm tra ngưỡng định lượng"
           tooltip="Kiểm tra ngưỡng định lượng (0% LLM)"
-          icon={<Icon icon="wrench" />}
+          icon={<Icon icon={SlidersIcon} />}
           variant="secondary"
           size="sm"
           data-testid="threshold-check-trigger"
@@ -244,7 +274,7 @@ export function ThresholdCheckPopover({
           label="Kiểm tra ngưỡng"
           variant="secondary"
           size="sm"
-          icon={<Icon icon="wrench" size="sm" />}
+          icon={<Icon icon={SlidersIcon} size="sm" />}
           data-testid="threshold-check-trigger"
         />
       )}

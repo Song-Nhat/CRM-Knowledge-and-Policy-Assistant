@@ -9,7 +9,6 @@ import { useCallback, useEffect, useState, type FormEvent } from "react";
 
 import { Banner } from "@astryxdesign/core/Banner";
 import { Button } from "@astryxdesign/core/Button";
-import { Code } from "@astryxdesign/core/Code";
 import { HStack } from "@astryxdesign/core/HStack";
 import { Icon } from "@astryxdesign/core/Icon";
 import { IconButton } from "@astryxdesign/core/IconButton";
@@ -28,13 +27,14 @@ import { TextInput } from "@astryxdesign/core/TextInput";
 import { Token } from "@astryxdesign/core/Token";
 import { VStack } from "@astryxdesign/core/VStack";
 
-import { RefreshIcon } from "../icons";
+import { RefreshIcon, SlidersIcon } from "../icons";
+import { PrecisionFade } from "../../lib/motion";
 import { EmptyState } from "../ui/EmptyState";
 import { SkeletonCard } from "../ui/Skeleton";
-import { StatusBadge } from "../ui/StatusBadge";
+import { StatusBadge, type StatusBadgeVariant } from "../ui/StatusBadge";
 import { ApiError, formatApiError, listPolicyCriticalFields } from "../../lib/api";
 import { LIFECYCLE_STATUS_META, normalizeVi } from "../../lib/format";
-import type { CriticalFieldItem, CriticalFieldType } from "../../types/answer";
+import type { CriticalFieldItem, CriticalFieldType, PolicyLifecycleStatus } from "../../types/answer";
 
 export interface CriticalFieldsTabProps {
   defaultPolicyVersionId: string;
@@ -53,12 +53,30 @@ const FIELD_TYPE_LABELS_VI: Record<CriticalFieldType, string> = {
   text_rule: "Quy định",
 };
 
-function formatFieldValue(field: CriticalFieldItem): string {
-  const unitParts =
-    field.unit && field.currency && field.unit !== field.currency
-      ? [field.unit, field.currency]
-      : [field.unit ?? field.currency ?? ""];
-  return [field.operator, field.value, ...unitParts].filter(Boolean).join(" ");
+function toStatusBadgeVariant(status: PolicyLifecycleStatus): StatusBadgeVariant | undefined {
+  switch (status) {
+    case "draft":
+    case "owner_reviewed":
+    case "approved":
+    case "scheduled":
+    case "effective":
+    case "superseded":
+    case "withdrawn":
+      return status;
+    case "quarantined":
+      return "conflict";
+    case "feedback_candidate":
+      return "hold";
+    default:
+      return undefined;
+  }
+}
+
+function getFieldUnit(field: CriticalFieldItem): string {
+  if (field.unit && field.currency && field.unit !== field.currency) {
+    return `${field.unit} ${field.currency}`;
+  }
+  return field.unit ?? field.currency ?? "";
 }
 
 export function CriticalFieldsTab({
@@ -143,12 +161,13 @@ export function CriticalFieldsTab({
     <VStack gap={3} data-testid="critical-fields-tab">
       <HStack as="form" onSubmit={handleSubmitVersion} gap={2} align="end" wrap="wrap">
         <TextInput
-          label="Mã phiên bản chính sách (policy_version_id)"
+          label="Mã phiên bản chính sách"
           size="sm"
           value={versionIdInput}
           onChange={(val) => setVersionIdInput(val)}
-          placeholder="Ví dụ: PVER-001 hoặc DVER-001"
+          placeholder="VD: PVER-001"
           containerStyle={{ flex: "1 1 200px" }}
+          controlStyle={{ fontFamily: "var(--ckpa-font-mono)", fontVariantNumeric: "tabular-nums" }}
         />
         <Button
           type="submit"
@@ -169,13 +188,31 @@ export function CriticalFieldsTab({
         />
         <InfoTip
           label="Thông tin về Trường trọng yếu xác định"
+          size="md"
+          style={{ minWidth: 28, minHeight: 28, padding: 4 }}
           content="Bảng Trường trọng yếu được trích xuất trực tiếp từ cơ sở dữ liệu chính sách (0% LLM), bảo đảm nguyên vẹn toán tử, ngưỡng số và vai trò phê duyệt."
         />
       </HStack>
 
-      <HStack gap={1.5} wrap="wrap" align="center">
-        <Token label={`Phiên bản: ${activeVersionId}`} size="sm" />
-        {allowHistorical && <Token label="Chế độ lịch sử (allow_historical)" size="sm" color="orange" />}
+      <HStack gap={2} wrap="wrap" align="center" justify="between">
+        <HStack gap={2} wrap="wrap" align="center">
+          <Token label={`Phiên bản: ${activeVersionId}`} size="sm" />
+          {allowHistorical && <Token label="Chế độ lịch sử" size="sm" color="orange" />}
+        </HStack>
+        <span
+          className="ckpa-mono tabular-nums"
+          style={{
+            fontSize: 11,
+            fontWeight: 600,
+            padding: "2px 8px",
+            borderRadius: 6,
+            color: "var(--ckpa-accent-text)",
+            backgroundColor: "var(--ckpa-accent-soft)",
+            border: "1px solid var(--ckpa-accent-border)",
+          }}
+        >
+          Tham số xác định · 0% LLM
+        </span>
       </HStack>
 
       {loading && <SkeletonCard lines={3} label="Đang tải bảng trường trọng yếu" />}
@@ -207,81 +244,119 @@ export function CriticalFieldsTab({
       )}
 
       {!loading && !error && !notFound && fields.length > 0 && (
-        <ScrollableArea axis="inline" label="Bảng trường trọng yếu định lượng">
-          <Table density="compact" dividers="rows" hasHover data-testid="critical-fields-table">
-            <TableHeader>
-              <TableRow>
-                <TableHeaderCell>Tên trường</TableHeaderCell>
-                <TableHeaderCell>Ngưỡng / Giá trị</TableHeaderCell>
-                <TableHeaderCell>Phê duyệt</TableHeaderCell>
-                <TableHeaderCell>Thời hạn & Ngoại lệ</TableHeaderCell>
-                <TableHeaderCell>Điều khoản</TableHeaderCell>
-                <TableHeaderCell>Trạng thái</TableHeaderCell>
-                {onTestThreshold && <TableHeaderCell>Kiểm tra</TableHeaderCell>}
-              </TableRow>
-            </TableHeader>
-            <TableBody>
-              {fields.map((field) => {
-                const statusMeta = LIFECYCLE_STATUS_META[field.status] ?? {
-                  label: field.status,
-                  shortLabel: field.status,
-                  tone: "neutral" as const,
-                };
-                return (
-                  <TableRow key={field.field_id}>
-                    <TableCell>
-                      <VStack gap={0.5}>
-                        <Text weight="semibold">{normalizeVi(field.field_name)}</Text>
-                        <Text type="supporting" color="secondary">
-                          {FIELD_TYPE_LABELS_VI[field.field_type] ?? field.field_type}
-                        </Text>
-                      </VStack>
-                    </TableCell>
-                    <TableCell>
-                      <Code>{normalizeVi(formatFieldValue(field))}</Code>
-                    </TableCell>
-                    <TableCell>
-                      <Text>{normalizeVi(field.approval_role)}</Text>
-                    </TableCell>
-                    <TableCell>
-                      <VStack gap={0.5}>
-                        <Text>{field.time_limit ? normalizeVi(field.time_limit) : "—"}</Text>
-                        {field.exception_condition && (
-                          <Text type="supporting" color="secondary">
-                            Ngoại lệ: {normalizeVi(field.exception_condition)}
-                          </Text>
-                        )}
-                        {field.required_documents.length > 0 && (
-                          <Text type="supporting" color="secondary">
-                            Hồ sơ: {field.required_documents.map(normalizeVi).join(", ")}
-                          </Text>
-                        )}
-                      </VStack>
-                    </TableCell>
-                    <TableCell>
-                      <Text type="supporting">{normalizeVi(field.source_clause)}</Text>
-                    </TableCell>
-                    <TableCell>
-                      <StatusBadge tone={statusMeta.tone} label={statusMeta.shortLabel} dot={false} />
-                    </TableCell>
-                    {onTestThreshold && (
+        <PrecisionFade y={6} duration={0.28}>
+          <ScrollableArea axis="inline" label="Bảng trường trọng yếu định lượng">
+            <Table density="compact" dividers="rows" hasHover data-testid="critical-fields-table">
+              <TableHeader>
+                <TableRow>
+                  <TableHeaderCell>Tên trường</TableHeaderCell>
+                  <TableHeaderCell>Toán tử · Ngưỡng · Đơn vị</TableHeaderCell>
+                  <TableHeaderCell>Phê duyệt</TableHeaderCell>
+                  <TableHeaderCell>Thời hạn &amp; Ngoại lệ</TableHeaderCell>
+                  <TableHeaderCell>Điều khoản</TableHeaderCell>
+                  <TableHeaderCell>Trạng thái</TableHeaderCell>
+                  {onTestThreshold && <TableHeaderCell>Kiểm tra</TableHeaderCell>}
+                </TableRow>
+              </TableHeader>
+              <TableBody>
+                {fields.map((field) => {
+                  const statusMeta = LIFECYCLE_STATUS_META[field.status] ?? {
+                    label: field.status,
+                    shortLabel: field.status,
+                    tone: "neutral" as const,
+                  };
+                  const semanticVariant = toStatusBadgeVariant(field.status);
+                  const unitLabel = getFieldUnit(field);
+                  return (
+                    <TableRow key={field.field_id}>
                       <TableCell>
-                        <IconButton
-                          label={`Kiểm tra ngưỡng cho ${normalizeVi(field.field_name)}`}
-                          tooltip="Nạp vào công cụ kiểm tra ngưỡng"
-                          icon={<Icon icon="wrench" />}
-                          variant="ghost"
-                          size="sm"
-                          onClick={() => onTestThreshold(field)}
+                        <VStack gap={0.5}>
+                          <Text weight="semibold">{normalizeVi(field.field_name)}</Text>
+                          <Text type="supporting" color="secondary">
+                            {FIELD_TYPE_LABELS_VI[field.field_type] ?? field.field_type}
+                          </Text>
+                        </VStack>
+                      </TableCell>
+                      <TableCell>
+                        <span
+                          className="ckpa-mono tabular-nums"
+                          style={{
+                            display: "inline-flex",
+                            alignItems: "center",
+                            gap: 6,
+                            padding: "3px 8px",
+                            borderRadius: 6,
+                            border: "1px solid var(--ckpa-border-hairline)",
+                            backgroundColor: "var(--ckpa-surface-subtle)",
+                            whiteSpace: "nowrap",
+                            fontSize: 12,
+                          }}
+                        >
+                          <span style={{ fontWeight: 700, color: "var(--ckpa-accent-text)" }}>
+                            {field.operator}
+                          </span>
+                          <span style={{ fontWeight: 600, color: "var(--ckpa-text-primary)" }}>
+                            {normalizeVi(field.value)}
+                          </span>
+                          {unitLabel && (
+                            <span style={{ color: "var(--ckpa-text-secondary)" }}>
+                              {normalizeVi(unitLabel)}
+                            </span>
+                          )}
+                        </span>
+                      </TableCell>
+                      <TableCell>
+                        <Text>{normalizeVi(field.approval_role)}</Text>
+                      </TableCell>
+                      <TableCell>
+                        <VStack gap={0.5}>
+                          <span className="tabular-nums">
+                            <Text>{field.time_limit ? normalizeVi(field.time_limit) : "—"}</Text>
+                          </span>
+                          {field.exception_condition && (
+                            <Text type="supporting" color="secondary">
+                              Ngoại lệ: {normalizeVi(field.exception_condition)}
+                            </Text>
+                          )}
+                          {field.required_documents.length > 0 && (
+                            <Text type="supporting" color="secondary">
+                              Hồ sơ: {field.required_documents.map(normalizeVi).join(", ")}
+                            </Text>
+                          )}
+                        </VStack>
+                      </TableCell>
+                      <TableCell>
+                        <span className="ckpa-mono tabular-nums" style={{ fontSize: 12 }}>
+                          <Text type="supporting">{normalizeVi(field.source_clause)}</Text>
+                        </span>
+                      </TableCell>
+                      <TableCell>
+                        <StatusBadge
+                          variant={semanticVariant}
+                          tone={statusMeta.tone}
+                          label={statusMeta.shortLabel}
+                          dot={Boolean(semanticVariant)}
                         />
                       </TableCell>
-                    )}
-                  </TableRow>
-                );
-              })}
-            </TableBody>
-          </Table>
-        </ScrollableArea>
+                      {onTestThreshold && (
+                        <TableCell>
+                          <IconButton
+                            label={`Kiểm tra ngưỡng cho ${normalizeVi(field.field_name)}`}
+                            tooltip="Nạp vào công cụ kiểm tra ngưỡng"
+                            icon={<Icon icon={SlidersIcon} />}
+                            variant="ghost"
+                            size="sm"
+                            onClick={() => onTestThreshold(field)}
+                          />
+                        </TableCell>
+                      )}
+                    </TableRow>
+                  );
+                })}
+              </TableBody>
+            </Table>
+          </ScrollableArea>
+        </PrecisionFade>
       )}
     </VStack>
   );

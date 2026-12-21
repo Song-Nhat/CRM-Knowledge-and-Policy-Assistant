@@ -6,7 +6,8 @@
  * deterministic CriticalFieldsTab, ThresholdCheckPopover, and shared INV-06 useStaleRevalidation.
  */
 
-import { useSearchParams } from "next/navigation";
+import { motion, useReducedMotion } from "motion/react";
+import { usePathname, useRouter, useSearchParams } from "next/navigation";
 import { Suspense, useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 
 import { Banner } from "@astryxdesign/core/Banner";
@@ -39,7 +40,6 @@ import {
 import { Tab, TabList } from "@astryxdesign/core/TabList";
 import { Text } from "@astryxdesign/core/Text";
 import { TextInput } from "@astryxdesign/core/TextInput";
-import { ToggleButton } from "@astryxdesign/core/ToggleButton";
 import { Token } from "@astryxdesign/core/Token";
 import { VStack } from "@astryxdesign/core/VStack";
 
@@ -48,11 +48,13 @@ import {
   ThresholdCheckPopover,
   type ThresholdPreset,
 } from "../../components/evidence/ThresholdCheckPopover";
+import { CopyIcon, SearchIcon, XIcon } from "../../components/icons";
 import { EmptyState } from "../../components/ui/EmptyState";
 import { SkeletonCard } from "../../components/ui/Skeleton";
-import { StatusBadge } from "../../components/ui/StatusBadge";
+import { StatusBadge, type StatusBadgeVariant } from "../../components/ui/StatusBadge";
 import { useToast } from "../../components/ui/ToastProvider";
 import { useStaleRevalidation } from "../../hooks/useStaleRevalidation";
+import { PrecisionFade, SPRING_SNAPPY } from "../../lib/motion";
 import {
   ApiError,
   formatApiError,
@@ -89,12 +91,13 @@ import type {
 
 type LifecycleFilterKey =
   | "all"
-  | "effective"
+  | "draft"
+  | "owner_reviewed"
+  | "approved"
   | "scheduled"
+  | "effective"
   | "superseded"
   | "withdrawn"
-  | "draft"
-  | "review_approved"
   | "quarantined";
 
 type DetailTabKey = "content" | "critical_fields";
@@ -103,6 +106,7 @@ interface LifecycleFilterChip {
   key: LifecycleFilterKey;
   label: string;
   statuses?: PolicyLifecycleStatus[];
+  variant?: StatusBadgeVariant;
   privilegedOnly?: boolean;
 }
 
@@ -117,19 +121,106 @@ const PRIVILEGED_ROLES = new Set(["administrator", "policy_owner", "steward"]);
 
 const LIFECYCLE_FILTER_CHIPS: LifecycleFilterChip[] = [
   { key: "all", label: "Tất cả" },
-  { key: "effective", label: "Đang hiệu lực", statuses: ["effective"] },
-  { key: "scheduled", label: "Đã lên lịch", statuses: ["scheduled"], privilegedOnly: true },
-  { key: "superseded", label: "Đã thay thế", statuses: ["superseded"] },
-  { key: "withdrawn", label: "Đã thu hồi", statuses: ["withdrawn"], privilegedOnly: true },
-  { key: "draft", label: "Bản nháp", statuses: ["draft"], privilegedOnly: true },
   {
-    key: "review_approved",
-    label: "Chờ duyệt / Đã duyệt",
-    statuses: ["owner_reviewed", "approved"],
+    key: "effective",
+    label: "Đang hiệu lực",
+    statuses: ["effective"],
+    variant: "effective",
+  },
+  {
+    key: "superseded",
+    label: "Đã thay thế",
+    statuses: ["superseded"],
+    variant: "superseded",
+  },
+  {
+    key: "draft",
+    label: "Bản nháp",
+    statuses: ["draft"],
+    variant: "draft",
     privilegedOnly: true,
   },
-  { key: "quarantined", label: "Cách ly", statuses: ["quarantined"], privilegedOnly: true },
+  {
+    key: "owner_reviewed",
+    label: "Đã rà soát",
+    statuses: ["owner_reviewed"],
+    variant: "owner_reviewed",
+    privilegedOnly: true,
+  },
+  {
+    key: "approved",
+    label: "Đã phê duyệt",
+    statuses: ["approved"],
+    variant: "approved",
+    privilegedOnly: true,
+  },
+  {
+    key: "scheduled",
+    label: "Chờ hiệu lực",
+    statuses: ["scheduled"],
+    variant: "scheduled",
+    privilegedOnly: true,
+  },
+  {
+    key: "withdrawn",
+    label: "Đã thu hồi",
+    statuses: ["withdrawn"],
+    variant: "withdrawn",
+    privilegedOnly: true,
+  },
+  {
+    key: "quarantined",
+    label: "Cách ly",
+    statuses: ["quarantined"],
+    variant: "conflict",
+    privilegedOnly: true,
+  },
 ];
+
+const VALID_FILTER_KEYS = new Set<LifecycleFilterKey>(LIFECYCLE_FILTER_CHIPS.map((c) => c.key));
+
+function parseFilterKeyFromUrl(raw: string | null): LifecycleFilterKey {
+  if (!raw) return "all";
+  if (raw === "review_approved") return "owner_reviewed";
+  return VALID_FILTER_KEYS.has(raw as LifecycleFilterKey) ? (raw as LifecycleFilterKey) : "all";
+}
+
+function toLifecycleBadgeVariant(status: PolicyLifecycleStatus): StatusBadgeVariant | undefined {
+  switch (status) {
+    case "draft":
+    case "owner_reviewed":
+    case "approved":
+    case "scheduled":
+    case "effective":
+    case "superseded":
+    case "withdrawn":
+      return status;
+    case "quarantined":
+      return "conflict";
+    case "feedback_candidate":
+      return "hold";
+    default:
+      return undefined;
+  }
+}
+
+function chipColors(variant?: StatusBadgeVariant) {
+  if (!variant) {
+    return {
+      bg: "var(--ckpa-accent-soft)",
+      fg: "var(--ckpa-accent-text)",
+      border: "var(--ckpa-accent-border)",
+      dot: "var(--ckpa-accent)",
+    };
+  }
+  const tokenKey = variant === "owner_reviewed" ? "owner-reviewed" : variant;
+  return {
+    bg: `var(--ckpa-status-${tokenKey}-bg)`,
+    fg: `var(--ckpa-status-${tokenKey}-fg)`,
+    border: `var(--ckpa-status-${tokenKey}-border)`,
+    dot: `var(--ckpa-status-${tokenKey}-fg)`,
+  };
+}
 
 const POLICY_FAMILY_LABELS: Record<PolicyFamily, string> = {
   commercial_quoting_approval: "Báo giá & Phê duyệt thương mại",
@@ -151,7 +242,8 @@ function LifecycleBadge({ status }: { status: PolicyLifecycleStatus }) {
     shortLabel: status,
     tone: "neutral" as const,
   };
-  return <StatusBadge tone={meta.tone} label={meta.label} />;
+  const variant = toLifecycleBadgeVariant(status);
+  return <StatusBadge variant={variant} tone={meta.tone} label={meta.label} />;
 }
 
 function mapStatusToFilterKey(status: PolicyLifecycleStatus): LifecycleFilterKey {
@@ -160,7 +252,8 @@ function mapStatusToFilterKey(status: PolicyLifecycleStatus): LifecycleFilterKey
   if (status === "superseded") return "superseded";
   if (status === "withdrawn") return "withdrawn";
   if (status === "draft") return "draft";
-  if (status === "owner_reviewed" || status === "approved") return "review_approved";
+  if (status === "owner_reviewed") return "owner_reviewed";
+  if (status === "approved") return "approved";
   if (status === "quarantined") return "quarantined";
   return "all";
 }
@@ -174,9 +267,13 @@ function serializeScopeFilter(values: Record<string, string>): string | undefine
 
 function EvidenceViewerContent() {
   const { showToast } = useToast();
+  const router = useRouter();
+  const pathname = usePathname();
   const searchParams = useSearchParams();
+  const prefersReducedMotion = useReducedMotion();
 
   const [profile, setProfile] = useState<UserProfile | null>(null);
+  const [authLoaded, setAuthLoaded] = useState(false);
   const [passageId, setPassageId] = useState<string | null>(null);
   const [allowHistorical, setAllowHistorical] = useState(false);
   const [passage, setPassage] = useState<PassageSummary | null>(null);
@@ -190,8 +287,10 @@ function EvidenceViewerContent() {
   const [detailTab, setDetailTab] = useState<DetailTabKey>("content");
   const [copied, setCopied] = useState(false);
 
-  const [searchQuery, setSearchQuery] = useState("");
-  const [statusFilter, setStatusFilter] = useState<LifecycleFilterKey>("all");
+  const [searchQuery, setSearchQuery] = useState(() => searchParams.get("q") ?? "");
+  const [statusFilter, setStatusFilter] = useState<LifecycleFilterKey>(() =>
+    parseFilterKeyFromUrl(searchParams.get("status"))
+  );
   const [governingDate, setGoverningDate] = useState("");
   const [scopeDimensions, setScopeDimensions] = useState<ScopeDimensionOptions[]>([]);
   const [scopeValues, setScopeValues] = useState<Record<string, string>>({});
@@ -206,6 +305,8 @@ function EvidenceViewerContent() {
   const searchRequestSeqRef = useRef(0);
   const selectedSummaryRef = useRef<PassageSummary | null>(null);
   const passageRef = useRef<PassageSummary | null>(null);
+  const dateWrapRef = useRef<HTMLDivElement | null>(null);
+  const lastUrlSearchKeyRef = useRef<string | null>(null);
   const lastSearchContextRef = useRef<{
     query: string;
     filterKey: LifecycleFilterKey;
@@ -213,6 +314,22 @@ function EvidenceViewerContent() {
     scopeFilter?: string;
   } | null>(null);
   passageRef.current = passage;
+
+  const updateEvidenceUrl = useCallback(
+    (patch: Record<string, string | null>) => {
+      const params = new URLSearchParams(searchParams.toString());
+      for (const [key, val] of Object.entries(patch)) {
+        if (val == null || val === "") {
+          params.delete(key);
+        } else {
+          params.set(key, val);
+        }
+      }
+      const qs = params.toString();
+      router.replace(qs ? `${pathname}?${qs}` : pathname, { scroll: false });
+    },
+    [pathname, router, searchParams]
+  );
 
   const sanitizeSearchResults = useCallback((items: PassageSummary[]): PassageSummary[] => {
     return items.map((item) =>
@@ -250,7 +367,10 @@ function EvidenceViewerContent() {
   );
 
   useEffect(() => {
-    const syncProfile = () => setProfile(getStoredUserProfile());
+    const syncProfile = () => {
+      setProfile(getStoredUserProfile());
+      setAuthLoaded(true);
+    };
     syncProfile();
     return subscribeAuthChange(syncProfile);
   }, []);
@@ -271,11 +391,30 @@ function EvidenceViewerContent() {
   );
 
   useEffect(() => {
+    if (!authLoaded) return;
     if (!isPrivileged) {
       const currentChip = LIFECYCLE_FILTER_CHIPS.find((c) => c.key === statusFilter);
-      if (currentChip?.privilegedOnly) setStatusFilter("all");
+      if (currentChip?.privilegedOnly) {
+        setStatusFilter("all");
+        updateEvidenceUrl({ status: null });
+      }
     }
-  }, [isPrivileged, statusFilter]);
+  }, [authLoaded, isPrivileged, statusFilter, updateEvidenceUrl]);
+
+  // Enforce >= 28x28px WCAG 2.2 AA touch targets on Astryx DateInput icon/clear buttons.
+  useEffect(() => {
+    const container = dateWrapRef.current;
+    if (!container) return;
+    const buttons = container.querySelectorAll("button");
+    buttons.forEach((btn) => {
+      btn.style.minWidth = "28px";
+      btn.style.minHeight = "28px";
+      btn.style.padding = "4px";
+      btn.style.display = "inline-flex";
+      btn.style.alignItems = "center";
+      btn.style.justifyContent = "center";
+    });
+  }, [statusFilter, governingDate]);
 
   useEffect(() => {
     setPassageId(searchParams.get("passage_id"));
@@ -554,14 +693,54 @@ function EvidenceViewerContent() {
     },
   });
 
+  // Sync ?q= and ?status= from URL on initial mount & browser Back/Forward navigation.
+  useEffect(() => {
+    if (!authLoaded) return;
+    const urlQ = (searchParams.get("q") ?? "").trim();
+    const rawStatus = parseFilterKeyFromUrl(searchParams.get("status"));
+    const chip = LIFECYCLE_FILTER_CHIPS.find((c) => c.key === rawStatus);
+    const effectiveStatus: LifecycleFilterKey =
+      !isPrivileged && chip?.privilegedOnly ? "all" : rawStatus;
+
+    setStatusFilter(effectiveStatus);
+    if (searchParams.has("q")) {
+      setSearchQuery(searchParams.get("q") ?? "");
+    }
+
+    if (!urlQ) {
+      lastUrlSearchKeyRef.current = null;
+      return;
+    }
+
+    const urlKey = `${urlQ}|${effectiveStatus}`;
+    if (lastUrlSearchKeyRef.current === urlKey) return;
+    lastUrlSearchKeyRef.current = urlKey;
+    void runSearch(urlQ, effectiveStatus);
+  }, [authLoaded, isPrivileged, runSearch, searchParams]);
+
   function handleSearch(event: FormEvent<HTMLElement>) {
     event.preventDefault();
-    void runSearch(searchQuery, statusFilter);
+    const trimmed = searchQuery.trim();
+    if (!trimmed) return;
+    const chip = LIFECYCLE_FILTER_CHIPS.find((c) => c.key === statusFilter);
+    const effectiveStatus: LifecycleFilterKey =
+      !isPrivileged && chip?.privilegedOnly ? "all" : statusFilter;
+    lastUrlSearchKeyRef.current = `${trimmed}|${effectiveStatus}`;
+    updateEvidenceUrl({
+      q: trimmed,
+      status: effectiveStatus === "all" ? null : effectiveStatus,
+    });
+    void runSearch(trimmed, effectiveStatus);
   }
 
   function handleFilterSelect(nextKey: LifecycleFilterKey) {
     setStatusFilter(nextKey);
-    if (searchQuery.trim()) void runSearch(searchQuery, nextKey);
+    const trimmed = searchQuery.trim();
+    lastUrlSearchKeyRef.current = trimmed ? `${trimmed}|${nextKey}` : null;
+    updateEvidenceUrl({
+      status: nextKey === "all" ? null : nextKey,
+    });
+    if (trimmed) void runSearch(trimmed, nextKey);
   }
 
   function handleScopeChange(dimKey: string, val: string) {
@@ -571,20 +750,20 @@ function EvidenceViewerContent() {
     if (searchQuery.trim()) void runSearch(searchQuery, statusFilter, undefined, next);
   }
 
-  const handleSelectPassage = useCallback((selected: PassageSummary) => {
-    const needsHistorical = selected.status === "superseded";
-    selectedSummaryRef.current = selected;
-    setPassageId(selected.passage_id);
-    setAllowHistorical(needsHistorical);
-    setError(null);
-    if (typeof window !== "undefined") {
-      const url = new URL(window.location.href);
-      url.searchParams.set("passage_id", selected.passage_id);
-      if (needsHistorical) url.searchParams.set("allow_historical", "true");
-      else url.searchParams.delete("allow_historical");
-      window.history.replaceState({}, "", url.toString());
-    }
-  }, []);
+  const handleSelectPassage = useCallback(
+    (selected: PassageSummary) => {
+      const needsHistorical = selected.status === "superseded";
+      selectedSummaryRef.current = selected;
+      setPassageId(selected.passage_id);
+      setAllowHistorical(needsHistorical);
+      setError(null);
+      updateEvidenceUrl({
+        passage_id: selected.passage_id,
+        allow_historical: needsHistorical ? "true" : null,
+      });
+    },
+    [updateEvidenceUrl]
+  );
 
   function handleClosePassageDetail() {
     selectedSummaryRef.current = null;
@@ -594,12 +773,10 @@ function EvidenceViewerContent() {
     setWithdrawnFailClosed(false);
     setLineage(null);
     setError(null);
-    if (typeof window !== "undefined") {
-      const url = new URL(window.location.href);
-      url.searchParams.delete("passage_id");
-      url.searchParams.delete("allow_historical");
-      window.history.replaceState({}, "", url.toString());
-    }
+    updateEvidenceUrl({
+      passage_id: null,
+      allow_historical: null,
+    });
   }
 
   const activeSupersedingVersion = useMemo<DocumentLineageVersion | null>(() => {
@@ -728,23 +905,32 @@ function EvidenceViewerContent() {
         </Text>
       ) : (
         <VStack gap={2}>
-          {scopeDimensions.map((dim) => (
-            <Selector
-              key={dim.key}
-              label={normalizeVi(dim.label_vi || SCOPE_DIMENSION_LABELS_VI[dim.key] || dim.key)}
-              size="sm"
-              width="100%"
-              value={scopeValues[dim.key] ?? "all"}
-              onChange={(val) => handleScopeChange(dim.key, val)}
-              options={[
-                { value: "all", label: "Tất cả" },
-                ...dim.options.map((opt) => ({
-                  value: opt.value,
-                  label: normalizeVi(opt.label_vi || formatScopeValueVi(opt.value)),
-                })),
-              ]}
-            />
-          ))}
+          {scopeDimensions.map((dim) => {
+            // Deduplicate options and exclude "all" because we prepend a single canonical "Tất cả" item.
+            const seenValues = new Set<string>(["all"]);
+            const dedupedOptions = dim.options
+              .filter((opt) => {
+                if (!opt.value || seenValues.has(opt.value)) return false;
+                seenValues.add(opt.value);
+                return true;
+              })
+              .map((opt) => ({
+                value: opt.value,
+                label: normalizeVi(opt.label_vi || formatScopeValueVi(opt.value)),
+              }));
+
+            return (
+              <Selector
+                key={dim.key}
+                label={normalizeVi(dim.label_vi || SCOPE_DIMENSION_LABELS_VI[dim.key] || dim.key)}
+                size="sm"
+                width="100%"
+                value={scopeValues[dim.key] ?? "all"}
+                onChange={(val) => handleScopeChange(dim.key, val)}
+                options={[{ value: "all", label: "Tất cả" }, ...dedupedOptions]}
+              />
+            );
+          })}
         </VStack>
       )}
     </VStack>
@@ -761,7 +947,7 @@ function EvidenceViewerContent() {
         </VStack>
 
         <HStack align="center" wrap="wrap" gap={2}>
-          <HStack align="center" gap={1.5} data-testid="evidence-freshness-chip">
+          <HStack align="center" gap={2} data-testid="evidence-freshness-chip">
             <StatusDot
               variant={snapshotAge?.is_stale ? "error" : "success"}
               label={freshnessLabel}
@@ -771,11 +957,15 @@ function EvidenceViewerContent() {
                   : "Xác minh hiệu lực tự động mỗi 60 giây (INV-06)"
               }
             />
-            <Text type="supporting" color={snapshotAge?.is_stale ? "primary" : "secondary"}>
-              {freshnessLabel}
-            </Text>
+            <span className="tabular-nums">
+              <Text type="supporting" color={snapshotAge?.is_stale ? "primary" : "secondary"}>
+                {freshnessLabel}
+              </Text>
+            </span>
             <InfoTip
               label="Thông tin kiểm tra hiệu lực 60 giây"
+              size="md"
+              style={{ minWidth: 28, minHeight: 28, padding: 4 }}
               content={
                 snapshotAge?.last_successful_import_at
                   ? `Quyền xem và hiệu lực tài liệu được tự động kiểm tra lại mỗi 60 giây hoặc khi bạn quay lại cửa sổ này (INV-06). Lần đồng bộ gần nhất: ${formatVnDateTime(snapshotAge.last_successful_import_at)}.`
@@ -804,7 +994,7 @@ function EvidenceViewerContent() {
         />
       )}
 
-      <Grid columns={{ minWidth: 380, max: 2 }} gap={4} align="start" data-testid="evidence-master-detail">
+      <Grid columns={{ minWidth: 290, max: 2 }} gap={4} align="start" data-testid="evidence-master-detail">
         {/* MASTER PANE: Search, Scope Filter, Lifecycle Filters, Diagnostics, Result List */}
         <Card padding={4}>
           <VStack gap={3}>
@@ -813,10 +1003,10 @@ function EvidenceViewerContent() {
                 type="search"
                 label="Từ khóa tìm trích đoạn"
                 isLabelHidden
-                placeholder="Nhập từ khóa chính sách, điều khoản (ví dụ: chiết khấu B2B, bảo hành)..."
+                placeholder="Tìm điều khoản, chính sách..."
                 value={searchQuery}
                 onChange={(val) => setSearchQuery(val)}
-                containerStyle={{ flex: "1 1 200px" }}
+                containerStyle={{ flex: "1 1 180px" }}
                 hasClear
               />
               <Popover
@@ -844,13 +1034,14 @@ function EvidenceViewerContent() {
                 type="submit"
                 label={searching ? "Đang tìm..." : "Tìm trích đoạn"}
                 variant="primary"
+                icon={<Icon icon={SearchIcon} size="sm" />}
                 isLoading={searching}
                 isDisabled={searching || !searchQuery.trim()}
               />
             </HStack>
 
             {activeScopeEntries.length > 0 && (
-              <HStack gap={1.5} wrap="wrap" align="center" data-testid="evidence-active-scope-chips">
+              <HStack gap={2} wrap="wrap" align="center" data-testid="evidence-active-scope-chips">
                 {activeScopeEntries.map(([key, val]) => (
                   <Token
                     key={key}
@@ -869,18 +1060,76 @@ function EvidenceViewerContent() {
                 role="group"
                 aria-label="Lọc theo trạng thái vòng đời tài liệu"
                 wrap="wrap"
-                gap={1.5}
+                gap={2}
                 align="center"
               >
-                {visibleFilterChips.map((chip) => (
-                  <ToggleButton
-                    key={chip.key}
-                    label={chip.label}
-                    size="sm"
-                    isPressed={statusFilter === chip.key}
-                    onPressedChange={() => handleFilterSelect(chip.key)}
-                  />
-                ))}
+                {visibleFilterChips.map((chip) => {
+                  const isActive = statusFilter === chip.key;
+                  const palette = chipColors(chip.variant);
+                  return (
+                    <button
+                      key={chip.key}
+                      type="button"
+                      aria-pressed={isActive}
+                      onClick={() => handleFilterSelect(chip.key)}
+                      style={{
+                        position: "relative",
+                        display: "inline-flex",
+                        alignItems: "center",
+                        gap: 6,
+                        minHeight: 32,
+                        padding: "5px 11px",
+                        borderRadius: 999,
+                        border: `1px solid ${isActive ? palette.border : "var(--ckpa-border-hairline)"}`,
+                        backgroundColor: "transparent",
+                        color: isActive ? palette.fg : "var(--ckpa-text-secondary)",
+                        fontFamily: "var(--ckpa-font-sans)",
+                        fontSize: 12,
+                        fontWeight: isActive ? 600 : 500,
+                        lineHeight: "16px",
+                        cursor: "pointer",
+                        whiteSpace: "nowrap",
+                        transition:
+                          "color 200ms cubic-bezier(0.22, 1, 0.36, 1), border-color 200ms cubic-bezier(0.22, 1, 0.36, 1)",
+                      }}
+                    >
+                      {isActive && (
+                        <motion.span
+                          layoutId="evidence-lifecycle-active-pill"
+                          aria-hidden="true"
+                          transition={
+                            prefersReducedMotion
+                              ? { duration: 0.01 }
+                              : SPRING_SNAPPY
+                          }
+                          style={{
+                            position: "absolute",
+                            inset: 0,
+                            borderRadius: 999,
+                            backgroundColor: palette.bg,
+                            zIndex: 0,
+                          }}
+                        />
+                      )}
+                      {chip.variant && (
+                        <span
+                          aria-hidden="true"
+                          style={{
+                            position: "relative",
+                            zIndex: 1,
+                            width: 7,
+                            height: 7,
+                            borderRadius: "50%",
+                            backgroundColor: palette.dot,
+                            flexShrink: 0,
+                            opacity: isActive ? 1 : 0.72,
+                          }}
+                        />
+                      )}
+                      <span style={{ position: "relative", zIndex: 1 }}>{chip.label}</span>
+                    </button>
+                  );
+                })}
               </HStack>
 
               {(statusFilter === "superseded" || statusFilter === "all") && (
@@ -890,10 +1139,10 @@ function EvidenceViewerContent() {
                   wrap="wrap"
                   gap={2}
                 >
-                  <VStack data-testid="evidence-historical-date-wrap">
+                  <div ref={dateWrapRef} data-testid="evidence-historical-date-wrap">
                     <DateInput
                       label="Ngày tra cứu lịch sử"
-                      size="sm"
+                      size="md"
                       value={toIsoDateString(governingDate)}
                       onChange={(val) => setGoverningDate(val ?? "")}
                       format="system_date"
@@ -901,7 +1150,7 @@ function EvidenceViewerContent() {
                       hasClear
                       data-testid="evidence-historical-date"
                     />
-                  </VStack>
+                  </div>
                   {governingDate && (
                     <Button
                       label="Xóa ngày"
@@ -944,14 +1193,14 @@ function EvidenceViewerContent() {
                 }
               >
                 <VStack gap={2} paddingBlockStart={2}>
-                  <HStack gap={1.5} wrap="wrap" align="center">
+                  <HStack gap={2} wrap="wrap" align="center">
                     <Text type="supporting" color="secondary">
                       Chuẩn hóa:
                     </Text>
                     <Code>{normalizeVi(searchDiagnostics.normalized_query)}</Code>
                   </HStack>
                   {searchDiagnostics.expanded_terms.length > 0 && (
-                    <HStack gap={1} wrap="wrap" align="center">
+                    <HStack gap={2} wrap="wrap" align="center">
                       <Text type="supporting" color="secondary">
                         Từ mở rộng:
                       </Text>
@@ -961,7 +1210,7 @@ function EvidenceViewerContent() {
                     </HStack>
                   )}
                   {searchDiagnostics.preserved_negations.length > 0 && (
-                    <HStack gap={1} wrap="wrap" align="center">
+                    <HStack gap={2} wrap="wrap" align="center">
                       <Text type="supporting" color="secondary">
                         Phủ định giữ nguyên:
                       </Text>
@@ -970,9 +1219,11 @@ function EvidenceViewerContent() {
                       ))}
                     </HStack>
                   )}
-                  <Text type="supporting" color="secondary">
-                    Ứng viên qua bộ lọc: {searchDiagnostics.total_candidates_filtered}
-                  </Text>
+                  <span className="tabular-nums">
+                    <Text type="supporting" color="secondary">
+                      Ứng viên qua bộ lọc: {searchDiagnostics.total_candidates_filtered}
+                    </Text>
+                  </span>
                 </VStack>
               </Collapsible>
             )}
@@ -1002,6 +1253,8 @@ function EvidenceViewerContent() {
                     setHasSearched(false);
                     setSearchResults([]);
                     setSearchDiagnostics(null);
+                    lastUrlSearchKeyRef.current = null;
+                    updateEvidenceUrl({ q: null });
                   }
                 }}
               />
@@ -1028,19 +1281,21 @@ function EvidenceViewerContent() {
                         variant={isSelected ? "blue" : "muted"}
                         padding={3}
                       >
-                        <VStack gap={1.5}>
-                          <HStack justify="between" align="center" wrap="wrap" gap={1.5}>
+                        <VStack gap={2}>
+                          <HStack justify="between" align="center" wrap="wrap" gap={2}>
                             <Text weight="semibold">{normalizeVi(item.title)}</Text>
-                            <HStack align="center" gap={1}>
+                            <HStack align="center" gap={2}>
                               {isSelected && <Token label="Đang xem" size="sm" color="blue" />}
                               <LifecycleBadge status={item.status} />
                             </HStack>
                           </HStack>
-                          <Text type="supporting" color="secondary">
-                            {normalizeVi(item.clause_ref)} (tr. {item.page_number}) ·{" "}
-                            {formatVnDate(item.effective_from)}
-                            {item.effective_to ? ` → ${formatVnDate(item.effective_to)}` : ""}
-                          </Text>
+                          <span className="ckpa-mono tabular-nums" style={{ fontSize: 12 }}>
+                            <Text type="supporting" color="secondary">
+                              {normalizeVi(item.clause_ref)} · tr. {item.page_number} ·{" "}
+                              {formatVnDate(item.effective_from)}
+                              {item.effective_to ? ` → ${formatVnDate(item.effective_to)}` : ""}
+                            </Text>
+                          </span>
                           {isRestricted ? (
                             <Banner
                               status="error"
@@ -1087,7 +1342,8 @@ function EvidenceViewerContent() {
           )}
 
           {passage && !loading && (
-            <VStack gap={3}>
+            <PrecisionFade key={passage.passage_id} y={8} duration={0.28}>
+              <VStack gap={3}>
               {isWithdrawnOrStale && (
                 <Card variant="red" padding={4} role="alert" data-testid="evidence-withdrawn-banner">
                   <HStack justify="between" align="center" wrap="wrap" gap={3}>
@@ -1143,17 +1399,19 @@ function EvidenceViewerContent() {
                   <HStack justify="between" align="start" wrap="wrap" gap={2}>
                     <VStack gap={0.5}>
                       <Heading level={2}>{normalizeVi(passage.title)}</Heading>
-                      <Text type="supporting" color="secondary">
-                        {normalizeVi(passage.clause_ref)} (tr. {passage.page_number}) ·{" "}
-                        {passage.document_version_id}
-                      </Text>
+                      <span className="ckpa-mono tabular-nums" style={{ fontSize: 12 }}>
+                        <Text type="supporting" color="secondary">
+                          {normalizeVi(passage.clause_ref)} · tr. {passage.page_number} ·{" "}
+                          {passage.document_version_id}
+                        </Text>
+                      </span>
                     </VStack>
-                    <HStack align="center" gap={1.5}>
+                    <HStack align="center" gap={2}>
                       <LifecycleBadge status={passage.status} />
                       <IconButton
                         label="Sao chép nguyên văn trích đoạn"
                         tooltip={copied ? "Đã sao chép" : "Sao chép nguyên văn"}
-                        icon={<Icon icon={copied ? "checkDouble" : "copy"} />}
+                        icon={<Icon icon={copied ? "checkDouble" : CopyIcon} />}
                         variant="ghost"
                         size="sm"
                         isDisabled={isPassageWithdrawn}
@@ -1162,7 +1420,7 @@ function EvidenceViewerContent() {
                       <IconButton
                         label="Đóng chi tiết"
                         tooltip="Đóng chi tiết trích đoạn"
-                        icon={<Icon icon="close" />}
+                        icon={<Icon icon={XIcon} />}
                         variant="ghost"
                         size="sm"
                         onClick={handleClosePassageDetail}
@@ -1190,11 +1448,41 @@ function EvidenceViewerContent() {
                           description="Nội dung nguyên văn không được hiển thị do phiên bản tài liệu này đã bị thu hồi."
                         />
                       ) : (
-                        <Blockquote>
-                          <Text as="p" style={{ whiteSpace: "pre-wrap" }}>
-                            {normalizeVi(passage.content)}
-                          </Text>
-                        </Blockquote>
+                        <div
+                          style={{
+                            borderInlineStart: `3px solid ${
+                              isWithdrawnOrStale
+                                ? "var(--ckpa-status-withdrawn-fg)"
+                                : isUnpublishedState
+                                  ? "var(--ckpa-status-scheduled-fg)"
+                                  : "var(--ckpa-accent)"
+                            }`,
+                            backgroundColor: "var(--ckpa-surface-subtle)",
+                            borderRadius: "0 10px 10px 0",
+                            padding: "14px 16px",
+                          }}
+                        >
+                          <VStack gap={2}>
+                            <HStack justify="between" align="center" wrap="wrap" gap={2}>
+                              <span
+                                className="ckpa-mono tabular-nums"
+                                style={{
+                                  fontSize: 11,
+                                  fontWeight: 600,
+                                  color: "var(--ckpa-text-secondary)",
+                                  letterSpacing: "0.02em",
+                                }}
+                              >
+                                NGUYÊN VĂN · {normalizeVi(passage.clause_ref)} · tr. {passage.page_number} · {passage.document_version_id}
+                              </span>
+                            </HStack>
+                            <Blockquote>
+                              <Text as="p" style={{ whiteSpace: "pre-wrap", lineHeight: 1.65 }}>
+                                {normalizeVi(passage.content)}
+                              </Text>
+                            </Blockquote>
+                          </VStack>
+                        </div>
                       )}
 
                       <MetadataList columns={2}>
@@ -1207,12 +1495,14 @@ function EvidenceViewerContent() {
                           </Code>
                         </MetadataListItem>
                         <MetadataListItem label="Hiệu lực">
-                          <Text>
-                            {formatVnDate(passage.effective_from)} →{" "}
-                            {passage.effective_to
-                              ? formatVnDate(passage.effective_to)
-                              : "Không giới hạn"}
-                          </Text>
+                          <span className="ckpa-mono tabular-nums" style={{ fontSize: 13 }}>
+                            <Text>
+                              {formatVnDate(passage.effective_from)} →{" "}
+                              {passage.effective_to
+                                ? formatVnDate(passage.effective_to)
+                                : "Không giới hạn"}
+                            </Text>
+                          </span>
                         </MetadataListItem>
                         <MetadataListItem label="Đối tượng & Phụ lục">
                           <Text>
@@ -1260,7 +1550,7 @@ function EvidenceViewerContent() {
                                   return (
                                     <TableRow key={entry.document_version_id}>
                                       <TableCell>
-                                        <HStack align="center" wrap="wrap" gap={1.5}>
+                                        <HStack align="center" wrap="wrap" gap={2}>
                                           <Code>{entry.document_version_id}</Code>
                                           {isCurrent && <Token label="đang xem" size="sm" color="green" />}
                                           {isRecommended && (
@@ -1308,6 +1598,7 @@ function EvidenceViewerContent() {
                 </VStack>
               </Card>
             </VStack>
+            </PrecisionFade>
           )}
         </VStack>
       </Grid>

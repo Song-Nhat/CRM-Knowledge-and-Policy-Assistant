@@ -8,7 +8,15 @@
  * - Authority Matrix owner/tier/SLA picker (GET /api/v1/policy/authority-matrix)
  */
 
-import { useCallback, useEffect, useMemo, useState, type FormEvent } from "react";
+import {
+  useCallback,
+  useEffect,
+  useId,
+  useMemo,
+  useRef,
+  useState,
+  type FormEvent,
+} from "react";
 
 import { Banner } from "@astryxdesign/core/Banner";
 import { Button } from "@astryxdesign/core/Button";
@@ -48,6 +56,19 @@ import { RefreshIcon } from "../icons";
 import { StatusBadge } from "../ui/StatusBadge";
 
 type CreateMode = "standard" | "annex_b";
+type ValidationFieldKey =
+  | "task_id"
+  | "target_owner"
+  | "question_summary"
+  | "annex_task_id"
+  | "annex_question";
+
+interface FieldValidationEntry {
+  key: ValidationFieldKey;
+  elementId: string;
+  label: string;
+  message: string;
+}
 
 interface AnnexBScenarioMeta {
   caseId: string;
@@ -226,6 +247,14 @@ export default function ReferralCreateDialog({
   onOpenChange,
   onCreated,
 }: ReferralCreateDialogProps) {
+  const dialogTitleId = useId();
+  const fieldIdPrefix = useId();
+  const taskIdFieldId = `${fieldIdPrefix}-task-id`;
+  const targetOwnerFieldId = `${fieldIdPrefix}-target-owner`;
+  const questionSummaryFieldId = `${fieldIdPrefix}-question-summary`;
+  const annexTaskIdFieldId = `${fieldIdPrefix}-annex-task-id`;
+  const annexQuestionFieldId = `${fieldIdPrefix}-annex-question`;
+
   const [mode, setMode] = useState<CreateMode>("standard");
   const [standardForm, setStandardForm] = useState(INITIAL_STANDARD);
   const [annexBForm, setAnnexBForm] = useState(INITIAL_ANNEX_B);
@@ -237,6 +266,16 @@ export default function ReferralCreateDialog({
 
   const [submitting, setSubmitting] = useState(false);
   const [formError, setFormError] = useState<string | null>(null);
+  const [fieldErrors, setFieldErrors] = useState<Partial<Record<ValidationFieldKey, string>>>({});
+  const [errorSummaryEntries, setErrorSummaryEntries] = useState<FieldValidationEntry[]>([]);
+  const [errorSummaryFocusTick, setErrorSummaryFocusTick] = useState(0);
+
+  const errorSummaryRef = useRef<HTMLDivElement>(null);
+  const taskIdInputRef = useRef<HTMLInputElement>(null);
+  const targetOwnerInputRef = useRef<HTMLInputElement>(null);
+  const questionSummaryInputRef = useRef<HTMLTextAreaElement>(null);
+  const annexTaskIdInputRef = useRef<HTMLInputElement>(null);
+  const annexQuestionInputRef = useRef<HTMLTextAreaElement>(null);
 
   const loadAuthorityMatrix = useCallback(async () => {
     setLoadingMatrix(true);
@@ -254,10 +293,20 @@ export default function ReferralCreateDialog({
   useEffect(() => {
     if (!isOpen) return;
     setFormError(null);
+    setFieldErrors({});
+    setErrorSummaryEntries([]);
     if (authorityMatrix.length === 0 && !loadingMatrix) {
       void loadAuthorityMatrix();
     }
   }, [isOpen, authorityMatrix.length, loadingMatrix, loadAuthorityMatrix]);
+
+  useEffect(() => {
+    if (errorSummaryFocusTick === 0 || errorSummaryEntries.length === 0) return;
+    const raf = window.requestAnimationFrame(() => {
+      errorSummaryRef.current?.focus();
+    });
+    return () => window.cancelAnimationFrame(raf);
+  }, [errorSummaryFocusTick, errorSummaryEntries.length]);
 
   const authorityOptions = useMemo(
     () =>
@@ -290,6 +339,33 @@ export default function ReferralCreateDialog({
       : `${annexBForm.question} ${annexBForm.missing_facts_csv}`;
   const piiHits = piiText.trim() ? detectSuspectedPii(piiText) : [];
 
+  function clearFieldError(key: ValidationFieldKey) {
+    setFieldErrors((current) => {
+      if (!current[key]) return current;
+      const next = { ...current };
+      delete next[key];
+      return next;
+    });
+    setErrorSummaryEntries((current) => {
+      const next = current.filter((entry) => entry.key !== key);
+      return next.length === current.length ? current : next;
+    });
+  }
+
+  function focusInvalidField(key: ValidationFieldKey) {
+    const refMap: Record<ValidationFieldKey, HTMLInputElement | HTMLTextAreaElement | null> = {
+      task_id: taskIdInputRef.current,
+      target_owner: targetOwnerInputRef.current,
+      question_summary: questionSummaryInputRef.current,
+      annex_task_id: annexTaskIdInputRef.current,
+      annex_question: annexQuestionInputRef.current,
+    };
+    const target = refMap[key];
+    if (!target) return;
+    target.scrollIntoView({ behavior: "smooth", block: "center" });
+    target.focus();
+  }
+
   function handleSelectAuthority(entryId: string) {
     setSelectedAuthorityId(entryId);
     const entry = authorityMatrix.find((item) => item.id === entryId);
@@ -300,6 +376,7 @@ export default function ReferralCreateDialog({
       owner_role: entry.owner_role,
       policy_family: entry.policy_family,
     }));
+    clearFieldError("target_owner");
   }
 
   function resetForms() {
@@ -307,6 +384,8 @@ export default function ReferralCreateDialog({
     setAnnexBForm(INITIAL_ANNEX_B);
     setSelectedAuthorityId("");
     setFormError(null);
+    setFieldErrors({});
+    setErrorSummaryEntries([]);
   }
 
   async function handleSubmit(event: FormEvent<HTMLElement>) {
@@ -317,13 +396,44 @@ export default function ReferralCreateDialog({
       const taskId = standardForm.task_id.trim();
       const targetOwner = standardForm.target_owner.trim();
       const questionSummary = standardForm.question_summary.trim();
-      if (!taskId || !targetOwner || questionSummary.length < 5) {
-        setFormError(
-          "Vui lòng nhập Mã yêu cầu, Người xử lý và tóm tắt hợp lệ (tối thiểu 5 ký tự)."
-        );
+      const entries: FieldValidationEntry[] = [];
+      const nextFieldErrors: Partial<Record<ValidationFieldKey, string>> = {};
+
+      if (!taskId) {
+        const message = "Vui lòng nhập Mã yêu cầu.";
+        nextFieldErrors.task_id = message;
+        entries.push({ key: "task_id", elementId: taskIdFieldId, label: "Mã yêu cầu", message });
+      }
+      if (!targetOwner) {
+        const message = "Vui lòng nhập hoặc chọn Người xử lý.";
+        nextFieldErrors.target_owner = message;
+        entries.push({
+          key: "target_owner",
+          elementId: targetOwnerFieldId,
+          label: "Người xử lý",
+          message,
+        });
+      }
+      if (questionSummary.length < 5) {
+        const message = "Tóm tắt câu hỏi phải có tối thiểu 5 ký tự.";
+        nextFieldErrors.question_summary = message;
+        entries.push({
+          key: "question_summary",
+          elementId: questionSummaryFieldId,
+          label: "Tóm tắt câu hỏi",
+          message,
+        });
+      }
+
+      if (entries.length > 0) {
+        setFieldErrors(nextFieldErrors);
+        setErrorSummaryEntries(entries);
+        setErrorSummaryFocusTick((tick) => tick + 1);
         return;
       }
 
+      setFieldErrors({});
+      setErrorSummaryEntries([]);
       setSubmitting(true);
       try {
         const created = await createLocalReferral({
@@ -355,11 +465,39 @@ export default function ReferralCreateDialog({
     // Annex B escalation mode (SC-01..SC-09)
     const taskId = annexBForm.task_id.trim();
     const question = annexBForm.question.trim();
-    if (!taskId || question.length < 5) {
-      setFormError("Vui lòng nhập Mã yêu cầu và nội dung câu hỏi Annex B (tối thiểu 5 ký tự).");
+    const entries: FieldValidationEntry[] = [];
+    const nextFieldErrors: Partial<Record<ValidationFieldKey, string>> = {};
+
+    if (!taskId) {
+      const message = "Vui lòng nhập Mã yêu cầu.";
+      nextFieldErrors.annex_task_id = message;
+      entries.push({
+        key: "annex_task_id",
+        elementId: annexTaskIdFieldId,
+        label: "Mã yêu cầu",
+        message,
+      });
+    }
+    if (question.length < 5) {
+      const message = "Nội dung câu hỏi Annex B phải có tối thiểu 5 ký tự.";
+      nextFieldErrors.annex_question = message;
+      entries.push({
+        key: "annex_question",
+        elementId: annexQuestionFieldId,
+        label: "Nội dung câu hỏi / tình huống leo thang",
+        message,
+      });
+    }
+
+    if (entries.length > 0) {
+      setFieldErrors(nextFieldErrors);
+      setErrorSummaryEntries(entries);
+      setErrorSummaryFocusTick((tick) => tick + 1);
       return;
     }
 
+    setFieldErrors({});
+    setErrorSummaryEntries([]);
     setSubmitting(true);
     try {
       const result = await createAnnexBReferral({
@@ -400,6 +538,9 @@ export default function ReferralCreateDialog({
       onOpenChange={(nextOpen) => {
         if (!submitting) onOpenChange(nextOpen);
       }}
+      role="dialog"
+      aria-modal={true}
+      aria-labelledby={dialogTitleId}
       width={660}
       maxHeight="85dvh"
       purpose="form"
@@ -410,8 +551,8 @@ export default function ReferralCreateDialog({
         height="fill"
         header={
           <DialogHeader
-            title="Tạo phiếu chuyển xử lý"
-            subtitle="Chuyển xử lý nội bộ (KNW 05) hoặc leo thang chuẩn Phụ lục B (SC-01..SC-09)."
+            title={<span id={dialogTitleId}>Tạo phiếu chuyển xử lý</span>}
+            subtitle="Chuyển xử lý nội bộ (KNW 05) hoặc leo thang Phụ lục B (SC-01..SC-09)."
             hasDivider
             onOpenChange={(nextOpen) => {
               if (!submitting) onOpenChange(nextOpen);
@@ -419,6 +560,8 @@ export default function ReferralCreateDialog({
             endContent={
               <InfoTip
                 label="Nguyên tắc chuyển xử lý nội bộ"
+                size="md"
+                style={{ minWidth: 28, minHeight: 28, padding: 4 }}
                 content="Hệ thống chỉ tạo phiếu nội bộ theo Ma trận Thẩm quyền; tuyệt đối không ghi ngược CRM, không gửi thông điệp ra ngoài và không tự động phê duyệt."
               />
             }
@@ -426,7 +569,13 @@ export default function ReferralCreateDialog({
         }
         content={
           <LayoutContent padding={4}>
-            <VStack id={FORM_ID} as="form" gap={4} onSubmit={handleSubmit}>
+            <form
+              id={FORM_ID}
+              noValidate
+              onSubmit={handleSubmit}
+              style={{ paddingBlockEnd: 24 }}
+            >
+            <VStack gap={4}>
               <SegmentedControl
                 label="Chế độ tạo phiếu chuyển xử lý"
                 value={mode}
@@ -434,11 +583,66 @@ export default function ReferralCreateDialog({
                 onChange={(val) => {
                   setMode(val as CreateMode);
                   setFormError(null);
+                  setFieldErrors({});
+                  setErrorSummaryEntries([]);
                 }}
               >
                 <SegmentedControlItem value="standard" label="Chuyển xử lý thường" />
                 <SegmentedControlItem value="annex_b" label="Leo thang Annex B (SC-01..09)" />
               </SegmentedControl>
+
+              {errorSummaryEntries.length > 0 && (
+                <div
+                  ref={errorSummaryRef}
+                  tabIndex={-1}
+                  role="alert"
+                  aria-live="assertive"
+                  data-testid="referral-create-error-summary"
+                  style={{
+                    borderRadius: 10,
+                    border: "1px solid var(--ckpa-status-withdrawn-border)",
+                    backgroundColor: "var(--ckpa-status-withdrawn-bg)",
+                    color: "var(--ckpa-status-withdrawn-fg)",
+                    padding: "12px 14px",
+                    outlineOffset: 2,
+                  }}
+                >
+                  <VStack gap={2}>
+                    <Text weight="semibold" type="supporting">
+                      Vui lòng kiểm tra lại {errorSummaryEntries.length} trường chưa hợp lệ:
+                    </Text>
+                    <ul
+                      style={{
+                        margin: 0,
+                        paddingInlineStart: 18,
+                        display: "flex",
+                        flexDirection: "column",
+                        gap: 6,
+                      }}
+                    >
+                      {errorSummaryEntries.map((entry) => (
+                        <li key={entry.key}>
+                          <a
+                            href={`#${entry.elementId}`}
+                            onClick={(e) => {
+                              e.preventDefault();
+                              focusInvalidField(entry.key);
+                            }}
+                            style={{
+                              color: "var(--ckpa-status-withdrawn-fg)",
+                              textDecoration: "underline",
+                              fontSize: 13,
+                              fontWeight: 500,
+                            }}
+                          >
+                            {entry.label}: {entry.message}
+                          </a>
+                        </li>
+                      ))}
+                    </ul>
+                  </VStack>
+                </div>
+              )}
 
               {formError && (
                 <Banner
@@ -455,12 +659,14 @@ export default function ReferralCreateDialog({
                   <Card variant="muted" padding={3}>
                     <VStack gap={2}>
                       <HStack justify="between" align="center" gap={2}>
-                        <HStack align="center" gap={1.5}>
+                        <HStack align="center" gap={2}>
                           <Text weight="semibold" type="supporting">
                             Ma trận Thẩm quyền (DAT 03)
                           </Text>
                           <InfoTip
                             label="Thông tin Ma trận Thẩm quyền"
+                            size="md"
+                            style={{ minWidth: 28, minHeight: 28, padding: 4 }}
                             content="Chọn chủ sở hữu và tầng thẩm quyền từ cấu hình xác định của tổ chức để tự động điền vai trò và nhóm chính sách."
                           />
                         </HStack>
@@ -485,8 +691,8 @@ export default function ReferralCreateDialog({
                           label="Chọn chủ sở hữu từ Ma trận Thẩm quyền"
                           placeholder={
                             loadingMatrix
-                              ? "Đang tải Ma trận Thẩm quyền..."
-                              : "Chọn chủ sở hữu theo tầng thẩm quyền..."
+                              ? "Đang tải danh sách..."
+                              : "Chọn chủ sở hữu..."
                           }
                           options={authorityOptions}
                           value={selectedAuthorityId}
@@ -498,7 +704,7 @@ export default function ReferralCreateDialog({
                       )}
 
                       {selectedAuthority && (
-                        <HStack wrap="wrap" gap={1.5} align="center">
+                        <HStack wrap="wrap" gap={2} align="center">
                           <Token
                             label={
                               AUTHORITY_TIER_LABEL[selectedAuthority.authority_tier] ??
@@ -523,25 +729,37 @@ export default function ReferralCreateDialog({
 
                   <Grid columns={{ minWidth: 200 }} gap={3}>
                     <TextInput
+                      id={taskIdFieldId}
+                      ref={taskIdInputRef}
                       label="Mã yêu cầu"
-                      placeholder="Ví dụ: TASK-2026-001"
+                      placeholder="VD: TASK-2026-001"
                       isRequired
+                      status={fieldErrors.task_id ? { type: "error", message: fieldErrors.task_id } : undefined}
                       value={standardForm.task_id}
-                      onChange={(val) =>
-                        setStandardForm((current) => ({ ...current, task_id: val.slice(0, 64) }))
-                      }
+                      onChange={(val) => {
+                        setStandardForm((current) => ({ ...current, task_id: val.slice(0, 64) }));
+                        if (val.trim()) clearFieldError("task_id");
+                      }}
                     />
                     <TextInput
+                      id={targetOwnerFieldId}
+                      ref={targetOwnerInputRef}
                       label="Người xử lý"
-                      placeholder="Tên chủ sở hữu hoặc mã người phụ trách"
+                      placeholder="Tên hoặc mã phụ trách"
                       isRequired
+                      status={
+                        fieldErrors.target_owner
+                          ? { type: "error", message: fieldErrors.target_owner }
+                          : undefined
+                      }
                       value={standardForm.target_owner}
-                      onChange={(val) =>
+                      onChange={(val) => {
                         setStandardForm((current) => ({
                           ...current,
                           target_owner: val.slice(0, 128),
-                        }))
-                      }
+                        }));
+                        if (val.trim()) clearFieldError("target_owner");
+                      }}
                     />
                   </Grid>
 
@@ -560,9 +778,9 @@ export default function ReferralCreateDialog({
                       }}
                     />
                     <TextInput
-                      label="Lý do tạm dừng (Hold reason)"
+                      label="Lý do tạm dừng"
                       isOptional
-                      placeholder="Ví dụ: HOLD_ANS07"
+                      placeholder="VD: HOLD_ANS07"
                       value={standardForm.hold_reason}
                       onChange={(val) =>
                         setStandardForm((current) => ({
@@ -574,15 +792,23 @@ export default function ReferralCreateDialog({
                   </Grid>
 
                   <TextArea
+                    id={questionSummaryFieldId}
+                    ref={questionSummaryInputRef}
                     label="Tóm tắt câu hỏi"
-                    placeholder="Mô tả ngắn gọn tình huống cần hỗ trợ (không nhập thông tin cá nhân khách hàng)"
+                    placeholder="Mô tả ngắn gọn tình huống (không nhập PII)"
                     isRequired
+                    status={
+                      fieldErrors.question_summary
+                        ? { type: "error", message: fieldErrors.question_summary }
+                        : undefined
+                    }
                     maxLength={2000}
                     rows={3}
                     value={standardForm.question_summary}
-                    onChange={(val) =>
-                      setStandardForm((current) => ({ ...current, question_summary: val }))
-                    }
+                    onChange={(val) => {
+                      setStandardForm((current) => ({ ...current, question_summary: val }));
+                      if (val.trim().length >= 5) clearFieldError("question_summary");
+                    }}
                   />
                 </VStack>
               ) : (
@@ -601,7 +827,7 @@ export default function ReferralCreateDialog({
                   <Card variant="muted" padding={3}>
                     <VStack gap={2}>
                       <HStack justify="between" align="center" wrap="wrap" gap={2}>
-                        <HStack align="center" gap={1.5} wrap="wrap">
+                        <HStack align="center" gap={2} wrap="wrap">
                           <Code>{activeScenario.caseId}</Code>
                           <Token label={activeScenario.matrixId} size="sm" />
                           <Token
@@ -610,8 +836,8 @@ export default function ReferralCreateDialog({
                           />
                         </HStack>
                         <StatusBadge
+                          variant="hold"
                           tone="warn"
-                          dot={false}
                           label={activeScenario.defaultHoldReason}
                         />
                       </HStack>
@@ -621,7 +847,7 @@ export default function ReferralCreateDialog({
                           <Text type="supporting" color="secondary">
                             Chủ sở hữu theo Ma trận Thẩm quyền:
                           </Text>
-                          <HStack wrap="wrap" gap={1.5}>
+                          <HStack wrap="wrap" gap={2}>
                             {matchingAnnexBAuthorities.slice(0, 3).map((entry) => (
                               <Token
                                 key={entry.id}
@@ -644,13 +870,21 @@ export default function ReferralCreateDialog({
 
                   <Grid columns={{ minWidth: 200 }} gap={3}>
                     <TextInput
+                      id={annexTaskIdFieldId}
+                      ref={annexTaskIdInputRef}
                       label="Mã yêu cầu"
-                      placeholder="Ví dụ: TASK-ANXB-001"
+                      placeholder="VD: TASK-ANXB-001"
                       isRequired
-                      value={annexBForm.task_id}
-                      onChange={(val) =>
-                        setAnnexBForm((current) => ({ ...current, task_id: val.slice(0, 64) }))
+                      status={
+                        fieldErrors.annex_task_id
+                          ? { type: "error", message: fieldErrors.annex_task_id }
+                          : undefined
                       }
+                      value={annexBForm.task_id}
+                      onChange={(val) => {
+                        setAnnexBForm((current) => ({ ...current, task_id: val.slice(0, 64) }));
+                        if (val.trim()) clearFieldError("annex_task_id");
+                      }}
                     />
                     <Selector
                       label="Trạng thái câu trả lời"
@@ -665,22 +899,30 @@ export default function ReferralCreateDialog({
                   </Grid>
 
                   <TextArea
+                    id={annexQuestionFieldId}
+                    ref={annexQuestionInputRef}
                     label="Nội dung câu hỏi / tình huống leo thang"
-                    placeholder="Mô tả rõ tình huống ngoại lệ (tối thiểu 5 ký tự, không nhập PII khách hàng)"
+                    placeholder="Mô tả rõ tình huống ngoại lệ (không nhập PII)"
                     isRequired
+                    status={
+                      fieldErrors.annex_question
+                        ? { type: "error", message: fieldErrors.annex_question }
+                        : undefined
+                    }
                     maxLength={2000}
                     rows={3}
                     value={annexBForm.question}
-                    onChange={(val) =>
-                      setAnnexBForm((current) => ({ ...current, question: val }))
-                    }
+                    onChange={(val) => {
+                      setAnnexBForm((current) => ({ ...current, question: val }));
+                      if (val.trim().length >= 5) clearFieldError("annex_question");
+                    }}
                   />
 
                   <Grid columns={{ minWidth: 200 }} gap={3}>
                     <TextInput
                       label="Ngày hiệu lực áp dụng"
                       isOptional
-                      placeholder="YYYY-MM-DD (UTC+7)"
+                      placeholder="YYYY-MM-DD"
                       value={annexBForm.governing_date}
                       onChange={(val) =>
                         setAnnexBForm((current) => ({
@@ -692,7 +934,7 @@ export default function ReferralCreateDialog({
                     <TextInput
                       label="Mã Hold chỉ định"
                       isOptional
-                      placeholder={`Mặc định: ${activeScenario.defaultHoldReason}`}
+                      placeholder={`VD: ${activeScenario.defaultHoldReason}`}
                       value={annexBForm.hold_reason}
                       onChange={(val) =>
                         setAnnexBForm((current) => ({
@@ -704,9 +946,9 @@ export default function ReferralCreateDialog({
                   </Grid>
 
                   <TextInput
-                    label="Phạm vi áp dụng (Scope)"
+                    label="Phạm vi áp dụng"
                     isOptional
-                    placeholder="Để trống để dùng phạm vi chuẩn của kịch bản"
+                    placeholder="Mặc định theo kịch bản"
                     value={annexBForm.scope}
                     onChange={(val) =>
                       setAnnexBForm((current) => ({ ...current, scope: val.slice(0, 500) }))
@@ -715,18 +957,18 @@ export default function ReferralCreateDialog({
 
                   <Grid columns={{ minWidth: 200 }} gap={3}>
                     <TextInput
-                      label="Thông tin còn thiếu (cách nhau bởi dấu phẩy)"
+                      label="Thông tin còn thiếu"
                       isOptional
-                      placeholder="Ví dụ: ngày giao dịch, mã chi nhánh"
+                      placeholder="VD: ngày GD, chi nhánh"
                       value={annexBForm.missing_facts_csv}
                       onChange={(val) =>
                         setAnnexBForm((current) => ({ ...current, missing_facts_csv: val }))
                       }
                     />
                     <TextInput
-                      label="Mã nguồn tham chiếu (cách nhau bởi dấu phẩy)"
+                      label="Mã nguồn tham chiếu"
                       isOptional
-                      placeholder="Ví dụ: DOC-001, PAS-012"
+                      placeholder="VD: DOC-001, PAS-012"
                       value={annexBForm.source_refs_csv}
                       onChange={(val) =>
                         setAnnexBForm((current) => ({ ...current, source_refs_csv: val }))
@@ -823,6 +1065,7 @@ export default function ReferralCreateDialog({
                 />
               )}
             </VStack>
+            </form>
           </LayoutContent>
         }
         footer={

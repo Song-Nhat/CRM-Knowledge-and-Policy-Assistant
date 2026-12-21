@@ -9,6 +9,7 @@
  * - Feedback submission (submitKNW01Flag), reason filter, and PII-redacted curation-export
  */
 
+import { motion, useReducedMotion } from "motion/react";
 import {
   Suspense,
   useCallback,
@@ -40,13 +41,27 @@ import { ToggleButton } from "@astryxdesign/core/ToggleButton";
 import { Token } from "@astryxdesign/core/Token";
 import { VStack } from "@astryxdesign/core/VStack";
 
-import { EditIcon, PlusIcon, RefreshIcon } from "../../components/icons";
+import {
+  EditIcon,
+  ExternalLinkIcon,
+  PlusIcon,
+  RefreshIcon,
+  SearchIcon,
+  XIcon,
+} from "../../components/icons";
 import ReferralCreateDialog from "../../components/referrals/ReferralCreateDialog";
-import ReferralDetailDrawer from "../../components/referrals/ReferralDetailDrawer";
+import ReferralDetailDrawer, {
+  ReferralLifecycleTracker,
+} from "../../components/referrals/ReferralDetailDrawer";
 import { EmptyState } from "../../components/ui/EmptyState";
 import { SkeletonCard } from "../../components/ui/Skeleton";
-import { StatusBadge, type StatusTone } from "../../components/ui/StatusBadge";
+import {
+  StatusBadge,
+  type StatusBadgeVariant,
+  type StatusTone,
+} from "../../components/ui/StatusBadge";
 import { useToast } from "../../components/ui/ToastProvider";
+import { AnimatedNumber, PrecisionFade, SPRING_SNAPPY } from "../../lib/motion";
 import {
   ApiError,
   downloadFeedbackCurationExport,
@@ -89,23 +104,32 @@ const STATUS_PRIORITY: Record<ReferralStatus, number> = {
 
 const REFERRAL_STATUS_META: Record<
   ReferralStatus,
-  { label: string; tone: StatusTone; priorityCue?: string; priorityTone?: StatusTone }
+  {
+    label: string;
+    tone: StatusTone;
+    variant: StatusBadgeVariant;
+    priorityCue?: string;
+    priorityTone?: StatusTone;
+  }
 > = {
   referred: {
     label: "Chờ xử lý",
     tone: "warn",
+    variant: "hold",
     priorityCue: "Cần xử lý",
     priorityTone: "warn",
   },
   owner_responded: {
     label: "Chủ chính sách đã phản hồi",
     tone: "crit",
+    variant: "owner_reviewed",
     priorityCue: "Chờ xác nhận đóng",
     priorityTone: "crit",
   },
   closed: {
     label: "Đã đóng",
     tone: "ok",
+    variant: "effective",
   },
 };
 
@@ -116,13 +140,47 @@ const STATUS_FILTER_LABEL: Record<StatusFilter, string> = {
   closed: "Đã đóng",
 };
 
-const FEEDBACK_REASON_META: Record<FeedbackReason, { label: string; tone: StatusTone }> = {
-  missing_source: { label: "Thiếu nguồn căn cứ", tone: "warn" },
-  outdated_rule: { label: "Quy định đã cũ", tone: "err" },
-  wrong_scope: { label: "Sai phạm vi áp dụng", tone: "crit" },
-  missing_exception: { label: "Thiếu trường hợp ngoại lệ", tone: "crit" },
-  rejected: { label: "Không phù hợp / Từ chối", tone: "err" },
+const VALID_REFERRAL_STATUS_FILTERS = new Set<StatusFilter>(STATUS_FILTERS);
+
+function parseTabFromUrl(raw: string | null): TabKey {
+  return raw === "feedback" ? "feedback" : "referrals";
+}
+
+function parseStatusFromUrl(raw: string | null): StatusFilter {
+  return raw && VALID_REFERRAL_STATUS_FILTERS.has(raw as StatusFilter)
+    ? (raw as StatusFilter)
+    : "all";
+}
+
+/** Exact 5 standardized KNW-07 feedback categories with distinct semantic tokens. */
+const FEEDBACK_REASON_META: Record<
+  FeedbackReason,
+  { label: string; tone: StatusTone; variant: StatusBadgeVariant }
+> = {
+  missing_source: { label: "Thiếu nguồn", tone: "warn", variant: "hold" },
+  outdated_rule: { label: "Quy định lỗi thời", tone: "err", variant: "withdrawn" },
+  wrong_scope: { label: "Sai phạm vi", tone: "crit", variant: "conflict" },
+  missing_exception: { label: "Bỏ sót ngoại lệ", tone: "crit", variant: "scheduled" },
+  rejected: { label: "Từ chối/không dùng được", tone: "neutral", variant: "draft" },
 };
+
+function feedbackVariantColors(variant?: StatusBadgeVariant) {
+  if (!variant) {
+    return {
+      bg: "var(--ckpa-accent-soft)",
+      fg: "var(--ckpa-accent-text)",
+      border: "var(--ckpa-accent-border)",
+      dot: "var(--ckpa-accent)",
+    };
+  }
+  const tokenKey = variant === "owner_reviewed" ? "owner-reviewed" : variant;
+  return {
+    bg: `var(--ckpa-status-${tokenKey}-bg)`,
+    fg: `var(--ckpa-status-${tokenKey}-fg)`,
+    border: `var(--ckpa-status-${tokenKey}-border)`,
+    dot: `var(--ckpa-status-${tokenKey}-fg)`,
+  };
+}
 
 const POLICY_FAMILY_LABEL: Record<PolicyFamily, string> = {
   commercial_quoting_approval: "Báo giá & Phê duyệt thương mại",
@@ -187,19 +245,23 @@ function ReferralsWorkspaceContent() {
   const router = useRouter();
   const pathname = usePathname();
   const searchParams = useSearchParams();
+  const prefersReducedMotion = useReducedMotion();
   const deepLinkedId = searchParams.get("id")?.trim() || null;
+  const urlAction = searchParams.get("action");
+  const urlTab = parseTabFromUrl(searchParams.get("tab"));
+  const urlStatus = parseStatusFromUrl(searchParams.get("status"));
 
   const [profile, setProfile] = useState<UserProfile | null>(null);
   const [authReady, setAuthReady] = useState(false);
-  const [activeTab, setActiveTab] = useState<TabKey>("referrals");
+  const [activeTab, setActiveTab] = useState<TabKey>(() => (deepLinkedId ? "referrals" : urlTab));
 
   // Server-side referral filters
-  const [statusFilter, setStatusFilter] = useState<StatusFilter>("all");
+  const [statusFilter, setStatusFilter] = useState<StatusFilter>(() => urlStatus);
   const [taskIdInput, setTaskIdInput] = useState("");
   const [appliedTaskId, setAppliedTaskId] = useState("");
 
   // Dialog & Drawer state
-  const [createDialogOpen, setCreateDialogOpen] = useState(false);
+  const [createDialogOpen, setCreateDialogOpen] = useState(() => urlAction === "create");
   const [selectedReferralId, setSelectedReferralId] = useState<string | null>(deepLinkedId);
   const [expandedUpdateId, setExpandedUpdateId] = useState<string | null>(null);
 
@@ -222,6 +284,44 @@ function ReferralsWorkspaceContent() {
   const [feedbackForm, setFeedbackForm] = useState(INITIAL_FEEDBACK);
 
   const requestSeqRef = useRef(0);
+  const tabListWrapRef = useRef<HTMLDivElement | null>(null);
+
+  const updateReferralsUrl = useCallback(
+    (patch: Record<string, string | null>) => {
+      const params = new URLSearchParams(searchParams.toString());
+      for (const [key, val] of Object.entries(patch)) {
+        if (val == null || val === "") {
+          params.delete(key);
+        } else {
+          params.set(key, val);
+        }
+      }
+      const qs = params.toString();
+      router.replace(qs ? `${pathname}?${qs}` : pathname, { scroll: false });
+    },
+    [pathname, router, searchParams]
+  );
+
+  // Ensure any Astryx TabList horizontal scroll button has an accessible name & >=28px target.
+  useEffect(() => {
+    const container = tabListWrapRef.current;
+    if (!container) return;
+    const labelScrollButtons = () => {
+      const buttons = container.querySelectorAll("button.astryx-tab-scroll-button");
+      buttons.forEach((btn, idx) => {
+        const el = btn as HTMLButtonElement;
+        if (!el.getAttribute("aria-label")) {
+          el.setAttribute("aria-label", idx === 0 ? "Cuộn tab sang trái" : "Cuộn tab sang phải");
+        }
+        el.style.minWidth = "28px";
+        el.style.minHeight = "28px";
+      });
+    };
+    labelScrollButtons();
+    const observer = new MutationObserver(labelScrollButtons);
+    observer.observe(container, { childList: true, subtree: true });
+    return () => observer.disconnect();
+  }, []);
 
   useEffect(() => {
     const syncProfile = () => {
@@ -236,8 +336,20 @@ function ReferralsWorkspaceContent() {
     setSelectedReferralId(deepLinkedId);
     if (deepLinkedId) {
       setActiveTab("referrals");
+    } else {
+      setActiveTab(urlTab);
     }
-  }, [deepLinkedId]);
+  }, [deepLinkedId, urlTab]);
+
+  useEffect(() => {
+    setStatusFilter(urlStatus);
+  }, [urlStatus]);
+
+  useEffect(() => {
+    if (urlAction === "create") {
+      setCreateDialogOpen(true);
+    }
+  }, [urlAction]);
 
   const isReferralHandler = Boolean(
     profile?.roles.some((role) => REFERRAL_HANDLER_ROLES.has(role))
@@ -246,34 +358,51 @@ function ReferralsWorkspaceContent() {
     profile?.roles.some((role) => FEEDBACK_QUEUE_ROLES.has(role))
   );
 
-  const syncReferralIdQuery = useCallback(
-    (id: string | null) => {
-      const params = new URLSearchParams(searchParams.toString());
-      if (id) {
-        params.set("id", id);
-      } else {
-        params.delete("id");
-      }
-      const qs = params.toString();
-      router.replace(qs ? `${pathname}?${qs}` : pathname, { scroll: false });
+  const handleTabChange = useCallback(
+    (nextTab: TabKey) => {
+      setActiveTab(nextTab);
+      updateReferralsUrl({
+        tab: nextTab === "referrals" ? null : nextTab,
+        id: nextTab === "referrals" ? deepLinkedId : null,
+      });
     },
-    [pathname, router, searchParams]
+    [deepLinkedId, updateReferralsUrl]
+  );
+
+  const handleStatusFilterChange = useCallback(
+    (nextStatus: StatusFilter) => {
+      setStatusFilter(nextStatus);
+      updateReferralsUrl({
+        status: nextStatus === "all" ? null : nextStatus,
+      });
+    },
+    [updateReferralsUrl]
+  );
+
+  const handleCreateDialogOpenChange = useCallback(
+    (nextOpen: boolean) => {
+      setCreateDialogOpen(nextOpen);
+      if (!nextOpen && urlAction === "create") {
+        updateReferralsUrl({ action: null });
+      }
+    },
+    [updateReferralsUrl, urlAction]
   );
 
   const openReferralDetail = useCallback(
     (id: string) => {
       setSelectedReferralId(id);
-      syncReferralIdQuery(id);
+      updateReferralsUrl({ id, tab: null });
     },
-    [syncReferralIdQuery]
+    [updateReferralsUrl]
   );
 
   const closeReferralDetail = useCallback(() => {
     setSelectedReferralId(null);
     if (deepLinkedId) {
-      syncReferralIdQuery(null);
+      updateReferralsUrl({ id: null });
     }
-  }, [deepLinkedId, syncReferralIdQuery]);
+  }, [deepLinkedId, updateReferralsUrl]);
 
   const loadTab = useCallback(
     async (
@@ -358,6 +487,7 @@ function ReferralsWorkspaceContent() {
     setStatusFilter("all");
     setTaskIdInput("");
     setAppliedTaskId("");
+    updateReferralsUrl({ status: null });
   }
 
   function getReferralDraft(
@@ -522,8 +652,8 @@ function ReferralsWorkspaceContent() {
             <VStack gap={1}>
               <Heading level={1}>Chuyển xử lý &amp; Phản hồi</Heading>
               <Text as="p" type="supporting" color="secondary">
-                Hàng đợi chuyển xử lý 3 trạng thái (KNW 05), leo thang Phụ lục B (SC-01..SC-09) và
-                tuyển chọn phản hồi nội bộ (KNW 07).
+                Theo dõi 3 bước nội bộ (KNW-05), leo thang Phụ lục B và hàng đợi phản hồi 5 nhóm
+                (KNW-07). Không gửi thông điệp ra ngoài hay tạo tác vụ CRM.
               </Text>
             </VStack>
 
@@ -546,24 +676,27 @@ function ReferralsWorkspaceContent() {
             </HStack>
           </HStack>
 
-          <TabList
-            value={activeTab}
-            onChange={(val) => setActiveTab(val as TabKey)}
-            role="tablist"
-            aria-label="Danh mục chuyển xử lý và phản hồi"
-            hasDivider
-          >
-            <Tab
-              value="referrals"
-              panelId="panel-referrals"
-              label={`Phiếu chuyển xử lý (${referrals.length})`}
-            />
-            <Tab
-              value="feedback"
-              panelId="panel-feedback"
-              label="Hàng đợi phản hồi & Chủ đề chưa trả lời"
-            />
-          </TabList>
+          <div ref={tabListWrapRef} style={{ maxWidth: "100%", overflow: "hidden" }}>
+            <TabList
+              value={activeTab}
+              onChange={(val) => handleTabChange(val as TabKey)}
+              role="tablist"
+              size="sm"
+              aria-label="Danh mục chuyển xử lý và phản hồi"
+              hasDivider
+            >
+              <Tab
+                value="referrals"
+                panelId="panel-referrals"
+                label={`Phiếu chuyển xử lý (${referrals.length})`}
+              />
+              <Tab
+                value="feedback"
+                panelId="panel-feedback"
+                label="Hàng đợi phản hồi"
+              />
+            </TabList>
+          </div>
         </VStack>
       </Card>
 
@@ -589,7 +722,7 @@ function ReferralsWorkspaceContent() {
                 role="group"
                 aria-label="Lọc phiếu theo trạng thái"
                 wrap="wrap"
-                gap={1.5}
+                gap={2}
                 align="center"
               >
                 {STATUS_FILTERS.map((status) => (
@@ -598,23 +731,30 @@ function ReferralsWorkspaceContent() {
                     size="sm"
                     label={STATUS_FILTER_LABEL[status]}
                     isPressed={statusFilter === status}
-                    onPressedChange={() => setStatusFilter(status)}
+                    onPressedChange={() => handleStatusFilterChange(status)}
                   />
                 ))}
               </HStack>
 
-              <HStack as="form" align="center" gap={1.5} onSubmit={handleApplyTaskIdFilter}>
+              <HStack
+                as="form"
+                align="center"
+                wrap="wrap"
+                gap={2}
+                onSubmit={handleApplyTaskIdFilter}
+              >
                 <TextInput
                   label="Lọc theo mã yêu cầu (task_id)"
                   isLabelHidden
                   size="sm"
-                  placeholder="Lọc mã yêu cầu (task_id)..."
+                  placeholder="Lọc mã yêu cầu..."
                   value={taskIdInput}
                   onChange={(val) => setTaskIdInput(val.slice(0, 64))}
+                  containerStyle={{ flex: "1 1 160px", maxWidth: "100%" }}
                 />
                 <IconButton
                   type="submit"
-                  icon={<Icon icon="search" />}
+                  icon={<Icon icon={SearchIcon} />}
                   label="Áp dụng bộ lọc mã yêu cầu"
                   tooltip="Tìm theo mã yêu cầu trên máy chủ"
                   variant="secondary"
@@ -623,7 +763,7 @@ function ReferralsWorkspaceContent() {
                 />
                 {hasActiveReferralFilters && (
                   <IconButton
-                    icon={<Icon icon="close" />}
+                    icon={<Icon icon={XIcon} />}
                     label="Xóa toàn bộ bộ lọc"
                     tooltip="Xóa bộ lọc trạng thái & mã yêu cầu"
                     variant="ghost"
@@ -666,6 +806,7 @@ function ReferralsWorkspaceContent() {
                 const statusMeta = REFERRAL_STATUS_META[ref.status] ?? {
                   label: ref.status,
                   tone: "neutral" as StatusTone,
+                  variant: "draft" as StatusBadgeVariant,
                 };
                 const isUpdating = updatingReferralId === ref.id;
                 const canUpdateThis =
@@ -687,61 +828,70 @@ function ReferralsWorkspaceContent() {
                     : [{ value: "closed", label: "Đã đóng" }];
 
                 return (
-                  <Card key={ref.id} padding={4} aria-busy={isUpdating || undefined}>
-                    <VStack as="article" gap={2}>
-                      <HStack justify="between" align="center" wrap="wrap" gap={2}>
-                        <HStack align="center" wrap="wrap" gap={1.5}>
-                          <Code>{ref.id}</Code>
-                          <Token
-                            label={POLICY_FAMILY_LABEL[ref.policy_family] ?? ref.policy_family}
-                            size="sm"
-                          />
-                          {ref.hold_reason && (
-                            <Token label={normalizeVi(ref.hold_reason)} size="sm" />
-                          )}
-                          <StatusBadge tone={statusMeta.tone} label={statusMeta.label} />
-                        </HStack>
-
-                        <HStack align="center" gap={1}>
-                          {canUpdateThis && (
-                            <IconButton
-                              icon={<Icon icon={EditIcon} />}
-                              label={`Cập nhật trạng thái phiếu ${ref.id}`}
-                              tooltip={
-                                isUpdateOpen ? "Ẩn biểu mẫu cập nhật" : "Phản hồi / Đóng phiếu"
-                              }
-                              variant={isUpdateOpen ? "secondary" : "ghost"}
+                  <PrecisionFade key={ref.id} y={8} duration={0.28}>
+                    <Card padding={4} aria-busy={isUpdating || undefined}>
+                      <VStack as="article" gap={3}>
+                        <HStack justify="between" align="center" wrap="wrap" gap={2}>
+                          <HStack align="center" wrap="wrap" gap={2}>
+                            <Code>{ref.id}</Code>
+                            <Token
+                              label={POLICY_FAMILY_LABEL[ref.policy_family] ?? ref.policy_family}
                               size="sm"
-                              onClick={() =>
-                                setExpandedUpdateId((curr) => (curr === ref.id ? null : ref.id))
-                              }
                             />
-                          )}
-                          <IconButton
-                            icon={<Icon icon="externalLink" />}
-                            label={`Xem chi tiết phiếu ${ref.id}`}
-                            tooltip="Mở ngăn chi tiết phiếu"
-                            variant="ghost"
-                            size="sm"
-                            onClick={() => openReferralDetail(ref.id)}
-                          />
+                            {ref.hold_reason && (
+                              <Token label={normalizeVi(ref.hold_reason)} size="sm" />
+                            )}
+                            <StatusBadge
+                              variant={statusMeta.variant}
+                              tone={statusMeta.tone}
+                              label={statusMeta.label}
+                            />
+                          </HStack>
+
+                          <HStack align="center" gap={2}>
+                            {canUpdateThis && (
+                              <IconButton
+                                icon={<Icon icon={EditIcon} />}
+                                label={`Cập nhật trạng thái phiếu ${ref.id}`}
+                                tooltip={
+                                  isUpdateOpen ? "Ẩn biểu mẫu cập nhật" : "Phản hồi / Đóng phiếu"
+                                }
+                                variant={isUpdateOpen ? "secondary" : "ghost"}
+                                size="sm"
+                                onClick={() =>
+                                  setExpandedUpdateId((curr) => (curr === ref.id ? null : ref.id))
+                                }
+                              />
+                            )}
+                            <IconButton
+                              icon={<Icon icon={ExternalLinkIcon} />}
+                              label={`Xem chi tiết phiếu ${ref.id}`}
+                              tooltip="Mở ngăn chi tiết phiếu"
+                              variant="ghost"
+                              size="sm"
+                              onClick={() => openReferralDetail(ref.id)}
+                            />
+                          </HStack>
                         </HStack>
-                      </HStack>
 
-                      <Text as="p">{normalizeVi(ref.question_summary)}</Text>
+                        <Text as="p">{normalizeVi(ref.question_summary)}</Text>
 
-                      <HStack align="center" wrap="wrap" gap={2}>
-                        <Text type="supporting" color="secondary">
-                          {formatOwnerLabel(ref.target_owner)}
-                        </Text>
-                        <Text type="supporting" color="secondary">
-                          ·
-                        </Text>
-                        <Code color="secondary">{ref.task_id}</Code>
-                        <Text type="supporting" color="secondary">
-                          · {formatVnDateTime(ref.created_at)}
-                        </Text>
-                      </HStack>
+                        <ReferralLifecycleTracker referral={ref} compact />
+
+                        <HStack align="center" wrap="wrap" gap={2}>
+                          <Text type="supporting" color="secondary">
+                            {formatOwnerLabel(ref.target_owner)}
+                          </Text>
+                          <Text type="supporting" color="secondary">
+                            ·
+                          </Text>
+                          <Code color="secondary">{ref.task_id}</Code>
+                          <span className="tabular-nums">
+                            <Text type="supporting" color="secondary">
+                              · {formatVnDateTime(ref.created_at)}
+                            </Text>
+                          </span>
+                        </HStack>
 
                       {ref.owner_response && (
                         <Card variant="muted" padding={3}>
@@ -851,6 +1001,7 @@ function ReferralsWorkspaceContent() {
                       )}
                     </VStack>
                   </Card>
+                  </PrecisionFade>
                 );
               })}
             </VStack>
@@ -865,7 +1016,7 @@ function ReferralsWorkspaceContent() {
               <Grid columns={{ minWidth: 190 }} gap={3}>
                 <TextInput
                   label="Mã yêu cầu"
-                  placeholder="Ví dụ: TASK-2026-001"
+                  placeholder="VD: TASK-2026-001"
                   isRequired
                   value={feedbackForm.task_id}
                   onChange={(val) =>
@@ -889,7 +1040,7 @@ function ReferralsWorkspaceContent() {
 
               <TextArea
                 label="Nội dung phản hồi"
-                placeholder="Mô tả điểm cần bổ sung hoặc điều chỉnh (không nhập thông tin cá nhân khách hàng)"
+                placeholder="Mô tả điểm cần điều chỉnh (không nhập PII)"
                 isRequired
                 maxLength={2000}
                 rows={3}
@@ -900,7 +1051,7 @@ function ReferralsWorkspaceContent() {
               <TextInput
                 label="Chủ đề chưa trả lời"
                 isOptional
-                placeholder="Ghi tên chủ đề nếu hệ thống chưa có tài liệu hướng dẫn"
+                placeholder="VD: chiết khấu thanh toán sớm"
                 value={feedbackForm.unanswered_topic}
                 onChange={(val) =>
                   setFeedbackForm((current) => ({
@@ -949,7 +1100,9 @@ function ReferralsWorkspaceContent() {
               <VStack as="section" gap={3}>
                 <HStack justify="between" align="center" wrap="wrap" gap={2}>
                   <Heading level={2}>
-                    Hàng đợi phản hồi chờ rà soát ({candidates.length})
+                    Hàng đợi phản hồi chờ rà soát (
+                    <AnimatedNumber value={candidates.length} />
+                    )
                   </Heading>
 
                   <HStack align="center" wrap="wrap" gap={2}>
@@ -976,6 +1129,91 @@ function ReferralsWorkspaceContent() {
                   </HStack>
                 </HStack>
 
+                <HStack
+                  role="group"
+                  aria-label="Phân loại 5 nhóm phản hồi KNW-07"
+                  data-testid="feedback-category-chips"
+                  wrap="wrap"
+                  gap={2}
+                  align="center"
+                >
+                  {(
+                    [
+                      { key: "all" as FeedbackReasonFilter, label: "Tất cả", variant: undefined },
+                      ...(Object.entries(FEEDBACK_REASON_META) as Array<
+                        [FeedbackReason, { label: string; tone: StatusTone; variant: StatusBadgeVariant }]
+                      >).map(([key, meta]) => ({
+                        key: key as FeedbackReasonFilter,
+                        label: meta.label,
+                        variant: meta.variant,
+                      })),
+                    ]
+                  ).map((chip) => {
+                    const isActive = feedbackReasonFilter === chip.key;
+                    const palette = feedbackVariantColors(chip.variant);
+                    return (
+                      <button
+                        key={chip.key}
+                        type="button"
+                        aria-pressed={isActive}
+                        onClick={() =>
+                          setFeedbackReasonFilter(isActive && chip.key !== "all" ? "all" : chip.key)
+                        }
+                        style={{
+                          position: "relative",
+                          display: "inline-flex",
+                          alignItems: "center",
+                          gap: 6,
+                          minHeight: 32,
+                          padding: "5px 11px",
+                          borderRadius: 999,
+                          border: `1px solid ${isActive ? palette.border : "var(--ckpa-border-hairline)"}`,
+                          backgroundColor: "transparent",
+                          color: isActive ? palette.fg : "var(--ckpa-text-secondary)",
+                          fontFamily: "var(--ckpa-font-sans)",
+                          fontSize: 12,
+                          fontWeight: isActive ? 600 : 500,
+                          lineHeight: "16px",
+                          cursor: "pointer",
+                          whiteSpace: "nowrap",
+                        }}
+                      >
+                        {isActive && (
+                          <motion.span
+                            layoutId="feedback-reason-active-pill"
+                            aria-hidden="true"
+                            transition={
+                              prefersReducedMotion ? { duration: 0.01 } : SPRING_SNAPPY
+                            }
+                            style={{
+                              position: "absolute",
+                              inset: 0,
+                              borderRadius: 999,
+                              backgroundColor: palette.bg,
+                              zIndex: 0,
+                            }}
+                          />
+                        )}
+                        {chip.variant && (
+                          <span
+                            aria-hidden="true"
+                            style={{
+                              position: "relative",
+                              zIndex: 1,
+                              width: 7,
+                              height: 7,
+                              borderRadius: "50%",
+                              backgroundColor: palette.dot,
+                              flexShrink: 0,
+                            }}
+                          />
+                        )}
+                        <span style={{ position: "relative", zIndex: 1 }}>{chip.label}</span>
+                      </button>
+                    );
+                  })}
+                </HStack>
+
                 {loading && candidates.length === 0 ? (
                   <VStack gap={3}>
                     <SkeletonCard lines={3} label="Đang tải hàng đợi phản hồi" />
@@ -986,7 +1224,7 @@ function ReferralsWorkspaceContent() {
                     <EmptyState
                       icon="document"
                       title="Chưa có phản hồi chờ rà soát"
-                      description="Các góp ý về thiếu nguồn căn cứ, quy định đã cũ hoặc trường hợp ngoại lệ sẽ hiển thị tại đây để bộ phận quản trị tri thức kiểm tra."
+                      description="Các góp ý về thiếu nguồn, quy định lỗi thời, sai phạm vi, bỏ sót ngoại lệ hoặc từ chối/không dùng được sẽ hiển thị tại đây."
                     />
                   </Card>
                 ) : (
@@ -995,37 +1233,46 @@ function ReferralsWorkspaceContent() {
                       const reasonMeta = FEEDBACK_REASON_META[item.reason] ?? {
                         label: item.reason,
                         tone: "neutral" as StatusTone,
+                        variant: "draft" as StatusBadgeVariant,
                       };
                       return (
-                        <Card key={item.id} padding={4}>
-                          <VStack as="article" gap={2}>
-                            <HStack justify="between" align="center" wrap="wrap" gap={2}>
-                              <HStack align="center" wrap="wrap" gap={1.5}>
-                                <Code>{item.id}</Code>
-                                <Token
-                                  label={
-                                    CANDIDATE_STATUS_LABEL[item.candidate_status] ??
-                                    item.candidate_status
-                                  }
-                                  size="sm"
+                        <PrecisionFade key={item.id} y={6} duration={0.24}>
+                          <Card padding={4}>
+                            <VStack as="article" gap={2}>
+                              <HStack justify="between" align="center" wrap="wrap" gap={2}>
+                                <HStack align="center" wrap="wrap" gap={2}>
+                                  <Code>{item.id}</Code>
+                                  <Token
+                                    label={
+                                      CANDIDATE_STATUS_LABEL[item.candidate_status] ??
+                                      item.candidate_status
+                                    }
+                                    size="sm"
+                                  />
+                                </HStack>
+                                <StatusBadge
+                                  variant={reasonMeta.variant}
+                                  tone={reasonMeta.tone}
+                                  label={reasonMeta.label}
                                 />
                               </HStack>
-                              <StatusBadge tone={reasonMeta.tone} label={reasonMeta.label} />
-                            </HStack>
 
-                            <Text as="p">{normalizeVi(item.comment)}</Text>
+                              <Text as="p">{normalizeVi(item.comment)}</Text>
 
-                            <HStack align="center" wrap="wrap" gap={2}>
-                              <Code color="secondary">{item.task_id}</Code>
-                              <Text type="supporting" color="secondary">
-                                · {item.reporter_id} · {formatVnDateTime(item.created_at)}
-                              </Text>
-                              {item.unanswered_topic && (
-                                <Token label={normalizeVi(item.unanswered_topic)} size="sm" />
-                              )}
-                            </HStack>
-                          </VStack>
-                        </Card>
+                              <HStack align="center" wrap="wrap" gap={2}>
+                                <Code color="secondary">{item.task_id}</Code>
+                                <span className="tabular-nums">
+                                  <Text type="supporting" color="secondary">
+                                    · {item.reporter_id} · {formatVnDateTime(item.created_at)}
+                                  </Text>
+                                </span>
+                                {item.unanswered_topic && (
+                                  <Token label={normalizeVi(item.unanswered_topic)} size="sm" />
+                                )}
+                              </HStack>
+                            </VStack>
+                          </Card>
+                        </PrecisionFade>
                       );
                     })}
                   </VStack>
@@ -1071,7 +1318,7 @@ function ReferralsWorkspaceContent() {
 
       <ReferralCreateDialog
         isOpen={createDialogOpen}
-        onOpenChange={setCreateDialogOpen}
+        onOpenChange={handleCreateDialogOpenChange}
         onCreated={(created, summaryMessage) => {
           if (created) {
             setReferrals((current) => [
