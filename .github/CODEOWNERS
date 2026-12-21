@@ -1,0 +1,47 @@
+# SongNhat SCRM (CKPA) Build Repository — Role-Based Code Ownership (RFP Mục 11 / SoD)
+#
+# Supplier Team:
+#   [S1] Hoàng Tiến        (@ho4ngTien)        — Tech Lead / Architect
+#   [S2] Trần Quốc Hưng    (@hungtran-icloud)  — Integration / ETL / Worker
+#   [S3] Phạm Lương Yến Nhi (@nhiply)          — Retrieval / AI / App / Frontend
+#   [S4] Phạm Quý Hải      (@quyhai-icloud)    — Independent Quality Lead (SoD: 0% prod code ownership)
+#   [S5] Nguyễn Ngọc Duy   (@nnduy-tech)       — Ops / Infra / Security / DR
+# Purchaser Sync:
+#   [P3] Trần Chí Kha      (@TranChiKha0395)   — Knowledge & Data Steward (CSV Corpus sync)
+
+# Default fallback
+*                                   @ho4ngTien
+
+# Governance, Specs & Documentation [S1]
+/.github/                           @ho4ngTien
+/.github/workflows/                 @ho4ngTien @nnduy-tech
+/docs/                              @ho4ngTien
+/specs/                             @ho4ngTien
+
+# Data Ingestion, Policy, Migrations & Worker [S2]
+/backend/src/modules/knowledge/     @hungtran-icloud @ho4ngTien
+/backend/src/modules/policy/        @hungtran-icloud @ho4ngTien
+/backend/alembic/                   @hungtran-icloud @ho4ngTien
+/worker/                            @hungtran-icloud @ho4ngTien
+
+# Retrieval, AI Gateway, Answer Workspace, Prompts & Frontend [S3]
+/backend/src/ai_gateway/            @nhiply @ho4ngTien
+/backend/src/modules/answer/        @nhiply @ho4ngTien
+/backend/src/modules/collaboration/ @nhiply @ho4ngTien
+/prompts/                           @nhiply @ho4ngTien
+/frontend/                          @nhiply @ho4ngTien
+
+# Identity, Audit, Infrastructure, Ops & Evidence [S5]
+/backend/src/modules/identity/      @nnduy-tech @ho4ngTien
+/backend/src/modules/audit/         @nnduy-tech @ho4ngTien
+/infra/                             @nnduy-tech @ho4ngTien
+/ops/                               @nnduy-tech @ho4ngTien
+/docker-compose*.yml                @nnduy-tech @ho4ngTien
+
+# Synced Clean Corpus & CSV Templates [P3 + S2]
+/data/g1/                           @TranChiKha0395 @hungtran-icloud @ho4ngTien
+/data/templates/                    @TranChiKha0395 @hungtran-icloud @ho4ngTien
+
+# Independent Evaluation Fixtures & Eval Tests [S4 — SoD isolated from prod code]
+/data/eval/                         @quyhai-icloud @ho4ngTien
+/backend/tests/eval/                @quyhai-icloud @ho4ngTien
