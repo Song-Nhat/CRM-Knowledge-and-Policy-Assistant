@@ -769,12 +769,20 @@ def main() -> int:
     parser.add_argument(
         "--json-out",
         type=Path,
-        default=_BACKEND_DIR / "tests" / "ops" / "CKPA-114_OPS06_OPS08_Readiness_Log.json",
+        default=_REPO_ROOT
+        / "ops"
+        / "evidence"
+        / "pre-g3-benchmarks"
+        / "CKPA-114_OPS06_OPS08_Readiness_Log.json",
     )
     parser.add_argument(
         "--md-out",
         type=Path,
-        default=_BACKEND_DIR / "tests" / "ops" / "CKPA-114_OPS06_OPS08_Pre_G3_Readiness_Report.md",
+        default=_REPO_ROOT
+        / "ops"
+        / "evidence"
+        / "pre-g3-benchmarks"
+        / "CKPA-114_OPS06_OPS08_Pre_G3_Readiness_Report.md",
     )
     args = parser.parse_args()
     summary = run_readiness_check(
