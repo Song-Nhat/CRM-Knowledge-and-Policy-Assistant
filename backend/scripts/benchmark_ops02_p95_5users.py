@@ -1098,12 +1098,20 @@ def main() -> int:
     parser.add_argument(
         "--json-out",
         type=Path,
-        default=_BACKEND_DIR / "tests" / "ops" / "CKPA-99_OPS02_Benchmark_Log.json",
+        default=_BACKEND_DIR.parent
+        / "ops"
+        / "evidence"
+        / "pre-g3-benchmarks"
+        / "CKPA-99_OPS02_Benchmark_Log.json",
     )
     parser.add_argument(
         "--md-out",
         type=Path,
-        default=_BACKEND_DIR / "tests" / "ops" / "CKPA-99_OPS02_Benchmark_p95_5Users_Report.md",
+        default=_BACKEND_DIR.parent
+        / "ops"
+        / "evidence"
+        / "pre-g3-benchmarks"
+        / "CKPA-99_OPS02_Benchmark_p95_5Users_Report.md",
     )
     args = parser.parse_args()
     summary = run_benchmark(
