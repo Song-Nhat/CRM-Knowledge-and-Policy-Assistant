@@ -1,0 +1,16 @@
+check_id,category,item_name,owner_role,status,verified_value_or_evidence,blocking_for_ckpa133_done
+ENTRY-01A,Entry Gate,Close Gate G2 (CKPA-119 / CKPA-120 / CKPA-183),P1 + S1,PASS,"CKPA-119 Done (Purchaser PR #114/#115 a526f06), CKPA-120 Done (P1 APPROVED), CKPA-183 Done (#108 CLOSED), tag v0.3.0-g2-supervised @ 05afd7ca",FALSE
+ENTRY-01B,Entry Gate,Pre-G3 CKPA-184 Live OPS 02 Benchmark (5 CCU x 100 req),S5 + S1,PASS,"CKPA-184 Done (PR #118 @ 542f09b, CI 13/13 PASS): p95=6.755s <= 25s, max=7.010s, failures=0, throttling=0, max_in=4519<=6000, max_out=529<=900, 0 Sealed",FALSE
+ENTRY-01C,Entry Gate,Code Freeze & Base Scope M Invariants (O1=False),S1 + S5,PASS,"Live VM https://20.46.119.178.sslip.io @ 542f09b (7/7 containers healthy); ENABLE_O1_CONTEXT_IMPORT=false, LLM_ALLOW_TRAINING=false, ZDR=true; allowed branches ops/verify/policy/data/sec/docs only",FALSE
+ENTRY-02-S1,Waiver Signature,Waiver CKPA-G3-WAIVER-2026-12-18 v2.2 (20 Sessions) — S1,S1,SIGNED_BY_S1,"Hoang Tien signed 2026-12-18, re-confirmed v2.2 2026-12-19",FALSE
+ENTRY-02-P1,Waiver Signature,Waiver CKPA-G3-WAIVER-2026-12-18 v2.2 (20 Sessions) — P1,P1,PENDING_SIGNATURE,"Van My Van — pending formal signature on CKPA-133",TRUE
+ENTRY-02-P5,Waiver Signature,Waiver CKPA-G3-WAIVER-2026-12-18 v2.2 (20 Sessions) — P5,P5,PENDING_SIGNATURE,"Nguyen Anh Khoa — pending formal signature on CKPA-133",TRUE
+ENTRY-02-S4,Waiver Signature,Waiver CKPA-G3-WAIVER-2026-12-18 v2.2 (20 Sessions) — S4,S4,PENDING_SIGNATURE,"Pham Quy Hai — both CKPA-124 reservations resolved in v2.2; pending signature",TRUE
+ENTRY-03-REP1,5 Rep Users,"SN-USR-01 / p4-tra-my — Ngo Thi Tra My ([P4], reader)",P4,LOCKED_VERIFIED,"100% Purchaser (Is_Supplier_Staff=FALSE), CKPA-113 signed, All POL-001/002/003",FALSE
+ENTRY-03-REP2,5 Rep Users,"SN-USR-02 / p1-my-van — Van My Van ([P1], policy_owner+reader)",P1,LOCKED_VERIFIED,"100% Purchaser (Is_Supplier_Staff=FALSE), CKPA-113 signed (#10509), All POL-001/002/003",FALSE
+ENTRY-03-REP3,5 Rep Users,"SN-USR-03 / p2-huu-tai — Truong Dinh Huu Tai ([P2], policy_owner)",P2,LOCKED_VERIFIED,"100% Purchaser (Is_Supplier_Staff=FALSE), CKPA-113 signed (#10513), POL-001/002",FALSE
+ENTRY-03-REP4,5 Rep Users,"SN-USR-04 / p3-chi-kha — Tran Chi Kha ([P3], steward)",P3,LOCKED_VERIFIED,"100% Purchaser (Is_Supplier_Staff=FALSE), CKPA-113 signed (#10503), All POL-001/002/003",FALSE
+ENTRY-03-REP5,5 Rep Users,"SN-USR-05 / p5-anh-khoa — Nguyen Anh Khoa ([P5], administrator+privacy_security_owner)",P5,LOCKED_VERIFIED,"100% Purchaser (Is_Supplier_Staff=FALSE), CKPA-113 signed, All POL-001/002/003",FALSE
+ENTRY-03-OPS,Readiness & Infra,CKPA-114 Live HTTP Readiness + pgvector 90/90 + OPS 06/07 Timers,S5 + S1,PASS,"CKPA-114 3/3 PASS (0.189s); 90/90 active passages pgvector indexed; ONNX prewarm ok; ckpa-ops06-probe.timer (60s) & ckpa-ops07-backup.timer (35d, 668K dump) active",FALSE
+ANNEX-E-FRAME,DEL 03 / Annex E,N & Actual Cost Tracking + Annex E 3-Year Value Case Template,S1,PASS,"Parameters locked (150k/h, 3m, 3m ramp-up 21/36, 458, 1240, 3.68m, 64.8M ceiling, Capacity vs Cash, 0 VND prohibited benefits); P3 Day 1 2.50h linked from CKPA-129",FALSE
+P01-SIGN-P1,P01 Activation,P1 Co-sign Pilot P01 Activation Minutes,P1,PENDING_SIGNATURE,"Pending [P1] Van My Van co-signature on P01 activation minutes to transition CKPA-133 -> Done",TRUE

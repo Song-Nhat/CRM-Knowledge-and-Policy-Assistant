@@ -1,0 +1,111 @@
+{
+  "ticket": "CKPA-186",
+  "related_ticket": "CKPA-125",
+  "control_id": "SEC07-02",
+  "rfp_reference": "OPS 05 / SEC 07 / SEC 08",
+  "target_url": "<LIVE_PILOT_VM_URL>",
+  "app_env": "isolated-test",
+  "cache_key": "ckpa:emergency_disable",
+  "redis_diagnostics": {
+    "redis_url_set": true,
+    "redis_ping": true,
+    "key_exists_before_fix": 0,
+    "key_value_before_fix": null,
+    "appendonly": "yes",
+    "aof_enabled": 1,
+    "aof_last_bgrewrite_status": "ok",
+    "save_policy": "3600 1 300 100 60 10000",
+    "rdb_last_bgsave_status": "ok"
+  },
+  "root_cause": "Redis was healthy and connected (REDIS_PING=true, AOF enabled). GET /api/v1/admin/emergency-disable returned source=memory_fallback only because key ckpa:emergency_disable had never been initialized in Redis (raw_val=None fell through to the memory_fallback branch in AdminService.get_emergency_disable_state).",
+  "remediation": "Initialized and exercised ckpa:emergency_disable via live POST /api/v1/admin/emergency-disable (no backend code change or image rebuild required; G3 Code Freeze respected).",
+  "drill_sequence": {
+    "before_fix": {
+      "http_status": 200,
+      "disabled": false,
+      "fallback_mode": "normal",
+      "source": "memory_fallback"
+    },
+    "enable_toggle": {
+      "timestamp_vn": "2026-12-20T23:10:41.533130+07:00",
+      "http_status": 200,
+      "disabled": true,
+      "redis_persisted": true,
+      "fallback_mode": "manual_search_and_referral",
+      "elapsed_seconds": 0.005977,
+      "within_5s_sla": true,
+      "get_after_enable": {
+        "http_status": 200,
+        "disabled": true,
+        "source": "redis",
+        "fallback_mode": "manual_search_and_referral"
+      }
+    },
+    "after_backend_container_restart": {
+      "command": "docker restart ckpa-backend-1",
+      "timestamp_vn": "2026-12-20T23:12:08.678628+07:00",
+      "health": {
+        "status": "ok",
+        "database": "ok",
+        "redis": "ok"
+      },
+      "get_emergency_disable": {
+        "http_status": 200,
+        "disabled": true,
+        "updated_at_vn": "2026-12-20T23:10:41.533130+07:00",
+        "fallback_mode": "manual_search_and_referral",
+        "source": "redis"
+      }
+    },
+    "restore_normal": {
+      "timestamp_vn": "2026-12-20T23:12:08.664139+07:00",
+      "http_status": 200,
+      "disabled": false,
+      "redis_persisted": true,
+      "fallback_mode": "normal",
+      "elapsed_seconds": 0.009898,
+      "within_5s_sla": true,
+      "get_after_restore": {
+        "http_status": 200,
+        "disabled": false,
+        "source": "redis",
+        "fallback_mode": "normal"
+      }
+    }
+  },
+  "sec08_audit_rows": [
+    {
+      "action": "ops05.emergency_disable",
+      "outcome": "enabled",
+      "resource_type": "assistant_runtime",
+      "resource_id": "ckpa:emergency_disable",
+      "detail": "CKPA-186 OPS05 Redis persistence drill (enable)",
+      "metadata": {
+        "redis_persisted": true,
+        "fallback_mode": "manual_search_and_referral"
+      },
+      "created_at": "2026-12-20T16:10:41.534787+00:00"
+    },
+    {
+      "action": "ops05.emergency_disable",
+      "outcome": "disabled",
+      "resource_type": "assistant_runtime",
+      "resource_id": "ckpa:emergency_disable",
+      "detail": "CKPA-186 OPS05 Redis persistence drill complete (restore normal)",
+      "metadata": {
+        "redis_persisted": true,
+        "fallback_mode": "normal"
+      },
+      "created_at": "2026-12-20T16:12:08.668000+00:00"
+    }
+  ],
+  "verdict": {
+    "sec07_02_previous_status": "LIMITATION_NOTED",
+    "sec07_02_new_status": "READY_VERIFIED",
+    "persists_across_backend_restart": true,
+    "within_5s_sla": true,
+    "final_state_disabled": false,
+    "final_state_source": "redis",
+    "code_freeze_preserved": true
+  }
+}

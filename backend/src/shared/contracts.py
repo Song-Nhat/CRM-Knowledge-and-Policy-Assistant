@@ -351,6 +351,22 @@ class PolicyIngestionPort(Protocol):
 
     async def fetch_all_critical_fields(self, db: AsyncSession) -> list[Any]: ...
 
+    async def fetch_existing_policies(
+        self,
+        db: AsyncSession,
+        policy_ids: Sequence[str],
+    ) -> dict[str, Any]: ...
+
+    async def fetch_all_policy_versions(
+        self,
+        db: AsyncSession,
+    ) -> dict[str, Any]: ...
+
+    async def fetch_policy_authority_by_family(
+        self,
+        db: AsyncSession,
+    ) -> dict[str, str]: ...
+
     async def fetch_existing_policy_ids(
         self,
         db: AsyncSession,
@@ -382,6 +398,9 @@ class PolicyIngestionPort(Protocol):
         approver: str | None,
         seen_policies: set[str],
         seen_policy_versions: set[str],
+        existing_policies: dict[str, Any] | None = None,
+        existing_policy_versions: dict[str, Any] | None = None,
+        policy_authority_by_family: dict[str, str] | None = None,
     ) -> None: ...
 
     def upsert_critical_field(

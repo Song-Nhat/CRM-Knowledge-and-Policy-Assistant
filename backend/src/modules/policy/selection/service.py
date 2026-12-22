@@ -47,7 +47,12 @@ from src.shared.enums import (
     CriticalFieldType,
     PolicyLifecycleStatus,
 )
-from src.shared.scope import SCOPE_WILDCARDS, normalize_scope_value, scopes_overlap_6dim
+from src.shared.scope import (
+    SCOPE_WILDCARDS,
+    normalize_scope_value,
+    scope_dim_value_matches,
+    scopes_overlap_6dim,
+)
 from src.shared.vn_glossary import (
     VIETNAMESE_CRM_SYNONYMS,
     VIETNAMESE_TECHNICAL_TERMS,
@@ -131,11 +136,7 @@ def _single_dim_matches(
     if norm_policy == norm_request:
         return True
     if dim_key and norm_policy is not None and norm_request is not None:
-        canon_policy = normalize_scope_value(dim_key, norm_policy)
-        canon_request = normalize_scope_value(dim_key, norm_request)
-        if canon_policy in _WILDCARD_VALUES or canon_request in _WILDCARD_VALUES:
-            return True
-        if canon_policy == canon_request:
+        if scope_dim_value_matches(dim_key, norm_request, norm_policy):
             return True
 
     policy_syns = _get_synonym_family(policy_val)

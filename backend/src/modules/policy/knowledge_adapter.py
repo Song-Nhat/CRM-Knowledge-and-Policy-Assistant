@@ -9,13 +9,13 @@ from typing import Any
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from src.modules.policy.models import CriticalField, Policy, PolicyVersion
+from src.modules.policy.models import AuthorityEntry, CriticalField, Policy, PolicyVersion
 from src.shared.contracts import (
     CriticalFieldRowSnapshot,
     register_default_critical_field_read_port,
     register_default_policy_ingestion_port,
 )
-from src.shared.enums import PolicyLifecycleStatus
+from src.shared.enums import AuthorityTier, PolicyLifecycleStatus
 
 
 class PolicyKnowledgeAdapter:
@@ -94,6 +94,59 @@ class PolicyKnowledgeAdapter:
     async def fetch_all_critical_fields(self, db: AsyncSession) -> list[Any]:
         return list((await db.execute(select(CriticalField))).scalars().all())
 
+    async def fetch_existing_policies(
+        self,
+        db: AsyncSession,
+        policy_ids: Sequence[str],
+    ) -> dict[str, Any]:
+        if not policy_ids:
+            return {}
+        rows = (
+            (await db.execute(select(Policy).where(Policy.id.in_(policy_ids))))
+            .scalars()
+            .all()
+        )
+        out: dict[str, Any] = {}
+        for item in rows:
+            if isinstance(item, Policy):
+                out[item.id] = item
+            elif isinstance(item, str):
+                out[item] = item
+        return out
+
+    async def fetch_all_policy_versions(
+        self,
+        db: AsyncSession,
+    ) -> dict[str, Any]:
+        rows = (await db.execute(select(PolicyVersion))).scalars().all()
+        out: dict[str, Any] = {}
+        for item in rows:
+            if isinstance(item, PolicyVersion):
+                out[item.id] = item
+            elif isinstance(item, str):
+                out[item] = item
+        return out
+
+    async def fetch_policy_authority_by_family(
+        self,
+        db: AsyncSession,
+    ) -> dict[str, str]:
+        stmt = (
+            select(AuthorityEntry)
+            .where(AuthorityEntry.authority_tier == AuthorityTier.POLICY.value)
+            .order_by(AuthorityEntry.id)
+        )
+        if hasattr(db, "begin_nested"):
+            async with db.begin_nested():
+                rows = (await db.execute(stmt)).scalars().all()
+        else:
+            rows = (await db.execute(stmt)).scalars().all()
+        out: dict[str, str] = {}
+        for entry in rows:
+            if isinstance(entry, AuthorityEntry):
+                out.setdefault(entry.policy_family, entry.id)
+        return out
+
     async def fetch_existing_policy_ids(
         self,
         db: AsyncSession,
@@ -141,38 +194,70 @@ class PolicyKnowledgeAdapter:
         approver: str | None,
         seen_policies: set[str],
         seen_policy_versions: set[str],
+        existing_policies: dict[str, Any] | None = None,
+        existing_policy_versions: dict[str, Any] | None = None,
+        policy_authority_by_family: dict[str, str] | None = None,
     ) -> None:
         if policy_id not in seen_policies:
-            db.add(
-                Policy(
-                    id=policy_id,
-                    title=(title or policy_id)[:500],
-                    policy_family=policy_family,
-                )
+            authority_entry_id = (
+                policy_authority_by_family.get(policy_family)
+                if policy_authority_by_family
+                else None
             )
+            policy = Policy(
+                id=policy_id,
+                title=(title or policy_id)[:500],
+                policy_family=policy_family,
+                authority_entry_id=authority_entry_id,
+            )
+            db.add(policy)
             if hasattr(db, "flush"):
                 await db.flush()
+            if existing_policies is not None:
+                existing_policies[policy_id] = policy
             seen_policies.add(policy_id)
+        elif existing_policies is not None and policy_id in existing_policies:
+            existing_policy = existing_policies[policy_id]
+            if (
+                isinstance(existing_policy, Policy)
+                and existing_policy.authority_entry_id is None
+                and policy_authority_by_family
+            ):
+                linked_entry_id = policy_authority_by_family.get(existing_policy.policy_family)
+                if linked_entry_id is not None:
+                    existing_policy.authority_entry_id = linked_entry_id
 
         if policy_version_id not in seen_policy_versions:
-            db.add(
-                PolicyVersion(
-                    id=policy_version_id,
-                    policy_id=policy_id,
-                    document_version_id=document_version_id,
-                    scope=scope,
-                    audience=audience,
-                    status=status,
-                    effective_from=effective_from,
-                    effective_to=effective_to,
-                    recorded_at=recorded_at,
-                    owner=owner,
-                    approver=approver,
-                )
+            policy_version = PolicyVersion(
+                id=policy_version_id,
+                policy_id=policy_id,
+                document_version_id=document_version_id,
+                scope=scope,
+                audience=audience,
+                status=status,
+                effective_from=effective_from,
+                effective_to=effective_to,
+                recorded_at=recorded_at,
+                owner=owner,
+                approver=approver,
             )
+            db.add(policy_version)
             if hasattr(db, "flush"):
                 await db.flush()
+            if existing_policy_versions is not None:
+                existing_policy_versions[policy_version_id] = policy_version
             seen_policy_versions.add(policy_version_id)
+        elif (
+            existing_policy_versions is not None
+            and policy_version_id in existing_policy_versions
+        ):
+            existing_pv = existing_policy_versions[policy_version_id]
+            if isinstance(existing_pv, PolicyVersion):
+                existing_pv.status = status
+                existing_pv.effective_from = effective_from
+                existing_pv.effective_to = effective_to
+                existing_pv.owner = owner
+                existing_pv.approver = approver
 
     def upsert_critical_field(
         self,

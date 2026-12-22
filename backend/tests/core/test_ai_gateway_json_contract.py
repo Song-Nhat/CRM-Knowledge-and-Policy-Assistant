@@ -177,3 +177,73 @@ async def test_gateway_injects_json_instruction_when_custom_prompt_omits_json() 
     assert "json" in sent_system.lower()
     assert result.hold_reason is None
     assert result.citations[0].passage_id == "OPS05-TEST-PASSAGE-01"
+
+
+@pytest.mark.asyncio
+async def test_gateway_citation_fallback_extracts_excerpt_without_min_words_crash() -> None:
+    """CKPA-184: Missing quoted_text in LLM citations falls back cleanly without ValueError."""
+    passage = _sample_passage()
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        _ = request
+        return httpx.Response(
+            200,
+            json={
+                "choices": [
+                    {
+                        "message": {
+                            "content": json.dumps(
+                                {
+                                    "status": "answered",
+                                    "guidance_text": "Chiết khấu tối đa cho đại lý cấp 1 là 12%.",
+                                    "verbatim_quotes": [],
+                                    "citations": [{"passage_id": passage.passage_id}],
+                                    "uncertainty_note": None,
+                                    "hold_reason": None,
+                                },
+                                ensure_ascii=False,
+                            )
+                        },
+                        "finish_reason": "stop",
+                    }
+                ],
+                "usage": {"prompt_tokens": 120, "completion_tokens": 35},
+            },
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        gw = OpenAICompatibleGateway(
+            base_url="https://api.openai.com/v1",
+            api_key="test-key",
+            model="gpt-4o-mini",
+            client=client,
+        )
+        result = await gw.generate(
+            LLMGenerationRequest(
+                task_id="CKPA-184-CIT-FALLBACK",
+                question="Chiết khấu tối đa cho đại lý cấp 1?",
+                system_prompt="Trả lời JSON.",
+                user_prompt_envelope="<question>Chiết khấu?</question>",
+                governing_date=date(2026, 12, 19),
+                passages=(passage,),
+            )
+        )
+
+    assert result.hold_reason is None
+    assert len(result.citations) == 1
+    assert result.citations[0].passage_id == passage.passage_id
+    assert result.citations[0].quoted_text == passage.content
+
+
+def test_gateway_empty_env_base_url_falls_back_to_default_openai(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """CKPA-184: Blank LLM_BASE_URL='' must resolve to https://api.openai.com/v1."""
+    from src.ai_gateway.gateway import DEFAULT_OPENAI_BASE_URL
+    from src.config import settings
+
+    monkeypatch.setattr(settings, "LLM_BASE_URL", "")
+    monkeypatch.setenv("LLM_BASE_URL", "")
+    gw = OpenAICompatibleGateway(api_key="test-key", model="gpt-4o-mini")
+    assert gw._base_url == DEFAULT_OPENAI_BASE_URL
+

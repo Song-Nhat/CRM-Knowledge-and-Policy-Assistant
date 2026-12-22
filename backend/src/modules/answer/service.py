@@ -22,6 +22,7 @@ from src.ai_gateway.prompts import (
     compute_prompt_version,
     get_default_prompt_registry,
 )
+from src.ai_gateway.token_budget import count_tokens_vi
 from src.config import settings
 from src.modules.answer.citation_ux import (
     assess_guidance_length,
@@ -1534,9 +1535,11 @@ class AnswerOrchestratorService:
         )
         t_l5_val = (time.perf_counter() - t5v_s) * 1000.0
 
-        # Bounded single-step Repair Call #2 (within <= 2 calls/package & output/latency budget)
+        # Bounded single-step Repair Call #2 (within <= 2 calls/pkg & in/out/latency budget)
         elapsed_so_far_ms = (time.perf_counter() - t_start) * 1000.0
         repair_trigger_reason = gen_res.hold_reason or verified.hold_reason
+        max_input_budget = settings.LLM_MAX_INPUT_TOKENS
+        remaining_input_tokens = max_input_budget - in_tokens
         max_output_budget = settings.LLM_MAX_OUTPUT_TOKENS
         remaining_output_tokens = max_output_budget - out_tokens
         min_repair_tokens = min(_MIN_REPAIR_OUTPUT_TOKENS, max(1, max_output_budget // 3))
@@ -1570,108 +1573,164 @@ class AnswerOrchestratorService:
                     }
                 )
             else:
-                repair_quota_ok = True
-                if db is not None:
-                    q_check = await self._audit_meter.check_monthly_quota(db)
-                    repair_quota_ok = q_check.allowed and (
-                        q_check.llm_calls_used + total_calls_used < q_check.llm_call_quota
+                repair_envelope = self.build_untrusted_prompt_envelope(
+                    llm_question,
+                    passages,
+                    prompt_critical_fields,
+                    previous_question=prior_question_for_followup,
+                    repair_feedback=repair_trigger_reason,
+                )
+                # Repair resends the full prompt plus feedback; guard cumulative <= 6000 in-tokens.
+                repair_feedback_extra = count_tokens_vi(repair_trigger_reason or "") + 128
+                estimated_repair_input = max(
+                    count_tokens_vi(system_prompt) + count_tokens_vi(repair_envelope),
+                    in_tokens + repair_feedback_extra,
+                )
+                if remaining_input_tokens <= 0 or estimated_repair_input > remaining_input_tokens:
+                    base_reason = (
+                        verified.hold_reason or repair_trigger_reason or "Verification failed."
                     )
-                if repair_quota_ok:
-                    repair_attempted = True
-                    repair_envelope = self.build_untrusted_prompt_envelope(
-                        llm_question,
-                        passages,
-                        prompt_critical_fields,
-                        previous_question=prior_question_for_followup,
-                        repair_feedback=repair_trigger_reason,
+                    verified = verified.model_copy(
+                        update={
+                            "status": AnswerStatus.HOLD,
+                            "citations": [],
+                            "verbatim_quotes": [],
+                            "critical_fields": [],
+                            "hold_reason": (
+                                f"{base_reason} "
+                                f"(Repair skipped: remaining input token budget "
+                                f"{max(0, remaining_input_tokens)}/{max_input_budget} "
+                                f"insufficient for repair prompt ~{estimated_repair_input} tokens)."
+                            ),
+                            "referral_target": verified.referral_target or "policy_owner",
+                        }
                     )
-                    repair_req = LLMGenerationRequest(
-                        task_id=task_id,
-                        question=llm_question,
-                        system_prompt=system_prompt,
-                        user_prompt_envelope=repair_envelope,
-                        governing_date=gate.governing_date,
-                        passages=tuple(passages),
-                        critical_fields=tuple(prompt_critical_fields),
-                        max_input_tokens=settings.LLM_MAX_INPUT_TOKENS,
-                        max_output_tokens=remaining_output_tokens,
-                        timeout_seconds=min(
-                            settings.LLM_REQUEST_TIMEOUT_SECONDS,
-                            max(
-                                1,
-                                int(
-                                    (settings.OPS_LATENCY_P95_SECONDS * 1000 - elapsed_so_far_ms)
-                                    / 1000
+                else:
+                    repair_quota_ok = True
+                    if db is not None:
+                        q_check = await self._audit_meter.check_monthly_quota(db)
+                        repair_quota_ok = q_check.allowed and (
+                            q_check.llm_calls_used + total_calls_used < q_check.llm_call_quota
+                        )
+                    if repair_quota_ok:
+                        repair_attempted = True
+                        repair_req = LLMGenerationRequest(
+                            task_id=task_id,
+                            question=llm_question,
+                            system_prompt=system_prompt,
+                            user_prompt_envelope=repair_envelope,
+                            governing_date=gate.governing_date,
+                            passages=tuple(passages),
+                            critical_fields=tuple(prompt_critical_fields),
+                            max_input_tokens=remaining_input_tokens,
+                            max_output_tokens=remaining_output_tokens,
+                            timeout_seconds=min(
+                                settings.LLM_REQUEST_TIMEOUT_SECONDS,
+                                max(
+                                    1,
+                                    int(
+                                        (
+                                            settings.OPS_LATENCY_P95_SECONDS * 1000
+                                            - elapsed_so_far_ms
+                                        )
+                                        / 1000
+                                    ),
                                 ),
                             ),
-                        ),
-                    )
-                    t4r_s = time.perf_counter()
-                    repair_res = await self._llm_generator.generate(repair_req)
-                    t_l4_llm += (time.perf_counter() - t4r_s) * 1000.0
-                    in_tokens += repair_res.input_tokens
-                    out_tokens += repair_res.output_tokens
-                    total_calls_used = min(
-                        settings.LLM_MAX_CALLS_PER_PACKAGE,
-                        total_calls_used + max(1, repair_res.llm_calls_used),
-                    )
-                    if repair_res.dropped_passage_ids:
-                        dropped_passage_ids = tuple(
-                            dict.fromkeys((*dropped_passage_ids, *repair_res.dropped_passage_ids))
                         )
-                    estimated_cost_vnd = compute_estimated_cost_vnd(in_tokens, out_tokens)
-
-                    repair_leaks = _check_output_leak(repair_res)
-                    if repair_leaks:
-                        verified = self._build_answer_package(
-                            answer_id=answer_id,
-                            task_id=task_id,
-                            status=AnswerStatus.HOLD,
-                            request=request,
-                            effective_scope=effective_scope,
-                            o1_enabled=o1_enabled,
-                            o1_record=o1_record,
-                            governing_date=gate.governing_date,
-                            is_historical=gate.is_historical,
-                            is_future_preview=gate.is_future_preview,
-                            guidance_text=(
-                                "Cổng kiểm tra máy chủ cuối cùng phát hiện tín hiệu rò rỉ trong "
-                                "lượt sửa lỗi AI; nội dung bị chặn an toàn (SC-09)."
-                            ),
-                            critical_fields=list(effective_critical_fields),
-                            hold_reason=(
-                                "Final gate blocked on repair: leak signals (SC-09): "
-                                f"{repair_leaks}."
-                            ),
-                            pii_warning=pii_warning,
-                            snapshot_age_hours=gate.snapshot_age_hours,
-                            llm_calls_used=total_calls_used,
+                        t4r_s = time.perf_counter()
+                        repair_res = await self._llm_generator.generate(repair_req)
+                        t_l4_llm += (time.perf_counter() - t4r_s) * 1000.0
+                        in_tokens += repair_res.input_tokens
+                        out_tokens += repair_res.output_tokens
+                        total_calls_used = min(
+                            settings.LLM_MAX_CALLS_PER_PACKAGE,
+                            total_calls_used + max(1, repair_res.llm_calls_used),
                         )
-                    else:
-                        repaired_candidate = _assemble_candidate(repair_res, total_calls_used)
-                        t5r_s = time.perf_counter()
-                        repair_pids = list(
-                            dict.fromkeys(
-                                [c.passage_id for c in repaired_candidate.citations]
-                                + [p.passage_id for p in passages]
+                        if repair_res.dropped_passage_ids:
+                            dropped_passage_ids = tuple(
+                                dict.fromkeys(
+                                    (*dropped_passage_ids, *repair_res.dropped_passage_ids)
+                                )
                             )
-                        )
-                        fresh_auth = await self._retrieval_port.fetch_authoritative_passages(
-                            user, repair_pids, db
-                        )
-                        if not emergency_disabled and emergency_disable_checker is not None:
-                            emergency_disabled = bool(await emergency_disable_checker())
-                        verified = self._validation_gate.verify_final_delivery(
-                            user,
-                            repaired_candidate,
-                            fresh_auth,
-                            emergency_disabled=emergency_disabled,
-                        )
-                        t_l5_val += (time.perf_counter() - t5r_s) * 1000.0
-                        repair_succeeded = verified.status in {
-                            AnswerStatus.ANSWERED,
-                            AnswerStatus.ANSWERED_WITH_CONDITIONS,
-                        }
+                        estimated_cost_vnd = compute_estimated_cost_vnd(in_tokens, out_tokens)
+
+                        repair_leaks = _check_output_leak(repair_res)
+                        if repair_leaks:
+                            verified = self._build_answer_package(
+                                answer_id=answer_id,
+                                task_id=task_id,
+                                status=AnswerStatus.HOLD,
+                                request=request,
+                                effective_scope=effective_scope,
+                                o1_enabled=o1_enabled,
+                                o1_record=o1_record,
+                                governing_date=gate.governing_date,
+                                is_historical=gate.is_historical,
+                                is_future_preview=gate.is_future_preview,
+                                guidance_text=(
+                                    "Cổng kiểm tra máy chủ cuối cùng phát hiện tín hiệu rò rỉ "
+                                    "trong lượt sửa lỗi AI; nội dung bị chặn an toàn (SC-09)."
+                                ),
+                                critical_fields=list(effective_critical_fields),
+                                hold_reason=(
+                                    "Final gate blocked on repair: leak signals (SC-09): "
+                                    f"{repair_leaks}."
+                                ),
+                                pii_warning=pii_warning,
+                                snapshot_age_hours=gate.snapshot_age_hours,
+                                llm_calls_used=total_calls_used,
+                            )
+                        else:
+                            repaired_candidate = _assemble_candidate(repair_res, total_calls_used)
+                            t5r_s = time.perf_counter()
+                            repair_pids = list(
+                                dict.fromkeys(
+                                    [c.passage_id for c in repaired_candidate.citations]
+                                    + [p.passage_id for p in passages]
+                                )
+                            )
+                            fresh_auth = await self._retrieval_port.fetch_authoritative_passages(
+                                user, repair_pids, db
+                            )
+                            if not emergency_disabled and emergency_disable_checker is not None:
+                                emergency_disabled = bool(await emergency_disable_checker())
+                            verified = self._validation_gate.verify_final_delivery(
+                                user,
+                                repaired_candidate,
+                                fresh_auth,
+                                emergency_disabled=emergency_disabled,
+                            )
+                            t_l5_val += (time.perf_counter() - t5r_s) * 1000.0
+                            repair_succeeded = verified.status in {
+                                AnswerStatus.ANSWERED,
+                                AnswerStatus.ANSWERED_WITH_CONDITIONS,
+                            }
+
+        if (
+            in_tokens > max_input_budget
+            and verified.status in {AnswerStatus.ANSWERED, AnswerStatus.ANSWERED_WITH_CONDITIONS}
+        ):
+            repair_succeeded = False
+            hold_guidance = (
+                "Tổng số token đầu vào vượt ngưỡng cho phép (OPS 08); "
+                "hệ thống HOLD kết luận an toàn."
+            )
+            verified = verified.model_copy(
+                update={
+                    "status": AnswerStatus.HOLD,
+                    "hold_reason": (
+                        f"OPS 08 combined input token budget exceeded "
+                        f"({in_tokens}/{max_input_budget}); fail-closed HOLD enforced."
+                    ),
+                    "citations": [],
+                    "verbatim_quotes": [],
+                    "critical_fields": [],
+                    "guidance_text": hold_guidance,
+                    "guidance_word_count": count_vietnamese_words(hold_guidance),
+                    "referral_target": verified.referral_target or "policy_owner",
+                }
+            )
 
         if (
             out_tokens > max_output_budget

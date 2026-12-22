@@ -784,3 +784,81 @@ class TestFull60DevAndRealCorpusLoop:
         bad_res = svc.match_scope_6dim(malformed_cand, ScopeDimensions())
         assert bad_res.matched is False
         assert bad_res.unmatched_dimensions == ["malformed_scope"]
+
+    def test_hierarchical_b2b_and_transaction_scope_aliases_match_live_pol002_pol003(
+        self, svc: SelectionService
+    ):
+        """Regression: b2b covers b2b_enterprise; crm_contact_update & warranty_intake match."""
+        pv002 = ApplicabilityCandidate(
+            version_id="PV-002",
+            authority_tier=AuthorityTier.POLICY,
+            status=PolicyLifecycleStatus.EFFECTIVE,
+            effective_from=datetime(2026, 11, 6, 9, 0, tzinfo=VN_TZ),
+            scope=(
+                "company:SN;branch:all;role:crm;"
+                "customer_group:b2b;product:all;transaction_scope:contact_update"
+            ),
+        )
+        pv003 = ApplicabilityCandidate(
+            version_id="PV-003",
+            authority_tier=AuthorityTier.POLICY,
+            status=PolicyLifecycleStatus.EFFECTIVE,
+            effective_from=datetime(2026, 11, 6, 9, 0, tzinfo=VN_TZ),
+            scope=(
+                "company:SN;branch:all;role:cskh;"
+                "customer_group:b2b;product:industrial;transaction_scope:tier1_internal_routing"
+            ),
+        )
+        pv003_oem = ApplicabilityCandidate(
+            version_id="PV-003-OEM",
+            authority_tier=AuthorityTier.POLICY,
+            status=PolicyLifecycleStatus.EFFECTIVE,
+            effective_from=datetime(2026, 11, 6, 9, 0, tzinfo=VN_TZ),
+            scope=(
+                "company:SN;branch:all;role:cskh;"
+                "customer_group:b2b;product:industrial;transaction_scope:oem_contract_conflict"
+            ),
+        )
+
+        # POL-002 dev CSV scope matches PV-002
+        pol002_dims = ScopeDimensions(
+            company="SN",
+            branch="all",
+            role="crm",
+            customer_category="b2b_enterprise",
+            product="all",
+            transaction_scope="crm_contact_update",
+        )
+        assert svc.match_scope_6dim(pv002, pol002_dims).matched is True
+
+        # POL-003 dev CSV scope matches PV-003 and stays isolated from PV-003-OEM
+        pol003_dims = ScopeDimensions(
+            company="SN",
+            branch="all",
+            role="cskh",
+            customer_category="b2b_enterprise",
+            product="industrial",
+            transaction_scope="warranty_intake",
+        )
+        assert svc.match_scope_6dim(pv003, pol003_dims).matched is True
+        assert svc.match_scope_6dim(pv003_oem, pol003_dims).matched is False
+
+        # Fail-closed boundary: b2c never matches b2b; narrow policy never matches broader child
+        b2c_dims = ScopeDimensions(
+            company="SN",
+            branch="all",
+            role="crm",
+            customer_category="b2c",
+            product="all",
+            transaction_scope="crm_contact_update",
+        )
+        assert svc.match_scope_6dim(pv002, b2c_dims).matched is False
+
+        narrow_pv = ApplicabilityCandidate(
+            version_id="PV-NARROW",
+            authority_tier=AuthorityTier.POLICY,
+            status=PolicyLifecycleStatus.EFFECTIVE,
+            effective_from=datetime(2026, 11, 6, 9, 0, tzinfo=VN_TZ),
+            scope="company:SN;branch:all;role:crm;customer_group:b2b_key_account;product:all;transaction_scope:contact_update",
+        )
+        assert svc.match_scope_6dim(narrow_pv, pol002_dims).matched is False
