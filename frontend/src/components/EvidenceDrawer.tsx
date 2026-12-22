@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useRef, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 
 import { Banner } from "@astryxdesign/core/Banner";
 import { Button } from "@astryxdesign/core/Button";
@@ -14,6 +14,7 @@ import { MetadataList, MetadataListItem } from "@astryxdesign/core/MetadataList"
 import { Text } from "@astryxdesign/core/Text";
 import { Token } from "@astryxdesign/core/Token";
 import { VStack } from "@astryxdesign/core/VStack";
+import { useActiveViewGuard, type ActiveViewGuardContext } from "../hooks/useActiveViewGuard";
 import { ApiError, formatApiError, getPassageById } from "../lib/api";
 import {
   formatScopeValueVi,
@@ -25,8 +26,6 @@ import {
 import type { PassageSummary } from "../types/answer";
 import { SkeletonCard } from "./ui/Skeleton";
 import { StatusBadge } from "./ui/StatusBadge";
-
-const ACTIVE_VIEW_REFRESH_INTERVAL_MS = 60_000;
 
 export interface EvidenceDrawerProps {
   passageId: string | null;
@@ -203,14 +202,12 @@ export default function EvidenceDrawer({
   }, [passageId, allowHistorical]);
 
   // INV-06 active-view revalidation while drawer stays open (60s + focus + visibilitychange).
-  useEffect(() => {
-    if (!isOpen || !passageId || terminalFailure) return;
-    let cancelled = false;
-
-    const revalidate = async () => {
+  const revalidate = useCallback(
+    async ({ isCancelled }: ActiveViewGuardContext) => {
+      if (!passageId) return;
       try {
         const latest = await getPassageById(passageId, allowHistorical);
-        if (cancelled) return;
+        if (isCancelled()) return;
         if (latest.status === "withdrawn" || latest.is_tombstoned) {
           setPassage(null);
           setTerminalFailure(true);
@@ -222,7 +219,7 @@ export default function EvidenceDrawer({
         setPassage(latest);
         setError(null);
       } catch (err: unknown) {
-        if (cancelled) return;
+        if (isCancelled()) return;
         setPassage(null);
         if (err instanceof ApiError) {
           if (err.status === 409) {
@@ -249,25 +246,15 @@ export default function EvidenceDrawer({
           )
         );
       }
-    };
+    },
+    [passageId, allowHistorical]
+  );
 
-    const onFocus = () => void revalidate();
-    const onVisibilityChange = () => {
-      if (document.visibilityState === "visible") {
-        void revalidate();
-      }
-    };
-    const intervalId = window.setInterval(() => void revalidate(), ACTIVE_VIEW_REFRESH_INTERVAL_MS);
-    window.addEventListener("focus", onFocus);
-    document.addEventListener("visibilitychange", onVisibilityChange);
-
-    return () => {
-      cancelled = true;
-      window.clearInterval(intervalId);
-      window.removeEventListener("focus", onFocus);
-      document.removeEventListener("visibilitychange", onVisibilityChange);
-    };
-  }, [isOpen, passageId, allowHistorical, terminalFailure]);
+  useActiveViewGuard({
+    enabled: Boolean(isOpen && passageId && !terminalFailure),
+    onRevalidate: revalidate,
+    resetKey: `${passageId ?? ""}:${String(allowHistorical)}`,
+  });
 
   // Auto-scroll the first highlighted quote span into center view.
   useEffect(() => {

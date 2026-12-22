@@ -29,8 +29,6 @@ export type FeedbackReason =
   | "missing_exception"
   | "rejected";
 
-export type KNW01FlagReason = FeedbackReason;
-
 export type ReferralStatus = "referred" | "owner_responded" | "closed";
 
 export type PolicyFamily =
@@ -361,8 +359,6 @@ export interface EmergencyDisableState {
   referral_endpoint?: string;
   source?: string;
 }
-
-export type EmergencyDisableStatus = EmergencyDisableState;
 
 export interface ChangeImpactReportItem {
   id: string;

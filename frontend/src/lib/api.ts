@@ -21,7 +21,6 @@ import type {
   IdentityUserUpdateRequest,
   KNW01FlagRequest,
   LifecycleTransitionResponse,
-  OpenExportBundle,
   PassageSummary,
   PilotArm,
   PilotEffortCreateRequest,
@@ -574,11 +573,6 @@ export async function exchangeToken(idToken: string): Promise<UserProfile> {
   }
 }
 
-/** Fetch current authenticated profile from backend. */
-export async function getMyProfile(): Promise<UserProfile> {
-  return requestJson<UserProfile>("/identity/me");
-}
-
 /** Revoke active JWT and release session slot on backend, then clear local storage. */
 export async function logoutSession(): Promise<void> {
   try {
@@ -917,11 +911,6 @@ export interface OpenExportBundleDownload {
   filename: string;
   sha256: string | null;
   sizeBytes: number;
-}
-
-/** Open non-proprietary exit/handover bundle metadata (OPS 08). */
-export async function exportOpenHandover(): Promise<OpenExportBundle> {
-  return requestJson<OpenExportBundle>("/audit/export-open");
 }
 
 /** Download OPS 08 open-format ZIP v2.0 handover bundle with SHA-256 verification metadata. */
