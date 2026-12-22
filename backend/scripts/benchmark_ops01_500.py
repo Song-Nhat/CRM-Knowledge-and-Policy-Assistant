@@ -50,7 +50,11 @@ from src.shared.enums import BatchType
 ROOT = Path(__file__).resolve().parents[2]
 FULL_CORPUS_DIR = ROOT / "data" / "g1" / "full"
 REPORT_PATH = (
-    ROOT / "backend" / "tests" / "ops" / "CKPA-60_OPS01_Benchmark_500_Rows_LKG_Report.md"
+    ROOT
+    / "ops"
+    / "evidence"
+    / "pre-g3-benchmarks"
+    / "CKPA-60_OPS01_Benchmark_500_Rows_LKG_Report.md"
 )
 VN_TZ = ZoneInfo("Asia/Ho_Chi_Minh")
 OPS01_MAX_MINUTES = 30.0

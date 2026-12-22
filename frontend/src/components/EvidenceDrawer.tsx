@@ -15,7 +15,7 @@ import { MetadataList, MetadataListItem } from "@astryxdesign/core/MetadataList"
 import { Text } from "@astryxdesign/core/Text";
 import { Token } from "@astryxdesign/core/Token";
 import { VStack } from "@astryxdesign/core/VStack";
-import { useStaleRevalidation, type RevalidationContext } from "../hooks/useStaleRevalidation";
+import { useActiveViewGuard, type ActiveViewGuardContext } from "../hooks/useActiveViewGuard";
 import { ApiError, formatApiError, getPassageById } from "../lib/api";
 import {
   formatScopeValueVi,
@@ -220,12 +220,12 @@ export default function EvidenceDrawer({
   }, [passageId, allowHistorical]);
 
   // INV-06 active-view revalidation while drawer stays open (60s + focus + visibilitychange).
-  const handleRevalidate = useCallback(
-    async (ctx: RevalidationContext) => {
+  const revalidate = useCallback(
+    async ({ isCancelled }: ActiveViewGuardContext) => {
       if (!passageId) return;
       try {
         const latest = await getPassageById(passageId, allowHistorical);
-        if (ctx.isCancelled()) return;
+        if (isCancelled()) return;
         if (latest.status === "withdrawn" || latest.is_tombstoned) {
           setPassage(null);
           setTerminalFailure(true);
@@ -237,7 +237,7 @@ export default function EvidenceDrawer({
         setPassage(latest);
         setError(null);
       } catch (err: unknown) {
-        if (ctx.isCancelled()) return;
+        if (isCancelled()) return;
         setPassage(null);
         if (err instanceof ApiError) {
           if (err.status === 409) {
@@ -268,9 +268,10 @@ export default function EvidenceDrawer({
     [passageId, allowHistorical]
   );
 
-  useStaleRevalidation({
+  useActiveViewGuard({
     enabled: Boolean(isOpen && passageId && !terminalFailure),
-    onRevalidate: handleRevalidate,
+    onRevalidate: revalidate,
+    resetKey: `${passageId ?? ""}:${String(allowHistorical)}`,
   });
 
   // Auto-scroll the first highlighted quote span into center view.

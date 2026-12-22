@@ -53,7 +53,7 @@ import { EmptyState } from "../../components/ui/EmptyState";
 import { SkeletonCard } from "../../components/ui/Skeleton";
 import { StatusBadge, type StatusBadgeVariant } from "../../components/ui/StatusBadge";
 import { useToast } from "../../components/ui/ToastProvider";
-import { useStaleRevalidation } from "../../hooks/useStaleRevalidation";
+import { useActiveViewGuard, type ActiveViewGuardContext } from "../../hooks/useActiveViewGuard";
 import { PrecisionFade, SPRING_SNAPPY } from "../../lib/motion";
 import {
   ApiError,
@@ -531,13 +531,12 @@ function EvidenceViewerContent() {
   }, [passageId, allowHistorical, redactPassageInSearchResults, retryPassageTick]);
 
   // INV-06 active-view revalidation for open passage (shared hook).
-  useStaleRevalidation({
-    enabled: Boolean(passageId && !withdrawnFailClosed && !terminalLoadError),
-    onRevalidate: async (ctx) => {
+  const refreshPassage = useCallback(
+    async ({ isCancelled }: ActiveViewGuardContext) => {
       if (!passageId) return;
       try {
         const latest = await getPassageById(passageId, allowHistorical);
-        if (ctx.isCancelled()) return;
+        if (isCancelled()) return;
         if (latest.status === "withdrawn" || latest.is_tombstoned) {
           selectedSummaryRef.current = null;
           redactPassageInSearchResults(latest.passage_id, latest.document_version_id);
@@ -551,7 +550,7 @@ function EvidenceViewerContent() {
         setWithdrawnFailClosed(false);
         setError(null);
       } catch (err) {
-        if (ctx.isCancelled()) return;
+        if (isCancelled()) return;
         if (err instanceof ApiError && err.status === 409) {
           const fallback =
             selectedSummaryRef.current?.passage_id === passageId
@@ -568,7 +567,7 @@ function EvidenceViewerContent() {
             setError(null);
             void getDocumentLineage(fallback.document_id)
               .then((lin) => {
-                if (!ctx.isCancelled()) setLineage(lin);
+                if (!isCancelled()) setLineage(lin);
               })
               .catch(() => null);
             return;
@@ -587,6 +586,13 @@ function EvidenceViewerContent() {
         setError(formatApiError(err, "Không thể xác minh trạng thái tài liệu hiện tại."));
       }
     },
+    [passageId, allowHistorical, redactPassageInSearchResults]
+  );
+
+  useActiveViewGuard({
+    enabled: Boolean(passageId && !withdrawnFailClosed && !terminalLoadError),
+    onRevalidate: refreshPassage,
+    resetKey: `${passageId ?? ""}:${String(allowHistorical)}`,
   });
 
   const applySearchResponse = useCallback(
@@ -671,9 +677,8 @@ function EvidenceViewerContent() {
   );
 
   // INV-06 active-view revalidation for visible search results (shared hook).
-  useStaleRevalidation({
-    enabled: Boolean(hasVisibleActiveSearchResults && lastSearchContextRef.current),
-    onRevalidate: async (ctx) => {
+  const revalidateSearchResults = useCallback(
+    async ({ isCancelled }: ActiveViewGuardContext) => {
       const searchCtx = lastSearchContextRef.current;
       if (!searchCtx) return;
       const chip = LIFECYCLE_FILTER_CHIPS.find((c) => c.key === searchCtx.filterKey);
@@ -690,11 +695,17 @@ function EvidenceViewerContent() {
           allowFuturePreview:
             isPrivileged && (effectiveKey === "all" || effectiveKey === "scheduled"),
         });
-        if (!ctx.isCancelled()) applySearchResponse(res);
+        if (!isCancelled()) applySearchResponse(res);
       } catch {
-        if (!ctx.isCancelled()) setSearchResults([]);
+        if (!isCancelled()) setSearchResults([]);
       }
     },
+    [isPrivileged, applySearchResponse]
+  );
+
+  useActiveViewGuard({
+    enabled: Boolean(hasVisibleActiveSearchResults && lastSearchContextRef.current),
+    onRevalidate: revalidateSearchResults,
   });
 
   const runSearchRef = useRef(runSearch);

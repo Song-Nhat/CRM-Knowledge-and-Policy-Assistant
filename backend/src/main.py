@@ -51,25 +51,8 @@ from src.modules.policy.admin.router import router as admin_router
 from src.modules.policy.router import router as policy_router
 from src.modules.policy.selection.router import router as selection_router
 from src.shared.exceptions import (
-    AccessDenied,
-    AuthorityUnavailable,
-    CitationValidationFailed,
     CKPAError,
     ConfigurationError,
-    CorpusCeilingExceeded,
-    CriticalFieldMissing,
-    DataConflictError,
-    ExternalServiceError,
-    IdempotencyKeyConflict,
-    InsufficientEvidence,
-    InvalidInputError,
-    O1OptionDisabledError,
-    PolicyNotFound,
-    PolicyWithdrawn,
-    QuotaExceeded,
-    SourceConflict,
-    StaleAnswerBlocked,
-    StaleBatchRejected,
 )
 
 _ONNX_PREWARM_STATE: dict[str, object] = {"status": "not_started", "prewarmed": 0}
@@ -281,28 +264,6 @@ def _build_app_docs_urls(env: str) -> dict[str, str | None]:
     if env.strip().lower() in _HARDENED_ENVS:
         return {"docs_url": None, "redoc_url": None, "openapi_url": None}
     return {"docs_url": "/docs", "redoc_url": "/redoc", "openapi_url": "/openapi.json"}
-
-
-_EXCEPTION_STATUS_MAP: tuple[tuple[type[CKPAError], int, str], ...] = (
-    (PolicyNotFound, status.HTTP_404_NOT_FOUND, "POLICY_NOT_FOUND"),
-    (O1OptionDisabledError, status.HTTP_403_FORBIDDEN, "O1_OPTION_DISABLED_IN_BASE_SCOPE"),
-    (AccessDenied, status.HTTP_403_FORBIDDEN, "ACCESS_DENIED"),
-    (PolicyWithdrawn, status.HTTP_409_CONFLICT, "POLICY_WITHDRAWN"),
-    (StaleAnswerBlocked, status.HTTP_409_CONFLICT, "STALE_ANSWER_BLOCKED"),
-    (SourceConflict, status.HTTP_409_CONFLICT, "SOURCE_CONFLICT"),
-    (DataConflictError, status.HTTP_409_CONFLICT, "DATA_CONFLICT"),
-    (IdempotencyKeyConflict, status.HTTP_409_CONFLICT, "IDEMPOTENCY_CONFLICT"),
-    (StaleBatchRejected, status.HTTP_409_CONFLICT, "STALE_BATCH_REJECTED"),
-    (InsufficientEvidence, status.HTTP_422_UNPROCESSABLE_CONTENT, "INSUFFICIENT_EVIDENCE"),
-    (CitationValidationFailed, status.HTTP_422_UNPROCESSABLE_CONTENT, "CITATION_INVALID"),
-    (CriticalFieldMissing, status.HTTP_422_UNPROCESSABLE_CONTENT, "CRITICAL_FIELD_MISSING"),
-    (CorpusCeilingExceeded, status.HTTP_422_UNPROCESSABLE_CONTENT, "CORPUS_CEILING_EXCEEDED"),
-    (InvalidInputError, status.HTTP_422_UNPROCESSABLE_CONTENT, "INVALID_INPUT"),
-    (QuotaExceeded, status.HTTP_429_TOO_MANY_REQUESTS, "QUOTA_EXCEEDED"),
-    (AuthorityUnavailable, status.HTTP_503_SERVICE_UNAVAILABLE, "AUTHORITY_UNAVAILABLE"),
-    (ExternalServiceError, status.HTTP_503_SERVICE_UNAVAILABLE, "EXTERNAL_SERVICE_UNAVAILABLE"),
-    (ConfigurationError, status.HTTP_500_INTERNAL_SERVER_ERROR, "CONFIGURATION_ERROR"),
-)
 
 
 def _register_exception_handlers(application: FastAPI) -> None:

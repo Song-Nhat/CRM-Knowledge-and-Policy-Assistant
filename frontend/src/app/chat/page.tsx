@@ -61,8 +61,8 @@ import {
 } from "../../components/icons";
 import { StatusBadge } from "../../components/ui/StatusBadge";
 import { useToast } from "../../components/ui/ToastProvider";
+import { useActiveViewGuard, type ActiveViewGuardContext } from "../../hooks/useActiveViewGuard";
 import { useEffortTimer } from "../../hooks/useEffortTimer";
-import { useStaleRevalidation, type RevalidationContext } from "../../hooks/useStaleRevalidation";
 import {
   ApiError,
   askFollowUpQuestion,
@@ -1033,14 +1033,14 @@ export default function ChatWorkspacePage() {
 
   // Shared INV-06 active-view stale revalidation (60s + focus + visibilitychange).
   const checkCitedPassagesStillValid = useCallback(
-    async (ctx: RevalidationContext) => {
+    async ({ isCancelled }: ActiveViewGuardContext) => {
       const current = answerRef.current;
       if (!current || current.status === "stale" || current.citations.length === 0) {
         return;
       }
       try {
         const verification = await verifyAnswerCurrentState(current);
-        if (ctx.isCancelled() || answerRef.current?.answer_id !== current.answer_id) return;
+        if (isCancelled() || answerRef.current?.answer_id !== current.answer_id) return;
         if (!verification.is_valid || verification.stale) {
           const reason =
             verification.errors.join(" ") ||
@@ -1074,7 +1074,7 @@ export default function ChatWorkspacePage() {
           });
         }
       } catch (err) {
-        if (ctx.isCancelled() || answerRef.current?.answer_id !== current.answer_id) return;
+        if (isCancelled() || answerRef.current?.answer_id !== current.answer_id) return;
         const message =
           err instanceof ApiError && err.status === 409
             ? "Nguồn chính sách vừa bị thu hồi (HTTP 409)."
@@ -1105,9 +1105,10 @@ export default function ChatWorkspacePage() {
     [showToast]
   );
 
-  useStaleRevalidation({
+  useActiveViewGuard({
     enabled: Boolean(answer && answer.status !== "stale" && answer.citations.length > 0),
     onRevalidate: checkCitedPassagesStillValid,
+    resetKey: answer?.answer_id ?? null,
   });
 
   const runQuery = useCallback(
