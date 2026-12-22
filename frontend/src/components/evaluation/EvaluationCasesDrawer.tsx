@@ -7,7 +7,7 @@
  */
 
 import { motion, useReducedMotion } from "motion/react";
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import { Banner } from "@astryxdesign/core/Banner";
 import { Button } from "@astryxdesign/core/Button";
@@ -36,6 +36,7 @@ import { Token } from "@astryxdesign/core/Token";
 import { VStack } from "@astryxdesign/core/VStack";
 
 import { ApiError, formatApiError, listEvaluationRunCases } from "../../lib/api";
+import { formatPercent } from "../../lib/format";
 import { SPRING_DRAWER } from "../../lib/motion";
 import type { EvaluationCaseResultResponse, EvaluationRunResponse } from "../../types/answer";
 import { LockIcon, RefreshIcon } from "../icons";
@@ -49,10 +50,6 @@ export interface EvaluationCasesDrawerProps {
 }
 
 type CaseFilterMode = "all" | "passed" | "failed" | "critical";
-
-function formatPercent(rate: number): string {
-  return `${(rate * 100).toFixed(1)}%`;
-}
 
 function useCompactWidth(): boolean {
   const [compact, setCompact] = useState(false);
@@ -77,20 +74,28 @@ export function EvaluationCasesDrawer({ run, onClose }: EvaluationCasesDrawerPro
   const [error, setError] = useState<string | null>(null);
   const [chineseWallLocked, setChineseWallLocked] = useState(false);
   const [filterMode, setFilterMode] = useState<CaseFilterMode>("all");
+  const casesSeqRef = useRef(0);
+
+  useEffect(() => {
+    return () => {
+      casesSeqRef.current += 1;
+    };
+  }, []);
 
   const runId = run?.id ?? null;
   const isOpen = Boolean(run);
 
   const loadCases = useCallback(async (targetRunId: string, signalRef?: { cancelled: boolean }) => {
+    const seq = ++casesSeqRef.current;
     setLoading(true);
     setError(null);
     setChineseWallLocked(false);
     try {
       const items = await listEvaluationRunCases(targetRunId);
-      if (signalRef?.cancelled) return;
+      if (signalRef?.cancelled || seq !== casesSeqRef.current) return;
       setCases(items);
     } catch (err: unknown) {
-      if (signalRef?.cancelled) return;
+      if (signalRef?.cancelled || seq !== casesSeqRef.current) return;
       setCases([]);
       if (err instanceof ApiError && err.status === 403) {
         setChineseWallLocked(true);
@@ -101,7 +106,7 @@ export function EvaluationCasesDrawer({ run, onClose }: EvaluationCasesDrawerPro
         setError(formatApiError(err, "Không thể tải danh sách chi tiết ca kiểm thử."));
       }
     } finally {
-      if (!signalRef?.cancelled) {
+      if (!signalRef?.cancelled && seq === casesSeqRef.current) {
         setLoading(false);
       }
     }
@@ -109,6 +114,7 @@ export function EvaluationCasesDrawer({ run, onClose }: EvaluationCasesDrawerPro
 
   useEffect(() => {
     if (!runId) {
+      casesSeqRef.current += 1;
       setCases([]);
       setError(null);
       setChineseWallLocked(false);
@@ -293,6 +299,16 @@ export function EvaluationCasesDrawer({ run, onClose }: EvaluationCasesDrawerPro
                     role="alert"
                     title="Không thể tải chi tiết ca kiểm thử"
                     description={error}
+                    endContent={
+                      runId ? (
+                        <Button
+                          label="Thử lại"
+                          variant="secondary"
+                          size="sm"
+                          onClick={() => void loadCases(runId)}
+                        />
+                      ) : undefined
+                    }
                   />
                 )}
 

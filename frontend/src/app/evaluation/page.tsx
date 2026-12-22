@@ -6,7 +6,7 @@
  * Syncs partition to URL `?partition={dev_60,val_40,sealed_100,challenges_80}`.
  */
 
-import { Suspense, useCallback, useEffect, useMemo, useState } from "react";
+import { Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { usePathname, useRouter, useSearchParams } from "next/navigation";
 
 import { Banner } from "@astryxdesign/core/Banner";
@@ -50,6 +50,7 @@ import {
   subscribeAuthChange,
   type UserProfile,
 } from "../../lib/api";
+import { formatPercent, triggerBlobDownload } from "../../lib/format";
 import { AnimatedNumber } from "../../lib/motion";
 import type { EvalPartition, EvaluationRunResponse } from "../../types/answer";
 
@@ -76,21 +77,6 @@ const PARTITION_SELECTOR_OPTIONS: { value: EvalPartition; label: string }[] = [
 
 function isValidPartition(raw: string | null | undefined): raw is EvalPartition {
   return typeof raw === "string" && VALID_PARTITIONS.has(raw as EvalPartition);
-}
-
-function formatPercent(rate: number): string {
-  return `${(rate * 100).toFixed(1)}%`;
-}
-
-function triggerBlobDownload(blob: Blob, filename: string): void {
-  const url = window.URL.createObjectURL(blob);
-  const anchor = document.createElement("a");
-  anchor.href = url;
-  anchor.download = filename;
-  document.body.appendChild(anchor);
-  anchor.click();
-  anchor.remove();
-  window.URL.revokeObjectURL(url);
 }
 
 function useNarrowMobile(): boolean {
@@ -128,6 +114,13 @@ function EvaluationContent() {
   const [createOpen, setCreateOpen] = useState(false);
   const [selectedRun, setSelectedRun] = useState<EvaluationRunResponse | null>(null);
   const [exportingCsv, setExportingCsv] = useState(false);
+  const runsSeqRef = useRef(0);
+
+  useEffect(() => {
+    return () => {
+      runsSeqRef.current += 1;
+    };
+  }, []);
 
   // Sync URL ?partition= -> state on browser Back/Forward
   useEffect(() => {
@@ -164,15 +157,16 @@ function EvaluationContent() {
         setLoading(false);
         return;
       }
+      const seq = ++runsSeqRef.current;
       setLoading(true);
       setError(null);
       setChineseWallLocked(false);
       try {
         const data = await listEvaluationRuns(targetPartition);
-        if (signalRef?.cancelled) return;
+        if (signalRef?.cancelled || seq !== runsSeqRef.current) return;
         setRuns(data);
       } catch (err: unknown) {
-        if (signalRef?.cancelled) return;
+        if (signalRef?.cancelled || seq !== runsSeqRef.current) return;
         // Fail-closed: clear any prior partition data immediately on error / 403
         setRuns([]);
         if (err instanceof ApiError && err.status === 403) {
@@ -184,7 +178,7 @@ function EvaluationContent() {
           setError(formatApiError(err, "Không thể tải danh sách đợt đánh giá."));
         }
       } finally {
-        if (!signalRef?.cancelled) {
+        if (!signalRef?.cancelled && seq === runsSeqRef.current) {
           setLoading(false);
         }
       }
@@ -297,18 +291,18 @@ function EvaluationContent() {
             {isIndependentEvaluator ? (
               <StatusBadge
                 variant="effective"
-                label="Đánh giá viên Độc lập [S4] · Toàn quyền 4 phân vùng"
+                label="Đánh giá viên [S4] · 4 phân vùng"
                 data-testid="evaluation-clearance-badge"
               />
             ) : (
               <StatusBadge
                 variant="hold"
-                label="Quản trị viên · Phân vùng sealed_100 bị khóa Chinese Wall"
+                label="Quản trị viên · Khóa sealed_100 (Chinese Wall)"
                 data-testid="evaluation-clearance-badge"
               />
             )}
             <Text type="supporting" color="secondary">
-              Đối chiếu ngưỡng định lượng Mục 8 (DEL 02 · DEL 03 · VN 02)
+              Đối chiếu ngưỡng định lượng Mục 8
             </Text>
           </HStack>
         </VStack>
@@ -505,6 +499,14 @@ function EvaluationContent() {
               role="alert"
               title="Lỗi tải dữ liệu đánh giá"
               description={error}
+              endContent={
+                <Button
+                  label="Thử lại"
+                  variant="secondary"
+                  size="sm"
+                  onClick={() => void loadRuns(partition)}
+                />
+              }
             />
           )}
 
@@ -521,30 +523,86 @@ function EvaluationContent() {
           {!loading && !chineseWallLocked && !error && runs.length > 0 && (
             <VStack gap={2}>
               <ScrollableArea axis="inline" label="Bảng chỉ số Mục 8 theo đợt đánh giá">
-                <Table data-testid="evaluation-runs-table" hasHover isStriped>
+                <Table data-testid="evaluation-runs-table" density="compact" hasHover isStriped>
                   <TableHeader>
                     <TableRow>
-                      <TableHeaderCell>Mã đợt &amp; Cổng</TableHeaderCell>
+                      <TableHeaderCell>
+                        <VStack gap={0}>
+                          <span>Mã đợt</span>
+                          <Text size="sm" color="secondary" weight="normal">
+                            &amp; Cổng
+                          </Text>
+                        </VStack>
+                      </TableHeaderCell>
                       <TableHeaderCell>Số ca</TableHeaderCell>
-                      <TableHeaderCell>Lỗi CC (=0)</TableHeaderCell>
-                      <TableHeaderCell>Áp dụng (≥95%)</TableHeaderCell>
-                      <TableHeaderCell>Bám nguồn (≥95%)</TableHeaderCell>
-                      <TableHeaderCell>Đầy đủ (≥90%)</TableHeaderCell>
-                      <TableHeaderCell>Recall@5 (≥90%)</TableHeaderCell>
-                      <TableHeaderCell>Hữu ích (≥80%)</TableHeaderCell>
-                      <TableHeaderCell>Bịa đặt (≤5%)</TableHeaderCell>
+                      <TableHeaderCell>
+                        <VStack gap={0}>
+                          <span>Lỗi CC</span>
+                          <Text size="sm" color="secondary" weight="normal">
+                            (=0)
+                          </Text>
+                        </VStack>
+                      </TableHeaderCell>
+                      <TableHeaderCell>
+                        <VStack gap={0}>
+                          <span>Áp dụng</span>
+                          <Text size="sm" color="secondary" weight="normal">
+                            (≥95%)
+                          </Text>
+                        </VStack>
+                      </TableHeaderCell>
+                      <TableHeaderCell>
+                        <VStack gap={0}>
+                          <span>Bám nguồn</span>
+                          <Text size="sm" color="secondary" weight="normal">
+                            (≥95%)
+                          </Text>
+                        </VStack>
+                      </TableHeaderCell>
+                      <TableHeaderCell>
+                        <VStack gap={0}>
+                          <span>Đầy đủ</span>
+                          <Text size="sm" color="secondary" weight="normal">
+                            (≥90%)
+                          </Text>
+                        </VStack>
+                      </TableHeaderCell>
+                      <TableHeaderCell>
+                        <VStack gap={0}>
+                          <span>Recall@5</span>
+                          <Text size="sm" color="secondary" weight="normal">
+                            (≥90%)
+                          </Text>
+                        </VStack>
+                      </TableHeaderCell>
+                      <TableHeaderCell>
+                        <VStack gap={0}>
+                          <span>Hữu ích</span>
+                          <Text size="sm" color="secondary" weight="normal">
+                            (≥80%)
+                          </Text>
+                        </VStack>
+                      </TableHeaderCell>
+                      <TableHeaderCell>
+                        <VStack gap={0}>
+                          <span>Bịa đặt</span>
+                          <Text size="sm" color="secondary" weight="normal">
+                            (≤5%)
+                          </Text>
+                        </VStack>
+                      </TableHeaderCell>
                       <TableHeaderCell>Mục 8</TableHeaderCell>
-                      <TableHeaderCell>Ca chi tiết</TableHeaderCell>
+                      <TableHeaderCell>Chi tiết</TableHeaderCell>
                     </TableRow>
                   </TableHeader>
                   <TableBody>
                     {runs.map((run) => (
                       <TableRow key={run.id} data-testid={`evaluation-run-row-${run.id}`}>
                         <TableCell>
-                          <HStack gap={1.5} align="center" wrap="wrap">
+                          <VStack gap={1} align="start">
                             <Code>{run.id}</Code>
                             <Token label={run.release_gate} size="sm" />
-                          </HStack>
+                          </VStack>
                         </TableCell>
                         <TableCell>
                           <Text hasTabularNumbers>{run.total_cases}</Text>

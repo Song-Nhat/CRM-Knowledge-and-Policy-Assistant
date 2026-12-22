@@ -147,10 +147,8 @@ function AdminConsoleContent() {
   // Sync local activeTab whenever URL ?tab= changes (e.g., CommandPalette navigation or Back/Forward)
   useEffect(() => {
     const raw = searchParams.get("tab")?.toLowerCase() ?? "";
-    const mapped = QUERY_TO_TAB[raw];
-    if (mapped) {
-      setActiveTab((prev) => (prev === mapped ? prev : mapped));
-    }
+    const mapped = QUERY_TO_TAB[raw] ?? "ops";
+    setActiveTab((prev) => (prev === mapped ? prev : mapped));
   }, [searchParams]);
 
   const replaceTabInUrl = useCallback(

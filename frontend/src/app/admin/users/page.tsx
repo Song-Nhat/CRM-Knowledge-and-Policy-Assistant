@@ -7,7 +7,7 @@
  */
 
 import { motion, useReducedMotion } from "motion/react";
-import { useCallback, useEffect, useMemo, useState, type FormEvent } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 
 import { Banner } from "@astryxdesign/core/Banner";
 import { Button } from "@astryxdesign/core/Button";
@@ -21,6 +21,7 @@ import { HStack } from "@astryxdesign/core/HStack";
 import { Icon } from "@astryxdesign/core/Icon";
 import { IconButton } from "@astryxdesign/core/IconButton";
 import { Layout, LayoutContent, LayoutFooter } from "@astryxdesign/core/Layout";
+import { Popover } from "@astryxdesign/core/Popover";
 import { ScrollableArea } from "@astryxdesign/core/ScrollableArea";
 import { Selector } from "@astryxdesign/core/Selector";
 import {
@@ -34,7 +35,6 @@ import {
 import { Text } from "@astryxdesign/core/Text";
 import { TextInput } from "@astryxdesign/core/TextInput";
 import { Token } from "@astryxdesign/core/Token";
-import { Tooltip } from "@astryxdesign/core/Tooltip";
 import { VStack } from "@astryxdesign/core/VStack";
 
 import { EditIcon, PlusIcon, RefreshIcon, ShieldIcon, UserIcon } from "../../../components/icons";
@@ -141,8 +141,10 @@ export default function AdminUsersPage() {
   const [error, setError] = useState<string | null>(null);
 
   const [searchQuery, setSearchQuery] = useState("");
+  const [debouncedSearch, setDebouncedSearch] = useState("");
   const [roleFilter, setRoleFilter] = useState<string>("all");
   const [statusFilter, setStatusFilter] = useState<"all" | "active" | "inactive">("all");
+  const reqSeqRef = useRef(0);
 
   // Create / Edit Profile Dialog state
   const [formOpen, setFormOpen] = useState(false);
@@ -184,7 +186,21 @@ export default function AdminUsersPage() {
     profile?.roles?.some((r) => r === "administrator" || r === "privacy_security_owner")
   );
 
+  useEffect(() => {
+    const timer = window.setTimeout(() => {
+      setDebouncedSearch(searchQuery);
+    }, 250);
+    return () => window.clearTimeout(timer);
+  }, [searchQuery]);
+
+  useEffect(() => {
+    return () => {
+      reqSeqRef.current += 1;
+    };
+  }, []);
+
   const loadUsers = useCallback(async () => {
+    const seq = ++reqSeqRef.current;
     if (!canViewUsers) {
       setLoading(false);
       return;
@@ -194,18 +210,22 @@ export default function AdminUsersPage() {
     try {
       const data = await listIdentityUsers({
         include_inactive: statusFilter !== "active",
-        search: searchQuery.trim() || undefined,
+        search: debouncedSearch.trim() || undefined,
         role: roleFilter !== "all" ? (roleFilter as SystemUserRole) : undefined,
       });
+      if (seq !== reqSeqRef.current) return;
       setUsers(data.items);
       setActiveCount(data.active_count);
       setMaxNamedUsers(data.max_named_users);
     } catch (err) {
+      if (seq !== reqSeqRef.current) return;
       setError(formatApiError(err, "Không tải được danh bạ tài khoản IAM."));
     } finally {
-      setLoading(false);
+      if (seq === reqSeqRef.current) {
+        setLoading(false);
+      }
     }
-  }, [canViewUsers, roleFilter, searchQuery, statusFilter]);
+  }, [canViewUsers, debouncedSearch, roleFilter, statusFilter]);
 
   useEffect(() => {
     void loadUsers();
@@ -545,6 +565,15 @@ export default function AdminUsersPage() {
               role="alert"
               title="Lỗi tải danh bạ IAM"
               description={error}
+              endContent={
+                <Button
+                  label="Thử lại"
+                  variant="secondary"
+                  size="sm"
+                  isDisabled={loading}
+                  onClick={() => void loadUsers()}
+                />
+              }
             />
           )}
 
@@ -603,10 +632,10 @@ export default function AdminUsersPage() {
                                 </Text>
                                 <Code>{user.user_id}</Code>
                               </HStack>
-                              <Text size="xsm" color="secondary">
+                              <Text size="sm" color="secondary">
                                 {user.email}
                               </Text>
-                              <Text size="xsm" color="secondary">
+                              <Text size="sm" color="secondary">
                                 {user.company} · CN: {user.branch} · {user.department}
                               </Text>
                             </div>
@@ -626,63 +655,106 @@ export default function AdminUsersPage() {
                             </div>
                           </TableCell>
                           <TableCell>
-                            <Tooltip
-                              content={`Phạm vi Audience đầy đủ: ${fullAudienceList || "—"}`}
-                              placement="above"
+                            <div
+                              style={{
+                                display: "flex",
+                                flexWrap: "wrap",
+                                alignItems: "center",
+                                gap: "4px",
+                                maxWidth: "220px",
+                                overflowWrap: "anywhere",
+                              }}
+                              aria-label={`Audience: ${fullAudienceList || "Không có"}`}
                             >
-                              <div
-                                style={{
-                                  display: "flex",
-                                  flexWrap: "wrap",
-                                  alignItems: "center",
-                                  gap: "4px",
-                                  maxWidth: "190px",
-                                  overflowWrap: "anywhere",
-                                }}
-                                aria-label={`Audience: ${fullAudienceList || "Không có"}`}
-                              >
-                                {visibleAudiences.map((aud) => (
-                                  <span
-                                    key={aud}
-                                    className="ckpa-mono"
-                                    style={{
-                                      display: "inline-block",
-                                      maxWidth: "100%",
-                                      overflow: "hidden",
-                                      textOverflow: "ellipsis",
-                                      whiteSpace: "nowrap",
-                                      padding: "1px 6px",
-                                      borderRadius: "4px",
-                                      fontSize: "11px",
-                                      lineHeight: "16px",
-                                      backgroundColor: "var(--ckpa-surface-subtle)",
-                                      border: "1px solid var(--ckpa-border-hairline)",
-                                      color: "var(--ckpa-text-primary)",
-                                    }}
-                                  >
-                                    {aud}
-                                  </span>
-                                ))}
-                                {hiddenCount > 0 && (
-                                  <span
+                              {visibleAudiences.map((aud) => (
+                                <span
+                                  key={aud}
+                                  className="ckpa-mono"
+                                  style={{
+                                    display: "inline-block",
+                                    maxWidth: "100%",
+                                    overflow: "hidden",
+                                    textOverflow: "ellipsis",
+                                    whiteSpace: "nowrap",
+                                    padding: "2px 6px",
+                                    borderRadius: "4px",
+                                    fontSize: "12px",
+                                    lineHeight: "18px",
+                                    backgroundColor: "var(--ckpa-surface-subtle)",
+                                    border: "1px solid var(--ckpa-border-hairline)",
+                                    color: "var(--ckpa-text-primary)",
+                                  }}
+                                >
+                                  {aud}
+                                </span>
+                              ))}
+                              {hiddenCount > 0 && (
+                                <Popover
+                                  label={`Danh sách audience của ${user.user_id}`}
+                                  placement="above"
+                                  alignment="start"
+                                  presentation="adaptive"
+                                  width={280}
+                                  padding={3}
+                                  content={
+                                    <VStack gap={2}>
+                                      <Text size="sm" weight="semibold">
+                                        Phạm vi Audience ({user.allowed_audiences.length})
+                                      </Text>
+                                      <div
+                                        style={{
+                                          display: "flex",
+                                          flexWrap: "wrap",
+                                          gap: "6px",
+                                        }}
+                                      >
+                                        {user.allowed_audiences.map((aud) => (
+                                          <span
+                                            key={aud}
+                                            className="ckpa-mono"
+                                            style={{
+                                              display: "inline-block",
+                                              padding: "2px 6px",
+                                              borderRadius: "4px",
+                                              fontSize: "12px",
+                                              lineHeight: "18px",
+                                              backgroundColor: "var(--ckpa-surface-subtle)",
+                                              border: "1px solid var(--ckpa-border-hairline)",
+                                              color: "var(--ckpa-text-primary)",
+                                            }}
+                                          >
+                                            {aud}
+                                          </span>
+                                        ))}
+                                      </div>
+                                    </VStack>
+                                  }
+                                >
+                                  <button
+                                    type="button"
                                     className="tabular-nums"
+                                    aria-label={`Xem toàn bộ ${user.allowed_audiences.length} audience của ${user.user_id}`}
                                     style={{
-                                      display: "inline-block",
-                                      padding: "1px 6px",
+                                      display: "inline-flex",
+                                      alignItems: "center",
+                                      justifyContent: "center",
+                                      padding: "2px 8px",
+                                      minHeight: "24px",
                                       borderRadius: "999px",
-                                      fontSize: "11px",
+                                      fontSize: "12px",
                                       fontWeight: 600,
-                                      lineHeight: "16px",
+                                      lineHeight: "18px",
                                       backgroundColor: "var(--ckpa-accent-soft)",
                                       border: "1px solid var(--ckpa-accent-border)",
                                       color: "var(--ckpa-accent-text)",
+                                      cursor: "pointer",
                                     }}
                                   >
                                     +{hiddenCount}
-                                  </span>
-                                )}
-                              </div>
-                            </Tooltip>
+                                  </button>
+                                </Popover>
+                              )}
+                            </div>
                           </TableCell>
                           <TableCell>
                             <StatusBadge

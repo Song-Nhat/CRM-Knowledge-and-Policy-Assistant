@@ -1,7 +1,6 @@
 "use client";
 
-import { motion, useReducedMotion } from "motion/react";
-import { useCallback, useEffect, useState, type DragEvent } from "react";
+import { useCallback, useEffect, useRef, useState, type DragEvent } from "react";
 
 import { Banner } from "@astryxdesign/core/Banner";
 import { Button } from "@astryxdesign/core/Button";
@@ -15,6 +14,7 @@ import { Icon } from "@astryxdesign/core/Icon";
 import { IconButton } from "@astryxdesign/core/IconButton";
 import { ScrollableArea } from "@astryxdesign/core/ScrollableArea";
 import { Selector } from "@astryxdesign/core/Selector";
+import { StatusDot } from "@astryxdesign/core/StatusDot";
 import { Switch } from "@astryxdesign/core/Switch";
 import {
   Table,
@@ -42,6 +42,7 @@ import {
   probeO1ContextImport,
   validateCsv,
 } from "../../lib/api";
+import { useSwitchAriaLabel } from "../../hooks/useSwitchAriaLabel";
 import { formatVnDateTime } from "../../lib/format";
 import { AnimatedNumber } from "../../lib/motion";
 import type {
@@ -64,56 +65,6 @@ const BATCH_TYPE_OPTIONS = [
   { value: "full_snapshot", label: "Toàn bộ (full_snapshot)" },
   { value: "delta", label: "Cập nhật bổ sung (delta)" },
 ];
-
-function useSwitchAriaLabel(label: string) {
-  return useCallback(
-    (el: HTMLInputElement | null) => {
-      if (el) {
-        el.setAttribute("aria-label", label);
-      }
-    },
-    [label]
-  );
-}
-
-function CalmPulseDot({ color, label }: { color: string; label: string }) {
-  const prefersReduced = useReducedMotion();
-  return (
-    <span
-      role="img"
-      aria-label={label}
-      title={label}
-      style={{
-        display: "inline-flex",
-        alignItems: "center",
-        justifyContent: "center",
-        width: "10px",
-        height: "10px",
-        flexShrink: 0,
-      }}
-    >
-      <motion.span
-        animate={
-          prefersReduced
-            ? { opacity: 1, scale: 1 }
-            : { opacity: [1, 0.38, 1], scale: [1, 1.16, 1] }
-        }
-        transition={
-          prefersReduced
-            ? { duration: 0.01 }
-            : { duration: 2.8, repeat: Infinity, ease: "easeInOut" }
-        }
-        style={{
-          width: "7px",
-          height: "7px",
-          borderRadius: "999px",
-          backgroundColor: color,
-          display: "block",
-        }}
-      />
-    </span>
-  );
-}
 
 export function IngestionPanel({ onSuccess, onError }: IngestionPanelProps) {
   const unresolvedSwitchRef = useSwitchAriaLabel("Chỉ hiện chưa xử lý");
@@ -145,9 +96,22 @@ export function IngestionPanel({ onSuccess, onError }: IngestionPanelProps) {
     detail: string;
   } | null>(null);
 
+  const snapshotSeqRef = useRef(0);
+  const quarantineSeqRef = useRef(0);
+
+  useEffect(() => {
+    return () => {
+      snapshotSeqRef.current += 1;
+      quarantineSeqRef.current += 1;
+    };
+  }, []);
+
   const loadSnapshotAge = useCallback(async () => {
+    const seq = ++snapshotSeqRef.current;
     try {
-      setSnapshotAge(await getSnapshotAge());
+      const data = await getSnapshotAge();
+      if (seq !== snapshotSeqRef.current) return;
+      setSnapshotAge(data);
     } catch {
       // Keep UI honest with unavailable snapshot age indicator (no toast spam)
     }
@@ -155,15 +119,20 @@ export function IngestionPanel({ onSuccess, onError }: IngestionPanelProps) {
 
   const loadQuarantine = useCallback(
     async (onlyUnresolved: boolean) => {
+      const seq = ++quarantineSeqRef.current;
       setQuarantineLoading(true);
       try {
         const items = await listQuarantineItems(onlyUnresolved);
+        if (seq !== quarantineSeqRef.current) return;
         setQuarantine(items);
         setQuarantineLoaded(true);
       } catch (err) {
+        if (seq !== quarantineSeqRef.current) return;
         onError(formatApiError(err, "Không thể tải hàng đợi cách ly CSV."));
       } finally {
-        setQuarantineLoading(false);
+        if (seq === quarantineSeqRef.current) {
+          setQuarantineLoading(false);
+        }
       }
     },
     [onError]
@@ -331,7 +300,7 @@ export function IngestionPanel({ onSuccess, onError }: IngestionPanelProps) {
                 <Text size="sm" weight="semibold">
                   Trích đoạn chính sách &amp; SOP
                 </Text>
-                <Text size="xsm" color="secondary" hasTabularNumbers>
+                <Text size="sm" color="secondary" hasTabularNumbers>
                   Trần kho Base: ≤ 50 tài liệu · ≤ 500 đoạn · UTF-8 + Manifest đối chiếu.
                 </Text>
               </VStack>
@@ -348,7 +317,7 @@ export function IngestionPanel({ onSuccess, onError }: IngestionPanelProps) {
                 <Text size="sm" weight="semibold">
                   Trường trọng yếu (0% LLM)
                 </Text>
-                <Text size="xsm" color="secondary" hasTabularNumbers>
+                <Text size="sm" color="secondary" hasTabularNumbers>
                   Tham số ngưỡng định lượng, thời hạn, thẩm quyền duyệt &amp; hồ sơ bắt buộc.
                 </Text>
               </VStack>
@@ -372,7 +341,7 @@ export function IngestionPanel({ onSuccess, onError }: IngestionPanelProps) {
                   <Text size="sm" weight="semibold">
                     Lược đồ thứ 3 — Ngữ cảnh KH (Option O1)
                   </Text>
-                  <Text size="xsm" color="secondary" hasTabularNumbers>
+                  <Text size="sm" color="secondary" hasTabularNumbers>
                     Giới hạn O1: 2.000 khởi tạo / 5.000 lưu giữ (chỉ hiển thị mở khi cờ O1 bật).
                   </Text>
                 </VStack>
@@ -398,7 +367,7 @@ export function IngestionPanel({ onSuccess, onError }: IngestionPanelProps) {
                       Lược đồ thứ 3 (chỉ mở khi bật O1)
                     </Text>
                   </HStack>
-                  <Text size="xsm" color="secondary" hasTabularNumbers>
+                  <Text size="sm" color="secondary" hasTabularNumbers>
                     Định mức dự kiến khi bật O1: 2.000 khởi tạo / 5.000 lưu giữ. Hiện đang khóa HTTP
                     403.
                   </Text>
@@ -413,7 +382,7 @@ export function IngestionPanel({ onSuccess, onError }: IngestionPanelProps) {
       <Grid columns={{ minWidth: 175 }} gap={3}>
         <Card padding={3} className="ckpa-precision-card">
           <VStack gap={1}>
-            <Text size="xsm" color="secondary" weight="semibold">
+            <Text size="sm" color="secondary" weight="semibold">
               Dự kiến (Expected)
             </Text>
             <Heading level={3}>
@@ -425,7 +394,7 @@ export function IngestionPanel({ onSuccess, onError }: IngestionPanelProps) {
                 "—"
               )}
             </Heading>
-            <Text size="xsm" color="secondary">
+            <Text size="sm" color="secondary">
               {report ? "Theo lô vừa kiểm/nhập" : "Nhập expected_rows"}
             </Text>
           </VStack>
@@ -433,13 +402,13 @@ export function IngestionPanel({ onSuccess, onError }: IngestionPanelProps) {
 
         <Card padding={3} className="ckpa-precision-card">
           <VStack gap={1}>
-            <Text size="xsm" color="secondary" weight="semibold">
+            <Text size="sm" color="secondary" weight="semibold">
               Chấp nhận (Accepted)
             </Text>
             <Heading level={3}>
               {report ? <AnimatedNumber value={report.accepted_rows} /> : "—"}
             </Heading>
-            <Text size="xsm" color="secondary">
+            <Text size="sm" color="secondary">
               {report ? `Nhận tổng: ${report.received_rows} dòng` : "Chưa chạy lô nào"}
             </Text>
           </VStack>
@@ -447,7 +416,7 @@ export function IngestionPanel({ onSuccess, onError }: IngestionPanelProps) {
 
         <Card padding={3} className="ckpa-precision-card">
           <VStack gap={1}>
-            <Text size="xsm" color="secondary" weight="semibold">
+            <Text size="sm" color="secondary" weight="semibold">
               Cách ly (Quarantined)
             </Text>
             <Heading level={3}>
@@ -455,7 +424,7 @@ export function IngestionPanel({ onSuccess, onError }: IngestionPanelProps) {
                 value={report ? report.quarantined_rows : unresolvedQuarantineCount}
               />
             </Heading>
-            <Text size="xsm" color="secondary">
+            <Text size="sm" color="secondary">
               {report ? "Trong lô gần nhất" : "Đang chờ xử lý"}
             </Text>
           </VStack>
@@ -463,13 +432,13 @@ export function IngestionPanel({ onSuccess, onError }: IngestionPanelProps) {
 
         <Card padding={3} className="ckpa-precision-card">
           <VStack gap={1}>
-            <Text size="xsm" color="secondary" weight="semibold">
+            <Text size="sm" color="secondary" weight="semibold">
               Tombstone (Thu hồi)
             </Text>
             <Heading level={3}>
               {batchType === "full_snapshot" ? "Theo Manifest" : "Delta"}
             </Heading>
-            <Text size="xsm" color="secondary">
+            <Text size="sm" color="secondary">
               {report
                 ? `Từ chối: ${report.rejected_rows} · chưa tách count`
                 : "API không trả số riêng"}
@@ -480,15 +449,11 @@ export function IngestionPanel({ onSuccess, onError }: IngestionPanelProps) {
         <Card padding={3} className="ckpa-precision-card">
           <VStack gap={1}>
             <HStack gap={1.5} align="center">
-              <CalmPulseDot
-                color={
-                  snapshotAge?.is_stale
-                    ? "var(--ckpa-status-hold-fg)"
-                    : "var(--ckpa-status-effective-fg)"
-                }
+              <StatusDot
+                variant={snapshotAge?.is_stale ? "warning" : "success"}
                 label="Tuổi bản chụp kho tri thức"
               />
-              <Text size="xsm" color="secondary" weight="semibold">
+              <Text size="sm" color="secondary" weight="semibold">
                 Snapshot Age
               </Text>
             </HStack>
@@ -501,7 +466,7 @@ export function IngestionPanel({ onSuccess, onError }: IngestionPanelProps) {
                 "Chưa có"
               )}
             </Heading>
-            <Text size="xsm" color="secondary" hasTabularNumbers>
+            <Text size="sm" color="secondary" hasTabularNumbers>
               {snapshotAge?.last_successful_import_at
                 ? formatVnDateTime(snapshotAge.last_successful_import_at)
                 : "Chưa có đợt nhập"}

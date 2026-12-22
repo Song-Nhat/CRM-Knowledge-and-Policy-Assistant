@@ -1,7 +1,6 @@
 "use client";
 
-import { motion, useReducedMotion } from "motion/react";
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 
 import { Banner } from "@astryxdesign/core/Banner";
 import { Button } from "@astryxdesign/core/Button";
@@ -14,6 +13,7 @@ import { Icon } from "@astryxdesign/core/Icon";
 import { IconButton } from "@astryxdesign/core/IconButton";
 import { ScrollableArea } from "@astryxdesign/core/ScrollableArea";
 import { Selector } from "@astryxdesign/core/Selector";
+import { StatusDot } from "@astryxdesign/core/StatusDot";
 import { Switch } from "@astryxdesign/core/Switch";
 import {
   Table,
@@ -54,6 +54,7 @@ import {
   transitionPolicyLifecycle,
   withdrawPolicyImmediately,
 } from "../../lib/api";
+import { useSwitchAriaLabel } from "../../hooks/useSwitchAriaLabel";
 import { formatVnDateTime } from "../../lib/format";
 import { AnimatedNumber } from "../../lib/motion";
 import type {
@@ -125,58 +126,6 @@ function mapEventToVariant(eventType: string): StatusBadgeVariant | null {
   return null;
 }
 
-/** Ensures Astryx v0.7.22 Switch forwards a reliable aria-label directly onto <input role="switch">. */
-function useSwitchAriaLabel(label: string) {
-  return useCallback(
-    (el: HTMLInputElement | null) => {
-      if (el) {
-        el.setAttribute("aria-label", label);
-      }
-    },
-    [label]
-  );
-}
-
-/** Slow, calm GPU pulse dot for live telemetry (static under prefers-reduced-motion). */
-function CalmPulseDot({ color, label }: { color: string; label: string }) {
-  const prefersReduced = useReducedMotion();
-  return (
-    <span
-      role="img"
-      aria-label={label}
-      title={label}
-      style={{
-        display: "inline-flex",
-        alignItems: "center",
-        justifyContent: "center",
-        width: "12px",
-        height: "12px",
-        flexShrink: 0,
-      }}
-    >
-      <motion.span
-        animate={
-          prefersReduced
-            ? { opacity: 1, scale: 1 }
-            : { opacity: [1, 0.38, 1], scale: [1, 1.18, 1] }
-        }
-        transition={
-          prefersReduced
-            ? { duration: 0.01 }
-            : { duration: 2.8, repeat: Infinity, ease: "easeInOut" }
-        }
-        style={{
-          width: "8px",
-          height: "8px",
-          borderRadius: "999px",
-          backgroundColor: color,
-          display: "block",
-        }}
-      />
-    </span>
-  );
-}
-
 function formatCountdown(seconds: number): string {
   const clamped = Math.max(0, Math.floor(seconds));
   const mm = String(Math.floor(clamped / 60)).padStart(2, "0");
@@ -224,49 +173,87 @@ export function OpsLifecyclePanel({
   const [confirmBusy, setConfirmBusy] = useState(false);
   const [confirmError, setConfirmError] = useState<string | null>(null);
 
+  const snapshotSeqRef = useRef(0);
+  const summarySeqRef = useRef(0);
+  const emergencySeqRef = useRef(0);
+  const changeImpactsSeqRef = useRef(0);
+
+  useEffect(() => {
+    return () => {
+      snapshotSeqRef.current += 1;
+      summarySeqRef.current += 1;
+      emergencySeqRef.current += 1;
+      changeImpactsSeqRef.current += 1;
+    };
+  }, []);
+
   const loadSnapshotAge = useCallback(async () => {
+    const seq = ++snapshotSeqRef.current;
     setSnapshotLoading(true);
     try {
-      setSnapshotAge(await getSnapshotAge());
+      const data = await getSnapshotAge();
+      if (seq !== snapshotSeqRef.current) return;
+      setSnapshotAge(data);
     } catch (err) {
+      if (seq !== snapshotSeqRef.current) return;
       onError(formatApiError(err, "Không thể cập nhật độ mới bản chụp kho tri thức."));
     } finally {
-      setSnapshotLoading(false);
+      if (seq === snapshotSeqRef.current) {
+        setSnapshotLoading(false);
+      }
     }
   }, [onError]);
 
   const loadSummary = useCallback(async () => {
+    const seq = ++summarySeqRef.current;
     setSummaryLoading(true);
     try {
-      setSummary(await getAdminOpsSummary());
+      const data = await getAdminOpsSummary();
+      if (seq !== summarySeqRef.current) return;
+      setSummary(data);
     } catch (err) {
+      if (seq !== summarySeqRef.current) return;
       onError(formatApiError(err, "Không thể tải tổng quan vận hành."));
     } finally {
-      setSummaryLoading(false);
+      if (seq === summarySeqRef.current) {
+        setSummaryLoading(false);
+      }
     }
   }, [onError]);
 
-  const loadEmergencyState = useCallback(async () => {
+  const loadEmergencyState = useCallback(async (bypassCache = false) => {
+    const seq = ++emergencySeqRef.current;
     setEmergencyLoading(true);
     try {
-      setEmergencyState(await getEmergencyDisableState());
+      const data = await getEmergencyDisableState(bypassCache ? { bypassCache: true } : undefined);
+      if (seq !== emergencySeqRef.current) return;
+      setEmergencyState(data);
     } catch (err) {
+      if (seq !== emergencySeqRef.current) return;
       onError(formatApiError(err, "Không thể kiểm tra trạng thái tạm khóa khẩn cấp."));
     } finally {
-      setEmergencyLoading(false);
+      if (seq === emergencySeqRef.current) {
+        setEmergencyLoading(false);
+      }
     }
   }, [onError]);
 
   const loadChangeImpacts = useCallback(async () => {
+    const seq = ++changeImpactsSeqRef.current;
     setChangeImpactsLoading(true);
     try {
       const limitNum = Number.parseInt(impactLimit, 10) || 50;
-      setChangeImpacts(await listChangeImpacts(impactPolicyFilter.trim() || undefined, limitNum));
+      const items = await listChangeImpacts(impactPolicyFilter.trim() || undefined, limitNum);
+      if (seq !== changeImpactsSeqRef.current) return;
+      setChangeImpacts(items);
       setChangeImpactsLoaded(true);
     } catch (err) {
+      if (seq !== changeImpactsSeqRef.current) return;
       onError(formatApiError(err, "Không thể tải báo cáo tác động thay đổi."));
     } finally {
-      setChangeImpactsLoading(false);
+      if (seq === changeImpactsSeqRef.current) {
+        setChangeImpactsLoading(false);
+      }
     }
   }, [impactLimit, impactPolicyFilter, onError]);
 
@@ -428,19 +415,15 @@ export function OpsLifecyclePanel({
       {/* === Section 1: Daily Telemetry & pgvector Batch Operations === */}
       <VStack gap={3}>
         <HStack justify="between" align="center" wrap="wrap" gap={2}>
-          <Text size="xsm" weight="semibold" color="secondary">
-            VẬN HÀNH HẰNG NGÀY · BẢN CHỤP &amp; CHỈ MỤC VECTOR
+          <Text size="sm" weight="semibold" color="secondary">
+            Vận hành hằng ngày · Bản chụp &amp; chỉ mục vector
           </Text>
           <HStack gap={2} align="center">
-            <CalmPulseDot
-              color={
-                snapshotAge?.is_stale
-                  ? "var(--ckpa-status-hold-fg)"
-                  : "var(--ckpa-status-effective-fg)"
-              }
+            <StatusDot
+              variant={snapshotAge?.is_stale ? "warning" : "success"}
               label="Trạng thái giám sát tuổi bản chụp"
             />
-            <Text size="xsm" color="secondary" hasTabularNumbers>
+            <Text size="sm" color="secondary" hasTabularNumbers>
               {snapshotAge?.snapshot_age_hours != null
                 ? `Snapshot age: ${snapshotAge.snapshot_age_hours.toFixed(1)} giờ`
                 : "Snapshot age: chưa ghi nhận"}
@@ -469,14 +452,14 @@ export function OpsLifecyclePanel({
                 <Grid columns={{ minWidth: 145 }} gap={2}>
                   <Card variant="muted" padding={3}>
                     <VStack gap={1.5}>
-                      <Text size="xsm" weight="semibold" color="secondary">
+                      <Text size="sm" weight="semibold" color="secondary">
                         Trạng thái
                       </Text>
                       <StatusBadge
                         variant={snapshotAge.is_stale ? "hold" : "effective"}
                         label={snapshotAge.is_stale ? "Cần cập nhật" : "Còn mới"}
                       />
-                      <Text size="xsm" color="secondary" hasTabularNumbers>
+                      <Text size="sm" color="secondary" hasTabularNumbers>
                         Ngưỡng: {snapshotAge.staleness_threshold_hours} giờ
                       </Text>
                     </VStack>
@@ -484,15 +467,11 @@ export function OpsLifecyclePanel({
                   <Card variant="muted" padding={3}>
                     <VStack gap={1.5}>
                       <HStack gap={1.5} align="center">
-                        <CalmPulseDot
-                          color={
-                            snapshotAge.is_stale
-                              ? "var(--ckpa-status-hold-fg)"
-                              : "var(--ckpa-status-effective-fg)"
-                          }
+                        <StatusDot
+                          variant={snapshotAge.is_stale ? "warning" : "success"}
                           label="Nhịp theo dõi bản chụp"
                         />
-                        <Text size="xsm" weight="semibold" color="secondary">
+                        <Text size="sm" weight="semibold" color="secondary">
                           Tuổi bản chụp
                         </Text>
                       </HStack>
@@ -505,7 +484,7 @@ export function OpsLifecyclePanel({
                           "Chưa có"
                         )}
                       </Heading>
-                      <Text size="xsm" color="secondary" hasTabularNumbers>
+                      <Text size="sm" color="secondary" hasTabularNumbers>
                         {snapshotAge.last_successful_import_at
                           ? formatVnDateTime(snapshotAge.last_successful_import_at)
                           : "Chưa có đợt nhập"}
@@ -514,7 +493,12 @@ export function OpsLifecyclePanel({
                   </Card>
                 </Grid>
               ) : (
-                <EmptyState title="Chưa có dữ liệu độ mới" description="Nhấn làm mới để kiểm tra." />
+                <EmptyState
+                  title="Chưa có dữ liệu độ mới"
+                  description="Nhấn làm mới để kiểm tra."
+                  actionLabel="Làm mới"
+                  onAction={() => void loadSnapshotAge()}
+                />
               )}
             </VStack>
           </Card>
@@ -540,7 +524,7 @@ export function OpsLifecyclePanel({
                   <Grid columns={{ minWidth: 155 }} gap={2}>
                     <Card variant="muted" padding={3}>
                       <VStack gap={1}>
-                        <Text size="xsm" color="secondary" weight="semibold">
+                        <Text size="sm" color="secondary" weight="semibold">
                           Độ phủ pgvector
                         </Text>
                         <Heading level={3}>
@@ -549,20 +533,20 @@ export function OpsLifecyclePanel({
                             {summary.active_passages_count ?? 0}
                           </span>
                         </Heading>
-                        <Text size="xsm" color="secondary">
+                        <Text size="sm" color="secondary">
                           {summary.embedding_provider_configured ? "Embedding OK" : "Chưa cấu hình"}
                         </Text>
                       </VStack>
                     </Card>
                     <Card variant="muted" padding={3}>
                       <VStack gap={1}>
-                        <Text size="xsm" color="secondary" weight="semibold">
+                        <Text size="sm" color="secondary" weight="semibold">
                           Trần kho &amp; SLA rút hồi
                         </Text>
                         <Text weight="semibold" size="sm" hasTabularNumbers>
                           {summary.corpus_max_documents} tài liệu · {summary.corpus_max_passages} đoạn
                         </Text>
-                        <Text size="xsm" color="secondary" hasTabularNumbers>
+                        <Text size="sm" color="secondary" hasTabularNumbers>
                           SLA ≤ {summary.cache_withdrawal_max_seconds}s · {summary.timezone}
                         </Text>
                       </VStack>
@@ -588,7 +572,12 @@ export function OpsLifecyclePanel({
                   )}
                 </VStack>
               ) : (
-                <EmptyState title="Chưa có dữ liệu tổng quan" description="Nhấn làm mới để tải." />
+                <EmptyState
+                  title="Chưa có dữ liệu tổng quan"
+                  description="Nhấn làm mới để tải."
+                  actionLabel="Làm mới"
+                  onAction={() => void loadSummary()}
+                />
               )}
             </VStack>
           </Card>
@@ -601,7 +590,7 @@ export function OpsLifecyclePanel({
           <HStack justify="between" align="center" wrap="wrap" gap={2}>
             <VStack gap={0.5}>
               <Heading level={2}>Vòng đời xuất bản 7 trạng thái (KNW 03)</Heading>
-              <Text size="xsm" color="secondary">
+              <Text size="sm" color="secondary">
                 {canManagePolicies
                   ? "Nhấn vào một trạng thái để chọn nhanh đích chuyển trong biểu mẫu KNW 03 bên dưới."
                   : "Chuẩn kiểm soát vòng đời chính sách SongNhat CKPA."}
@@ -723,20 +712,16 @@ export function OpsLifecyclePanel({
               height={18}
               style={{ color: "var(--ckpa-status-withdrawn-fg)", flexShrink: 0 }}
             />
-            <Text size="xsm" weight="semibold">
-              VÙNG THAO TÁC KHẨN CẤP · TÁCH BIỆT KHỎI VẬN HÀNH HẰNG NGÀY (KNW 04 · OPS 05 · SEC 05)
+            <Text size="sm" weight="semibold">
+              Vùng thao tác khẩn cấp · Tách biệt khỏi vận hành hằng ngày (KNW 04 · OPS 05 · SEC 05)
             </Text>
           </HStack>
           <HStack gap={2} align="center" wrap="wrap">
-            <CalmPulseDot
-              color={
-                emergencyState?.disabled
-                  ? "var(--ckpa-status-withdrawn-fg)"
-                  : "var(--ckpa-status-effective-fg)"
-              }
+            <StatusDot
+              variant={emergencyState?.disabled ? "error" : "success"}
               label="Trạng thái đồng bộ authoritative sync"
             />
-            <Text size="xsm" color="secondary" hasTabularNumbers>
+            <Text size="sm" color="secondary" hasTabularNumbers>
               Authoritative sync: {emergencyState?.source ?? "đang đồng bộ"} · Dọn cache: 5 phút (≤{" "}
               {summary?.cache_withdrawal_max_seconds ?? 300}s)
             </Text>
@@ -771,7 +756,7 @@ export function OpsLifecyclePanel({
                   size="sm"
                   variant="secondary"
                   isLoading={emergencyLoading}
-                  onClick={() => void loadEmergencyState()}
+                  onClick={() => void loadEmergencyState(true)}
                 />
               </HStack>
 
@@ -852,7 +837,7 @@ export function OpsLifecyclePanel({
                       height={14}
                       style={{ color: "var(--ckpa-status-withdrawn-fg)" }}
                     />
-                    <Text size="xsm" color="secondary" hasTabularNumbers>
+                    <Text size="sm" color="secondary" hasTabularNumbers>
                       Đánh dấu stale tức thời &amp; dọn cache ≤ 5 phút
                     </Text>
                   </HStack>
@@ -891,28 +876,28 @@ export function OpsLifecyclePanel({
                         />
                       </HStack>
                       <Grid columns={{ minWidth: 140 }} gap={1.5}>
-                        <Text size="xsm" hasTabularNumbers>
+                        <Text size="sm" hasTabularNumbers>
                           Hạn mức: <Code>{withdrawResult.cache_purge_deadline_seconds}s</Code>
                         </Text>
-                        <Text size="xsm" hasTabularNumbers>
+                        <Text size="sm" hasTabularNumbers>
                           Dọn cache:{" "}
                           <Code>{fmtSec(withdrawResult.cache_purge_duration_seconds)}</Code>
                         </Text>
-                        <Text size="xsm" hasTabularNumbers>
+                        <Text size="sm" hasTabularNumbers>
                           Worker: <Code>{fmtSec(withdrawResult.worker_duration_seconds)}</Code>
                         </Text>
-                        <Text size="xsm" hasTabularNumbers>
+                        <Text size="sm" hasTabularNumbers>
                           Tổng E2E:{" "}
                           <Code>{fmtSec(withdrawResult.end_to_end_duration_seconds)}</Code>
                         </Text>
-                        <Text size="xsm">
+                        <Text size="sm">
                           Nguồn sync: <Code>{withdrawResult.cache_purge_source ?? "—"}</Code>
                         </Text>
-                        <Text size="xsm">
+                        <Text size="sm">
                           Báo cáo: <Code>{withdrawResult.change_impact_report_id}</Code>
                         </Text>
                       </Grid>
-                      <Text size="xsm" color="secondary" hasTabularNumbers>
+                      <Text size="sm" color="secondary" hasTabularNumbers>
                         Câu trả lời Stale:{" "}
                         <AnimatedNumber value={withdrawResult.stale_answers_marked} />
                         {withdrawResult.cache_purge_completed_at
@@ -1018,7 +1003,7 @@ export function OpsLifecyclePanel({
                         <TableCell>
                           <VStack gap={0.5}>
                             <Text size="sm">{item.reason}</Text>
-                            <Text size="xsm" color="secondary" hasTabularNumbers>
+                            <Text size="sm" color="secondary" hasTabularNumbers>
                               Tác nhân: {item.actor_id ?? "system"} · {item.id}
                             </Text>
                           </VStack>

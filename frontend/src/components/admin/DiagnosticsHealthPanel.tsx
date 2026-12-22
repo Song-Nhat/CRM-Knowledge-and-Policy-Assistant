@@ -32,6 +32,7 @@ import {
   getUptimeProbe,
   runDeterministicSelection,
 } from "../../lib/api";
+import { useSwitchAriaLabel } from "../../hooks/useSwitchAriaLabel";
 import { formatVnDateTime } from "../../lib/format";
 import { AnimatedNumber } from "../../lib/motion";
 import type {
@@ -51,17 +52,6 @@ export interface DiagnosticsHealthPanelProps {
 interface ProbeFailureItem {
   endpoint: string;
   message: string;
-}
-
-function useSwitchAriaLabel(label: string) {
-  return useCallback(
-    (el: HTMLInputElement | null) => {
-      if (el) {
-        el.setAttribute("aria-label", label);
-      }
-    },
-    [label]
-  );
 }
 
 export function DiagnosticsHealthPanel({ onSuccess, onError }: DiagnosticsHealthPanelProps) {
@@ -241,6 +231,15 @@ export function DiagnosticsHealthPanel({ onSuccess, onError }: DiagnosticsHealth
               description={probeFailures
                 .map((f) => `${f.endpoint}: ${f.message}`)
                 .join(" · ")}
+              endContent={
+                <Button
+                  label="Thử lại"
+                  variant="secondary"
+                  size="sm"
+                  isDisabled={probesLoading}
+                  onClick={() => void loadHealthProbes()}
+                />
+              }
             />
           )}
 
@@ -251,7 +250,7 @@ export function DiagnosticsHealthPanel({ onSuccess, onError }: DiagnosticsHealth
               <Card variant="muted" padding={3}>
                 <VStack gap={1.5}>
                   <HStack justify="between" align="center" gap={2}>
-                    <Text size="xsm" weight="semibold" color="secondary">
+                    <Text size="sm" weight="semibold" color="secondary">
                       GET /health (Liveness)
                     </Text>
                     <StatusDot
@@ -263,7 +262,7 @@ export function DiagnosticsHealthPanel({ onSuccess, onError }: DiagnosticsHealth
                     {healthLive ? `${healthLive.status} · v${healthLive.version}` : "Chưa có dữ liệu"}
                   </Text>
                   {healthLive && (
-                    <Text size="xsm" color="secondary" hasTabularNumbers>
+                    <Text size="sm" color="secondary" hasTabularNumbers>
                       Modules: <AnimatedNumber value={healthLive.mounted_modules} /> · Stream:{" "}
                       {healthLive.streaming_enabled ? "ON" : "OFF (INV-03)"} · {healthLive.timezone}
                     </Text>
@@ -274,7 +273,7 @@ export function DiagnosticsHealthPanel({ onSuccess, onError }: DiagnosticsHealth
               <Card variant="muted" padding={3}>
                 <VStack gap={1.5}>
                   <HStack justify="between" align="center" gap={2}>
-                    <Text size="xsm" weight="semibold" color="secondary">
+                    <Text size="sm" weight="semibold" color="secondary">
                       GET /ready (Readiness)
                     </Text>
                     <StatusDot
@@ -299,7 +298,7 @@ export function DiagnosticsHealthPanel({ onSuccess, onError }: DiagnosticsHealth
               <Card variant="muted" padding={3}>
                 <VStack gap={1.5}>
                   <HStack justify="between" align="center" gap={2}>
-                    <Text size="xsm" weight="semibold" color="secondary">
+                    <Text size="sm" weight="semibold" color="secondary">
                       GET /health/ready (K8s Alias)
                     </Text>
                     <StatusDot
@@ -311,7 +310,7 @@ export function DiagnosticsHealthPanel({ onSuccess, onError }: DiagnosticsHealth
                     {healthReadyAlias ? healthReadyAlias.status : "Chưa có dữ liệu"}
                   </Text>
                   {healthReadyAlias && (
-                    <Text size="xsm" color="secondary">
+                    <Text size="sm" color="secondary">
                       ONNX prewarm: <Code>{healthReadyAlias.onnx_prewarm}</Code>
                     </Text>
                   )}
@@ -321,7 +320,7 @@ export function DiagnosticsHealthPanel({ onSuccess, onError }: DiagnosticsHealth
               <Card variant="muted" padding={3}>
                 <VStack gap={1.5}>
                   <HStack justify="between" align="center" gap={2}>
-                    <Text size="xsm" weight="semibold" color="secondary">
+                    <Text size="sm" weight="semibold" color="secondary">
                       GET /selection/health
                     </Text>
                     <StatusDot
@@ -335,7 +334,7 @@ export function DiagnosticsHealthPanel({ onSuccess, onError }: DiagnosticsHealth
                       : "Chưa có dữ liệu"}
                   </Text>
                   {selectionHealth && (
-                    <Text size="xsm" color="secondary">
+                    <Text size="sm" color="secondary">
                       Sub: <Code>{selectionHealth.sub}</Code>
                     </Text>
                   )}
@@ -379,6 +378,15 @@ export function DiagnosticsHealthPanel({ onSuccess, onError }: DiagnosticsHealth
               role="alert"
               title="Không thể truy vấn Uptime SLA Probe"
               description={uptimeError}
+              endContent={
+                <Button
+                  label="Thử lại"
+                  variant="secondary"
+                  size="sm"
+                  isDisabled={uptimeLoading}
+                  onClick={() => void loadUptimeProbe(recordSample)}
+                />
+              }
             />
           )}
 
@@ -389,7 +397,7 @@ export function DiagnosticsHealthPanel({ onSuccess, onError }: DiagnosticsHealth
               <Grid columns={{ minWidth: 240 }} gap={3}>
                 <Card variant="muted" padding={3}>
                   <VStack gap={1.5}>
-                    <Text size="xsm" color="secondary" weight="semibold">
+                    <Text size="sm" color="secondary" weight="semibold">
                       Uptime thực tế / Mục tiêu
                     </Text>
                     <div
@@ -412,7 +420,7 @@ export function DiagnosticsHealthPanel({ onSuccess, onError }: DiagnosticsHealth
                         />
                       </div>
                     </div>
-                    <Text size="xsm" color="secondary" hasTabularNumbers>
+                    <Text size="sm" color="secondary" hasTabularNumbers>
                       Mục tiêu ≥ {uptimeProbe.target_sla_percent}% ({uptimeProbe.support_hours_start}
                       –{uptimeProbe.support_hours_end} {uptimeProbe.timezone})
                     </Text>
@@ -421,7 +429,7 @@ export function DiagnosticsHealthPanel({ onSuccess, onError }: DiagnosticsHealth
 
                 <Card variant="muted" padding={3}>
                   <VStack gap={1.5}>
-                    <Text size="xsm" color="secondary" weight="semibold">
+                    <Text size="sm" color="secondary" weight="semibold">
                       Mẫu đo hợp lệ / Tổng mẫu
                     </Text>
                     <Heading level={3}>
@@ -430,7 +438,7 @@ export function DiagnosticsHealthPanel({ onSuccess, onError }: DiagnosticsHealth
                         {uptimeProbe.total_probes}
                       </span>
                     </Heading>
-                    <Text size="xsm" color="secondary" hasTabularNumbers>
+                    <Text size="sm" color="secondary" hasTabularNumbers>
                       {uptimeProbe.within_support_window ? "Trong giờ hỗ trợ" : "Ngoài giờ hỗ trợ"} ·{" "}
                       {formatVnDateTime(uptimeProbe.checked_at_vn)}
                     </Text>
@@ -450,7 +458,12 @@ export function DiagnosticsHealthPanel({ onSuccess, onError }: DiagnosticsHealth
             </VStack>
           ) : (
             !uptimeError && (
-              <EmptyState title="Chưa có dữ liệu Uptime Probe" description="Nhấn làm mới để đo." />
+              <EmptyState
+                title="Chưa có dữ liệu Uptime Probe"
+                description="Nhấn làm mới để đo."
+                actionLabel="Làm mới"
+                onAction={() => void loadUptimeProbe(recordSample)}
+              />
             )
           )}
         </VStack>
@@ -581,7 +594,7 @@ export function DiagnosticsHealthPanel({ onSuccess, onError }: DiagnosticsHealth
                       />
                     </HStack>
                   </HStack>
-                  <Text size="xsm" color="secondary" hasTabularNumbers>
+                  <Text size="sm" color="secondary" hasTabularNumbers>
                     Ngày hiệu lực: <Code>{selResult.governing_date_result.governing_date}</Code> (
                     {selResult.governing_date_result.timezone}) · Phiên bản áp dụng:{" "}
                     {selResult.applicable_version_ids.length > 0
@@ -589,7 +602,7 @@ export function DiagnosticsHealthPanel({ onSuccess, onError }: DiagnosticsHealth
                       : "Không có"}
                   </Text>
                   {selResult.hold_decision.combined_reason_vi && (
-                    <Text size="xsm" color="secondary">
+                    <Text size="sm" color="secondary">
                       Lý do HOLD: {selResult.hold_decision.combined_reason_vi}
                     </Text>
                   )}

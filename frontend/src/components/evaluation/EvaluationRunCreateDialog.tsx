@@ -250,7 +250,7 @@ export function EvaluationRunCreateDialog({
         header={
           <DialogHeader
             title="Ghi nhận đợt đánh giá độc lập"
-            subtitle="Đối chiếu chỉ số định lượng theo Mục 8 RFP (DEL 02 · DEL 03 · VN 02)."
+            subtitle="Đối chiếu chỉ số định lượng theo ngưỡng Mục 8."
             onOpenChange={submitting ? undefined : onOpenChange}
             hasDivider
           />
@@ -303,7 +303,7 @@ export function EvaluationRunCreateDialog({
                       <Text weight="semibold" size="sm">
                         Phân vùng sealed_100 được bảo vệ bởi hàng rào Chinese Wall
                       </Text>
-                      <Text size="xsm" color="secondary">
+                      <Text size="sm" color="secondary">
                         Tài khoản hiện tại không có vai trò independent_evaluator (S4). Backend sẽ
                         từ chối (HTTP 403) mọi thao tác ghi trên phân vùng niêm phong sealed_100.
                       </Text>

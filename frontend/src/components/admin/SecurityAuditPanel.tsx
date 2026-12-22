@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import { Card } from "@astryxdesign/core/Card";
 import { Code } from "@astryxdesign/core/Code";
@@ -84,31 +84,51 @@ export function SecurityAuditPanel({ onError }: SecurityAuditPanelProps) {
   const [auditLoading, setAuditLoading] = useState(false);
   const [auditLoaded, setAuditLoaded] = useState(false);
 
+  const iamSeqRef = useRef(0);
+  const auditSeqRef = useRef(0);
+
+  useEffect(() => {
+    return () => {
+      iamSeqRef.current += 1;
+      auditSeqRef.current += 1;
+    };
+  }, []);
+
   const loadIamStatus = useCallback(async () => {
+    const seq = ++iamSeqRef.current;
     setIamLoading(true);
     try {
       const data = await getIamStatus();
+      if (seq !== iamSeqRef.current) return;
       setIamStatus(data);
     } catch (err) {
+      if (seq !== iamSeqRef.current) return;
       onError(formatApiError(err, "Không thể tải trạng thái IAM & cô lập môi trường (SEC 06)."));
     } finally {
-      setIamLoading(false);
+      if (seq === iamSeqRef.current) {
+        setIamLoading(false);
+      }
     }
   }, [onError]);
 
   const loadAuditLogs = useCallback(
     async (limitStr: string) => {
+      const seq = ++auditSeqRef.current;
       setAuditLoading(true);
       try {
         const parsed = Number.parseInt(limitStr, 10);
         const clamped = Number.isFinite(parsed) ? Math.min(500, Math.max(1, parsed)) : 100;
         const rows = await listAuditLogs(clamped);
+        if (seq !== auditSeqRef.current) return;
         setAuditLogs(rows);
         setAuditLoaded(true);
       } catch (err) {
+        if (seq !== auditSeqRef.current) return;
         onError(formatApiError(err, "Không thể tải Nhật ký Kiểm toán hạn chế (SEC 08)."));
       } finally {
-        setAuditLoading(false);
+        if (seq === auditSeqRef.current) {
+          setAuditLoading(false);
+        }
       }
     },
     [onError]
@@ -167,7 +187,7 @@ export function SecurityAuditPanel({ onError }: SecurityAuditPanelProps) {
               <Grid columns={{ minWidth: 220 }} gap={3}>
                 <Card variant="muted" padding={3}>
                   <VStack gap={1.5}>
-                    <Text size="xsm" weight="semibold" color="secondary">
+                    <Text size="sm" weight="semibold" color="secondary">
                       Môi trường &amp; Cô lập Test/Prod (SEC 06)
                     </Text>
                     <HStack gap={2} align="center" wrap="wrap">
@@ -193,7 +213,7 @@ export function SecurityAuditPanel({ onError }: SecurityAuditPanelProps) {
 
                 <Card variant="muted" padding={3}>
                   <VStack gap={1.5}>
-                    <Text size="xsm" weight="semibold" color="secondary">
+                    <Text size="sm" weight="semibold" color="secondary">
                       Khóa không huấn luyện LLM (SEC 04)
                     </Text>
                     <HStack gap={1.5} wrap="wrap">
@@ -215,7 +235,7 @@ export function SecurityAuditPanel({ onError }: SecurityAuditPanelProps) {
 
                 <Card variant="muted" padding={3}>
                   <VStack gap={1.5}>
-                    <Text size="xsm" weight="semibold" color="secondary">
+                    <Text size="sm" weight="semibold" color="secondary">
                       Định mức Tài khoản &amp; Phiên đồng thời
                     </Text>
                     <Text size="sm" weight="semibold" hasTabularNumbers>
@@ -228,7 +248,7 @@ export function SecurityAuditPanel({ onError }: SecurityAuditPanelProps) {
                       {iamStatus.max_concurrent_sessions}
                     </Text>
                     <ProgressBar label="Phiên đồng thời" value={sessionRatio} />
-                    <Text size="xsm" color="secondary" hasTabularNumbers>
+                    <Text size="sm" color="secondary" hasTabularNumbers>
                       Tổng sự kiện kiểm toán đã ghi:{" "}
                       <AnimatedNumber value={iamStatus.audit_events_count} />
                     </Text>
@@ -237,7 +257,7 @@ export function SecurityAuditPanel({ onError }: SecurityAuditPanelProps) {
               </Grid>
 
               <HStack gap={1.5} align="center" wrap="wrap">
-                <Text size="xsm" color="secondary">
+                <Text size="sm" color="secondary">
                   Vai trò cốt lõi hệ thống:
                 </Text>
                 {(iamStatus.core_system_roles ?? []).map((role) => (
@@ -249,6 +269,8 @@ export function SecurityAuditPanel({ onError }: SecurityAuditPanelProps) {
             <EmptyState
               title="Chưa có dữ liệu trạng thái IAM"
               description="Nhấn làm mới để truy vấn /api/v1/identity/iam-status."
+              actionLabel="Làm mới"
+              onAction={() => void loadIamStatus()}
             />
           )}
         </VStack>
@@ -318,7 +340,7 @@ export function SecurityAuditPanel({ onError }: SecurityAuditPanelProps) {
                       <TableCell>
                         <VStack gap={0.5}>
                           <Code>{row.actor_id}</Code>
-                          <Text size="xsm" color="secondary">
+                          <Text size="sm" color="secondary">
                             {row.actor_role}
                           </Text>
                         </VStack>

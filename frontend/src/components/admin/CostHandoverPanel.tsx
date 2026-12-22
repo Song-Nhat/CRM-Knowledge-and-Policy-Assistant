@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useState, type FormEvent } from "react";
+import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
 
 import { Button } from "@astryxdesign/core/Button";
 import { Card } from "@astryxdesign/core/Card";
@@ -42,7 +42,12 @@ import {
   type OpenExportBundleDownload,
   type PilotEffortFilterParams,
 } from "../../lib/api";
-import { formatDurationMmSs, formatVnDateTime, toIsoDateString } from "../../lib/format";
+import {
+  formatDurationMmSs,
+  formatVnDateTime,
+  toIsoDateString,
+  triggerBlobDownload,
+} from "../../lib/format";
 import { AnimatedNumber } from "../../lib/motion";
 import type {
   CostMeterSummary,
@@ -110,16 +115,7 @@ function formatByteSize(bytes: number): string {
   return `${bytes} B`;
 }
 
-function triggerBlobDownload(blob: Blob, filename: string): void {
-  const url = URL.createObjectURL(blob);
-  const anchor = document.createElement("a");
-  anchor.href = url;
-  anchor.download = filename;
-  document.body.appendChild(anchor);
-  anchor.click();
-  anchor.remove();
-  URL.revokeObjectURL(url);
-}
+const MONTH_KEY_REGEX = /^\d{4}-\d{2}$/;
 
 function currentMonthKeyVn(): string {
   const parts = new Intl.DateTimeFormat("en-CA", {
@@ -155,6 +151,16 @@ export function CostHandoverPanel({
   const [effortPilotArm, setEffortPilotArm] = useState<PilotArm | "">("");
   const [exportingCsv, setExportingCsv] = useState(false);
 
+  const costSeqRef = useRef(0);
+  const effortSeqRef = useRef(0);
+
+  useEffect(() => {
+    return () => {
+      costSeqRef.current += 1;
+      effortSeqRef.current += 1;
+    };
+  }, []);
+
   const buildEffortFilters = useCallback((): PilotEffortFilterParams => {
     return {
       ...(effortDateFrom ? { date_from: effortDateFrom } : {}),
@@ -167,42 +173,60 @@ export function CostHandoverPanel({
   const loadCostMeter = useCallback(
     async (targetMonth?: string) => {
       if (!canViewCostMeter) return;
+      const key = (targetMonth ?? "").trim();
+      if (key && !MONTH_KEY_REGEX.test(key)) {
+        onError("Định dạng tháng không hợp lệ. Vui lòng nhập YYYY-MM (vd: 2026-12).");
+        return;
+      }
+      const seq = ++costSeqRef.current;
       setCostLoading(true);
       try {
-        const key = (targetMonth ?? monthKey).trim();
         const data = await getMonthlyCostMeter(key || undefined);
+        if (seq !== costSeqRef.current) return;
         setCostMeter(data);
       } catch (err) {
+        if (seq !== costSeqRef.current) return;
         onError(formatApiError(err, "Không thể tải định mức & chi phí tháng."));
       } finally {
-        setCostLoading(false);
+        if (seq === costSeqRef.current) {
+          setCostLoading(false);
+        }
       }
     },
-    [canViewCostMeter, monthKey, onError]
+    [canViewCostMeter, onError]
   );
 
   const loadEffortLogs = useCallback(
     async (event?: FormEvent) => {
       event?.preventDefault();
+      const seq = ++effortSeqRef.current;
       setEffortLoading(true);
       try {
         const res = await listPilotEffortLogs(buildEffortFilters());
+        if (seq !== effortSeqRef.current) return;
         setEffortData(res);
       } catch (err) {
+        if (seq !== effortSeqRef.current) return;
         onError(formatApiError(err, "Không thể tải nhật ký nỗ lực Pilot."));
       } finally {
-        setEffortLoading(false);
+        if (seq === effortSeqRef.current) {
+          setEffortLoading(false);
+        }
       }
     },
     [buildEffortFilters, onError]
   );
 
   useEffect(() => {
-    if (canViewCostMeter) {
-      void loadCostMeter();
+    const trimmed = monthKey.trim();
+    if (canViewCostMeter && MONTH_KEY_REGEX.test(trimmed)) {
+      void loadCostMeter(trimmed);
     }
+  }, [canViewCostMeter, monthKey, loadCostMeter]);
+
+  useEffect(() => {
     void loadEffortLogs();
-  }, [canViewCostMeter, loadCostMeter, loadEffortLogs]);
+  }, [loadEffortLogs]);
 
   async function handlePreviewManifest() {
     setManifestLoading(true);
@@ -259,7 +283,7 @@ export function CostHandoverPanel({
             <HStack justify="between" align="center" wrap="wrap" gap={2}>
               <VStack gap={0.5}>
                 <Heading level={2}>Định mức &amp; Chi phí Tháng (OPS 06)</Heading>
-                <Text size="xsm" color="secondary">
+                <Text size="sm" color="secondary">
                   Số liệu thực tế từ API <Code>/audit/cost-meter</Code> — không tự ước tính ROI.
                 </Text>
               </VStack>
@@ -290,7 +314,7 @@ export function CostHandoverPanel({
                 <Grid columns={{ minWidth: 210 }} gap={3}>
                   <Card variant="muted" padding={3}>
                     <VStack gap={1.5}>
-                      <Text size="xsm" color="secondary" weight="semibold">
+                      <Text size="sm" color="secondary" weight="semibold">
                         Gói trả lời ({costMeter.month_key})
                       </Text>
                       <Heading level={3}>
@@ -309,7 +333,7 @@ export function CostHandoverPanel({
 
                   <Card variant="muted" padding={3}>
                     <VStack gap={1.5}>
-                      <Text size="xsm" color="secondary" weight="semibold">
+                      <Text size="sm" color="secondary" weight="semibold">
                         Lượt gọi LLM
                       </Text>
                       <Heading level={3}>
@@ -328,7 +352,7 @@ export function CostHandoverPanel({
 
                   <Card variant="muted" padding={3}>
                     <VStack gap={1.5}>
-                      <Text size="xsm" color="secondary" weight="semibold">
+                      <Text size="sm" color="secondary" weight="semibold">
                         Chi phí ước tính (VND)
                       </Text>
                       <Heading level={3} data-testid="cost-meter-vnd">
@@ -336,7 +360,7 @@ export function CostHandoverPanel({
                           {formatVnd(costMeter.total_estimated_cost_vnd)}
                         </span>
                       </Heading>
-                      <Text size="xsm" color="secondary" hasTabularNumbers>
+                      <Text size="sm" color="secondary" hasTabularNumbers>
                         In: {costMeter.total_input_tokens.toLocaleString("vi-VN")} · Out:{" "}
                         {costMeter.total_output_tokens.toLocaleString("vi-VN")} · Hold:{" "}
                         {costMeter.hold_count} · Lỗi: {costMeter.error_count}
@@ -349,6 +373,8 @@ export function CostHandoverPanel({
               <EmptyState
                 title="Chưa có dữ liệu định mức"
                 description="Chọn tháng YYYY-MM và làm mới."
+                actionLabel="Làm mới"
+                onAction={() => void loadCostMeter(monthKey)}
               />
             )}
 
@@ -363,15 +389,15 @@ export function CostHandoverPanel({
               }}
             >
               <HStack justify="between" align="center" wrap="wrap" gap={2}>
-                <Text size="xsm" weight="semibold" color="secondary">
-                  NGƯỠNG KỸ THUẬT RFP (OPS 02 · THAM CHIẾU THIẾT KẾ)
+                <Text size="sm" weight="semibold" color="secondary">
+                  Ngưỡng kỹ thuật RFP (OPS 02 · Tham chiếu thiết kế)
                 </Text>
                 <StatusBadge variant="effective" label="Chế độ fail-closed" dot={false} />
               </HStack>
               <Grid columns={{ minWidth: 165 }} gap={2}>
                 <Card variant="muted" padding={2}>
                   <VStack gap={0.5}>
-                    <Text size="xsm" color="secondary">
+                    <Text size="sm" color="secondary">
                       Gói truy vấn tối đa
                     </Text>
                     <Text size="sm" weight="semibold" hasTabularNumbers>
@@ -381,7 +407,7 @@ export function CostHandoverPanel({
                 </Card>
                 <Card variant="muted" padding={2}>
                   <VStack gap={0.5}>
-                    <Text size="xsm" color="secondary">
+                    <Text size="sm" color="secondary">
                       Lượt gọi mô hình
                     </Text>
                     <Text size="sm" weight="semibold" hasTabularNumbers>
@@ -391,7 +417,7 @@ export function CostHandoverPanel({
                 </Card>
                 <Card variant="muted" padding={2}>
                   <VStack gap={0.5}>
-                    <Text size="xsm" color="secondary">
+                    <Text size="sm" color="secondary">
                       Trần Token / gói
                     </Text>
                     <Text size="sm" weight="semibold" hasTabularNumbers>
@@ -401,7 +427,7 @@ export function CostHandoverPanel({
                 </Card>
                 <Card variant="muted" padding={2}>
                   <VStack gap={0.5}>
-                    <Text size="xsm" color="secondary">
+                    <Text size="sm" color="secondary">
                       Trích đoạn tối đa
                     </Text>
                     <Text size="sm" weight="semibold" hasTabularNumbers>
@@ -411,13 +437,13 @@ export function CostHandoverPanel({
                 </Card>
                 <Card variant="muted" padding={2}>
                   <VStack gap={0.5}>
-                    <Text size="xsm" color="secondary">
+                    <Text size="sm" color="secondary">
                       Độ trễ mục tiêu
                     </Text>
                     <Text size="sm" weight="semibold" hasTabularNumbers>
                       p95 ≤ 25s
                     </Text>
-                    <Text size="xsm" color="secondary">
+                    <Text size="sm" color="secondary">
                       API chưa trả p95 thực
                     </Text>
                   </VStack>
@@ -426,7 +452,7 @@ export function CostHandoverPanel({
                   <VStack gap={0.5}>
                     <HStack gap={1} align="center">
                       <LockIcon width={12} height={12} style={{ color: "var(--ckpa-accent)" }} />
-                      <Text size="xsm" color="secondary">
+                      <Text size="sm" color="secondary">
                         Cơ chế bảo vệ
                       </Text>
                     </HStack>
@@ -480,7 +506,7 @@ export function CostHandoverPanel({
                     Tệp vừa xuất: <Code>{handoverDownload.filename}</Code> (
                     {formatByteSize(handoverDownload.sizeBytes)})
                   </Text>
-                  <Text size="xsm" color="secondary" data-testid="handover-sha256">
+                  <Text size="sm" color="secondary" data-testid="handover-sha256">
                     SHA-256: <Code>{handoverDownload.sha256 ?? "Không khả dụng"}</Code>
                   </Text>
                 </VStack>
@@ -586,7 +612,7 @@ export function CostHandoverPanel({
             <VStack gap={3}>
               <Grid columns={{ minWidth: 165 }} gap={2}>
                 <Card variant="muted" padding={3}>
-                  <Text size="xsm" color="secondary">
+                  <Text size="sm" color="secondary">
                     Tổng bản ghi / Ca
                   </Text>
                   <Heading level={3}>
@@ -597,7 +623,7 @@ export function CostHandoverPanel({
                   </Heading>
                 </Card>
                 <Card variant="muted" padding={3}>
-                  <Text size="xsm" color="secondary">
+                  <Text size="sm" color="secondary">
                     Tỷ lệ giải quyết (Resolved)
                   </Text>
                   <Heading level={3}>
@@ -611,7 +637,7 @@ export function CostHandoverPanel({
                   </Heading>
                 </Card>
                 <Card variant="muted" padding={3}>
-                  <Text size="xsm" color="secondary">
+                  <Text size="sm" color="secondary">
                     Thời gian trung bình
                   </Text>
                   <Heading level={3}>
@@ -621,7 +647,7 @@ export function CostHandoverPanel({
                   </Heading>
                 </Card>
                 <Card variant="muted" padding={3}>
-                  <Text size="xsm" color="secondary">
+                  <Text size="sm" color="secondary">
                     Ca mất nỗ lực (Lost Effort)
                   </Text>
                   <Heading level={3}>
@@ -661,7 +687,7 @@ export function CostHandoverPanel({
                             <TableCell>
                               <VStack gap={0.5}>
                                 <Code>{item.actor_id}</Code>
-                                <Text size="xsm" color="secondary">
+                                <Text size="sm" color="secondary">
                                   {item.task_id}
                                 </Text>
                               </VStack>
@@ -685,7 +711,12 @@ export function CostHandoverPanel({
               )}
             </VStack>
           ) : (
-            <EmptyState title="Chưa có dữ liệu nỗ lực" description="Nhấn làm mới để tải." />
+            <EmptyState
+              title="Chưa có dữ liệu nỗ lực"
+              description="Nhấn làm mới để tải."
+              actionLabel="Làm mới"
+              onAction={() => void loadEffortLogs()}
+            />
           )}
         </VStack>
       </Card>
