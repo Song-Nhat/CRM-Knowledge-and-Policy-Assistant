@@ -152,16 +152,31 @@ function LoginPageContent() {
     void doLogin(idToken);
   }
 
+  const resolveRoleAssertionId = (roleId: string, roleName: string): string => {
+    if (dbDevUsers.length === 0) return roleId;
+    const exact = dbDevUsers.find((u) => u.user_id === roleId);
+    if (exact) return exact.user_id;
+    const singleRole = dbDevUsers.find((u) => u.roles.length === 1 && u.roles[0] === roleName);
+    if (singleRole) return singleRole.user_id;
+    return dbDevUsers.find((u) => u.roles.some((r) => r === roleName))?.user_id ?? roleId;
+  };
+
+  const roleAccounts = ROLE_DEV_ACCOUNTS.map((acc) => ({
+    ...acc,
+    loginId: resolveRoleAssertionId(acc.id, acc.role),
+  }));
+
   const teamAccounts =
     dbDevUsers.length > 0
       ? dbDevUsers.map((acc) => ({
           id: acc.user_id,
+          loginId: acc.user_id,
           label: `${formatShortDisplayName(acc.full_name)} (${acc.roles.join(", ")})`,
           role: acc.roles.join(","),
         }))
-      : TEAM_DEV_ACCOUNTS;
+      : TEAM_DEV_ACCOUNTS.map((acc) => ({ ...acc, loginId: acc.id }));
 
-  const activeDevAccounts = devGroup === "roles" ? ROLE_DEV_ACCOUNTS : teamAccounts;
+  const activeDevAccounts = devGroup === "roles" ? roleAccounts : teamAccounts;
 
   return (
     <PrecisionFade y={12}>
@@ -308,10 +323,10 @@ function LoginPageContent() {
                       variant="secondary"
                       size="sm"
                       isDisabled={loading}
-                      tooltip={`sso:songnhat:${acc.id} (${acc.role})`}
+                      tooltip={`sso:songnhat:${acc.loginId} (${acc.role})`}
                       data-testid={`dev-login-${acc.id}`}
                       onClick={() => {
-                        const assertion = `sso:songnhat:${acc.id}`;
+                        const assertion = `sso:songnhat:${acc.loginId}`;
                         setIdToken(assertion);
                         void doLogin(assertion);
                       }}
@@ -329,14 +344,16 @@ function LoginPageContent() {
 
 export default function LoginPage() {
   return (
-    <Suspense
-      fallback={
-        <VStack width="100%" maxWidth={500} gap={3}>
-          <SkeletonCard lines={4} label="Đang tải trang đăng nhập" />
-        </VStack>
-      }
-    >
-      <LoginPageContent />
-    </Suspense>
+    <main style={{ width: "100%", display: "flex", justifyContent: "center" }}>
+      <Suspense
+        fallback={
+          <VStack width="100%" maxWidth={500} gap={3}>
+            <SkeletonCard lines={4} label="Đang tải trang đăng nhập" />
+          </VStack>
+        }
+      >
+        <LoginPageContent />
+      </Suspense>
+    </main>
   );
 }

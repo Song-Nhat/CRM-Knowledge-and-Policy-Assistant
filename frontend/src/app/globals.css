@@ -28,7 +28,7 @@ html[data-theme="light"] {
 
   /* Hairlines & borders */
   --ckpa-border-hairline: #D9E0EA;
-  --ckpa-border-strong: #8FA0B5;
+  --ckpa-border-strong: #64748B;
 
   /* Ink */
   --ckpa-text-primary: #0F172A;
@@ -104,7 +104,7 @@ html[data-theme="dark"] {
   --ckpa-surface-overlay: rgba(2, 6, 12, 0.68);
 
   /* Hairlines & borders */
-  --ckpa-border-hairline: #2A3342;
+  --ckpa-border-hairline: #313C4E;
   --ckpa-border-strong: #5E6D82;
 
   /* Ink */
@@ -125,8 +125,8 @@ html[data-theme="dark"] {
   --ckpa-spotlight-color: rgba(96, 165, 250, 0.11);
 
   /* Shadows */
-  --ckpa-shadow-card: 0 1px 2px rgba(0, 0, 0, 0.3), 0 0 0 1px #2A3342;
-  --ckpa-shadow-raised: 0 16px 40px rgba(0, 0, 0, 0.55), 0 2px 8px rgba(0, 0, 0, 0.35), 0 0 0 1px #2A3342;
+  --ckpa-shadow-card: 0 1px 2px rgba(0, 0, 0, 0.3), 0 0 0 1px #313C4E;
+  --ckpa-shadow-raised: 0 16px 40px rgba(0, 0, 0, 0.55), 0 2px 8px rgba(0, 0, 0, 0.35), 0 0 0 1px #313C4E;
 
   /* Skeleton sweep */
   --ckpa-shimmer-via: rgba(148, 163, 184, 0.14);
@@ -234,9 +234,9 @@ html[data-theme="dark"] [data-astryx-theme="neutral"] {
   --color-error: #F87171;
   --color-text-error: #FCA5A5;
   --color-error-muted: rgba(239, 68, 68, 0.16);
-  --shadow-low: 0 1px 3px rgba(0, 0, 0, 0.35), 0 0 0 1px #2A3342;
-  --shadow-med: 0 6px 18px rgba(0, 0, 0, 0.45), 0 0 0 1px #2A3342;
-  --shadow-high: 0 18px 42px rgba(0, 0, 0, 0.62), 0 0 0 1px #2A3342;
+  --shadow-low: 0 1px 3px rgba(0, 0, 0, 0.35), 0 0 0 1px #313C4E;
+  --shadow-med: 0 6px 18px rgba(0, 0, 0, 0.45), 0 0 0 1px #313C4E;
+  --shadow-high: 0 18px 42px rgba(0, 0, 0, 0.62), 0 0 0 1px #313C4E;
 }
 
 /* ============================================================================
@@ -357,7 +357,7 @@ kbd,
   background-color: var(--ckpa-surface-base);
   color: var(--ckpa-text-secondary);
   font-size: 12px;
-  line-height: 16px;
+  line-height: 18px;
 }
 
 .ckpa-knw02-ribbon-text {
@@ -371,9 +371,10 @@ kbd,
 .ckpa-knw02-ribbon-tag {
   font-family: var(--ckpa-font-mono);
   font-variant-numeric: tabular-nums;
-  font-size: 11px;
+  font-size: 12px;
+  line-height: 18px;
   font-weight: 600;
-  letter-spacing: 0.02em;
+  letter-spacing: 0.01em;
   color: var(--ckpa-accent-text);
   background-color: var(--ckpa-accent-soft);
   border: 1px solid var(--ckpa-accent-border);
@@ -454,23 +455,29 @@ kbd,
  * Command Palette (Ctrl+K / Cmd+K)
  * ============================================================================ */
 
-.ckpa-cmdk-backdrop {
-  position: fixed;
-  inset: 0;
-  z-index: 120;
+.ckpa-cmdk-native-dialog {
+  padding: 0;
+  border: none;
+  background: transparent;
+  color: inherit;
+  width: min(580px, calc(100vw - 32px));
+  max-width: 580px;
+  max-height: calc(100dvh - 48px);
+  margin: min(14vh, 96px) auto 24px;
+  overflow: visible;
+}
+
+.ckpa-cmdk-native-dialog::backdrop {
   background-color: var(--ckpa-surface-overlay);
   backdrop-filter: blur(6px);
   -webkit-backdrop-filter: blur(6px);
-  display: flex;
-  align-items: flex-start;
-  justify-content: center;
-  padding: min(14vh, 96px) 16px 24px;
 }
 
 .ckpa-cmdk-dialog {
   width: 100%;
   max-width: 580px;
   max-height: min(72vh, 520px);
+  max-height: min(72dvh, 520px);
   display: flex;
   flex-direction: column;
   background-color: var(--ckpa-surface-raised);
@@ -497,7 +504,7 @@ kbd,
   color: var(--ckpa-text-primary);
   font-family: var(--ckpa-font-sans);
   font-size: 14px;
-  line-height: 20px;
+  line-height: 22px;
   outline: none;
 }
 
@@ -542,10 +549,10 @@ kbd,
 
 .ckpa-cmdk-group-label {
   padding: 4px 10px;
-  font-size: 11px;
+  font-size: 12px;
+  line-height: 18px;
   font-weight: 600;
-  letter-spacing: 0.04em;
-  text-transform: uppercase;
+  letter-spacing: 0.01em;
   color: var(--ckpa-text-muted);
 }
 
@@ -562,7 +569,7 @@ kbd,
   color: var(--ckpa-text-primary);
   font-family: var(--ckpa-font-sans);
   font-size: 13px;
-  line-height: 18px;
+  line-height: 20px;
   text-align: start;
   cursor: pointer;
   transition: background-color 180ms cubic-bezier(0.22, 1, 0.36, 1),
@@ -618,6 +625,7 @@ kbd,
 
 .ckpa-cmdk-item-desc {
   font-size: 12px;
+  line-height: 18px;
   color: var(--ckpa-text-secondary);
   overflow: hidden;
   text-overflow: ellipsis;
@@ -639,7 +647,8 @@ kbd,
   padding: 8px 14px;
   border-top: 1px solid var(--ckpa-border-hairline);
   background-color: var(--ckpa-surface-subtle);
-  font-size: 11px;
+  font-size: 12px;
+  line-height: 18px;
   color: var(--ckpa-text-muted);
 }
 
@@ -666,7 +675,7 @@ kbd,
   font-family: var(--ckpa-font-sans);
   font-size: 12px;
   font-weight: 600;
-  line-height: 16px;
+  line-height: 18px;
   white-space: nowrap;
   font-variant-numeric: tabular-nums;
   max-width: 100%;
@@ -847,6 +856,300 @@ kbd,
 }
 
 /* ============================================================================
+ * Chat Workspace & Evidence Inspector Split-Pane (migrated from chat/page.tsx)
+ * ============================================================================ */
+
+.ckpa-chat-workspace-root {
+  width: 100%;
+  max-width: 100%;
+  margin-inline: auto;
+}
+
+.ckpa-chat-workspace-root[data-idle="true"] {
+  max-width: 860px;
+}
+
+.ckpa-chat-hero {
+  width: 100%;
+  padding-top: var(--spacing-6, 24px);
+}
+
+/* Double-lock fix for Astryx ChatComposer multi-line placeholder overlapping toolbar */
+.ckpa-composer-shell {
+  width: 100%;
+}
+
+.ckpa-composer-shell .astryx-chat-composer-input {
+  position: relative;
+  min-height: 44px;
+  overflow: hidden;
+}
+
+.ckpa-composer-shell .astryx-chat-composer-input > [aria-hidden="true"] {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  overflow: hidden;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  text-overflow: ellipsis;
+  line-height: 22px;
+}
+
+.ckpa-composer-shell .astryx-chat-composer-input > [contenteditable] {
+  min-height: 40px;
+  line-height: 22px;
+}
+
+.ckpa-chat-tool-slot {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 28px;
+  min-height: 28px;
+}
+
+.ckpa-chat-kbd-hint {
+  display: inline-flex;
+  align-items: center;
+}
+
+/* Context pills bar */
+.ckpa-context-strip {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.ckpa-context-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-height: 26px;
+  padding: 2px 9px;
+  border-radius: 999px;
+  border: 1px solid var(--ckpa-border-hairline);
+  background-color: var(--ckpa-surface-base);
+  color: var(--ckpa-text-secondary);
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 18px;
+  white-space: nowrap;
+}
+
+.ckpa-context-pill[data-active="true"] {
+  border-color: var(--ckpa-accent-border);
+  background-color: var(--ckpa-accent-soft);
+  color: var(--ckpa-accent-text);
+  font-weight: 600;
+}
+
+.ckpa-mode-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px;
+  border-radius: 999px;
+  border: 1px solid var(--ckpa-border-hairline);
+  background-color: var(--ckpa-surface-subtle);
+  margin-inline-start: auto;
+}
+
+/* Mobile tab switcher (< 1024px) */
+.ckpa-mobile-pane-tabs {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 4px;
+  border-radius: 10px;
+  border: 1px solid var(--ckpa-border-hairline);
+  background-color: var(--ckpa-surface-subtle);
+}
+
+.ckpa-mobile-pane-tab {
+  position: relative;
+  flex: 1;
+  min-height: 44px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  padding: 6px 12px;
+  border-radius: 7px;
+  border: none;
+  background: transparent;
+  color: var(--ckpa-text-secondary);
+  font-size: 13px;
+  line-height: 20px;
+  font-weight: 600;
+  cursor: pointer;
+  z-index: 1;
+}
+
+.ckpa-mobile-pane-tab[data-active="true"] {
+  color: var(--ckpa-text-primary);
+}
+
+.ckpa-mobile-pane-tab-bg {
+  position: absolute;
+  inset: 0;
+  border-radius: 7px;
+  background-color: var(--ckpa-surface-base);
+  border: 1px solid var(--ckpa-border-hairline);
+  z-index: -1;
+}
+
+/* Desktop Resizable Split-Pane (>= 1024px) */
+.ckpa-split-workspace {
+  --ckpa-split-pct: 58%;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  width: 100%;
+  min-width: 0;
+}
+
+.ckpa-split-handle {
+  display: none;
+}
+
+.ckpa-split-left,
+.ckpa-split-right {
+  min-width: 0;
+  width: 100%;
+}
+
+.ckpa-split-left[data-mobile-hidden="true"],
+.ckpa-split-right[data-mobile-hidden="true"] {
+  display: none;
+}
+
+/* Evidence Inspector pane */
+.ckpa-inspector-panel {
+  border-radius: 12px;
+  border: 1px solid var(--ckpa-border-hairline);
+  background-color: var(--ckpa-surface-base);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.ckpa-inspector-header {
+  padding: 12px 14px;
+  border-bottom: 1px solid var(--ckpa-border-hairline);
+  background-color: var(--ckpa-surface-subtle);
+}
+
+.ckpa-inspector-body {
+  padding: 14px;
+}
+
+.ckpa-inspector-context-card {
+  padding: 10px 12px;
+  border-radius: 9px;
+  border: 1px solid var(--ckpa-border-hairline);
+  background-color: var(--ckpa-surface-subtle);
+}
+
+.ckpa-inspector-quote-card {
+  position: relative;
+  padding: 12px;
+  border-radius: 10px;
+  border: 1px solid var(--ckpa-border-hairline);
+  cursor: pointer;
+  transition: border-color 200ms cubic-bezier(0.22, 1, 0.36, 1),
+    background-color 200ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.ckpa-inspector-active-rail {
+  position: absolute;
+  inset-block: 8px;
+  inset-inline-start: -1px;
+  width: 3px;
+  border-radius: 999px;
+  background-color: var(--ckpa-accent);
+  pointer-events: none;
+}
+
+.ckpa-inspector-meta-tag {
+  padding: 1px 6px;
+  border-radius: 4px;
+  background-color: var(--ckpa-surface-subtle);
+  border: 1px solid var(--ckpa-border-hairline);
+}
+
+@media (min-width: 1024px) {
+  .ckpa-mobile-pane-tabs {
+    display: none;
+  }
+
+  .ckpa-split-workspace {
+    display: grid;
+    grid-template-columns: minmax(0, var(--ckpa-split-pct)) 16px minmax(0, 1fr);
+    align-items: start;
+    gap: 0;
+  }
+
+  .ckpa-split-left[data-mobile-hidden="true"],
+  .ckpa-split-right[data-mobile-hidden="true"] {
+    display: block;
+  }
+
+  .ckpa-split-right {
+    position: sticky;
+    top: 12px;
+    max-height: calc(100vh - 120px);
+    display: flex;
+    flex-direction: column;
+  }
+
+  .ckpa-inspector-panel {
+    max-height: calc(100vh - 120px);
+  }
+
+  .ckpa-inspector-body {
+    overflow-y: auto;
+    flex: 1;
+  }
+
+  .ckpa-split-handle {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    width: 16px;
+    min-height: 180px;
+    height: 100%;
+    align-self: stretch;
+    cursor: col-resize;
+    touch-action: none;
+    user-select: none;
+    border-radius: 8px;
+    outline: none;
+  }
+
+  .ckpa-split-handle-grip {
+    width: 4px;
+    height: 44px;
+    border-radius: 999px;
+    background-color: var(--ckpa-border-hairline);
+    transition: background-color 200ms cubic-bezier(0.22, 1, 0.36, 1),
+      height 200ms cubic-bezier(0.22, 1, 0.36, 1);
+  }
+
+  .ckpa-split-handle:hover .ckpa-split-handle-grip,
+  .ckpa-split-handle:focus-visible .ckpa-split-handle-grip {
+    background-color: var(--ckpa-accent);
+    height: 64px;
+  }
+
+  .ckpa-split-handle:focus-visible {
+    box-shadow: inset 0 0 0 2px var(--ckpa-accent-border);
+  }
+}
+
+/* ============================================================================
  * Responsive & Touch Targets (WCAG 2.2 AA & Landscape 812x375)
  * ============================================================================ */
 
@@ -860,14 +1163,35 @@ kbd,
   }
 }
 
+@media (max-width: 639px), (pointer: coarse) {
+  .ckpa-touch-target,
+  .ckpa-cmdk-trigger,
+  .ckpa-cmdk-close,
+  .ckpa-chat-tool-slot,
+  [data-testid="mobile-nav-toggle"] {
+    min-width: 44px;
+    min-height: 44px;
+  }
+
+  .ckpa-touch-target {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+  }
+}
+
 @media (max-width: 639px) {
   .ckpa-desktop-only {
     display: none;
   }
 
+  .ckpa-topbar-actions {
+    gap: 4px;
+  }
+
   .ckpa-cmdk-trigger {
-    width: 32px;
-    height: 32px;
+    width: 44px;
+    height: 44px;
     padding: 0;
     justify-content: center;
   }
@@ -875,13 +1199,41 @@ kbd,
   .ckpa-knw02-ribbon-tag {
     display: none;
   }
+
+  .ckpa-composer-shell .astryx-chat-composer-input {
+    min-height: 52px;
+  }
+
+  .ckpa-mode-toggle {
+    margin-inline-start: 0;
+  }
+}
+
+@media (max-width: 480px) {
+  .ckpa-chat-kbd-hint {
+    display: none;
+  }
 }
 
 @media (max-height: 460px) {
+  .ckpa-cmdk-native-dialog {
+    margin: 12px auto;
+    max-height: calc(100dvh - 24px);
+  }
+
   .ckpa-knw02-ribbon {
     padding: 4px 10px;
     margin-bottom: 8px;
-    font-size: 11px;
+    font-size: 12px;
+    line-height: 18px;
+  }
+
+  .ckpa-chat-hero {
+    padding-top: 6px;
+  }
+
+  .ckpa-composer-shell .astryx-chat-composer-input {
+    min-height: 46px;
   }
 }
 
@@ -897,7 +1249,9 @@ kbd,
 
   .ckpa-cmdk-trigger,
   .ckpa-cmdk-item,
-  .ckpa-cmdk-close {
+  .ckpa-cmdk-close,
+  .ckpa-inspector-quote-card,
+  .ckpa-split-handle-grip {
     transition-duration: 0.01ms;
   }
 }

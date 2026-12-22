@@ -1,6 +1,6 @@
 "use client";
 
-import { AnimatePresence, motion } from "motion/react";
+import { motion } from "motion/react";
 import { useRouter } from "next/navigation";
 import {
   useEffect,
@@ -9,7 +9,9 @@ import {
   useState,
   type ComponentType,
   type KeyboardEvent as ReactKeyboardEvent,
+  type MouseEvent as ReactMouseEvent,
   type SVGProps,
+  type SyntheticEvent,
 } from "react";
 
 import { SPRING_SNAPPY } from "../lib/motion";
@@ -73,7 +75,7 @@ export function CommandPalette({ isOpen, onClose, roles }: CommandPaletteProps) 
   const [query, setQuery] = useState("");
   const [activeIndex, setActiveIndex] = useState(0);
 
-  const dialogRef = useRef<HTMLDivElement>(null);
+  const dialogRef = useRef<HTMLDialogElement>(null);
   const inputRef = useRef<HTMLInputElement>(null);
   const itemRefs = useRef<Array<HTMLButtonElement | null>>([]);
   const previousFocusRef = useRef<HTMLElement | null>(null);
@@ -284,21 +286,31 @@ export function CommandPalette({ isOpen, onClose, roles }: CommandPaletteProps) 
     return Array.from(map.entries());
   }, [filtered]);
 
-  // Capture focus before opening, reset search & focus input, restore focus on close
+  // Open native top-layer <dialog> via showModal() so Ctrl+K stacks above any open Drawer/Dialog
   useEffect(() => {
-    if (isOpen) {
-      previousFocusRef.current = document.activeElement as HTMLElement | null;
-      setQuery("");
-      setActiveIndex(0);
-      const id = window.requestAnimationFrame(() => {
-        inputRef.current?.focus();
-      });
-      return () => window.cancelAnimationFrame(id);
+    if (!isOpen) return;
+    const dialog = dialogRef.current;
+    if (!dialog) return;
+
+    previousFocusRef.current = document.activeElement as HTMLElement | null;
+    setQuery("");
+    setActiveIndex(0);
+
+    if (!dialog.open && typeof dialog.showModal === "function") {
+      dialog.showModal();
     }
-    if (previousFocusRef.current && typeof previousFocusRef.current.focus === "function") {
-      previousFocusRef.current.focus();
+    inputRef.current?.focus();
+
+    return () => {
+      if (dialog.open && typeof dialog.close === "function") {
+        dialog.close();
+      }
+      const prev = previousFocusRef.current;
       previousFocusRef.current = null;
-    }
+      if (prev && prev.isConnected && typeof prev.focus === "function") {
+        prev.focus();
+      }
+    };
   }, [isOpen]);
 
   useEffect(() => {
@@ -310,10 +322,23 @@ export function CommandPalette({ isOpen, onClose, roles }: CommandPaletteProps) 
     itemRefs.current[activeIndex]?.scrollIntoView({ block: "nearest" });
   }, [activeIndex, isOpen]);
 
-  function handleKeyDown(event: ReactKeyboardEvent<HTMLDivElement>) {
+  function handleCancel(event: SyntheticEvent<HTMLDialogElement>) {
+    event.preventDefault();
+    event.stopPropagation();
+    onClose();
+  }
+
+  function handleBackdropClick(event: ReactMouseEvent<HTMLDialogElement>) {
+    if (event.target === event.currentTarget) {
+      onClose();
+    }
+  }
+
+  function handleKeyDown(event: ReactKeyboardEvent<HTMLDialogElement>) {
     if (event.key === "Escape") {
       event.preventDefault();
       event.stopPropagation();
+      event.nativeEvent.stopImmediatePropagation();
       onClose();
       return;
     }
@@ -355,33 +380,26 @@ export function CommandPalette({ isOpen, onClose, roles }: CommandPaletteProps) 
     }
   }
 
+  if (!isOpen) {
+    return null;
+  }
+
   return (
-    <AnimatePresence>
-      {isOpen && (
-        <motion.div
-          key="ckpa-cmdk-backdrop"
-          className="ckpa-cmdk-backdrop"
-          initial={{ opacity: 0 }}
-          animate={{ opacity: 1 }}
-          exit={{ opacity: 0 }}
-          transition={{ duration: 0.2 }}
-          onClick={(e) => {
-            if (e.target === e.currentTarget) onClose();
-          }}
-        >
-          <motion.div
-            ref={dialogRef}
-            role="dialog"
-            aria-modal="true"
-            aria-label="Bảng lệnh nhanh SongNhat CKPA"
-            data-testid="command-palette-dialog"
-            className="ckpa-cmdk-dialog"
-            initial={{ opacity: 0, scale: 0.96, y: -8 }}
-            animate={{ opacity: 1, scale: 1, y: 0 }}
-            exit={{ opacity: 0, scale: 0.97, y: -6 }}
-            transition={SPRING_SNAPPY}
-            onKeyDown={handleKeyDown}
-          >
+    <dialog
+      ref={dialogRef}
+      aria-label="Bảng lệnh nhanh SongNhat CKPA"
+      data-testid="command-palette-dialog"
+      className="ckpa-cmdk-native-dialog"
+      onCancel={handleCancel}
+      onClick={handleBackdropClick}
+      onKeyDown={handleKeyDown}
+    >
+      <motion.div
+        className="ckpa-cmdk-dialog"
+        initial={{ opacity: 0, scale: 0.96, y: -8 }}
+        animate={{ opacity: 1, scale: 1, y: 0 }}
+        transition={SPRING_SNAPPY}
+      >
             <div className="ckpa-cmdk-input-row">
               <SearchIcon width={17} height={17} />
               <input
@@ -463,10 +481,8 @@ export function CommandPalette({ isOpen, onClose, roles }: CommandPaletteProps) 
               </div>
               <span className="ckpa-mono">SongNhat CKPA</span>
             </div>
-          </motion.div>
-        </motion.div>
-      )}
-    </AnimatePresence>
+      </motion.div>
+    </dialog>
   );
 }
 

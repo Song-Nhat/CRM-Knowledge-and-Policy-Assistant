@@ -539,6 +539,7 @@ export default function AppShell({ children }: { children: ReactNode }) {
             tooltip={themeToggleLabel}
             variant="ghost"
             size="sm"
+            className="ckpa-touch-target"
             data-testid="theme-mode-toggle"
             icon={<Icon icon={mode === "light" ? MoonIcon : SunIcon} size="sm" />}
             onClick={toggleMode}
@@ -557,6 +558,7 @@ export default function AppShell({ children }: { children: ReactNode }) {
                   tooltip={`${displayName} · Giờ Việt Nam (UTC+7)`}
                   variant="ghost"
                   size="sm"
+                  className="ckpa-touch-target"
                   data-testid="topbar-user-menu-trigger"
                   icon={<Avatar name={displayName} size="sm" tooltip={false} />}
                 />
