@@ -44,7 +44,12 @@ import {
   formatApiError,
   getAuthorityMatrix,
 } from "../../lib/api";
-import { detectSuspectedPii, normalizeVi } from "../../lib/format";
+import {
+  detectSuspectedPii,
+  formatOwnerLabel,
+  normalizeVi,
+  POLICY_FAMILY_LABEL,
+} from "../../lib/format";
 import type {
   AnnexBHandlingResult,
   AuthorityEntryResponse,
@@ -167,12 +172,6 @@ const ANNEX_B_STATUS_OPTIONS = [
   { value: "refused_out_of_scope", label: "Ngoài phạm vi (refused_out_of_scope)" },
 ];
 
-const POLICY_FAMILY_LABEL: Record<PolicyFamily, string> = {
-  commercial_quoting_approval: "Báo giá & Phê duyệt thương mại",
-  customer_info_handling: "Quản lý thông tin khách hàng",
-  service_warranty_routing: "Dịch vụ & Điều phối bảo hành",
-};
-
 const POLICY_FAMILY_OPTIONS: Array<{ value: PolicyFamily; label: string }> = [
   { value: "commercial_quoting_approval", label: POLICY_FAMILY_LABEL.commercial_quoting_approval },
   { value: "customer_info_handling", label: POLICY_FAMILY_LABEL.customer_info_handling },
@@ -186,19 +185,6 @@ const AUTHORITY_TIER_LABEL: Record<AuthorityTier, string> = {
   customer_contract: "Hợp đồng khách hàng",
   staff_note: "Ghi chú nhân viên",
 };
-
-const OWNER_ROLE_LABEL: Record<string, string> = {
-  policy_owner: "Chủ sở hữu chính sách",
-  steward: "Quản trị tri thức (Steward)",
-  knowledge_steward: "Quản trị tri thức (Steward)",
-  referral_handler: "Người xử lý chuyển tiếp",
-  administrator: "Quản trị viên hệ thống",
-  privacy_security_owner: "Phụ trách Bảo mật & Dữ liệu",
-};
-
-function formatOwnerRole(role: string): string {
-  return OWNER_ROLE_LABEL[role] ?? role;
-}
 
 function splitCommaList(raw: string): string[] {
   return raw
@@ -271,6 +257,9 @@ export default function ReferralCreateDialog({
   const [errorSummaryFocusTick, setErrorSummaryFocusTick] = useState(0);
 
   const errorSummaryRef = useRef<HTMLDivElement>(null);
+  const hasFetchedMatrixRef = useRef(false);
+  const matrixReqSeqRef = useRef(0);
+  const submittingRef = useRef(false);
   const taskIdInputRef = useRef<HTMLInputElement>(null);
   const targetOwnerInputRef = useRef<HTMLInputElement>(null);
   const questionSummaryInputRef = useRef<HTMLTextAreaElement>(null);
@@ -278,27 +267,36 @@ export default function ReferralCreateDialog({
   const annexQuestionInputRef = useRef<HTMLTextAreaElement>(null);
 
   const loadAuthorityMatrix = useCallback(async () => {
+    hasFetchedMatrixRef.current = true;
+    const reqId = ++matrixReqSeqRef.current;
     setLoadingMatrix(true);
     setMatrixError(null);
     try {
       const entries = await getAuthorityMatrix();
+      if (reqId !== matrixReqSeqRef.current) return;
       setAuthorityMatrix(entries);
     } catch (err) {
+      if (reqId !== matrixReqSeqRef.current) return;
       setMatrixError(formatApiError(err, "Không thể tải Ma trận Thẩm quyền."));
     } finally {
-      setLoadingMatrix(false);
+      if (reqId === matrixReqSeqRef.current) {
+        setLoadingMatrix(false);
+      }
     }
   }, []);
 
   useEffect(() => {
-    if (!isOpen) return;
+    if (!isOpen) {
+      hasFetchedMatrixRef.current = false;
+      return;
+    }
     setFormError(null);
     setFieldErrors({});
     setErrorSummaryEntries([]);
-    if (authorityMatrix.length === 0 && !loadingMatrix) {
+    if (!hasFetchedMatrixRef.current) {
       void loadAuthorityMatrix();
     }
-  }, [isOpen, authorityMatrix.length, loadingMatrix, loadAuthorityMatrix]);
+  }, [isOpen, loadAuthorityMatrix]);
 
   useEffect(() => {
     if (errorSummaryFocusTick === 0 || errorSummaryEntries.length === 0) return;
@@ -362,7 +360,13 @@ export default function ReferralCreateDialog({
     };
     const target = refMap[key];
     if (!target) return;
-    target.scrollIntoView({ behavior: "smooth", block: "center" });
+    const prefersReducedMotion =
+      typeof window !== "undefined" &&
+      window.matchMedia?.("(prefers-reduced-motion: reduce)").matches;
+    target.scrollIntoView({
+      behavior: prefersReducedMotion ? "auto" : "smooth",
+      block: "center",
+    });
     target.focus();
   }
 
@@ -390,6 +394,7 @@ export default function ReferralCreateDialog({
 
   async function handleSubmit(event: FormEvent<HTMLElement>) {
     event.preventDefault();
+    if (submittingRef.current) return;
     setFormError(null);
 
     if (mode === "standard") {
@@ -434,6 +439,7 @@ export default function ReferralCreateDialog({
 
       setFieldErrors({});
       setErrorSummaryEntries([]);
+      submittingRef.current = true;
       setSubmitting(true);
       try {
         const created = await createLocalReferral({
@@ -457,6 +463,7 @@ export default function ReferralCreateDialog({
       } catch (err) {
         setFormError(formatApiError(err, "Không thể tạo phiếu chuyển xử lý."));
       } finally {
+        submittingRef.current = false;
         setSubmitting(false);
       }
       return;
@@ -498,6 +505,7 @@ export default function ReferralCreateDialog({
 
     setFieldErrors({});
     setErrorSummaryEntries([]);
+    submittingRef.current = true;
     setSubmitting(true);
     try {
       const result = await createAnnexBReferral({
@@ -528,6 +536,7 @@ export default function ReferralCreateDialog({
     } catch (err) {
       setFormError(formatApiError(err, "Không thể gửi yêu cầu leo thang Annex B."));
     } finally {
+      submittingRef.current = false;
       setSubmitting(false);
     }
   }
@@ -536,7 +545,7 @@ export default function ReferralCreateDialog({
     <Dialog
       isOpen={isOpen}
       onOpenChange={(nextOpen) => {
-        if (!submitting) onOpenChange(nextOpen);
+        if (!submitting && !submittingRef.current) onOpenChange(nextOpen);
       }}
       role="dialog"
       aria-modal={true}
@@ -555,7 +564,7 @@ export default function ReferralCreateDialog({
             subtitle="Chuyển xử lý nội bộ (KNW 05) hoặc leo thang Phụ lục B (SC-01..SC-09)."
             hasDivider
             onOpenChange={(nextOpen) => {
-              if (!submitting) onOpenChange(nextOpen);
+              if (!submitting && !submittingRef.current) onOpenChange(nextOpen);
             }}
             endContent={
               <InfoTip
@@ -712,7 +721,7 @@ export default function ReferralCreateDialog({
                             }
                             size="sm"
                           />
-                          <Token label={formatOwnerRole(selectedAuthority.owner_role)} size="sm" />
+                          <Token label={formatOwnerLabel(selectedAuthority.owner_role)} size="sm" />
                           <Token
                             label={`SLA ${selectedAuthority.escalation_sla_hours}h`}
                             size="sm"
@@ -861,7 +870,7 @@ export default function ReferralCreateDialog({
                         <Text type="supporting" color="secondary">
                           Vai trò phụ trách mặc định:{" "}
                           <Text weight="semibold" color="primary">
-                            {formatOwnerRole(activeScenario.defaultOwnerRole)}
+                            {formatOwnerLabel(activeScenario.defaultOwnerRole)}
                           </Text>
                         </Text>
                       )}

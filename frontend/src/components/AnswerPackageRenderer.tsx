@@ -45,6 +45,8 @@ import {
   formatScopeValueVi,
   formatVnDate,
   normalizeVi,
+  parseScope,
+  SCOPE_DIMENSION_KEYS,
   SCOPE_DIMENSION_LABELS_VI,
 } from "../lib/format";
 import { EASE_PRECISION, PrecisionFade, SPRING_SNAPPY, SpotlightSurface } from "../lib/motion";
@@ -81,15 +83,6 @@ const KNW01_FLAG_OPTIONS: { value: FeedbackReason; label: string }[] = [
   { value: "missing_exception", label: "Thiếu trường hợp ngoại lệ" },
   { value: "rejected", label: "Nội dung chưa chính xác" },
 ];
-
-const SCOPE_DIMENSION_KEYS = [
-  "company",
-  "branch",
-  "role",
-  "customer_category",
-  "product",
-  "transaction_scope",
-] as const;
 
 const REFERRAL_TARGET_LABELS: Record<string, string> = {
   policy_owner: "Chủ sở hữu chính sách",
@@ -167,23 +160,7 @@ function parseScopeDimensions(pkg: AnswerPackage): Record<string, string> {
   if (pkg.scope_matched_dimensions && Object.keys(pkg.scope_matched_dimensions).length > 0) {
     return pkg.scope_matched_dimensions;
   }
-  const result: Record<string, string> = {};
-  for (const key of SCOPE_DIMENSION_KEYS) {
-    result[key] = "unspecified";
-  }
-  for (const part of pkg.scope.split(";")) {
-    const trimmed = part.trim();
-    if (!trimmed) continue;
-    const sepIdx = trimmed.includes(":") ? trimmed.indexOf(":") : trimmed.indexOf("=");
-    if (sepIdx <= 0) continue;
-    let key = trimmed.slice(0, sepIdx).trim().toLowerCase();
-    const val = trimmed.slice(sepIdx + 1).trim();
-    if (key === "customer_group") key = "customer_category";
-    if (key in result && val) {
-      result[key] = val;
-    }
-  }
-  return result;
+  return parseScope(pkg.scope);
 }
 
 function resolveDisplayStatus(pkg: AnswerPackage): DisplayStatusKey {
@@ -431,7 +408,7 @@ function CitationChipStrip({
             <span>{normalizeVi(cit.clause_ref)}</span>
             <span
               className="ckpa-mono tabular-nums"
-              style={{ fontSize: 11, fontWeight: 500, color: "var(--ckpa-text-muted)" }}
+              style={{ fontSize: 12, lineHeight: "16px", fontWeight: 500, color: "var(--ckpa-text-muted)" }}
             >
               tr.{cit.page_number}
             </span>
@@ -848,7 +825,7 @@ function CriticalFieldRow({
           <Text weight="semibold">{normalizeVi(cf.field_name)}</Text>
           <span
             className="ckpa-mono tabular-nums"
-            style={{ fontSize: 11, color: "var(--ckpa-text-muted)" }}
+            style={{ fontSize: 12, lineHeight: "18px", color: "var(--ckpa-text-muted)" }}
           >
             {cf.field_type} · {cf.field_id}
           </span>
@@ -986,7 +963,8 @@ function DeterministicPolicyPlate({
             <span
               className="ckpa-mono tabular-nums"
               style={{
-                fontSize: 11,
+                fontSize: 12,
+                lineHeight: "18px",
                 fontWeight: 600,
                 padding: "2px 8px",
                 borderRadius: 999,
@@ -1136,7 +1114,8 @@ const CitationCard = memo(function CitationCard({
             <span
               className="ckpa-mono tabular-nums"
               style={{
-                fontSize: 11,
+                fontSize: 12,
+                lineHeight: "18px",
                 fontWeight: 600,
                 padding: "2px 6px",
                 borderRadius: 5,
@@ -1174,7 +1153,8 @@ const CitationCard = memo(function CitationCard({
           <span
             className="ckpa-mono tabular-nums"
             style={{
-              fontSize: 11,
+              fontSize: 12,
+              lineHeight: "18px",
               padding: "1px 6px",
               borderRadius: 4,
               backgroundColor: "var(--ckpa-surface-subtle)",
@@ -1186,7 +1166,8 @@ const CitationCard = memo(function CitationCard({
           <span
             className="ckpa-mono tabular-nums"
             style={{
-              fontSize: 11,
+              fontSize: 12,
+              lineHeight: "18px",
               padding: "1px 6px",
               borderRadius: 4,
               backgroundColor: "var(--ckpa-surface-subtle)",
@@ -1219,7 +1200,8 @@ const CitationCard = memo(function CitationCard({
                 alignItems: "center",
                 gap: 5,
                 marginBottom: 4,
-                fontSize: 10.5,
+                fontSize: 12,
+                lineHeight: "18px",
                 fontWeight: 600,
                 color: "var(--ckpa-text-muted)",
               }}
@@ -1273,11 +1255,18 @@ function Layer3Citations({
   const citationQuoteSet = new Set(
     shown.map((cit) => normalizeVi(cit.quoted_text).trim()).filter(Boolean)
   );
-  const extraQuotes = isStale
+  const rawExtraQuotes = isStale
     ? []
     : verbatimQuotes
         .map((q) => normalizeVi(q))
         .filter((q) => q.trim().length > 0 && !citationQuoteSet.has(q.trim()));
+  const seenExtraQuotes = new Map<string, number>();
+  const extraQuotes = rawExtraQuotes.map((quote) => {
+    const base = `${quote.slice(0, 48)}-${quote.length}`;
+    const occ = (seenExtraQuotes.get(base) ?? 0) + 1;
+    seenExtraQuotes.set(base, occ);
+    return { key: occ > 1 ? `${base}-${occ}` : base, quote };
+  });
 
   return (
     <Card
@@ -1329,9 +1318,9 @@ function Layer3Citations({
             <Text type="supporting" weight="semibold" color="secondary">
               Đoạn trích nguyên văn bổ sung (không chỉnh sửa câu chữ)
             </Text>
-            {extraQuotes.map((quote, idx) => (
+            {extraQuotes.map(({ key, quote }) => (
               <figure
-                key={idx}
+                key={key}
                 style={{
                   margin: 0,
                   padding: "10px 12px",
@@ -1417,6 +1406,8 @@ function TelemetryMetadataCollapsible({
                 Hồ sơ khách hàng (Option O1): Đang tắt (Phạm vi chuẩn · 0 hồ sơ CRM)
               </Text>
               <InfoTip
+                className="ckpa-touch-target"
+                style={{ padding: 4 }}
                 label="Giải thích chế độ Phạm vi chuẩn Base Scope"
                 content="Ở Phạm vi chuẩn (Base Scope), hệ thống không nhập hoặc đính kèm hồ sơ khách hàng từ CRM. Thẻ O1 chỉ hiển thị khi Option O1 được kích hoạt có kiểm soát."
               />
@@ -1615,6 +1606,7 @@ function CompactActionBar({
                 icon={<Icon icon={copied ? CheckCircleIcon : CopyIcon} size="sm" />}
                 variant="ghost"
                 size="sm"
+                className="ckpa-touch-target"
                 label="Sao chép tóm tắt tham khảo nội bộ"
                 tooltip={copied ? "Đã sao chép kèm phiên bản" : "Sao chép kèm ngày & phiên bản"}
                 isDisabled={copying}
@@ -1629,6 +1621,7 @@ function CompactActionBar({
               icon={<Icon icon={FlagIcon} size="sm" />}
               variant={flagOpen ? "secondary" : "ghost"}
               size="sm"
+              className="ckpa-touch-target"
               label={flagOpen ? "Đóng báo lỗi nội dung (Esc)" : "Báo lỗi nội dung (KNW 01)"}
               tooltip={flagOpen ? "Đóng báo lỗi (Esc)" : "Báo lỗi nội dung (KNW 01)"}
               data-testid="knw01-flag-button"
@@ -1645,6 +1638,7 @@ function CompactActionBar({
                 icon={<Icon icon={SendIcon} size="sm" />}
                 variant="ghost"
                 size="sm"
+                className="ckpa-touch-target"
                 label={`Chuyển xử lý tới ${formatReferralTarget(pkg.referral_target ?? "policy_owner")}`}
                 tooltip={`Chuyển xử lý (${formatReferralTarget(pkg.referral_target ?? "policy_owner")})`}
                 isLoading={isReferralBusy}
@@ -1661,6 +1655,7 @@ function CompactActionBar({
                 icon={<Icon icon={RefreshIcon} size="sm" />}
                 variant="ghost"
                 size="sm"
+                className="ckpa-touch-target"
                 label="Tạo lại câu trả lời với nguồn mới nhất"
                 tooltip="Tạo lại câu trả lời với nguồn mới nhất"
                 isLoading={Boolean(regenerating)}
@@ -1677,6 +1672,8 @@ function CompactActionBar({
             Hướng dẫn nội bộ — không thay thế phê duyệt hay thực thi giao dịch.
           </Text>
           <InfoTip
+            className="ckpa-touch-target"
+            style={{ padding: 4 }}
             label="Chi tiết quy định sử dụng nội bộ (KNW 02)"
             content={
               normalizeVi(pkg.internal_use_warning).trim() ||

@@ -46,6 +46,8 @@ export function ChatDatePopover({
             <HStack align="center" gap={1.5}>
               <Text weight="semibold">Ngày hiệu lực áp dụng</Text>
               <InfoTip
+                className="ckpa-touch-target"
+                style={{ padding: 4 }}
                 label="Giải thích ngày hiệu lực áp dụng"
                 content="Tính theo múi giờ Việt Nam (Asia/Ho_Chi_Minh · UTC+7). Bỏ trống để tra cứu quy định đang hiệu lực hôm nay; chọn ngày quá khứ để đối chiếu lịch sử."
               />
@@ -79,6 +81,7 @@ export function ChatDatePopover({
           icon={<Icon icon={CalendarIcon} size="sm" />}
           variant={hasCustomDate ? "secondary" : "ghost"}
           size="sm"
+          className="ckpa-touch-target"
           label={triggerLabel}
           tooltip={triggerLabel}
           isDisabled={isDisabled}

@@ -156,6 +156,7 @@ export function ChatScopePopover({
           icon={<Icon icon={SlidersIcon} size="sm" />}
           variant={hasActiveFilter ? "secondary" : "ghost"}
           size="sm"
+          className="ckpa-touch-target"
           label={triggerLabel}
           tooltip={triggerLabel}
           isDisabled={isDisabled}
@@ -167,16 +168,16 @@ export function ChatScopePopover({
             className="ckpa-mono tabular-nums"
             style={{
               position: "absolute",
-              top: 0,
-              right: 0,
-              minWidth: 15,
-              height: 15,
-              paddingInline: 3,
+              top: -2,
+              right: -2,
+              minWidth: 18,
+              height: 18,
+              paddingInline: 4,
               borderRadius: 999,
               backgroundColor: "var(--ckpa-accent)",
               color: "var(--ckpa-on-accent)",
-              fontSize: 10,
-              lineHeight: "15px",
+              fontSize: 12,
+              lineHeight: "18px",
               fontWeight: 700,
               textAlign: "center",
               pointerEvents: "none",

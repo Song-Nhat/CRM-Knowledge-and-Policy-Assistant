@@ -24,7 +24,7 @@ import {
 import { Banner } from "@astryxdesign/core/Banner";
 import { Button } from "@astryxdesign/core/Button";
 import { Card } from "@astryxdesign/core/Card";
-import { ChatComposer } from "@astryxdesign/core/Chat";
+import { ChatComposer, ChatSendButton } from "@astryxdesign/core/Chat";
 import { Heading } from "@astryxdesign/core/Heading";
 import { HStack } from "@astryxdesign/core/HStack";
 import { Icon } from "@astryxdesign/core/Icon";
@@ -82,6 +82,8 @@ import {
   formatScopeValueVi,
   formatVnDate,
   normalizeVi,
+  parseScope,
+  SCOPE_DIMENSION_KEYS,
   SCOPE_DIMENSION_LABELS_VI,
 } from "../../lib/format";
 import { EASE_PRECISION, PrecisionFade, SPRING_SNAPPY, SpotlightSurface } from "../../lib/motion";
@@ -110,19 +112,10 @@ const DEFAULT_SCOPE_DIMS: Record<ScopeDimKey, string> = {
   transaction_scope: "all",
 };
 
-const SCOPE_DIM_KEYS: ScopeDimKey[] = [
-  "company",
-  "branch",
-  "role",
-  "customer_category",
-  "product",
-  "transaction_scope",
-];
-
-const DEFAULT_SCOPE = SCOPE_DIM_KEYS.map((k) => `${k}:${DEFAULT_SCOPE_DIMS[k]}`).join(";");
+const DEFAULT_SCOPE = SCOPE_DIMENSION_KEYS.map((k) => `${k}:${DEFAULT_SCOPE_DIMS[k]}`).join(";");
 
 function buildFallbackScopeDimensions(): ScopeDimensionOption[] {
-  return SCOPE_DIM_KEYS.map((key) => {
+  return SCOPE_DIMENSION_KEYS.map((key) => {
     const def = DEFAULT_SCOPE_DIMS[key];
     const baseValues = key === "company" ? ["SN", "all"] : ["all"];
     return {
@@ -153,24 +146,8 @@ const SAMPLE_QUESTIONS: { label: string; query: string }[] = [
   },
 ];
 
-function parseScope(scopeStr: string): Record<ScopeDimKey, string> {
-  const result: Record<ScopeDimKey, string> = { ...DEFAULT_SCOPE_DIMS };
-  for (const part of scopeStr.split(";")) {
-    const trimmed = part.trim();
-    if (!trimmed) continue;
-    const sepIdx = trimmed.indexOf(":");
-    if (sepIdx <= 0) continue;
-    const key = trimmed.slice(0, sepIdx).trim() as ScopeDimKey;
-    const val = trimmed.slice(sepIdx + 1).trim();
-    if (key in result && val) {
-      result[key] = val;
-    }
-  }
-  return result;
-}
-
 function buildScope(dims: Record<ScopeDimKey, string>): string {
-  return SCOPE_DIM_KEYS.map((key) => `${key}:${dims[key]}`).join(";");
+  return SCOPE_DIMENSION_KEYS.map((key) => `${key}:${dims[key]}`).join(";");
 }
 
 function detectPolicyFamily(pkg: AnswerPackage): PolicyFamily {
@@ -223,14 +200,14 @@ function QueryContextPills({
   const modeButtonBase: React.CSSProperties = {
     display: "inline-flex",
     alignItems: "center",
+    justifyContent: "center",
     gap: 4,
-    minHeight: 26,
-    padding: "2px 9px",
+    padding: "3px 9px",
     borderRadius: 999,
     border: "1px solid transparent",
-    fontSize: 11.5,
+    fontSize: 12,
     fontWeight: 600,
-    lineHeight: "16px",
+    lineHeight: "18px",
     whiteSpace: "nowrap",
   };
 
@@ -295,6 +272,7 @@ function QueryContextPills({
         >
           <button
             type="button"
+            className="ckpa-touch-target"
             aria-pressed={!o1Enabled}
             style={{
               ...modeButtonBase,
@@ -308,6 +286,7 @@ function QueryContextPills({
           </button>
           <button
             type="button"
+            className="ckpa-touch-target"
             disabled={!o1Enabled}
             aria-disabled={!o1Enabled}
             aria-pressed={o1Enabled}
@@ -377,7 +356,7 @@ function EvidenceInspectorPane({
       answer?.scope_matched_dimensions && Object.keys(answer.scope_matched_dimensions).length > 0
         ? answer.scope_matched_dimensions
         : scopeDims;
-    return SCOPE_DIM_KEYS.map((key) => ({
+    return SCOPE_DIMENSION_KEYS.map((key) => ({
       key,
       label: SCOPE_DIMENSION_LABELS_VI[key] ?? key,
       rawValue: sourceDims[key] ?? "unspecified",
@@ -401,9 +380,16 @@ function EvidenceInspectorPane({
   );
   const extraQuotes = useMemo(() => {
     if (!answer || isStale) return [];
+    const seen = new Map<string, number>();
     return answer.verbatim_quotes
       .map((q) => normalizeVi(q))
-      .filter((q) => q.trim().length > 0 && !citationQuoteSet.has(q.trim()));
+      .filter((q) => q.trim().length > 0 && !citationQuoteSet.has(q.trim()))
+      .map((quote) => {
+        const base = `${quote.slice(0, 48)}-${quote.length}`;
+        const occ = (seen.get(base) ?? 0) + 1;
+        seen.set(base, occ);
+        return { key: occ > 1 ? `${base}-${occ}` : base, quote };
+      });
   }, [answer, citationQuoteSet, isStale]);
 
   return (
@@ -435,7 +421,7 @@ function EvidenceInspectorPane({
               <Text weight="semibold">Đối chiếu nguồn & Chứng cứ</Text>
               <span
                 className="ckpa-mono tabular-nums"
-                style={{ fontSize: 11, color: "var(--ckpa-text-muted)" }}
+                style={{ fontSize: 12, lineHeight: "18px", color: "var(--ckpa-text-muted)" }}
               >
                 {citations.length > 0
                   ? `${citations.length} trích dẫn xác minh`
@@ -462,10 +448,10 @@ function EvidenceInspectorPane({
               <HStack justify="between" align="center" wrap="wrap" gap={2}>
                 <span
                   style={{
-                    fontSize: 11.5,
+                    fontSize: 12,
+                    lineHeight: "18px",
                     fontWeight: 600,
-                    letterSpacing: "0.02em",
-                    textTransform: "uppercase",
+                    letterSpacing: "0.01em",
                     color: "var(--ckpa-text-muted)",
                   }}
                 >
@@ -477,7 +463,8 @@ function EvidenceInspectorPane({
                     display: "inline-flex",
                     alignItems: "center",
                     gap: 4,
-                    fontSize: 11.5,
+                    fontSize: 12,
+                    lineHeight: "18px",
                     fontWeight: 600,
                     color: answer?.is_historical
                       ? "var(--ckpa-status-superseded-fg)"
@@ -518,8 +505,8 @@ function EvidenceInspectorPane({
                         item.rawValue === "unspecified"
                           ? "var(--ckpa-status-hold-fg)"
                           : "var(--ckpa-text-secondary)",
-                      fontSize: 11,
-                      lineHeight: "16px",
+                      fontSize: 12,
+                      lineHeight: "18px",
                     }}
                   >
                     <strong>{item.label}:</strong> {formatScopeValueVi(item.rawValue)}
@@ -561,7 +548,8 @@ function EvidenceInspectorPane({
                     display: "flex",
                     alignItems: "center",
                     gap: 6,
-                    fontSize: 11.5,
+                    fontSize: 12,
+                    lineHeight: "18px",
                     color: "var(--ckpa-text-muted)",
                   }}
                 >
@@ -711,7 +699,20 @@ function EvidenceInspectorPane({
                     ref={(el) => {
                       cardRefs.current[cit.passage_id] = el;
                     }}
-                    onClick={() => onSelectPassage(cit)}
+                    role="button"
+                    tabIndex={0}
+                    aria-pressed={isSelected}
+                    onClick={(e) => {
+                      if ((e.target as HTMLElement).closest("a,button")) return;
+                      onSelectPassage(cit);
+                    }}
+                    onKeyDown={(e) => {
+                      if (e.target !== e.currentTarget) return;
+                      if (e.key === "Enter" || e.key === " ") {
+                        e.preventDefault();
+                        onSelectPassage(cit);
+                      }
+                    }}
                     data-testid={`inspector-citation-${cit.passage_id}`}
                     data-selected={isSelected ? "true" : "false"}
                     className="ckpa-inspector-quote-card"
@@ -741,7 +742,8 @@ function EvidenceInspectorPane({
                           <span
                             className="ckpa-mono tabular-nums"
                             style={{
-                              fontSize: 11.5,
+                              fontSize: 12,
+                              lineHeight: "18px",
                               fontWeight: 700,
                               color: isHighlighted
                                 ? "var(--ckpa-accent-text)"
@@ -767,6 +769,7 @@ function EvidenceInspectorPane({
                             icon={<Icon icon={ExternalLinkIcon} size="xsm" />}
                             variant="ghost"
                             size="sm"
+                            className="ckpa-touch-target"
                             href={viewerHref}
                             label={`Mở ${normalizeVi(cit.title)} trong Kho nguồn`}
                             tooltip="Mở trong Kho nguồn"
@@ -781,8 +784,8 @@ function EvidenceInspectorPane({
                           display: "flex",
                           flexWrap: "wrap",
                           gap: 6,
-                          fontSize: 11,
-                          lineHeight: "16px",
+                          fontSize: 12,
+                          lineHeight: "18px",
                           color: "var(--ckpa-text-secondary)",
                         }}
                       >
@@ -846,16 +849,17 @@ function EvidenceInspectorPane({
                 <VStack gap={2}>
                   <span
                     style={{
-                      fontSize: 11.5,
+                      fontSize: 12,
+                      lineHeight: "18px",
                       fontWeight: 600,
                       color: "var(--ckpa-text-muted)",
                     }}
                   >
                     Đoạn trích nguyên văn bổ sung
                   </span>
-                  {extraQuotes.map((quote, idx) => (
+                  {extraQuotes.map(({ key, quote }) => (
                     <blockquote
-                      key={idx}
+                      key={key}
                       style={{
                         margin: 0,
                         padding: "10px 12px",
@@ -1247,6 +1251,12 @@ export default function ChatWorkspacePage() {
         return;
       }
       if (event.key === "Escape" && drawerPassageId) {
+        if (
+          event.defaultPrevented ||
+          document.querySelector('dialog[open], [role="dialog"][aria-modal="true"]')
+        ) {
+          return;
+        }
         setDrawerPassageId(null);
         setDrawerHighlightText(null);
       }
@@ -1433,10 +1443,10 @@ export default function ChatWorkspacePage() {
     setErrorMessage(null);
   }, []);
 
-  const scopeDims = useMemo(() => parseScope(scope), [scope]);
+  const scopeDims = useMemo(() => parseScope(scope, DEFAULT_SCOPE_DIMS), [scope]);
   const nonDefaultScopeChips = useMemo(
     () =>
-      SCOPE_DIM_KEYS.filter((key) => scopeDims[key] !== DEFAULT_SCOPE_DIMS[key]).map((key) => ({
+      SCOPE_DIMENSION_KEYS.filter((key) => scopeDims[key] !== DEFAULT_SCOPE_DIMS[key]).map((key) => ({
         key,
         label: `${SCOPE_DIMENSION_LABELS_VI[key] ?? key}: ${formatScopeValueVi(scopeDims[key])}`,
       })),
@@ -1470,6 +1480,7 @@ export default function ChatWorkspacePage() {
           onStop={handleStopQuery}
           isStopShown={loading}
           elevation="low"
+          sendButton={<ChatSendButton className="ckpa-touch-target" />}
           placeholder={
             followUpMode && activeTaskId
               ? "Nhập câu hỏi làm rõ tiếp theo..."
@@ -1566,6 +1577,8 @@ export default function ChatWorkspacePage() {
 
               <span className="ckpa-chat-tool-slot">
                 <InfoTip
+                  className="ckpa-touch-target"
+                  style={{ padding: 4 }}
                   label="Quy định bảo mật thông tin khách hàng (SEC 02)"
                   content="Không nhập SĐT, email, CCCD/MST hoặc số tài khoản ngân hàng vào câu hỏi. Kết quả chỉ hiển thị sau khi đối soát đồng bộ nguồn hiệu lực (KNW-04, stream=false)."
                 />
@@ -1577,6 +1590,7 @@ export default function ChatWorkspacePage() {
                     icon={<Icon icon={RefreshIcon} size="sm" />}
                     variant="ghost"
                     size="sm"
+                    className="ckpa-touch-target"
                     label="Tạo lại câu trả lời với nguồn mới nhất"
                     tooltip="Tạo lại câu trả lời hiện tại"
                     onClick={handleRegenerate}
@@ -1609,342 +1623,17 @@ export default function ChatWorkspacePage() {
   );
 
   return (
-    <div className="ckpa-chat-workspace-root">
+    <div className="ckpa-chat-workspace-root" data-idle={isIdle ? "true" : undefined}>
       <Suspense fallback={null}>
         <QueryPrefillSync onPrefill={handlePrefillQuestion} />
       </Suspense>
-
-      <style>{`
-        .ckpa-chat-workspace-root {
-          width: 100%;
-          max-width: ${isIdle ? "860px" : "100%"};
-          margin-inline: auto;
-        }
-
-        .ckpa-chat-hero {
-          width: 100%;
-          padding-top: var(--spacing-6, 24px);
-        }
-
-        /* Double-lock fix for Astryx ChatComposer multi-line placeholder overlapping toolbar */
-        .ckpa-composer-shell {
-          width: 100%;
-        }
-
-        .ckpa-composer-shell .astryx-chat-composer-input {
-          position: relative;
-          min-height: 44px;
-          overflow: hidden;
-        }
-
-        .ckpa-composer-shell .astryx-chat-composer-input > [aria-hidden="true"] {
-          position: absolute;
-          inset: 0;
-          pointer-events: none;
-          overflow: hidden;
-          display: -webkit-box;
-          -webkit-line-clamp: 2;
-          -webkit-box-orient: vertical;
-          text-overflow: ellipsis;
-          line-height: 22px;
-        }
-
-        .ckpa-composer-shell .astryx-chat-composer-input > [contenteditable] {
-          min-height: 40px;
-          line-height: 22px;
-        }
-
-        .ckpa-chat-tool-slot {
-          display: inline-flex;
-          align-items: center;
-          justify-content: center;
-          min-width: 28px;
-          min-height: 28px;
-        }
-
-        .ckpa-chat-kbd-hint {
-          display: inline-flex;
-          align-items: center;
-        }
-
-        /* Context pills bar */
-        .ckpa-context-strip {
-          display: flex;
-          align-items: center;
-          flex-wrap: wrap;
-          gap: 8px;
-        }
-
-        .ckpa-context-pill {
-          display: inline-flex;
-          align-items: center;
-          gap: 5px;
-          min-height: 26px;
-          padding: 2px 9px;
-          border-radius: 999px;
-          border: 1px solid var(--ckpa-border-hairline);
-          background-color: var(--ckpa-surface-base);
-          color: var(--ckpa-text-secondary);
-          font-size: 12px;
-          font-weight: 500;
-          line-height: 16px;
-          white-space: nowrap;
-        }
-
-        .ckpa-context-pill[data-active="true"] {
-          border-color: var(--ckpa-accent-border);
-          background-color: var(--ckpa-accent-soft);
-          color: var(--ckpa-accent-text);
-          font-weight: 600;
-        }
-
-        .ckpa-mode-toggle {
-          display: inline-flex;
-          align-items: center;
-          gap: 2px;
-          padding: 2px;
-          border-radius: 999px;
-          border: 1px solid var(--ckpa-border-hairline);
-          background-color: var(--ckpa-surface-subtle);
-          margin-inline-start: auto;
-        }
-
-        /* Mobile tab switcher (< 1024px) */
-        .ckpa-mobile-pane-tabs {
-          display: flex;
-          align-items: center;
-          gap: 8px;
-          padding: 4px;
-          border-radius: 10px;
-          border: 1px solid var(--ckpa-border-hairline);
-          background-color: var(--ckpa-surface-subtle);
-        }
-
-        .ckpa-mobile-pane-tab {
-          position: relative;
-          flex: 1;
-          min-height: 40px;
-          display: inline-flex;
-          align-items: center;
-          justify-content: center;
-          gap: 6px;
-          padding: 6px 12px;
-          border-radius: 7px;
-          border: none;
-          background: transparent;
-          color: var(--ckpa-text-secondary);
-          font-size: 13px;
-          font-weight: 600;
-          cursor: pointer;
-          z-index: 1;
-        }
-
-        .ckpa-mobile-pane-tab[data-active="true"] {
-          color: var(--ckpa-text-primary);
-        }
-
-        .ckpa-mobile-pane-tab-bg {
-          position: absolute;
-          inset: 0;
-          border-radius: 7px;
-          background-color: var(--ckpa-surface-base);
-          border: 1px solid var(--ckpa-border-hairline);
-          z-index: -1;
-        }
-
-        /* Desktop Resizable Split-Pane (>= 1024px) */
-        .ckpa-split-workspace {
-          --ckpa-split-pct: ${DEFAULT_SPLIT_PCT}%;
-          display: flex;
-          flex-direction: column;
-          gap: 12px;
-          width: 100%;
-          min-width: 0;
-        }
-
-        .ckpa-split-handle {
-          display: none;
-        }
-
-        .ckpa-split-left,
-        .ckpa-split-right {
-          min-width: 0;
-          width: 100%;
-        }
-
-        .ckpa-split-left[data-mobile-hidden="true"],
-        .ckpa-split-right[data-mobile-hidden="true"] {
-          display: none;
-        }
-
-        /* Evidence Inspector pane */
-        .ckpa-inspector-panel {
-          border-radius: 12px;
-          border: 1px solid var(--ckpa-border-hairline);
-          background-color: var(--ckpa-surface-base);
-          display: flex;
-          flex-direction: column;
-          overflow: hidden;
-        }
-
-        .ckpa-inspector-header {
-          padding: 12px 14px;
-          border-bottom: 1px solid var(--ckpa-border-hairline);
-          background-color: var(--ckpa-surface-subtle);
-        }
-
-        .ckpa-inspector-body {
-          padding: 14px;
-        }
-
-        .ckpa-inspector-context-card {
-          padding: 10px 12px;
-          border-radius: 9px;
-          border: 1px solid var(--ckpa-border-hairline);
-          background-color: var(--ckpa-surface-subtle);
-        }
-
-        .ckpa-inspector-quote-card {
-          position: relative;
-          padding: 12px;
-          border-radius: 10px;
-          border: 1px solid var(--ckpa-border-hairline);
-          cursor: pointer;
-          transition: border-color 200ms cubic-bezier(0.22, 1, 0.36, 1),
-            background-color 200ms cubic-bezier(0.22, 1, 0.36, 1);
-        }
-
-        .ckpa-inspector-active-rail {
-          position: absolute;
-          inset-block: 8px;
-          inset-inline-start: -1px;
-          width: 3px;
-          border-radius: 999px;
-          background-color: var(--ckpa-accent);
-          pointer-events: none;
-        }
-
-        .ckpa-inspector-meta-tag {
-          padding: 1px 6px;
-          border-radius: 4px;
-          background-color: var(--ckpa-surface-subtle);
-          border: 1px solid var(--ckpa-border-hairline);
-        }
-
-        @media (min-width: 1024px) {
-          .ckpa-mobile-pane-tabs {
-            display: none;
-          }
-
-          .ckpa-split-workspace {
-            display: grid;
-            grid-template-columns: minmax(0, var(--ckpa-split-pct)) 16px minmax(0, 1fr);
-            align-items: start;
-            gap: 0;
-          }
-
-          .ckpa-split-left[data-mobile-hidden="true"],
-          .ckpa-split-right[data-mobile-hidden="true"] {
-            display: block;
-          }
-
-          .ckpa-split-right {
-            position: sticky;
-            top: 12px;
-            max-height: calc(100vh - 120px);
-            display: flex;
-            flex-direction: column;
-          }
-
-          .ckpa-inspector-panel {
-            max-height: calc(100vh - 120px);
-          }
-
-          .ckpa-inspector-body {
-            overflow-y: auto;
-            flex: 1;
-          }
-
-          .ckpa-split-handle {
-            display: flex;
-            align-items: center;
-            justify-content: center;
-            width: 16px;
-            min-height: 180px;
-            height: 100%;
-            align-self: stretch;
-            cursor: col-resize;
-            touch-action: none;
-            user-select: none;
-            border-radius: 8px;
-            outline: none;
-          }
-
-          .ckpa-split-handle-grip {
-            width: 4px;
-            height: 44px;
-            border-radius: 999px;
-            background-color: var(--ckpa-border-hairline);
-            transition: background-color 200ms cubic-bezier(0.22, 1, 0.36, 1),
-              height 200ms cubic-bezier(0.22, 1, 0.36, 1);
-          }
-
-          .ckpa-split-handle:hover .ckpa-split-handle-grip,
-          .ckpa-split-handle:focus-visible .ckpa-split-handle-grip {
-            background-color: var(--ckpa-accent);
-            height: 64px;
-          }
-
-          .ckpa-split-handle:focus-visible {
-            box-shadow: inset 0 0 0 2px var(--ckpa-accent-border);
-          }
-        }
-
-        @media (max-width: 639px) {
-          .ckpa-composer-shell .astryx-chat-composer-input {
-            min-height: 52px;
-          }
-
-          .ckpa-chat-tool-slot {
-            min-width: 36px;
-            min-height: 36px;
-          }
-
-          .ckpa-mode-toggle {
-            margin-inline-start: 0;
-          }
-        }
-
-        @media (max-width: 480px) {
-          .ckpa-chat-kbd-hint {
-            display: none;
-          }
-        }
-
-        @media (max-height: 460px) {
-          .ckpa-chat-hero {
-            padding-top: 6px;
-          }
-
-          .ckpa-composer-shell .astryx-chat-composer-input {
-            min-height: 46px;
-          }
-        }
-
-        @media (prefers-reduced-motion: reduce) {
-          .ckpa-inspector-quote-card,
-          .ckpa-split-handle-grip {
-            transition-duration: 0.01ms;
-          }
-        }
-      `}</style>
 
       {isIdle ? (
         /* Centered Industrial Precision Hero */
         <PrecisionFade y={10} duration={0.42} className="ckpa-chat-hero">
           <VStack gap={5} width="100%" as="section" aria-label="Tra cứu chính sách nội bộ">
             <VStack gap={2} align="center" style={{ textAlign: "center" }}>
-              <StatusBadge variant="approved" label="Kiểm định đồng bộ KNW-04 · UTC+7" />
+              <StatusBadge variant="approved" label="Kiểm định đồng bộ · UTC+7" />
               <Heading level={1}>Trợ lý chính sách nội bộ</Heading>
               <Text as="p" type="supporting" color="secondary">
                 Đối soát văn bản hiệu lực · Tách biệt hướng dẫn AI, thông số khóa cứng 0% AI và
@@ -1970,6 +1659,7 @@ export default function ChatWorkspacePage() {
                     label={sample.label}
                     variant="secondary"
                     size="sm"
+                    className="ckpa-touch-target"
                     icon={<Icon icon={SearchIcon} size="xsm" />}
                     isDisabled={loading}
                     onClick={() => {
@@ -2084,7 +1774,8 @@ export default function ChatWorkspacePage() {
                 <span
                   className="ckpa-mono tabular-nums"
                   style={{
-                    fontSize: 11,
+                    fontSize: 12,
+                    lineHeight: "18px",
                     padding: "1px 6px",
                     borderRadius: 999,
                     backgroundColor: "var(--ckpa-accent-soft)",
@@ -2165,6 +1856,18 @@ export default function ChatWorkspacePage() {
                           </Text>
                         </VStack>
                         <HStack wrap="wrap" gap={2}>
+                          {(submittedQuestion ?? question).trim().length >= 2 && (
+                            <Button
+                              label="Thử lại"
+                              variant="secondary"
+                              size="sm"
+                              icon={<Icon icon={RefreshIcon} size="xsm" />}
+                              isDisabled={loading}
+                              onClick={() =>
+                                void runQuery("ask", (submittedQuestion ?? question).trim())
+                              }
+                            />
+                          )}
                           <Button
                             label="Mở Kho nguồn"
                             variant="secondary"

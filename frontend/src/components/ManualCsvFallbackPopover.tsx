@@ -1,6 +1,6 @@
 "use client";
 
-import { useState } from "react";
+import { useRef, useState } from "react";
 
 import { Banner } from "@astryxdesign/core/Banner";
 import { Icon } from "@astryxdesign/core/Icon";
@@ -12,6 +12,7 @@ import { Text } from "@astryxdesign/core/Text";
 import { VStack } from "@astryxdesign/core/VStack";
 
 import { downloadManualCsvFallback, formatApiError } from "../lib/api";
+import { triggerBlobDownload } from "../lib/format";
 import type { ManualCsvFallbackDataset } from "../types/answer";
 import { BookIcon } from "./icons";
 
@@ -55,26 +56,23 @@ export function ManualCsvFallbackPopover() {
   const [downloadedDataset, setDownloadedDataset] = useState<ManualCsvFallbackDataset | null>(null);
   const [successNote, setSuccessNote] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const downloadingRef = useRef(false);
 
   async function handleDownload(dataset: ManualCsvFallbackDataset) {
+    if (downloadingRef.current) return;
+    downloadingRef.current = true;
     setDownloading(dataset);
     setError(null);
     setSuccessNote(null);
     try {
       const result = await downloadManualCsvFallback(dataset);
-      const url = URL.createObjectURL(result.blob);
-      const anchor = document.createElement("a");
-      anchor.href = url;
-      anchor.download = result.filename;
-      document.body.appendChild(anchor);
-      anchor.click();
-      anchor.remove();
-      URL.revokeObjectURL(url);
+      triggerBlobDownload(result.blob, result.filename);
       setDownloadedDataset(dataset);
       setSuccessNote(`Đã tải ${result.filename} (${formatBytes(result.sizeBytes)}).`);
     } catch (err) {
       setError(formatApiError(err, "Không thể tải tệp CSV dự phòng. Vui lòng thử lại."));
     } finally {
+      downloadingRef.current = false;
       setDownloading(null);
     }
   }
@@ -154,6 +152,7 @@ export function ManualCsvFallbackPopover() {
         tooltip="Tài liệu dự phòng CSV (OPS 05)"
         variant="ghost"
         size="sm"
+        className="ckpa-touch-target"
         icon={<Icon icon={BookIcon} size="sm" />}
         data-testid="manual-csv-fallback-trigger"
       />

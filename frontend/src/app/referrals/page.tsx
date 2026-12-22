@@ -75,11 +75,18 @@ import {
   updateLocalReferral,
   type UserProfile,
 } from "../../lib/api";
-import { detectSuspectedPii, formatVnDateTime, normalizeVi } from "../../lib/format";
+import {
+  detectSuspectedPii,
+  formatOwnerLabel,
+  formatVnDateTime,
+  normalizeVi,
+  POLICY_FAMILY_LABEL,
+  REFERRAL_STATUS_META,
+  triggerBlobDownload,
+} from "../../lib/format";
 import type {
   FeedbackCandidateItem,
   FeedbackReason,
-  PolicyFamily,
   ReferralItem,
   ReferralStatus,
   UnansweredTopicCount,
@@ -100,37 +107,6 @@ const STATUS_PRIORITY: Record<ReferralStatus, number> = {
   referred: 0,
   owner_responded: 1,
   closed: 2,
-};
-
-const REFERRAL_STATUS_META: Record<
-  ReferralStatus,
-  {
-    label: string;
-    tone: StatusTone;
-    variant: StatusBadgeVariant;
-    priorityCue?: string;
-    priorityTone?: StatusTone;
-  }
-> = {
-  referred: {
-    label: "Chờ xử lý",
-    tone: "warn",
-    variant: "hold",
-    priorityCue: "Cần xử lý",
-    priorityTone: "warn",
-  },
-  owner_responded: {
-    label: "Chủ chính sách đã phản hồi",
-    tone: "crit",
-    variant: "owner_reviewed",
-    priorityCue: "Chờ xác nhận đóng",
-    priorityTone: "crit",
-  },
-  closed: {
-    label: "Đã đóng",
-    tone: "ok",
-    variant: "effective",
-  },
 };
 
 const STATUS_FILTER_LABEL: Record<StatusFilter, string> = {
@@ -182,26 +158,11 @@ function feedbackVariantColors(variant?: StatusBadgeVariant) {
   };
 }
 
-const POLICY_FAMILY_LABEL: Record<PolicyFamily, string> = {
-  commercial_quoting_approval: "Báo giá & Phê duyệt thương mại",
-  customer_info_handling: "Quản lý thông tin khách hàng",
-  service_warranty_routing: "Dịch vụ & Điều phối bảo hành",
-};
-
 const CANDIDATE_STATUS_LABEL: Record<string, string> = {
   feedback_candidate: "Chờ rà soát",
   owner_reviewed: "Đã rà soát",
   approved: "Đã phê duyệt",
   rejected: "Đã từ chối",
-};
-
-const OWNER_LABEL: Record<string, string> = {
-  policy_owner: "Chủ sở hữu chính sách",
-  steward: "Quản trị tri thức (Steward)",
-  knowledge_steward: "Quản trị tri thức (Steward)",
-  referral_handler: "Người xử lý chuyển tiếp",
-  administrator: "Quản trị viên hệ thống",
-  privacy_security_owner: "Phụ trách Bảo mật & Dữ liệu",
 };
 
 const FEEDBACK_REASON_OPTIONS = Object.entries(FEEDBACK_REASON_META).map(([reason, meta]) => ({
@@ -229,10 +190,6 @@ const REFERRAL_HANDLER_ROLES = new Set([
 ]);
 
 const FEEDBACK_QUEUE_ROLES = new Set(["steward", "policy_owner", "administrator"]);
-
-function formatOwnerLabel(owner: string): string {
-  return normalizeVi(OWNER_LABEL[owner] ?? owner);
-}
 
 function parseTimestampMs(iso?: string | null): number {
   if (!iso) return 0;
@@ -610,14 +567,7 @@ function ReferralsWorkspaceContent() {
       const blob = new Blob([JSON.stringify(payload, null, 2)], {
         type: "application/json;charset=utf-8",
       });
-      const url = URL.createObjectURL(blob);
-      const link = document.createElement("a");
-      link.href = url;
-      link.download = `ckpa-feedback-curation-${reasonParam || "all"}.json`;
-      document.body.appendChild(link);
-      link.click();
-      link.remove();
-      URL.revokeObjectURL(url);
+      triggerBlobDownload(blob, `ckpa-feedback-curation-${reasonParam || "all"}.json`);
 
       const message = `Đã xuất gói tuyển chọn đã ẩn danh PII (${payload.total_candidates} phản hồi, không tự động áp dụng).`;
       setNotice(message);
@@ -676,7 +626,7 @@ function ReferralsWorkspaceContent() {
             </HStack>
           </HStack>
 
-          <div ref={tabListWrapRef} style={{ maxWidth: "100%", overflow: "hidden" }}>
+          <div ref={tabListWrapRef} style={{ maxWidth: "100%", overflowX: "clip", paddingBlock: 2 }}>
             <TabList
               value={activeTab}
               onChange={(val) => handleTabChange(val as TabKey)}
@@ -707,6 +657,17 @@ function ReferralsWorkspaceContent() {
           role="alert"
           title="Không thể thực hiện"
           description={error}
+          endContent={
+            !(activeTab === "feedback" && feedbackAccessDenied) ? (
+              <Button
+                label="Thử lại"
+                variant="ghost"
+                size="sm"
+                isDisabled={loading}
+                onClick={() => void loadTab(activeTab)}
+              />
+            ) : undefined
+          }
         />
       )}
 

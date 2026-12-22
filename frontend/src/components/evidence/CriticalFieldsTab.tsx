@@ -5,7 +5,7 @@
  * GET /api/v1/policy/versions/{policy_version_id}/critical-fields (Principle I, 0% LLM).
  */
 
-import { useCallback, useEffect, useState, type FormEvent } from "react";
+import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
 
 import { Banner } from "@astryxdesign/core/Banner";
 import { Button } from "@astryxdesign/core/Button";
@@ -31,10 +31,15 @@ import { RefreshIcon, SlidersIcon } from "../icons";
 import { PrecisionFade } from "../../lib/motion";
 import { EmptyState } from "../ui/EmptyState";
 import { SkeletonCard } from "../ui/Skeleton";
-import { StatusBadge, type StatusBadgeVariant } from "../ui/StatusBadge";
+import { StatusBadge } from "../ui/StatusBadge";
 import { ApiError, formatApiError, listPolicyCriticalFields } from "../../lib/api";
-import { LIFECYCLE_STATUS_META, normalizeVi } from "../../lib/format";
-import type { CriticalFieldItem, CriticalFieldType, PolicyLifecycleStatus } from "../../types/answer";
+import {
+  getFieldUnit,
+  LIFECYCLE_STATUS_META,
+  mapLifecycleToBadgeVariant,
+  normalizeVi,
+} from "../../lib/format";
+import type { CriticalFieldItem, CriticalFieldType } from "../../types/answer";
 
 export interface CriticalFieldsTabProps {
   defaultPolicyVersionId: string;
@@ -53,32 +58,6 @@ const FIELD_TYPE_LABELS_VI: Record<CriticalFieldType, string> = {
   text_rule: "Quy định",
 };
 
-function toStatusBadgeVariant(status: PolicyLifecycleStatus): StatusBadgeVariant | undefined {
-  switch (status) {
-    case "draft":
-    case "owner_reviewed":
-    case "approved":
-    case "scheduled":
-    case "effective":
-    case "superseded":
-    case "withdrawn":
-      return status;
-    case "quarantined":
-      return "conflict";
-    case "feedback_candidate":
-      return "hold";
-    default:
-      return undefined;
-  }
-}
-
-function getFieldUnit(field: CriticalFieldItem): string {
-  if (field.unit && field.currency && field.unit !== field.currency) {
-    return `${field.unit} ${field.currency}`;
-  }
-  return field.unit ?? field.currency ?? "";
-}
-
 export function CriticalFieldsTab({
   defaultPolicyVersionId,
   allowHistorical,
@@ -91,6 +70,7 @@ export function CriticalFieldsTab({
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [notFound, setNotFound] = useState(false);
+  const reqSeqRef = useRef(0);
 
   useEffect(() => {
     setVersionIdInput(defaultPolicyVersionId);
@@ -99,8 +79,10 @@ export function CriticalFieldsTab({
 
   const loadCriticalFields = useCallback(
     async (targetVersionId: string) => {
+      const reqId = ++reqSeqRef.current;
       const trimmed = targetVersionId.trim();
       if (!trimmed || isWithdrawn) {
+        setLoading(false);
         setFields([]);
         setError(null);
         setNotFound(false);
@@ -112,8 +94,10 @@ export function CriticalFieldsTab({
       setNotFound(false);
       try {
         const items = await listPolicyCriticalFields(trimmed, allowHistorical);
+        if (reqId !== reqSeqRef.current) return;
         setFields(items);
       } catch (err) {
+        if (reqId !== reqSeqRef.current) return;
         setFields([]);
         if (err instanceof ApiError && err.status === 404) {
           setNotFound(true);
@@ -122,7 +106,9 @@ export function CriticalFieldsTab({
           setError(formatApiError(err, "Không thể tải bảng trường trọng yếu."));
         }
       } finally {
-        setLoading(false);
+        if (reqId === reqSeqRef.current) {
+          setLoading(false);
+        }
       }
     },
     [allowHistorical, isWithdrawn]
@@ -130,6 +116,9 @@ export function CriticalFieldsTab({
 
   useEffect(() => {
     void loadCriticalFields(activeVersionId);
+    return () => {
+      reqSeqRef.current += 1;
+    };
   }, [activeVersionId, loadCriticalFields]);
 
   function handleSubmitVersion(event: FormEvent<HTMLElement>) {
@@ -189,7 +178,8 @@ export function CriticalFieldsTab({
         <InfoTip
           label="Thông tin về Trường trọng yếu xác định"
           size="md"
-          style={{ minWidth: 28, minHeight: 28, padding: 4 }}
+          className="ckpa-touch-target"
+          style={{ padding: 4 }}
           content="Bảng Trường trọng yếu được trích xuất trực tiếp từ cơ sở dữ liệu chính sách (0% LLM), bảo đảm nguyên vẹn toán tử, ngưỡng số và vai trò phê duyệt."
         />
       </HStack>
@@ -202,7 +192,8 @@ export function CriticalFieldsTab({
         <span
           className="ckpa-mono tabular-nums"
           style={{
-            fontSize: 11,
+            fontSize: 12,
+            lineHeight: "18px",
             fontWeight: 600,
             padding: "2px 8px",
             borderRadius: 6,
@@ -265,7 +256,7 @@ export function CriticalFieldsTab({
                     shortLabel: field.status,
                     tone: "neutral" as const,
                   };
-                  const semanticVariant = toStatusBadgeVariant(field.status);
+                  const semanticVariant = mapLifecycleToBadgeVariant(field.status);
                   const unitLabel = getFieldUnit(field);
                   return (
                     <TableRow key={field.field_id}>

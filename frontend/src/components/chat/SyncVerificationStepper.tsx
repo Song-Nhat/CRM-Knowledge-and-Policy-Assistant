@@ -203,7 +203,8 @@ export function SyncVerificationStepper({ activeStep }: SyncVerificationStepperP
                       border: `1px solid ${markerBorder}`,
                       backgroundColor: markerBg,
                       color: markerColor,
-                      fontSize: 11,
+                      fontSize: 12,
+                      lineHeight: "16px",
                       fontWeight: 600,
                       flexShrink: 0,
                       marginTop: 1,
@@ -243,8 +244,8 @@ export function SyncVerificationStepper({ activeStep }: SyncVerificationStepperP
                       <span
                         className="ckpa-mono"
                         style={{
-                          fontSize: 11,
-                          lineHeight: "16px",
+                          fontSize: 12,
+                          lineHeight: "18px",
                           color: isDone
                             ? "var(--ckpa-status-effective-fg)"
                             : isActive

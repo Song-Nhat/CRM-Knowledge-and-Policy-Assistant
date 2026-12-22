@@ -8,7 +8,7 @@
  */
 
 import { motion, useReducedMotion } from "motion/react";
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import { Banner } from "@astryxdesign/core/Banner";
 import { Button } from "@astryxdesign/core/Button";
@@ -29,43 +29,20 @@ import { Token } from "@astryxdesign/core/Token";
 import { VStack } from "@astryxdesign/core/VStack";
 
 import { formatApiError, getReferralDetail, updateLocalReferral } from "../../lib/api";
-import { detectSuspectedPii, formatVnDateTime, normalizeVi } from "../../lib/format";
+import {
+  detectSuspectedPii,
+  formatOwnerLabel,
+  formatVnDateTime,
+  normalizeVi,
+  POLICY_FAMILY_LABEL,
+  REFERRAL_STATUS_META,
+} from "../../lib/format";
 import { PrecisionFade, SPRING_DRAWER, SPRING_SNAPPY } from "../../lib/motion";
-import type { PolicyFamily, ReferralItem, ReferralStatus } from "../../types/answer";
+import type { ReferralItem } from "../../types/answer";
 import { CheckCircleIcon, CopyIcon, EditIcon, LockIcon, RefreshIcon, SendIcon } from "../icons";
 import { SkeletonCard } from "../ui/Skeleton";
 import { StatusBadge, type StatusBadgeVariant, type StatusTone } from "../ui/StatusBadge";
-
-const REFERRAL_STATUS_META: Record<
-  ReferralStatus,
-  {
-    label: string;
-    tone: StatusTone;
-    variant: StatusBadgeVariant;
-    priorityCue?: string;
-    priorityTone?: StatusTone;
-  }
-> = {
-  referred: {
-    label: "Chờ xử lý",
-    tone: "warn",
-    variant: "hold",
-    priorityCue: "Cần xử lý",
-    priorityTone: "warn",
-  },
-  owner_responded: {
-    label: "Chủ chính sách đã phản hồi",
-    tone: "crit",
-    variant: "owner_reviewed",
-    priorityCue: "Chờ xác nhận đóng",
-    priorityTone: "crit",
-  },
-  closed: {
-    label: "Đã đóng",
-    tone: "ok",
-    variant: "effective",
-  },
-};
+import { useToast } from "../ui/ToastProvider";
 
 export interface ReferralLifecycleTrackerProps {
   referral: ReferralItem;
@@ -222,7 +199,7 @@ export function ReferralLifecycleTracker({
                   lineHeight: "16px",
                 }}
               >
-                <span className="ckpa-mono tabular-nums" style={{ fontSize: 11, fontWeight: 700 }}>
+                <span className="ckpa-mono tabular-nums" style={{ fontSize: 12, fontWeight: 700 }}>
                   {step.code}
                 </span>
                 <StepIcon width={12} height={12} />
@@ -265,7 +242,8 @@ export function ReferralLifecycleTracker({
         <span
           className="ckpa-mono tabular-nums"
           style={{
-            fontSize: 11,
+            fontSize: 12,
+            lineHeight: "18px",
             fontWeight: 600,
             color: "var(--ckpa-text-secondary)",
           }}
@@ -348,7 +326,7 @@ export function ReferralLifecycleTracker({
                   border: `1px solid ${border}`,
                   backgroundColor: "var(--ckpa-surface-base)",
                   color: fg,
-                  fontSize: 11,
+                  fontSize: 12,
                   fontWeight: 700,
                   flexShrink: 0,
                 }}
@@ -380,7 +358,7 @@ export function ReferralLifecycleTracker({
                   </span>
                   <span
                     className="ckpa-mono tabular-nums"
-                    style={{ fontSize: 11, fontWeight: 600, color: fg }}
+                    style={{ fontSize: 12, lineHeight: "18px", fontWeight: 600, color: fg }}
                   >
                     {stateLabel}
                   </span>
@@ -402,25 +380,6 @@ export function ReferralLifecycleTracker({
       </Text>
     </div>
   );
-}
-
-const POLICY_FAMILY_LABEL: Record<PolicyFamily, string> = {
-  commercial_quoting_approval: "Báo giá & Phê duyệt thương mại",
-  customer_info_handling: "Quản lý thông tin khách hàng",
-  service_warranty_routing: "Dịch vụ & Điều phối bảo hành",
-};
-
-const OWNER_LABEL: Record<string, string> = {
-  policy_owner: "Chủ sở hữu chính sách",
-  steward: "Quản trị tri thức (Steward)",
-  knowledge_steward: "Quản trị tri thức (Steward)",
-  referral_handler: "Người xử lý chuyển tiếp",
-  administrator: "Quản trị viên hệ thống",
-  privacy_security_owner: "Phụ trách Bảo mật & Dữ liệu",
-};
-
-function formatOwnerLabel(owner: string): string {
-  return normalizeVi(OWNER_LABEL[owner] ?? owner);
 }
 
 function formatContextValue(value: unknown): string {
@@ -454,6 +413,7 @@ export default function ReferralDetailDrawer({
   onClose,
   onUpdated,
 }: ReferralDetailDrawerProps) {
+  const { showToast } = useToast();
   const [referral, setReferral] = useState<ReferralItem | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -466,7 +426,16 @@ export default function ReferralDetailDrawer({
   const [saving, setSaving] = useState(false);
   const [updateError, setUpdateError] = useState<string | null>(null);
 
+  const detailSeqRef = useRef(0);
+  const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
   const isOpen = Boolean(referralId);
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
+    };
+  }, []);
 
   const syncDraftFromReferral = useCallback((item: ReferralItem) => {
     setTargetStatus(item.status === "owner_responded" ? "closed" : "owner_responded");
@@ -477,17 +446,22 @@ export default function ReferralDetailDrawer({
 
   const loadDetail = useCallback(
     async (id: string) => {
+      const reqId = ++detailSeqRef.current;
       setLoading(true);
       setError(null);
       try {
         const data = await getReferralDetail(id);
+        if (reqId !== detailSeqRef.current) return;
         setReferral(data);
         syncDraftFromReferral(data);
       } catch (err) {
+        if (reqId !== detailSeqRef.current) return;
         setReferral(null);
         setError(formatApiError(err, "Không thể tải chi tiết phiếu chuyển xử lý."));
       } finally {
-        setLoading(false);
+        if (reqId === detailSeqRef.current) {
+          setLoading(false);
+        }
       }
     },
     [syncDraftFromReferral]
@@ -495,6 +469,8 @@ export default function ReferralDetailDrawer({
 
   useEffect(() => {
     if (!referralId) {
+      detailSeqRef.current += 1;
+      setLoading(false);
       setReferral(null);
       setError(null);
       setUpdateExpanded(false);
@@ -503,6 +479,9 @@ export default function ReferralDetailDrawer({
     }
     setUpdateExpanded(false);
     void loadDetail(referralId);
+    return () => {
+      detailSeqRef.current += 1;
+    };
   }, [referralId, loadDetail]);
 
   const isSelfCreated = Boolean(
@@ -536,11 +515,18 @@ export default function ReferralDetailDrawer({
     if (!referralId || typeof window === "undefined") return;
     const url = `${window.location.origin}/referrals?id=${encodeURIComponent(referralId)}`;
     try {
+      if (!navigator.clipboard?.writeText) {
+        throw new Error("Trình duyệt không hỗ trợ sao chép nhanh.");
+      }
       await navigator.clipboard.writeText(url);
       setCopiedLink(true);
-      window.setTimeout(() => setCopiedLink(false), 2000);
+      if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
+      copyTimerRef.current = setTimeout(() => setCopiedLink(false), 2000);
     } catch {
-      // Ignore clipboard permission errors silently
+      showToast({
+        tone: "error",
+        message: "Không thể sao chép liên kết. Vui lòng sao chép thủ công.",
+      });
     }
   }
 

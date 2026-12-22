@@ -384,6 +384,7 @@ export function EffortBar({
                   icon={<Icon icon="moreHorizontal" size="sm" />}
                   variant={hasExtras || hasPii || reworkInvalid ? "secondary" : "ghost"}
                   size="sm"
+                  className="ckpa-touch-target"
                   label="Thêm thời gian tra tay và ghi chú"
                   tooltip={
                     hasPii || reworkInvalid

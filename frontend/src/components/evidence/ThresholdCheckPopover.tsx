@@ -22,7 +22,7 @@ import { Token } from "@astryxdesign/core/Token";
 import { VStack } from "@astryxdesign/core/VStack";
 
 import { checkPolicyThreshold, formatApiError } from "../../lib/api";
-import { normalizeVi } from "../../lib/format";
+import { getFieldUnit, normalizeVi } from "../../lib/format";
 import { PrecisionFade } from "../../lib/motion";
 import { SlidersIcon } from "../icons";
 import type { ComparisonOperator, ThresholdCheckResponse } from "../../types/answer";
@@ -119,10 +119,7 @@ export function ThresholdCheckPopover({
     setError(null);
   }
 
-  const unitLabel =
-    preset?.unit && preset?.currency && preset.unit !== preset.currency
-      ? `${preset.unit} ${preset.currency}`
-      : (preset?.unit ?? preset?.currency ?? "");
+  const unitLabel = getFieldUnit(preset);
 
   const popoverContent = (
     <VStack as="form" onSubmit={handleCheck} gap={3} data-testid="threshold-check-form">
@@ -131,15 +128,16 @@ export function ThresholdCheckPopover({
           <Heading level={4}>Kiểm tra ngưỡng</Heading>
           <span
             className="ckpa-mono tabular-nums"
-            style={{ fontSize: 11, color: "var(--ckpa-text-muted)" }}
+            style={{ fontSize: 12, lineHeight: "18px", color: "var(--ckpa-text-muted)" }}
           >
-            0% LLM · OPS 04
+            Tính toán xác định · 0% AI
           </span>
         </VStack>
         <InfoTip
           label="Thông tin kiểm tra ngưỡng xác định"
           size="md"
-          style={{ minWidth: 28, minHeight: 28, padding: 4 }}
+          className="ckpa-touch-target"
+          style={{ padding: 4 }}
           content="Phép so sánh được tính toán chính xác bằng mã nguồn tại máy chủ (0% LLM, OPS 04). Dùng dấu chấm phẩy (;) cho toán tử trong khoảng hoặc danh sách."
         />
       </HStack>

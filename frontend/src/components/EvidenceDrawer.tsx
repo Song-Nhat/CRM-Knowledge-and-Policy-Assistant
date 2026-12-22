@@ -22,12 +22,13 @@ import {
   formatVnDate,
   formatVnDateTime,
   LIFECYCLE_STATUS_META,
+  mapLifecycleToBadgeVariant,
   normalizeVi,
 } from "../lib/format";
-import type { PassageSummary, PolicyLifecycleStatus } from "../types/answer";
+import type { PassageSummary } from "../types/answer";
 import { CheckCircleIcon, CopyIcon, ExternalLinkIcon, FileTextIcon } from "./icons";
 import { SkeletonCard } from "./ui/Skeleton";
-import { StatusBadge, type StatusBadgeVariant } from "./ui/StatusBadge";
+import { StatusBadge } from "./ui/StatusBadge";
 import { useToast } from "./ui/ToastProvider";
 
 export interface EvidenceDrawerProps {
@@ -40,29 +41,6 @@ export interface EvidenceDrawerProps {
 function formatEffectiveDate(iso?: string | null): string {
   if (!iso) return "-";
   return iso.includes("T") ? formatVnDateTime(iso) : formatVnDate(iso);
-}
-
-function mapLifecycleToBadgeVariant(status: PolicyLifecycleStatus): StatusBadgeVariant {
-  switch (status) {
-    case "effective":
-      return "effective";
-    case "scheduled":
-      return "scheduled";
-    case "superseded":
-      return "superseded";
-    case "withdrawn":
-      return "withdrawn";
-    case "draft":
-      return "draft";
-    case "owner_reviewed":
-      return "owner_reviewed";
-    case "approved":
-      return "approved";
-    case "quarantined":
-      return "conflict";
-    case "feedback_candidate":
-      return "hold";
-  }
 }
 
 /**
@@ -376,6 +354,7 @@ export default function EvidenceDrawer({
                   icon={<Icon icon={copied ? CheckCircleIcon : CopyIcon} size="sm" />}
                   variant="ghost"
                   size="sm"
+                  className="ckpa-touch-target"
                   label="Sao chép trích dẫn nguồn"
                   tooltip={copied ? "Đã sao chép" : "Sao chép trích dẫn kèm phiên bản"}
                   isDisabled={!hasValidPassage}
@@ -386,6 +365,7 @@ export default function EvidenceDrawer({
                   icon={<Icon icon={ExternalLinkIcon} size="sm" />}
                   variant="ghost"
                   size="sm"
+                  className="ckpa-touch-target"
                   href={fullEvidenceHref}
                   label="Mở toàn trang trong Kho nguồn"
                   tooltip="Mở toàn trang trong Kho nguồn"
@@ -481,8 +461,8 @@ export default function EvidenceDrawer({
                         alignItems: "center",
                         gap: 6,
                         marginBottom: 8,
-                        fontSize: 11,
-                        lineHeight: "16px",
+                        fontSize: 12,
+                        lineHeight: "18px",
                         fontWeight: 600,
                         color: "var(--ckpa-accent-text)",
                       }}

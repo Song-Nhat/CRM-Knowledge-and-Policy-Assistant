@@ -72,7 +72,9 @@ import {
   formatVnDate,
   formatVnDateTime,
   LIFECYCLE_STATUS_META,
+  mapLifecycleToBadgeVariant,
   normalizeVi,
+  POLICY_FAMILY_LABEL,
   SCOPE_DIMENSION_LABELS_VI,
   toIsoDateString,
 } from "../../lib/format";
@@ -82,7 +84,6 @@ import type {
   DocumentLineageResponse,
   DocumentLineageVersion,
   PassageSummary,
-  PolicyFamily,
   PolicyLifecycleStatus,
   RetrievalSearchResponse,
   ScopeDimensionOptions,
@@ -185,25 +186,6 @@ function parseFilterKeyFromUrl(raw: string | null): LifecycleFilterKey {
   return VALID_FILTER_KEYS.has(raw as LifecycleFilterKey) ? (raw as LifecycleFilterKey) : "all";
 }
 
-function toLifecycleBadgeVariant(status: PolicyLifecycleStatus): StatusBadgeVariant | undefined {
-  switch (status) {
-    case "draft":
-    case "owner_reviewed":
-    case "approved":
-    case "scheduled":
-    case "effective":
-    case "superseded":
-    case "withdrawn":
-      return status;
-    case "quarantined":
-      return "conflict";
-    case "feedback_candidate":
-      return "hold";
-    default:
-      return undefined;
-  }
-}
-
 function chipColors(variant?: StatusBadgeVariant) {
   if (!variant) {
     return {
@@ -222,12 +204,6 @@ function chipColors(variant?: StatusBadgeVariant) {
   };
 }
 
-const POLICY_FAMILY_LABELS: Record<PolicyFamily, string> = {
-  commercial_quoting_approval: "Báo giá & Phê duyệt thương mại",
-  customer_info_handling: "Quản lý thông tin khách hàng",
-  service_warranty_routing: "Dịch vụ & Điều phối bảo hành",
-};
-
 const AUTHORITY_TIER_LABELS: Record<AuthorityTier, string> = {
   policy: "Chính sách",
   sop: "Quy trình chuẩn",
@@ -242,7 +218,7 @@ function LifecycleBadge({ status }: { status: PolicyLifecycleStatus }) {
     shortLabel: status,
     tone: "neutral" as const,
   };
-  const variant = toLifecycleBadgeVariant(status);
+  const variant = mapLifecycleToBadgeVariant(status);
   return <StatusBadge variant={variant} tone={meta.tone} label={meta.label} />;
 }
 
@@ -286,6 +262,7 @@ function EvidenceViewerContent() {
   const [error, setError] = useState<string | null>(null);
   const [detailTab, setDetailTab] = useState<DetailTabKey>("content");
   const [copied, setCopied] = useState(false);
+  const [retryPassageTick, setRetryPassageTick] = useState(0);
 
   const [searchQuery, setSearchQuery] = useState(() => searchParams.get("q") ?? "");
   const [statusFilter, setStatusFilter] = useState<LifecycleFilterKey>(() =>
@@ -306,6 +283,7 @@ function EvidenceViewerContent() {
   const selectedSummaryRef = useRef<PassageSummary | null>(null);
   const passageRef = useRef<PassageSummary | null>(null);
   const dateWrapRef = useRef<HTMLDivElement | null>(null);
+  const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const lastUrlSearchKeyRef = useRef<string | null>(null);
   const lastSearchContextRef = useRef<{
     query: string;
@@ -401,20 +379,36 @@ function EvidenceViewerContent() {
     }
   }, [authLoaded, isPrivileged, statusFilter, updateEvidenceUrl]);
 
-  // Enforce >= 28x28px WCAG 2.2 AA touch targets on Astryx DateInput icon/clear buttons.
+  // Enforce >= 28x28px desktop / >= 44x44px mobile & coarse pointer targets on DateInput buttons.
   useEffect(() => {
     const container = dateWrapRef.current;
-    if (!container) return;
-    const buttons = container.querySelectorAll("button");
-    buttons.forEach((btn) => {
-      btn.style.minWidth = "28px";
-      btn.style.minHeight = "28px";
-      btn.style.padding = "4px";
-      btn.style.display = "inline-flex";
-      btn.style.alignItems = "center";
-      btn.style.justifyContent = "center";
-    });
+    if (!container || typeof window === "undefined") return;
+    const mq = window.matchMedia("(max-width: 639px), (pointer: coarse)");
+    const applyTargets = () => {
+      const size = mq.matches ? "44px" : "28px";
+      const buttons = container.querySelectorAll("button");
+      buttons.forEach((btn) => {
+        btn.classList.add("ckpa-touch-target");
+        btn.style.minWidth = size;
+        btn.style.minHeight = size;
+        btn.style.padding = "4px";
+        btn.style.display = "inline-flex";
+        btn.style.alignItems = "center";
+        btn.style.justifyContent = "center";
+      });
+    };
+    applyTargets();
+    mq.addEventListener("change", applyTargets);
+    return () => {
+      mq.removeEventListener("change", applyTargets);
+    };
   }, [statusFilter, governingDate]);
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
+    };
+  }, []);
 
   useEffect(() => {
     setPassageId(searchParams.get("passage_id"));
@@ -422,10 +416,20 @@ function EvidenceViewerContent() {
   }, [searchParams]);
 
   useEffect(() => {
-    void getSnapshotAge().then(setSnapshotAge).catch(() => null);
-    void getSelectionScopeOptions()
-      .then((res) => setScopeDimensions(res.dimensions ?? []))
+    let cancelled = false;
+    void getSnapshotAge()
+      .then((snap) => {
+        if (!cancelled) setSnapshotAge(snap);
+      })
       .catch(() => null);
+    void getSelectionScopeOptions()
+      .then((res) => {
+        if (!cancelled) setScopeDimensions(res.dimensions ?? []);
+      })
+      .catch(() => null);
+    return () => {
+      cancelled = true;
+    };
   }, []);
 
   useEffect(() => {
@@ -524,7 +528,7 @@ function EvidenceViewerContent() {
     return () => {
       cancelled = true;
     };
-  }, [passageId, allowHistorical, redactPassageInSearchResults]);
+  }, [passageId, allowHistorical, redactPassageInSearchResults, retryPassageTick]);
 
   // INV-06 active-view revalidation for open passage (shared hook).
   useStaleRevalidation({
@@ -693,6 +697,9 @@ function EvidenceViewerContent() {
     },
   });
 
+  const runSearchRef = useRef(runSearch);
+  runSearchRef.current = runSearch;
+
   // Sync ?q= and ?status= from URL on initial mount & browser Back/Forward navigation.
   useEffect(() => {
     if (!authLoaded) return;
@@ -715,8 +722,8 @@ function EvidenceViewerContent() {
     const urlKey = `${urlQ}|${effectiveStatus}`;
     if (lastUrlSearchKeyRef.current === urlKey) return;
     lastUrlSearchKeyRef.current = urlKey;
-    void runSearch(urlQ, effectiveStatus);
-  }, [authLoaded, isPrivileged, runSearch, searchParams]);
+    void runSearchRef.current(urlQ, effectiveStatus);
+  }, [authLoaded, isPrivileged, searchParams]);
 
   function handleSearch(event: FormEvent<HTMLElement>) {
     event.preventDefault();
@@ -843,7 +850,8 @@ function EvidenceViewerContent() {
       await navigator.clipboard.writeText(text);
       setCopied(true);
       showToast({ tone: "success", message: "Đã sao chép nguyên văn trích đoạn." });
-      window.setTimeout(() => setCopied(false), 2000);
+      if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
+      copyTimerRef.current = setTimeout(() => setCopied(false), 2000);
     } catch {
       showToast({ tone: "error", message: "Không thể sao chép vào bộ nhớ tạm." });
     }
@@ -965,7 +973,8 @@ function EvidenceViewerContent() {
             <InfoTip
               label="Thông tin kiểm tra hiệu lực 60 giây"
               size="md"
-              style={{ minWidth: 28, minHeight: 28, padding: 4 }}
+              className="ckpa-touch-target"
+              style={{ padding: 4 }}
               content={
                 snapshotAge?.last_successful_import_at
                   ? `Quyền xem và hiệu lực tài liệu được tự động kiểm tra lại mỗi 60 giây hoặc khi bạn quay lại cửa sổ này (INV-06). Lần đồng bộ gần nhất: ${formatVnDateTime(snapshotAge.last_successful_import_at)}.`
@@ -991,6 +1000,25 @@ function EvidenceViewerContent() {
           role="alert"
           title="Không thể xác minh tài liệu"
           description={error}
+          endContent={
+            searchQuery.trim() ||
+            (passageId && !withdrawnFailClosed && !terminalLoadError) ? (
+              <Button
+                label="Thử lại"
+                variant="ghost"
+                size="sm"
+                isDisabled={searching || loading}
+                onClick={() => {
+                  if (searchQuery.trim()) {
+                    void runSearch(searchQuery, statusFilter);
+                  } else if (passageId && !withdrawnFailClosed && !terminalLoadError) {
+                    setError(null);
+                    setRetryPassageTick((tick) => tick + 1);
+                  }
+                }}
+              />
+            ) : undefined
+          }
         />
       )}
 
@@ -1326,11 +1354,14 @@ function EvidenceViewerContent() {
         <VStack gap={4}>
           {!passageId && !loading && (
             <Card padding={6}>
-              <EmptyState
-                icon="document"
-                title="Chưa chọn trích đoạn tài liệu"
-                description="Tìm kiếm và chọn một trích đoạn bên trái để xem nguyên văn, phả hệ phiên bản và bảng trường trọng yếu."
-              />
+              <VStack gap={3}>
+                <Heading level={2}>Chi tiết trích đoạn</Heading>
+                <EmptyState
+                  icon="document"
+                  title="Chưa chọn trích đoạn tài liệu"
+                  description="Tìm kiếm và chọn một trích đoạn bên trái để xem nguyên văn, phả hệ phiên bản và bảng trường trọng yếu."
+                />
+              </VStack>
             </Card>
           )}
 
@@ -1467,7 +1498,8 @@ function EvidenceViewerContent() {
                               <span
                                 className="ckpa-mono tabular-nums"
                                 style={{
-                                  fontSize: 11,
+                                  fontSize: 12,
+                                  lineHeight: "18px",
                                   fontWeight: 600,
                                   color: "var(--ckpa-text-secondary)",
                                   letterSpacing: "0.02em",
@@ -1520,7 +1552,7 @@ function EvidenceViewerContent() {
                             <Text>
                               {normalizeVi(lineage.owner)} ·{" "}
                               {AUTHORITY_TIER_LABELS[lineage.authority_tier] ?? lineage.authority_tier}{" "}
-                              ({POLICY_FAMILY_LABELS[lineage.policy_family] ?? lineage.policy_family})
+                              ({POLICY_FAMILY_LABEL[lineage.policy_family] ?? lineage.policy_family})
                             </Text>
                           </MetadataListItem>
                         )}
