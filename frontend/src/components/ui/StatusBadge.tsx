@@ -4,7 +4,7 @@ import type { ComponentType, SVGProps } from "react";
 
 import { Badge } from "@astryxdesign/core/Badge";
 import { Icon } from "@astryxdesign/core/Icon";
-import type { StatusTone } from "../../types/answer";
+import type { StatusBadgeVariant, StatusTone } from "../../types/answer";
 import {
   AlertTriangleIcon,
   CalendarIcon,
@@ -17,18 +17,7 @@ import {
   XIcon,
 } from "../icons";
 
-export type { StatusTone };
-
-export type StatusBadgeVariant =
-  | "draft"
-  | "owner_reviewed"
-  | "approved"
-  | "scheduled"
-  | "effective"
-  | "superseded"
-  | "withdrawn"
-  | "hold"
-  | "conflict";
+export type { StatusBadgeVariant, StatusTone };
 
 export interface StatusBadgeProps {
   tone?: StatusTone;

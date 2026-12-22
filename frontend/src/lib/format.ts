@@ -1,7 +1,14 @@
 /**
  * Shared Vietnamese formatting, lifecycle metadata, scope labels, PII guard, and internal summary builder.
  */
-import type { AnswerPackage, PolicyLifecycleStatus, StatusTone } from "../types/answer";
+import type {
+  AnswerPackage,
+  PolicyFamily,
+  PolicyLifecycleStatus,
+  ReferralStatus,
+  StatusBadgeVariant,
+  StatusTone,
+} from "../types/answer";
 
 export type IsoDateString = `${number}${number}${number}${number}-${number}${number}-${number}${number}`;
 
@@ -138,6 +145,153 @@ export const LIFECYCLE_STATUS_META: Record<PolicyLifecycleStatus, LifecycleStatu
   feedback_candidate: { label: "Chờ rà soát phản hồi", shortLabel: "Chờ rà soát", tone: "warn" },
 };
 
+/** Canonical mapping from PolicyLifecycleStatus to WCAG AA StatusBadge variant. */
+export const LIFECYCLE_TO_BADGE_VARIANT: Record<PolicyLifecycleStatus, StatusBadgeVariant> = {
+  draft: "draft",
+  owner_reviewed: "owner_reviewed",
+  approved: "approved",
+  scheduled: "scheduled",
+  effective: "effective",
+  superseded: "superseded",
+  withdrawn: "withdrawn",
+  quarantined: "conflict",
+  feedback_candidate: "hold",
+};
+
+/** Map a PolicyLifecycleStatus to its semantic StatusBadge variant. */
+export function mapLifecycleToBadgeVariant(status: PolicyLifecycleStatus): StatusBadgeVariant {
+  return LIFECYCLE_TO_BADGE_VARIANT[status] ?? "draft";
+}
+
+/** Vietnamese labels for the 3 core SongNhat policy families. */
+export const POLICY_FAMILY_LABEL: Record<PolicyFamily, string> = {
+  commercial_quoting_approval: "Báo giá & Phê duyệt thương mại",
+  customer_info_handling: "Quản lý thông tin khách hàng",
+  service_warranty_routing: "Dịch vụ & Điều phối bảo hành",
+};
+
+/** Vietnamese display labels for policy owner and governance role identifiers. */
+export const OWNER_LABEL: Record<string, string> = {
+  policy_owner: "Chủ sở hữu chính sách",
+  steward: "Quản trị tri thức (Steward)",
+  knowledge_steward: "Quản trị tri thức (Steward)",
+  referral_handler: "Người xử lý chuyển tiếp",
+  administrator: "Quản trị viên hệ thống",
+  privacy_security_owner: "Phụ trách Bảo mật & Dữ liệu",
+};
+
+/** Format a policy owner or role identifier into a normalized Vietnamese label. */
+export function formatOwnerLabel(owner: string): string {
+  return normalizeVi(OWNER_LABEL[owner] ?? owner);
+}
+
+export interface ReferralStatusMeta {
+  label: string;
+  tone: StatusTone;
+  variant: StatusBadgeVariant;
+  priorityCue?: string;
+  priorityTone?: StatusTone;
+}
+
+/** Semantic labels, badge variants, and priority cues for local referral statuses (KNW 05). */
+export const REFERRAL_STATUS_META: Record<ReferralStatus, ReferralStatusMeta> = {
+  referred: {
+    label: "Chờ xử lý",
+    tone: "warn",
+    variant: "hold",
+    priorityCue: "Cần xử lý",
+    priorityTone: "warn",
+  },
+  owner_responded: {
+    label: "Chủ chính sách đã phản hồi",
+    tone: "crit",
+    variant: "owner_reviewed",
+    priorityCue: "Chờ xác nhận đóng",
+    priorityTone: "crit",
+  },
+  closed: {
+    label: "Đã đóng",
+    tone: "ok",
+    variant: "effective",
+  },
+};
+
+export type ScopeDimensionKey =
+  | "company"
+  | "branch"
+  | "role"
+  | "customer_category"
+  | "product"
+  | "transaction_scope";
+
+export const SCOPE_DIMENSION_KEYS: readonly ScopeDimensionKey[] = [
+  "company",
+  "branch",
+  "role",
+  "customer_category",
+  "product",
+  "transaction_scope",
+] as const;
+
+/** Parse a semicolon-delimited 6-dimension scope string (supports ":" or "=" and customer_group alias). */
+export function parseScope(
+  scopeStr: string,
+  defaults?: Partial<Record<ScopeDimensionKey, string>>,
+  fallback = "unspecified"
+): Record<ScopeDimensionKey, string> {
+  const result = {} as Record<ScopeDimensionKey, string>;
+  for (const key of SCOPE_DIMENSION_KEYS) {
+    result[key] = defaults?.[key] ?? fallback;
+  }
+  for (const part of scopeStr.split(";")) {
+    const trimmed = part.trim();
+    if (!trimmed) continue;
+    const colonIdx = trimmed.indexOf(":");
+    const eqIdx = trimmed.indexOf("=");
+    const sepIdx =
+      colonIdx > 0 && (eqIdx <= 0 || colonIdx < eqIdx) ? colonIdx : eqIdx;
+    if (sepIdx <= 0) continue;
+    let key = trimmed.slice(0, sepIdx).trim().toLowerCase();
+    const val = trimmed.slice(sepIdx + 1).trim();
+    if (key === "customer_group") key = "customer_category";
+    if (key in result && val) {
+      result[key as ScopeDimensionKey] = val;
+    }
+  }
+  return result;
+}
+
+/** Format a 0..1 rate into a percentage string (e.g., 0.945 -> "94.5%"). */
+export function formatPercent(rate: number, fractionDigits = 1): string {
+  if (!Number.isFinite(rate)) return "-";
+  return `${(rate * 100).toFixed(fractionDigits)}%`;
+}
+
+/** Format deduplicated unit/currency label for a critical policy parameter or threshold preset. */
+export function getFieldUnit(field?: {
+  unit?: string | null;
+  currency?: string | null;
+} | null): string {
+  if (!field) return "";
+  if (field.unit && field.currency && field.unit !== field.currency) {
+    return `${field.unit} ${field.currency}`;
+  }
+  return field.unit ?? field.currency ?? "";
+}
+
+/** Trigger a client-side file download for a Blob and release the object URL immediately. */
+export function triggerBlobDownload(blob: Blob, filename: string): void {
+  if (typeof window === "undefined" || typeof document === "undefined") return;
+  const url = URL.createObjectURL(blob);
+  const anchor = document.createElement("a");
+  anchor.href = url;
+  anchor.download = filename;
+  document.body.appendChild(anchor);
+  anchor.click();
+  anchor.remove();
+  URL.revokeObjectURL(url);
+}
+
 /** Vietnamese labels for the 6 policy scope dimensions. */
 export const SCOPE_DIMENSION_LABELS_VI: Record<string, string> = {
   company: "Công ty",
@@ -248,11 +402,8 @@ export function buildInternalCopyText(pkg: AnswerPackage): string {
   if (pkg.critical_fields.length > 0) {
     lines.push("", "Thông số trọng yếu:");
     for (const cf of pkg.critical_fields) {
-      const unitParts =
-        cf.unit && cf.currency && cf.unit !== cf.currency
-          ? [cf.unit, cf.currency]
-          : [cf.unit ?? cf.currency ?? ""];
-      const valueText = [cf.operator, cf.value, ...unitParts].filter(Boolean).join(" ");
+      const unitLabel = getFieldUnit(cf);
+      const valueText = [cf.operator, cf.value, unitLabel].filter(Boolean).join(" ");
       const parts = [
         `${normalizeVi(cf.field_name)}: ${normalizeVi(valueText)}`,
         `Duyệt: ${normalizeVi(cf.approval_role)}`,

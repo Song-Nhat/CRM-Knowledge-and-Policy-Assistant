@@ -11,6 +11,17 @@
 
 export type StatusTone = "ok" | "warn" | "err" | "crit" | "neutral";
 
+export type StatusBadgeVariant =
+  | "draft"
+  | "owner_reviewed"
+  | "approved"
+  | "scheduled"
+  | "effective"
+  | "superseded"
+  | "withdrawn"
+  | "hold"
+  | "conflict";
+
 export type AnswerStatus =
   | "answered"
   | "answered_with_conditions"
@@ -28,8 +39,6 @@ export type FeedbackReason =
   | "wrong_scope"
   | "missing_exception"
   | "rejected";
-
-export type KNW01FlagReason = FeedbackReason;
 
 export type ReferralStatus = "referred" | "owner_responded" | "closed";
 
@@ -385,8 +394,6 @@ export interface EmergencyDisableState {
   referral_endpoint?: string;
   source?: string;
 }
-
-export type EmergencyDisableStatus = EmergencyDisableState;
 
 export interface ChangeImpactReportItem {
   id: string;

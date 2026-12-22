@@ -115,6 +115,7 @@ export function getStoredUserProfile(): UserProfile | null {
 }
 
 function clearStoredAuth(reason?: "expired"): void {
+  invalidateEmergencyDisableCache();
   if (typeof window === "undefined") return;
   try {
     window.sessionStorage.removeItem(AUTH_TOKEN_KEY);
@@ -646,13 +647,17 @@ async function requestRootJson<T>(
 /** Best-effort backend revocation without mutating local storage (avoids clearing a newer token on 401). */
 async function revokeTokenBestEffort(token: string): Promise<void> {
   try {
-    await fetch(`${API_BASE}/api/v1/identity/logout`, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        Authorization: `Bearer ${token}`,
+    await fetchWithTimeout(
+      `${API_BASE}/api/v1/identity/logout`,
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${token}`,
+        },
       },
-    });
+      5_000
+    );
   } catch {
     // Ignore network/expiry errors on best-effort revocation
   }
@@ -793,9 +798,6 @@ export async function submitKNW01Flag(payload: KNW01FlagRequest): Promise<Feedba
   });
 }
 
-/** @deprecated Use submitKNW01Flag (kept for existing callers until Wave 3B migrates referrals/page.tsx). */
-export const submitFeedback = submitKNW01Flag;
-
 export async function createLocalReferral(payload: {
   task_id: string;
   answer_package_id?: string;
@@ -877,9 +879,42 @@ export async function transitionPolicyLifecycle(
   );
 }
 
-/** Inspect OPS 05 emergency disable & manual fallback state. */
-export async function getEmergencyDisableState(): Promise<EmergencyDisableState> {
-  return requestJson<EmergencyDisableState>("/admin/emergency-disable");
+let emergencyStateEpoch = 0;
+let emergencyStateInFlight: {
+  epoch: number;
+  token: string | null;
+  promise: Promise<EmergencyDisableState>;
+} | null = null;
+
+function invalidateEmergencyDisableCache(): void {
+  emergencyStateEpoch += 1;
+  emergencyStateInFlight = null;
+}
+
+/** Inspect OPS 05 emergency disable & manual fallback state (in-flight dedupe only; never serves stale cached state). */
+export async function getEmergencyDisableState(options?: {
+  bypassCache?: boolean;
+}): Promise<EmergencyDisableState> {
+  const token = getStoredAccessToken();
+  const bypass = Boolean(options?.bypassCache);
+  const epoch = emergencyStateEpoch;
+  if (
+    !bypass &&
+    emergencyStateInFlight &&
+    emergencyStateInFlight.epoch === epoch &&
+    emergencyStateInFlight.token === token
+  ) {
+    return emergencyStateInFlight.promise;
+  }
+  const promise = requestJson<EmergencyDisableState>("/admin/emergency-disable").finally(() => {
+    if (emergencyStateInFlight?.promise === promise) {
+      emergencyStateInFlight = null;
+    }
+  });
+  if (!bypass) {
+    emergencyStateInFlight = { epoch, token, promise };
+  }
+  return promise;
 }
 
 /** Toggle OPS 05 emergency assistant disable mode while preserving manual CSV fallback. */
@@ -887,10 +922,15 @@ export async function setEmergencyDisable(payload: {
   disabled: boolean;
   reason: string;
 }): Promise<EmergencyDisableState> {
-  return requestJson<EmergencyDisableState>("/admin/emergency-disable", {
-    method: "POST",
-    body: JSON.stringify(payload),
-  });
+  invalidateEmergencyDisableCache();
+  try {
+    return await requestJson<EmergencyDisableState>("/admin/emergency-disable", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
+  } finally {
+    invalidateEmergencyDisableCache();
+  }
 }
 
 /** List KNW 04 source/lifecycle change impact reports and stale-answer counts. */
@@ -1123,7 +1163,7 @@ export interface OpenExportBundleDownload {
 }
 
 /** Open non-proprietary exit/handover bundle metadata preview (OPS 08). */
-export async function exportOpenHandover(): Promise<OpenExportBundle> {
+async function exportOpenHandover(): Promise<OpenExportBundle> {
   return requestJson<OpenExportBundle>("/audit/export-open");
 }
 

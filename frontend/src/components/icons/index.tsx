@@ -13,13 +13,11 @@ import {
   CheckCircle2,
   ChevronRight,
   Clock,
-  Command,
   Copy,
   Database,
   ExternalLink,
   FileText,
   Flag,
-  GitBranch,
   History,
   Layers,
   Lock,
@@ -32,7 +30,6 @@ import {
   Shield,
   ShieldAlert,
   SlidersHorizontal,
-  Sparkles,
   SquarePen,
   Sun,
   User,
@@ -71,7 +68,6 @@ export const BookIcon = wrapLucide(BookOpen, "BookIcon");
 export const SearchIcon = wrapLucide(Search, "SearchIcon");
 export const SunIcon = wrapLucide(Sun, "SunIcon");
 export const MoonIcon = wrapLucide(Moon, "MoonIcon");
-export const CommandIcon = wrapLucide(Command, "CommandIcon");
 export const SlidersIcon = wrapLucide(SlidersHorizontal, "SlidersIcon");
 export const AlertTriangleIcon = wrapLucide(AlertTriangle, "AlertTriangleIcon");
 export const CheckCircleIcon = wrapLucide(CheckCircle2, "CheckCircleIcon");
@@ -82,7 +78,6 @@ export const CopyIcon = wrapLucide(Copy, "CopyIcon");
 export const CalendarIcon = wrapLucide(Calendar, "CalendarIcon");
 export const ClockIcon = wrapLucide(Clock, "ClockIcon");
 export const ArrowRightIcon = wrapLucide(ArrowRight, "ArrowRightIcon");
-export const SparklesIcon = wrapLucide(Sparkles, "SparklesIcon");
 export const DatabaseIcon = wrapLucide(Database, "DatabaseIcon");
 export const ActivityIcon = wrapLucide(Activity, "ActivityIcon");
 export const XIcon = wrapLucide(X, "XIcon");
@@ -90,4 +85,3 @@ export const ChevronRightIcon = wrapLucide(ChevronRight, "ChevronRightIcon");
 export const LayersIcon = wrapLucide(Layers, "LayersIcon");
 export const ShieldAlertIcon = wrapLucide(ShieldAlert, "ShieldAlertIcon");
 export const HistoryIcon = wrapLucide(History, "HistoryIcon");
-export const GitBranchIcon = wrapLucide(GitBranch, "GitBranchIcon");
