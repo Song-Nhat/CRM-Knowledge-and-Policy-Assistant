@@ -772,7 +772,7 @@ def main() -> int:
         default=_REPO_ROOT
         / "ops"
         / "evidence"
-        / "pre-g3-benchmarks"
+        / "local-runs"
         / "CKPA-114_OPS06_OPS08_Readiness_Log.json",
     )
     parser.add_argument(
@@ -781,7 +781,7 @@ def main() -> int:
         default=_REPO_ROOT
         / "ops"
         / "evidence"
-        / "pre-g3-benchmarks"
+        / "local-runs"
         / "CKPA-114_OPS06_OPS08_Pre_G3_Readiness_Report.md",
     )
     args = parser.parse_args()

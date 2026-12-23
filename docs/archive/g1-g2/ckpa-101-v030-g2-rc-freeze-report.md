@@ -20,7 +20,7 @@ Toàn bộ các PR đã được duyệt của đội Build (`S1`, `S2`, `S3`, `
 | Core Build GĐ1 (`CKPA-91`, `CKPA-92`, `CKPA-94`, `CKPA-98`) | `G2-AC01..02` | Workspace tiếng Việt 7 phần, Policy Lifecycle `7+2`, `KNW 04` Change Impact & `KNW 07` 5 nhãn phản hồi, `OPS 05` Emergency Disable `<5s` & Manual Fallback. |
 | **PR #49** (`b661633`) | `CKPA-97` | Anti-Injection (`ANS 08 / SC-06`) + Final Non-Streaming Gate (`SEC 05 / SC-09`) + 68 test bảo mật. |
 | **PR #50** (`109fc11`) | `CKPA-101` / `#48` | Vá `SourceConflict` đa tài liệu (`DOC-001..011:VER-001`) khi nạp `Critical_Fields_G1_Full.csv` & lưu `AnswerPackageRecord`. |
-| **PR #51** (`cdf354e`) | `CKPA-101` / `#48` | Đấu nối `POST /api/v1/answer` (`/follow-up`, `/regenerate`) qua `execute_pipeline`, DB-backed pre-filtered `search_hybrid`, tự động lưu `AnswerCitationRecord` (`document_version_id` + `policy_version_id`) và cập nhật kiến trúc [docs/02-architecture.md](../02-architecture.md). |
+| **PR #51** (`cdf354e`) | `CKPA-101` / `#48` | Đấu nối `POST /api/v1/answer` (`/follow-up`, `/regenerate`) qua `execute_pipeline`, DB-backed pre-filtered `search_hybrid`, tự động lưu `AnswerCitationRecord` (`document_version_id` + `policy_version_id`) và cập nhật kiến trúc [docs/02-architecture.md](../../02-architecture.md). |
 | Hotfix PostgreSQL FK (`077825d`, `ea98254`) | `CKPA-101` | Đảm bảo thứ tự `flush()` bảng cha trước bảng con (`policies`/`policy_versions` -> `critical_fields`, `answer_packages` -> `answer_citations`) trên PostgreSQL thật. |
 
 ---

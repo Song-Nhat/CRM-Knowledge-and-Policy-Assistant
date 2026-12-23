@@ -52,7 +52,7 @@ REPORT_PATH = (
     ROOT
     / "ops"
     / "evidence"
-    / "pre-g3-benchmarks"
+    / "local-runs"
     / "CKPA-60_OPS01_Benchmark_500_Rows_LKG_Report.md"
 )
 VN_TZ = ZoneInfo("Asia/Ho_Chi_Minh")
