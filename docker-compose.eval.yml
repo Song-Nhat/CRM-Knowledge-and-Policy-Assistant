@@ -32,6 +32,8 @@ services:
     env_file: !reset []
     environment:
       <<: *common-env
+      ENABLE_O1_CONTEXT_IMPORT: "false"
+      ENABLE_ANSWER_STREAMING: "false"
       LLM_ALLOW_TRAINING: "false"
       LLM_ZERO_DATA_RETENTION: "true"
       LLM_TELEMETRY_ENABLED: "false"
@@ -56,6 +58,8 @@ services:
     env_file: !reset []
     environment:
       <<: *common-env
+      ENABLE_O1_CONTEXT_IMPORT: "false"
+      ENABLE_ANSWER_STREAMING: "false"
       LLM_ALLOW_TRAINING: "false"
       LLM_ZERO_DATA_RETENTION: "true"
       LLM_TELEMETRY_ENABLED: "false"
@@ -79,6 +83,9 @@ services:
     profiles: [app]
     env_file: !reset []
     environment:
+      <<: *common-env
+      ENABLE_O1_CONTEXT_IMPORT: "false"
+      ENABLE_ANSWER_STREAMING: "false"
       LLM_ALLOW_TRAINING: "false"
       LLM_ZERO_DATA_RETENTION: "true"
       LLM_TELEMETRY_ENABLED: "false"
