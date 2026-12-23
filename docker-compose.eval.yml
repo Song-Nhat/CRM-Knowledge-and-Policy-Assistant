@@ -1,5 +1,18 @@
 # Layer A evaluation overlay: no host ports and no external network egress.
 
+x-common-env: &common-env
+  HF_HUB_OFFLINE: "1"
+  TRANSFORMERS_OFFLINE: "1"
+  HF_HUB_DISABLE_TELEMETRY: "1"
+  TOKENIZERS_PARALLELISM: "false"
+  LOCAL_ONNX_RETRIEVAL_ENABLED: "true"
+  LOCAL_ONNX_STRICT_STARTUP: "true"
+  LOCAL_RERANKER_ENABLED: "false"
+  LOCAL_ONNX_EXECUTION_PROVIDER: "cpu"
+  LOCAL_EMBEDDING_MODEL_DIR: /opt/ckpa/models/vietnamese-embedding
+  LOCAL_RERANKER_MODEL_DIR: /opt/ckpa/models/bge-reranker-v2-m3
+  RETRIEVAL_RERANK_CANDIDATES: "25"
+
 services:
   db:
     networks: !override [ckpa-strict-internal]
@@ -18,6 +31,7 @@ services:
     profiles: !override [app, eval]
     env_file: !reset []
     environment:
+      <<: *common-env
       LLM_ALLOW_TRAINING: "false"
       LLM_ZERO_DATA_RETENTION: "true"
       LLM_TELEMETRY_ENABLED: "false"
@@ -29,17 +43,6 @@ services:
       GROQ_API_KEY: ""
       LLM_API_KEY: ""
       PYTHONNOUSERSITE: "1"
-      HF_HUB_OFFLINE: "1"
-      TRANSFORMERS_OFFLINE: "1"
-      HF_HUB_DISABLE_TELEMETRY: "1"
-      TOKENIZERS_PARALLELISM: "false"
-      LOCAL_ONNX_RETRIEVAL_ENABLED: "true"
-      LOCAL_ONNX_STRICT_STARTUP: "true"
-      LOCAL_RERANKER_ENABLED: "false"
-      LOCAL_ONNX_EXECUTION_PROVIDER: "cpu"
-      LOCAL_EMBEDDING_MODEL_DIR: /opt/ckpa/models/vietnamese-embedding
-      LOCAL_RERANKER_MODEL_DIR: /opt/ckpa/models/bge-reranker-v2-m3
-      RETRIEVAL_RERANK_CANDIDATES: "25"
     volumes: !override
       - ./data:/app/data:ro
       - ./prompts:/app/prompts:ro
@@ -52,6 +55,7 @@ services:
     profiles: !override [app, eval]
     env_file: !reset []
     environment:
+      <<: *common-env
       LLM_ALLOW_TRAINING: "false"
       LLM_ZERO_DATA_RETENTION: "true"
       LLM_TELEMETRY_ENABLED: "false"
@@ -63,17 +67,6 @@ services:
       GROQ_API_KEY: ""
       LLM_API_KEY: ""
       PYTHONNOUSERSITE: "1"
-      HF_HUB_OFFLINE: "1"
-      TRANSFORMERS_OFFLINE: "1"
-      HF_HUB_DISABLE_TELEMETRY: "1"
-      TOKENIZERS_PARALLELISM: "false"
-      LOCAL_ONNX_RETRIEVAL_ENABLED: "true"
-      LOCAL_ONNX_STRICT_STARTUP: "true"
-      LOCAL_RERANKER_ENABLED: "false"
-      LOCAL_ONNX_EXECUTION_PROVIDER: "cpu"
-      LOCAL_EMBEDDING_MODEL_DIR: /opt/ckpa/models/vietnamese-embedding
-      LOCAL_RERANKER_MODEL_DIR: /opt/ckpa/models/bge-reranker-v2-m3
-      RETRIEVAL_RERANK_CANDIDATES: "25"
     volumes: !override
       - ./data:/app/data:ro
       - ./backend:/backend:ro
