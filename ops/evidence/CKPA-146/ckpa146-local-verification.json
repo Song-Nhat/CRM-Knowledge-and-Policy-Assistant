@@ -1,0 +1,85 @@
+{
+  "ticket": "CKPA-146",
+  "gate": "G3-AC03,G3-AC05",
+  "scope": "Base Scope M (OPTION_O1_ENABLED=false)",
+  "run_id": "CKPA146-35D3AE2F",
+  "mode": "local",
+  "execution_scope": "local_inmemory_sqlite_verification",
+  "month_key": "2026-12",
+  "window_start_vn": null,
+  "window_end_vn": null,
+  "collected_at_vn": "2026-12-23T18:27:24.638368+07:00",
+  "total_checks": 2,
+  "passed_checks": 2,
+  "all_passed": true,
+  "checks": [
+    {
+      "check_id": "ans04_deterministic_critical_fields",
+      "requirement": "ANS 04 (0% arithmetic/metadata drift on deterministic critical fields)",
+      "passed": true,
+      "detail": "audited_packages=3, fields_checked=3, arithmetic_mismatches=0, metadata_mismatches=0, guidance_errors=0, mismatch_rate_percent=0.0",
+      "metrics": {
+        "packages_audited": 3,
+        "packages_with_critical_fields": 2,
+        "delivered_fields_checked": 3,
+        "guidance_integrity_checks_run": 1,
+        "arithmetic_mismatch_count": 0,
+        "metadata_mismatch_count": 0,
+        "guidance_integrity_error_count": 0,
+        "total_violations": 0,
+        "mismatch_rate_percent": 0.0,
+        "sample_arithmetic_mismatches": [],
+        "sample_metadata_mismatches": [],
+        "sample_guidance_errors": []
+      }
+    },
+    {
+      "check_id": "ops08_20_session_cost_meter_and_caps",
+      "requirement": "OPS 08 / Mục 2 & Mục 12 (<=1,000 pkgs incl. holds/failures, <=2,000 calls, <=2 calls/pkg, <=6,000 in / <=900 out incl. instructions, 0% silent truncation)",
+      "passed": true,
+      "detail": "month=2026-12, packages=3/1000 (holds=2, errors=1, distinct_tasks=2, retries=1, repairs=1), calls=4/2000 (max_per_pkg=2/2), max_tokens=5850/6000 in, 840/900 out, silent_truncation=0",
+      "metrics": {
+        "month_key": "2026-12",
+        "total_packages": 3,
+        "package_quota": 1000,
+        "packages_within_quota": true,
+        "total_llm_calls": 4,
+        "llm_call_quota": 2000,
+        "calls_within_quota": true,
+        "avg_calls_per_package": 1.3333,
+        "max_calls_per_package_observed": 2,
+        "max_calls_per_package_cap": 2,
+        "calls_per_package_within_cap": true,
+        "total_input_tokens": 11950,
+        "total_output_tokens": 1050,
+        "max_input_tokens_observed": 5850,
+        "max_input_tokens_cap": 6000,
+        "input_tokens_within_cap": true,
+        "max_output_tokens_observed": 840,
+        "max_output_tokens_cap": 900,
+        "output_tokens_within_cap": true,
+        "silent_truncation_count": 0,
+        "over_cap_token_rows_count": 0,
+        "hold_count": 2,
+        "error_count": 1,
+        "distinct_task_ids": 2,
+        "tasks_with_retries": 1,
+        "retry_attempts_count": 1,
+        "repair_attempted_count": 1,
+        "repair_succeeded_count": 1,
+        "guidance_length_status_counts": {
+          "na": 2,
+          "ok": 1
+        },
+        "package_status_breakdown": {
+          "answered_with_conditions": 1,
+          "hold": 2
+        },
+        "total_estimated_cost_vnd": 62.6,
+        "sample_over_cap_token_rows": [],
+        "sample_silent_truncation_rows": [],
+        "sample_over_calls_per_pkg_rows": []
+      }
+    }
+  ]
+}
