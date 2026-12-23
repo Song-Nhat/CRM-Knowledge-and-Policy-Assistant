@@ -27,19 +27,44 @@ export function useActiveViewGuard({
   resetKey,
 }: UseActiveViewGuardOptions): void {
   const onRevalidateRef = useRef(onRevalidate);
-  onRevalidateRef.current = onRevalidate;
+  const seqRef = useRef(0);
+
+  useEffect(() => {
+    onRevalidateRef.current = onRevalidate;
+  }, [onRevalidate]);
 
   useEffect(() => {
     if (!enabled || typeof window === "undefined") {
+      seqRef.current += 1;
       return;
     }
 
     let cancelled = false;
-    const isCancelled = () => cancelled;
+    let inFlight = false;
 
     const triggerRevalidate = () => {
-      if (cancelled) return;
-      void Promise.resolve(onRevalidateRef.current({ isCancelled })).catch(() => undefined);
+      if (cancelled || inFlight) return;
+      inFlight = true;
+      const callSeq = ++seqRef.current;
+      const isCancelled = () => cancelled || callSeq !== seqRef.current;
+
+      let pending: Promise<void>;
+      try {
+        pending = Promise.resolve(onRevalidateRef.current({ isCancelled }));
+      } catch {
+        if (callSeq === seqRef.current) {
+          inFlight = false;
+        }
+        return;
+      }
+
+      void pending
+        .catch(() => undefined)
+        .finally(() => {
+          if (callSeq === seqRef.current) {
+            inFlight = false;
+          }
+        });
     };
 
     const onFocus = () => triggerRevalidate();
@@ -55,6 +80,7 @@ export function useActiveViewGuard({
 
     return () => {
       cancelled = true;
+      seqRef.current += 1;
       window.clearInterval(intervalId);
       window.removeEventListener("focus", onFocus);
       document.removeEventListener("visibilitychange", onVisibilityChange);
