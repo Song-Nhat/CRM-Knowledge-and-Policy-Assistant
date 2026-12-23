@@ -309,14 +309,6 @@ export interface CostMeterSummary {
   error_count: number;
 }
 
-export interface OpenExportBundle {
-  format: string;
-  schema_version: string;
-  timezone: string;
-  included_datasets: string[];
-  record_counts: Record<string, number>;
-}
-
 export interface QuarantineItem {
   id: number;
   batch_id: string;

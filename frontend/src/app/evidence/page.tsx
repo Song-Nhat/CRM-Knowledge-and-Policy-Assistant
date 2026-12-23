@@ -495,6 +495,7 @@ function EvidenceViewerContent() {
       const effectiveKey: LifecycleFilterKey =
         !isPrivileged && chip?.privilegedOnly ? "all" : ctx.filterKey;
       const effectiveChip = LIFECYCLE_FILTER_CHIPS.find((c) => c.key === effectiveKey);
+      const reqSeq = searchRequestSeqRef.current;
       try {
         const res = await searchPassages(ctx.query, {
           topK: 8,
@@ -504,11 +505,11 @@ function EvidenceViewerContent() {
           allowFuturePreview:
             isPrivileged && (effectiveKey === "all" || effectiveKey === "scheduled"),
         });
-        if (!isCancelled()) {
+        if (!isCancelled() && reqSeq === searchRequestSeqRef.current) {
           setSearchResults(sanitizeSearchResults(res.passages));
         }
       } catch {
-        if (!isCancelled()) {
+        if (!isCancelled() && reqSeq === searchRequestSeqRef.current) {
           setSearchResults([]);
         }
       }
