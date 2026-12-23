@@ -1,20 +1,6 @@
 # Layer A evaluation overlay: no host ports and no external network egress.
 
 x-common-env: &common-env
-  LLM_ALLOW_TRAINING: "false"
-  LLM_ZERO_DATA_RETENTION: "true"
-  LLM_TELEMETRY_ENABLED: "false"
-  DO_NOT_TRACK: "1"
-  ANONYMIZED_TELEMETRY: "false"
-  POSTHOG_DISABLED: "true"
-  OPENAI_API_KEY: ""
-  GEMINI_API_KEY: ""
-  GROQ_API_KEY: ""
-  LLM_API_KEY: ""
-  PYTHONNOUSERSITE: "1"
-
-x-onnx-eval-env: &onnx-eval-env
-  <<: *common-env
   HF_HUB_OFFLINE: "1"
   TRANSFORMERS_OFFLINE: "1"
   HF_HUB_DISABLE_TELEMETRY: "1"
@@ -45,7 +31,18 @@ services:
     profiles: !override [app, eval]
     env_file: !reset []
     environment:
-      <<: *onnx-eval-env
+      <<: *common-env
+      LLM_ALLOW_TRAINING: "false"
+      LLM_ZERO_DATA_RETENTION: "true"
+      LLM_TELEMETRY_ENABLED: "false"
+      DO_NOT_TRACK: "1"
+      ANONYMIZED_TELEMETRY: "false"
+      POSTHOG_DISABLED: "true"
+      OPENAI_API_KEY: ""
+      GEMINI_API_KEY: ""
+      GROQ_API_KEY: ""
+      LLM_API_KEY: ""
+      PYTHONNOUSERSITE: "1"
     volumes: !override
       - ./data:/app/data:ro
       - ./prompts:/app/prompts:ro
@@ -58,7 +55,18 @@ services:
     profiles: !override [app, eval]
     env_file: !reset []
     environment:
-      <<: *onnx-eval-env
+      <<: *common-env
+      LLM_ALLOW_TRAINING: "false"
+      LLM_ZERO_DATA_RETENTION: "true"
+      LLM_TELEMETRY_ENABLED: "false"
+      DO_NOT_TRACK: "1"
+      ANONYMIZED_TELEMETRY: "false"
+      POSTHOG_DISABLED: "true"
+      OPENAI_API_KEY: ""
+      GEMINI_API_KEY: ""
+      GROQ_API_KEY: ""
+      LLM_API_KEY: ""
+      PYTHONNOUSERSITE: "1"
     volumes: !override
       - ./data:/app/data:ro
       - ./backend:/backend:ro
@@ -71,7 +79,17 @@ services:
     profiles: [app]
     env_file: !reset []
     environment:
-      <<: *common-env
+      LLM_ALLOW_TRAINING: "false"
+      LLM_ZERO_DATA_RETENTION: "true"
+      LLM_TELEMETRY_ENABLED: "false"
+      DO_NOT_TRACK: "1"
+      ANONYMIZED_TELEMETRY: "false"
+      POSTHOG_DISABLED: "true"
+      OPENAI_API_KEY: ""
+      GEMINI_API_KEY: ""
+      GROQ_API_KEY: ""
+      LLM_API_KEY: ""
+      PYTHONNOUSERSITE: "1"
     volumes: !override []
 
   frontend:
