@@ -77,16 +77,26 @@ docs/work-packages/
 postman/
 .postman/
 
+# Local ckpa-skills installation (avoid accidental commits)
+/AGENTS.md
+/AGENT.md
+/CLAUDE.md
+/skills/
+/ckpa-skills/
+.github/copilot-instructions.md
+
 # Celery Beat & local runtime state
 celerybeat-schedule*
 celerybeat.pid
 dump.rdb
 npm-debug.log*
 
-# Offline ONNX model weights (pinned manifest remains tracked)
+# Offline ONNX model weights & local runtime cache (pinned manifest remains tracked)
 backend/models/*/
 !backend/models/model_manifest.json
+backend/.cache/
 models_cache/
 
 # Local knowledge graph output
 graphify-out/
+.graphifyignore
