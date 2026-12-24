@@ -11,7 +11,7 @@
 
 ## 1. Xác nhận kết quả Smoke Test RBAC 4 Vai trò & 7 Trạng thái KNW 03 (`G1-AC04`)
 
-Dựa trên bộ kiểm thử độc lập tại `backend/tests/test_smoke_s4_retrieval.py`, `backend/tests/test_retrieval_rbac_and_7states.py`, `backend/tests/test_g1_sub01_env_iam.py` và báo cáo nền `docs/work-packages/crm-g1-st03-smoke-test-s4-report.md`, kết quả chạy kiểm chứng thực tế trên nhánh `develop`:
+Dựa trên bộ kiểm thử độc lập tại `backend/tests/test_smoke_s4_retrieval.py`, `backend/tests/test_retrieval_rbac_and_7states.py`, `backend/tests/test_g1_sub01_env_iam.py` và báo cáo nền `docs/archive/g1-g2/crm-g1-st03-smoke-test-s4-report.md`, kết quả chạy kiểm chứng thực tế trên nhánh `develop`:
 
 ```text
 cd backend && python -m pytest tests/test_smoke_s4_retrieval.py tests/test_retrieval_rbac_and_7states.py tests/test_g1_sub01_env_iam.py -v

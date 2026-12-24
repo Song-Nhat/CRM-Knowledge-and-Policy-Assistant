@@ -49,7 +49,7 @@ Toàn bộ `3` giai đoạn triển khai trong Sprint 6 (`98h + 104h + 40h = 242
 
 1. **Lịch chuẩn RFP (không nén 20 ngày làm việc — đã ghi trong `CKPA-119`):**
    - Áp dụng quy tắc **dời ngày nghỉ lễ VN `2027-01-01 -> 2027-01-04`**: Cổng Pilot G3 (**20 ngày làm việc sử dụng có giám sát** cho `20` người dùng định danh, tối đa `5` phiên đồng thời, không nén 20 ngày làm việc nếu không có Waiver 4 bên) được ấn định khởi động chính thức từ **`2027-01-04`**.
-   - *(Lưu ý đối chiếu học thuật: Trường hợp Hội đồng cần chạy tương đương mật độ quan sát sớm hơn trong cửa sổ học phần, chỉ được kích hoạt sau khi đủ `4` chữ ký `[P1]`, `[P5]`, `[S1]`, `[S4]` tại [ckpa-g3-schedule-waiver-draft.md](./ckpa-g3-schedule-waiver-draft.md) — `CKPA-G3-WAIVER-2026-12-18`.)*
+   - *(Lưu ý đối chiếu học thuật: Trường hợp Hội đồng cần chạy tương đương mật độ quan sát sớm hơn trong cửa sổ học phần, chỉ được kích hoạt sau khi đủ `4` chữ ký `[P1]`, `[P5]`, `[S1]`, `[S4]` tại [ckpa-g3-schedule-waiver-draft.md](../g1-g2/ckpa-g3-schedule-waiver-draft.md) — `CKPA-G3-WAIVER-2026-12-18`.)*
 2. **Lịch trực SLA vận hành Pilot (`08:00–17:00 Asia/Ho_Chi_Minh`, `OPS 06 >= 99.5%`):**
    - **Ca trực kỹ thuật & giám sát (`[S5]` Ngọc Duy phối hợp `[S2]`/`[S3]`):** Giám sát Celery beat `probe_ops06_uptime` (`60s`), `UsageCostMeter` (`<= 1,000` packages / `<= 2,000` LLM calls / tháng), trạng thái `pgvector` (`indexed_passages_count == active_passages_count > 0`) và xử lý sự cố trong khung `08:00–17:00 VN`.
    - **Ca trực an ninh & thu hồi (`[P5]` Anh Khoa phối hợp `[P2]`/`[P3]`):** Kiểm tra lệnh thu hồi/tombstone (`<= 300s`), `emergency-disable`, và rà soát `0%` PII/O1 rò rỉ.
@@ -62,7 +62,7 @@ Toàn bộ `3` giai đoạn triển khai trong Sprint 6 (`98h + 104h + 40h = 242
 | Hồ sơ | Mã Jira / Đường dẫn | Trạng thái hiện tại (`2026-12-18`) | Điều kiện mở khóa / Người ký tiếp theo |
 | :--- | :--- | :---: | :--- |
 | **Annex F — Phân loại AI & Pháp lý G2** | `CKPA-103`, `CKPA-104`, `CKPA-116` (Purchaser `PR #82` / `main @ 618e8d4`) | **`Done`** | `[P1]`, `[P5]`, `[S1]`, `[S5]` đã hoàn tất đồng ký (`03/12/2026`); duy trì chế độ `OPTION_O1_ENABLED = False`, `LLM_ALLOW_TRAINING = False`. |
-| **Biên bản Ngoại lệ Lịch trình G3** *(nếu chạy ngoài lịch `20` ngày `2027-01-04`)* | [ckpa-g3-schedule-waiver-draft.md](./ckpa-g3-schedule-waiver-draft.md) (`CKPA-G3-WAIVER-2026-12-18`) | **`SIGNED_BY_S1` / Chờ `[P1]`, `[P5]`, `[S4]`** | Nếu Hội đồng giữ nguyên lịch chuẩn `2027-01-04` theo `CKPA-119`, không dùng ngoại lệ; nếu chạy nén học thuật phải có đủ chữ ký `[P1]`, `[P5]`, `[S4]`. |
+| **Biên bản Ngoại lệ Lịch trình G3** *(nếu chạy ngoài lịch `20` ngày `2027-01-04`)* | [ckpa-g3-schedule-waiver-draft.md](../g1-g2/ckpa-g3-schedule-waiver-draft.md) (`CKPA-G3-WAIVER-2026-12-18`) | **`SIGNED_BY_S1` / Chờ `[P1]`, `[P5]`, `[S4]`** | Nếu Hội đồng giữ nguyên lịch chuẩn `2027-01-04` theo `CKPA-119`, không dùng ngoại lệ; nếu chạy nén học thuật phải có đủ chữ ký `[P1]`, `[P5]`, `[S4]`. |
 | **Báo giá Thương mại `DEL 05`** | `CKPA-39` (`Done` phần kỹ thuật `22/11/2026`) | **`PENDING_SUPPLIER_QUOTE`** *(bảo vệ tài chính Phần V `CKPA-119`)* | Phần cấu trúc 13 hạng mục + mô hình `Annex E` đã nghiệm thu; **bắt buộc** Supplier nộp **Bảng giá Thương mại 14 dòng đơn giá VND thực tế + VAT & Hóa đơn VAT** vào `CKPA-39` trước khi chuyển khoản giải ngân mốc `25%` G2. |
 
 ---

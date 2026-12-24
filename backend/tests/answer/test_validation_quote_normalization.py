@@ -44,7 +44,10 @@ def test_validation_gate_accepts_nfc_whitespace_and_typographic_quotes() -> None
     authoritative_content = 'Chiết khấu   tối đa "5%"\náp dụng cho đơn hàng B2B.'
     passage = _passage(authoritative_content)
     llm_quote = unicodedata.normalize("NFD", "Chiết khấu tối đa “5%” áp dụng cho đơn hàng B2B.")
-    package = _package(guidance_text=llm_quote, quoted_text=llm_quote)
+    package = _package(
+        guidance_text="Vui lòng kiểm tra điều kiện áp dụng trước khi xử lý.",
+        quoted_text=llm_quote,
+    )
 
     verified = gate.verify_final_delivery(
         _user(),
@@ -61,7 +64,10 @@ def test_validation_gate_rejects_altered_verbatim_quote() -> None:
     gate = ValidationService()
     passage = _passage('Chiết khấu tối đa "5%" áp dụng cho đơn hàng B2B.')
     fabricated_quote = 'Chiết khấu tối đa "10%" áp dụng cho đơn hàng B2B.'
-    package = _package(guidance_text=fabricated_quote, quoted_text=fabricated_quote)
+    package = _package(
+        guidance_text="Vui lòng kiểm tra điều kiện áp dụng trước khi xử lý.",
+        quoted_text=fabricated_quote,
+    )
 
     verified = gate.verify_final_delivery(
         _user(),

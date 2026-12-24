@@ -12,6 +12,7 @@ from typing import Any
 from zoneinfo import ZoneInfo
 
 import httpx
+import pytest
 from sqlalchemy import create_engine
 from sqlalchemy.orm import Session
 
@@ -542,7 +543,9 @@ async def test_orchestrator_last_stage_timings_isolated_across_concurrent_tasks(
     assert fast_ret == fast_ctx and fast_ret < slow_ret
 
 
-async def test_benchmark_ops02_live_http_token_exchange_and_fail_closed() -> None:
+async def test_benchmark_ops02_live_http_token_exchange_and_fail_closed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """Verify the maintained OPS 02 HTTP runner exchanges/revokes tokens and records failures."""
     backend_dir = REPO_ROOT / "backend"
     if str(backend_dir) not in sys.path:
@@ -551,7 +554,9 @@ async def test_benchmark_ops02_live_http_token_exchange_and_fail_closed() -> Non
     from scripts.benchmark_ops02_p95_5users import (  # noqa: E402
         P4_CONCURRENT_USER_IDS,
         _run_http_benchmark,
+        _summarize_results,
         build_100_representative_cases,
+        main,
     )
 
     issued_logins: list[str] = []
@@ -621,3 +626,26 @@ async def test_benchmark_ops02_live_http_token_exchange_and_fail_closed() -> Non
     assert len(failed_records) == 100
     assert all(record.failed for record in failed_records)
     assert len(err_logouts) == 5
+    failed_summary = _summarize_results(failed_records, 1.0, mode="http")
+    assert failed_summary["latency_s"]["p95"] == 0.0
+    assert failed_summary["stage_times_ms"]["http_end_to_end"]["p95_ms"] == 0.0
+    assert failed_summary["ops02_passed"] is False
+
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "benchmark_ops02_p95_5users.py",
+            "--json-out",
+            "failed.json",
+            "--md-out",
+            "failed.md",
+        ],
+    )
+    monkeypatch.setattr(
+        "scripts.benchmark_ops02_p95_5users.run_benchmark",
+        lambda **_kwargs: {"ops02_passed": False},
+    )
+    with pytest.raises(SystemExit) as exc_info:
+        raise SystemExit(main())
+    assert exc_info.value.code == 1
