@@ -3187,3 +3187,425 @@ test("Slice 5: /referrals Create Dialog keyboard/PII locks, SoD hide, urgent bad
   await expect(feedbackPanel.getByRole("button", { name: "Gửi phản hồi" })).toBeDisabled();
   expect(feedbackPostCount).toBe(0);
 });
+
+test("Slice 6: /admin URL tab/filter sync, [S4] SoD coercion with zero ops/cost/emergency fetches, policy_owner reindex guard, and single-suffix VND KPI", async ({
+  page,
+}) => {
+  // Override cost-meter mock with a non-zero VND estimate to verify vi-VN formatting & single VND suffix
+  await page.route("**/api/v1/audit/cost-meter", async (route) => {
+    await route.fulfill({
+      json: {
+        ...MOCK_COST_METER,
+        total_estimated_cost_vnd: 1254500,
+      },
+    });
+  });
+
+  // 1. Administrator: URL tab persistence (?tab=cost), single-suffix VND KPI, exact 2 progressbars, and Tab 4 filter sync
+  await seedAuthSession(page, {
+    ...MOCK_USER_PROFILE,
+    roles: ["administrator"],
+    allowed_audiences: ["reader", "administrator"],
+  });
+  await page.goto("/admin");
+
+  await expect(page.getByTestId("admin-tab-ops")).toHaveAttribute("aria-selected", "true");
+  await expect(page.getByTestId("reindex-embeddings-button")).toBeVisible();
+
+  await page.getByTestId("admin-tab-cost").click();
+  await expect(page).toHaveURL((url) => url.searchParams.get("tab") === "cost");
+  await expect(page.getByTestId("cost-estimated-vnd")).toBeVisible();
+
+  await page.reload();
+  await expect(page).toHaveURL((url) => url.searchParams.get("tab") === "cost");
+  await expect(page.getByTestId("admin-tab-cost")).toHaveAttribute("aria-selected", "true");
+
+  const costPanel = page.locator("#admin-panel-cost");
+  const costKpi = page.getByTestId("cost-estimated-vnd");
+  await expect(costKpi).toHaveText(/^1[.,]254[.,]500 VND$/);
+  await expect(costPanel).not.toContainText(/VND\s+VND/i);
+  await expect(costPanel.getByRole("progressbar")).toHaveCount(2);
+
+  await page.getByTestId("admin-tab-effort").click();
+  await expect(page).toHaveURL((url) => url.searchParams.get("tab") === "effort");
+  await expect(page.getByTestId("effort-kpi-grid")).toBeVisible();
+
+  await selectAstryxOption(
+    page,
+    page.getByTestId("effort-pilot-arm-filter"),
+    "Nhánh A (Tra cứu thủ công)"
+  );
+  const armFilterReq = page.waitForRequest(
+    (req) =>
+      req.method() === "GET" &&
+      req.url().includes("/api/v1/audit/effort-logs") &&
+      req.url().includes("pilot_arm=arm_a_manual")
+  );
+  await page.getByRole("button", { name: "Áp dụng bộ lọc" }).click();
+  await armFilterReq;
+  await expect(page).toHaveURL(
+    (url) =>
+      url.searchParams.get("tab") === "effort" &&
+      url.searchParams.get("pilot_arm") === "arm_a_manual"
+  );
+
+  const reloadArmReq = page.waitForRequest(
+    (req) =>
+      req.method() === "GET" &&
+      req.url().includes("/api/v1/audit/effort-logs") &&
+      req.url().includes("pilot_arm=arm_a_manual")
+  );
+  await page.reload();
+  await reloadArmReq;
+  await expect(page).toHaveURL(
+    (url) =>
+      url.searchParams.get("tab") === "effort" &&
+      url.searchParams.get("pilot_arm") === "arm_a_manual"
+  );
+  await expect(page.getByTestId("admin-tab-effort")).toHaveAttribute("aria-selected", "true");
+  await expect(page.getByTestId("effort-pilot-arm-filter")).toContainText(
+    "Nhánh A (Tra cứu thủ công)"
+  );
+
+  // 2. [S4] SoD strict isolation (independent_evaluator): direct /admin?tab=ops, ?tab=cost & ?tab=emergency coercion
+  const forbiddenRequests: string[] = [];
+  let emergencyGetCount = 0;
+  let trackingS4 = false;
+
+  const isForbiddenForS4 = (method: string, urlStr: string): boolean => {
+    const { pathname } = new URL(urlStr);
+    if (
+      pathname.includes("/api/v1/ops/") ||
+      pathname.endsWith("/api/v1/admin/ops-summary") ||
+      pathname.endsWith("/api/v1/admin/quarantine") ||
+      pathname.endsWith("/api/v1/ingestion/quarantine") ||
+      pathname.endsWith("/api/v1/admin/snapshot-age") ||
+      pathname.endsWith("/api/v1/knowledge/snapshot-age") ||
+      pathname.endsWith("/api/v1/admin/cost-meter") ||
+      pathname.endsWith("/api/v1/audit/cost-meter") ||
+      pathname.endsWith("/api/v1/audit/export-open/bundle") ||
+      pathname.endsWith("/api/v1/admin/change-impacts") ||
+      pathname.endsWith("/api/v1/admin/reindex-embeddings")
+    ) {
+      return true;
+    }
+    if (pathname.endsWith("/api/v1/admin/emergency-disable") && method !== "GET") {
+      return true;
+    }
+    return false;
+  };
+
+  page.on("request", (req) => {
+    if (!trackingS4) return;
+    const urlStr = req.url();
+    if (isForbiddenForS4(req.method(), urlStr)) {
+      forbiddenRequests.push(`${req.method()} ${urlStr}`);
+    }
+    if (
+      req.method() === "GET" &&
+      new URL(urlStr).pathname.endsWith("/api/v1/admin/emergency-disable")
+    ) {
+      emergencyGetCount += 1;
+    }
+  });
+
+  await seedAuthSession(page, {
+    ...MOCK_USER_PROFILE,
+    user_id: "s4-independent-eval",
+    email: "eval.s4@songnhat.vn",
+    roles: ["independent_evaluator"],
+    allowed_audiences: ["reader", "independent_evaluator"],
+  });
+
+  trackingS4 = true;
+  for (const blockedTab of ["ops", "cost", "emergency"] as const) {
+    emergencyGetCount = 0;
+    const effortResp = page.waitForResponse(
+      (res) =>
+        res.request().method() === "GET" &&
+        res.url().includes("/api/v1/audit/effort-logs") &&
+        res.status() === 200
+    );
+    await page.goto(`/admin?tab=${blockedTab}`);
+    await effortResp;
+
+    await expect(page.getByTestId("admin-tab-effort")).toBeVisible();
+    await expect(page.getByTestId("admin-tab-effort")).toHaveAttribute("aria-selected", "true");
+    await expect(page.getByTestId("admin-tab-ops")).toHaveCount(0);
+    await expect(page.getByTestId("admin-tab-cost")).toHaveCount(0);
+    await expect(page.getByTestId("admin-tab-emergency")).toHaveCount(0);
+    await expect(page).toHaveURL((url) => url.searchParams.get("tab") === "effort");
+    // Only AppShell's single global OPS-05 banner status check may fire per full page load; AdminEmergencyTab fires 0
+    expect(emergencyGetCount).toBeLessThanOrEqual(1);
+  }
+  trackingS4 = false;
+  expect(forbiddenRequests).toEqual([]);
+
+  // 3. policy_owner reindex guard: sees Tab 1 Ops, strictly cannot see reindex-embeddings-button
+  await seedAuthSession(page, {
+    ...MOCK_USER_PROFILE,
+    user_id: "p2-policy-owner",
+    email: "policy.owner@songnhat.vn",
+    roles: ["policy_owner"],
+    allowed_audiences: ["reader", "policy_owner"],
+  });
+  await page.goto("/admin");
+  await expect(page.getByTestId("admin-tab-ops")).toBeVisible();
+  await expect(page.getByTestId("admin-tab-ops")).toHaveAttribute("aria-selected", "true");
+  await expect(page.getByTestId("snapshot-age-card")).toBeVisible();
+  await expect(page.getByTestId("vector-coverage-value")).toBeVisible();
+  await expect(page.getByTestId("reindex-embeddings-button")).toHaveCount(0);
+});
+
+test("Slice 6: /admin/users zero-CLS aria-busy search with URL sync, Enter dialog submit, self-lockout disable, and privacy_security_owner read-only", async ({
+  page,
+}) => {
+  const usersState = [
+    {
+      user_id: "p5-anh-khoa",
+      email: "anh.khoa@songnhat.vn",
+      full_name: "Ngô Anh Khoa",
+      company: "SN",
+      branch: "HCM",
+      department: "ops",
+      is_active: true,
+      roles: ["administrator"],
+      allowed_audiences: ["reader", "administrator"],
+    },
+    {
+      user_id: "p4-tra-my",
+      email: "tra.my@songnhat.vn",
+      full_name: "Phạm Trà My",
+      company: "SN",
+      branch: "HCM",
+      department: "sales",
+      is_active: true,
+      roles: ["reader"],
+      allowed_audiences: ["reader", "sales"],
+    },
+  ];
+
+  let markStaleStarted!: () => void;
+  const staleSearchStarted = new Promise<void>((resolve) => {
+    markStaleStarted = resolve;
+  });
+  let releaseStaleSearch!: () => void;
+  const staleSearchGate = new Promise<void>((resolve) => {
+    releaseStaleSearch = resolve;
+  });
+
+  let markLatestStarted!: () => void;
+  const latestSearchStarted = new Promise<void>((resolve) => {
+    markLatestStarted = resolve;
+  });
+  let releaseLatestSearch!: () => void;
+  const latestSearchGate = new Promise<void>((resolve) => {
+    releaseLatestSearch = resolve;
+  });
+
+  let staleHandled = false;
+  let latestDeferredOnce = false;
+  let staleSearchAborted = false;
+
+  page.on("requestfailed", (req) => {
+    if (req.url().includes("/api/v1/identity/users") && req.url().includes("search=stale-query")) {
+      staleSearchAborted = true;
+    }
+  });
+
+  await page.route("**/api/v1/identity/users**", async (route) => {
+    const req = route.request();
+    const method = req.method();
+    const url = new URL(req.url());
+    const path = url.pathname;
+
+    if (method === "GET" && path.endsWith("/api/v1/identity/users")) {
+      const search = (url.searchParams.get("search") ?? "").trim().toLowerCase();
+
+      if (search === "stale-query" && !staleHandled) {
+        staleHandled = true;
+        markStaleStarted();
+        await staleSearchGate;
+        try {
+          await route.fulfill({
+            json: {
+              items: [
+                {
+                  user_id: "stale-user-01",
+                  email: "stale@songnhat.vn",
+                  full_name: "Ngô Stale Cũ",
+                  company: "SN",
+                  branch: "HN",
+                  department: "ops",
+                  is_active: true,
+                  roles: ["reader"],
+                  allowed_audiences: ["reader"],
+                },
+              ],
+              total: 1,
+              active_count: usersState.filter((u) => u.is_active).length,
+              max_named_users: 20,
+            },
+          });
+        } catch {
+          // Request already aborted by AbortSignal superseding
+        }
+        return;
+      }
+
+      if (search === "tra.my" && !latestDeferredOnce) {
+        latestDeferredOnce = true;
+        markLatestStarted();
+        await latestSearchGate;
+      }
+
+      const filtered = search
+        ? usersState.filter(
+            (u) =>
+              u.user_id.toLowerCase().includes(search) ||
+              u.email.toLowerCase().includes(search) ||
+              u.full_name.toLowerCase().includes(search)
+          )
+        : usersState;
+
+      return route.fulfill({
+        json: {
+          items: filtered,
+          total: filtered.length,
+          active_count: usersState.filter((u) => u.is_active).length,
+          max_named_users: 20,
+        },
+      });
+    }
+
+    if (method === "POST" && path.endsWith("/api/v1/identity/users")) {
+      const body = req.postDataJSON() as (typeof usersState)[number];
+      const created = { ...body, is_active: true };
+      usersState.push(created);
+      return route.fulfill({ status: 201, json: created });
+    }
+
+    return route.fallback();
+  });
+
+  try {
+    await seedAuthSession(page, {
+      ...MOCK_USER_PROFILE,
+      user_id: "p5-anh-khoa",
+      roles: ["administrator"],
+      allowed_audiences: ["reader", "administrator"],
+    });
+    await page.goto("/admin/users");
+
+    const usersTable = page.getByTestId("iam-users-table");
+    const searchInput = page.getByRole("textbox", { name: "Tìm kiếm tài khoản" });
+    await expect(usersTable).toBeVisible();
+    await expect(usersTable).not.toHaveAttribute("aria-busy", "true");
+    await expect(usersTable).toContainText("Phạm Trà My");
+
+    // 1. Deferred search keeps iam-users-table mounted (zero-CLS, zero skeleton) with aria-busy="true"
+    await searchInput.fill("stale-query");
+    await staleSearchStarted;
+
+    await expect(usersTable).toHaveCount(1);
+    await expect(usersTable).toBeVisible();
+    await expect(usersTable).toHaveAttribute("aria-busy", "true");
+    await expect(page.getByText("Đang tải danh bạ tài khoản IAM")).toHaveCount(0);
+
+    // 2. Superseding search aborts in-flight stale request via AbortSignal while table remains mounted
+    await searchInput.fill("tra.my");
+    await expect.poll(() => staleSearchAborted).toBe(true);
+    releaseStaleSearch();
+
+    await latestSearchStarted;
+    await expect(usersTable).toHaveCount(1);
+    await expect(usersTable).toBeVisible();
+    await expect(usersTable).toHaveAttribute("aria-busy", "true");
+
+    releaseLatestSearch();
+    await expect(usersTable).not.toHaveAttribute("aria-busy", "true");
+    await expect(usersTable).toContainText("Phạm Trà My");
+    await expect(usersTable).not.toContainText("Ngô Stale Cũ");
+    await expect(usersTable).not.toContainText("p5-anh-khoa");
+    await expect(page).toHaveURL((url) => url.searchParams.get("q") === "tra.my");
+
+    // Reload preserves ?q=tra.my in URL and search input
+    await page.reload();
+    await expect(page).toHaveURL((url) => url.searchParams.get("q") === "tra.my");
+    await expect(page.getByRole("textbox", { name: "Tìm kiếm tài khoản" })).toHaveValue("tra.my");
+    await expect(usersTable).toBeVisible();
+    await expect(usersTable).toContainText("Phạm Trà My");
+
+    // Clear search so all users return for self-lockout & create checks
+    await page.getByRole("textbox", { name: "Tìm kiếm tài khoản" }).fill("");
+    await expect(page).toHaveURL((url) => !url.searchParams.has("q"));
+    await expect(page.getByTestId("user-row-p5-anh-khoa")).toBeVisible();
+
+    // 3. IamUserDialogs: autofocus first editable input, SEC 01 zero passwords, Esc focus return, and Enter submit
+    const createUserBtn = page.getByTestId("create-user-button");
+    await createUserBtn.click();
+
+    const createDialog = page.getByRole("dialog", { name: "Tạo tài khoản IAM mới" });
+    await expect(createDialog).toBeVisible();
+    await expect(createDialog.locator('input[type="password"]')).toHaveCount(0);
+    const userIdInput = createDialog.getByLabel(/Mã tài khoản/);
+    await expect(userIdInput).toBeFocused();
+
+    await page.keyboard.press("Escape");
+    await expect(createDialog).toBeHidden();
+    await expect(createUserBtn).toBeFocused();
+
+    // Reopen, fill valid passwordless fields, focus "Họ và tên", press Enter -> POST /api/v1/identity/users
+    await createUserBtn.click();
+    await expect(createDialog).toBeVisible();
+    await userIdInput.fill("sales-s6-enter");
+    await createDialog.getByLabel(/Email doanh nghiệp/).fill("sales.s6@songnhat.vn");
+    const fullNameInput = createDialog.getByLabel(/Họ và tên/);
+    await fullNameInput.fill("Lê Nhấn Enter");
+
+    const createPostReq = page.waitForRequest(
+      (req) =>
+        req.method() === "POST" && new URL(req.url()).pathname.endsWith("/api/v1/identity/users")
+    );
+    await fullNameInput.focus();
+    await page.keyboard.press("Enter");
+    const postReq = await createPostReq;
+    expect(postReq.postDataJSON()).toMatchObject({
+      user_id: "sales-s6-enter",
+      email: "sales.s6@songnhat.vn",
+      full_name: "Lê Nhấn Enter",
+      roles: ["reader"],
+    });
+    await expect(createDialog).toBeHidden();
+    await expect(page.getByTestId("user-row-sales-s6-enter")).toBeVisible();
+
+    // 4. Self-lockout protection: logged-in administrator row has "Vô hiệu hóa" disabled, other active user enabled
+    await expect(
+      page.getByTestId("user-row-p5-anh-khoa").getByRole("button", { name: "Vô hiệu hóa" })
+    ).toBeDisabled();
+    await expect(
+      page.getByTestId("user-row-p4-tra-my").getByRole("button", { name: "Vô hiệu hóa" })
+    ).toBeEnabled();
+
+    // 5. privacy_security_owner read-only governance mode
+    await seedAuthSession(page, {
+      ...MOCK_USER_PROFILE,
+      user_id: "p5-privacy-only",
+      email: "privacy.owner@songnhat.vn",
+      roles: ["privacy_security_owner"],
+      allowed_audiences: ["reader", "privacy_security_owner"],
+    });
+    await page.goto("/admin/users");
+    await expect(usersTable).toBeVisible();
+    await expect(
+      page.getByText("Chế độ giám sát chỉ đọc (privacy_security_owner)")
+    ).toBeVisible();
+    await expect(page.getByTestId("create-user-button")).toHaveCount(0);
+    await expect(page.getByRole("button", { name: "Sửa" })).toHaveCount(0);
+    await expect(page.getByRole("button", { name: "Phân quyền" })).toHaveCount(0);
+    await expect(page.getByRole("button", { name: "Vô hiệu hóa" })).toHaveCount(0);
+  } finally {
+    releaseStaleSearch();
+    releaseLatestSearch();
+  }
+});

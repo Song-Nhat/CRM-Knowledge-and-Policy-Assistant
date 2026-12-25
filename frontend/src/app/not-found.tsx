@@ -16,8 +16,10 @@ export default function NotFound() {
             <Badge variant="neutral" label="404 · Không tìm thấy trang" />
           </HStack>
           <VStack gap={2}>
-            <Heading level={1}>Đường dẫn bạn yêu cầu không tồn tại</Heading>
-            <Text as="p" color="secondary">
+            <Heading level={1} textWrap="balance">
+              Đường dẫn bạn yêu cầu không tồn tại
+            </Heading>
+            <Text as="p" color="secondary" textWrap="pretty" style={{ maxWidth: "65ch" }}>
               Vui lòng quay lại khu vực Tra cứu chính sách, mở Kho nguồn hoặc kiểm tra danh sách
               Chuyển xử lý.
             </Text>

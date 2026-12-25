@@ -24,15 +24,19 @@ export default function RouteError({ error, reset }: RouteErrorProps) {
             <Badge variant="error" label="Chế độ an toàn (Fail-Closed)" />
           </HStack>
           <VStack gap={2}>
-            <Heading level={1}>Đã xảy ra sự cố hiển thị màn hình</Heading>
-            <Text as="p" color="secondary">
+            <Heading level={1} textWrap="balance">
+              Đã xảy ra sự cố hiển thị màn hình
+            </Heading>
+            <Text as="p" color="secondary" textWrap="pretty" style={{ maxWidth: "65ch" }}>
               Hệ thống tạm dừng hiển thị màn hình hiện tại để tránh thông tin không chính xác. Bạn
-              có thể thử tải lại hoặc chuyển sang tra cứu thủ công tại Kho nguồn / tạo phiếu Chuyển
-              xử lý.
+              có thể thử tải lại hoặc chuyển sang tra cứu thủ công tại Kho nguồn hoặc tạo phiếu
+              Chuyển xử lý.
             </Text>
           </VStack>
           {error?.digest ? (
-            <Code>Mã sự cố: {error.digest}</Code>
+            <Code style={{ fontVariantNumeric: "tabular-nums" }}>
+              Mã sự cố: {error.digest}
+            </Code>
           ) : null}
           <HStack gap={2} wrap="wrap">
             <Button label="Thử tải lại" variant="primary" onClick={() => reset()} />
