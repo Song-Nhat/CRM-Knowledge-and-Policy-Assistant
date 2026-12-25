@@ -279,3 +279,46 @@ test("fetchWithTimeout distinguishes internal timeout vs caller AbortError vs ne
     globalThis.fetch = originalFetch;
   }
 });
+
+test("G4-15 createLatestDebouncedLoader debounces rapid queries, drops stale responses, and cancels on cleanup", async () => {
+  const { createLatestDebouncedLoader } = require(path.join(distRoot, "lib", "latestLoader.js"));
+  const applied = [];
+  const calls = [];
+  const resolvers = new Map();
+
+  const loader = createLatestDebouncedLoader({
+    delayMs: 30,
+    run: (query) =>
+      new Promise((resolve) => {
+        calls.push(query);
+        resolvers.set(query, resolve);
+      }),
+    onSuccess: (result) => {
+      applied.push(result);
+    },
+  });
+
+  // 1) Rapid typing within 30ms coalesces into a single scheduled network call ("tra")
+  loader.schedule("t");
+  loader.schedule("tr");
+  loader.schedule("tra");
+  await new Promise((r) => setTimeout(r, 45));
+  assert.deepEqual(calls, ["tra"]);
+
+  // 2) Immediate load ("tra-my") fires right away while slower "tra" is still in flight
+  const pNewest = loader.runImmediate("tra-my");
+  assert.deepEqual(calls, ["tra", "tra-my"]);
+
+  // Resolve newer request first, then older request — stale "tra" must NOT overwrite "tra-my"
+  resolvers.get("tra-my")("RESULT:tra-my");
+  await pNewest;
+  resolvers.get("tra")("RESULT:tra-STALE");
+  await new Promise((r) => setTimeout(r, 10));
+  assert.deepEqual(applied, ["RESULT:tra-my"]);
+
+  // 3) Unmount / dispose clears pending timer and invalidates in-flight results
+  loader.schedule("orphan");
+  loader.dispose();
+  await new Promise((r) => setTimeout(r, 45));
+  assert.deepEqual(calls, ["tra", "tra-my"]);
+});

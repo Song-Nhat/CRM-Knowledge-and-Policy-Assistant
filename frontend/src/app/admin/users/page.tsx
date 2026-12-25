@@ -5,7 +5,7 @@
  * SEC 01 (zero passwords), RULE-11-04/05 (SoD), 20-user cap, anti-lockout, INV-06 revocation.
  */
 
-import { useCallback, useEffect, useMemo, useState, type FormEvent } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 
 import { Banner } from "@astryxdesign/core/Banner";
 import { Button } from "@astryxdesign/core/Button";
@@ -49,6 +49,7 @@ import {
   updateIdentityUserRoles,
   type UserProfile,
 } from "../../../lib/api";
+import { createLatestDebouncedLoader } from "../../../lib/latestLoader";
 import type { IdentityUserItem, SystemUserRole } from "../../../types/answer";
 
 const ALL_SYSTEM_ROLES: { value: SystemUserRole; label: string; description: string }[] = [
@@ -175,32 +176,81 @@ export default function AdminUsersPage() {
     profile?.roles?.some((r) => r === "administrator" || r === "privacy_security_owner")
   );
 
+  const hasLoadedOnceRef = useRef(false);
+  const loaderRef = useRef(
+    createLatestDebouncedLoader<
+      {
+        statusFilter: "all" | "active" | "inactive";
+        search: string;
+        roleFilter: string;
+      },
+      Awaited<ReturnType<typeof listIdentityUsers>>
+    >({
+      delayMs: 250,
+      run: (params) =>
+        listIdentityUsers({
+          include_inactive: params.statusFilter !== "active",
+          search: params.search.trim() || undefined,
+          role: params.roleFilter !== "all" ? (params.roleFilter as SystemUserRole) : undefined,
+        }),
+      onStart: () => {
+        setLoading(true);
+        setError(null);
+      },
+      onSuccess: (data) => {
+        setUsers(data.items);
+        setActiveCount(data.active_count);
+        setMaxNamedUsers(data.max_named_users);
+      },
+      onError: (err) => {
+        setError(formatApiError(err, "Không tải được danh bạ tài khoản IAM."));
+      },
+      onSettled: () => {
+        setLoading(false);
+      },
+    })
+  );
+
+  useEffect(() => {
+    const loader = loaderRef.current;
+    return () => {
+      loader.dispose();
+    };
+  }, []);
+
   const loadUsers = useCallback(async () => {
     if (!canViewUsers) {
+      loaderRef.current.cancelPending();
       setLoading(false);
       return;
     }
-    setLoading(true);
-    setError(null);
-    try {
-      const data = await listIdentityUsers({
-        include_inactive: statusFilter !== "active",
-        search: searchQuery.trim() || undefined,
-        role: roleFilter !== "all" ? (roleFilter as SystemUserRole) : undefined,
-      });
-      setUsers(data.items);
-      setActiveCount(data.active_count);
-      setMaxNamedUsers(data.max_named_users);
-    } catch (err) {
-      setError(formatApiError(err, "Không tải được danh bạ tài khoản IAM."));
-    } finally {
-      setLoading(false);
-    }
+    hasLoadedOnceRef.current = true;
+    await loaderRef.current.runImmediate({
+      statusFilter,
+      search: searchQuery,
+      roleFilter,
+    });
   }, [canViewUsers, roleFilter, searchQuery, statusFilter]);
 
   useEffect(() => {
-    void loadUsers();
-  }, [loadUsers]);
+    const loader = loaderRef.current;
+    if (!canViewUsers) {
+      loader.cancelPending();
+      setLoading(false);
+      return;
+    }
+    const params = {
+      statusFilter,
+      search: searchQuery,
+      roleFilter,
+    };
+    if (!hasLoadedOnceRef.current) {
+      hasLoadedOnceRef.current = true;
+      void loader.runImmediate(params);
+      return;
+    }
+    loader.schedule(params);
+  }, [canViewUsers, roleFilter, searchQuery, statusFilter]);
 
   const filteredUsers = useMemo(() => {
     if (statusFilter === "inactive") {

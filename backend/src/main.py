@@ -419,7 +419,7 @@ def create_app(app_env: str | None = None) -> FastAPI:
     docs_urls = _build_app_docs_urls(app_env if app_env is not None else settings.APP_ENV)
     application = FastAPI(
         title="SongNhat CRM Knowledge & Policy Assistant API",
-        version="0.1.0",
+        version="1.0.0",
         description="Grounded Vietnamese CRM policy assistant strictly scoped to SongNhat RFP.",
         lifespan=lifespan,
         docs_url=docs_urls["docs_url"],
@@ -566,7 +566,7 @@ def create_app(app_env: str | None = None) -> FastAPI:
         healthy = all_ok or not is_hardened
         payload: dict[str, object] = {
             "status": "ok" if healthy else "degraded",
-            "version": "0.1.0",
+            "version": "1.0.0",
             "timezone": settings.APP_TIMEZONE,
             "streaming_enabled": settings.ENABLE_ANSWER_STREAMING,
             "mounted_modules": len(_MOUNTED_ROUTERS),

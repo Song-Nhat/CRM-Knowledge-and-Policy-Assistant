@@ -528,3 +528,13 @@ def test_g4_14_celery_config_enforces_acks_late_time_limits_and_failure_hook() -
     assert purge_task.soft_time_limit == 60
     assert purge_task.time_limit == 90
     assert callable(getattr(celery_mod, "_on_celery_task_failure", None))
+
+
+def test_g4_02_release_version_parity_is_1_0_0() -> None:
+    assert app.version == "1.0.0"
+    pyproject_txt = (_BACKEND_DIR / "pyproject.toml").read_text(encoding="utf-8")
+    assert 'version = "1.0.0"' in pyproject_txt
+    fe_pkg = json.loads((_REPO_ROOT / "frontend" / "package.json").read_text(encoding="utf-8"))
+    assert fe_pkg["version"] == "1.0.0"
+    assert (_REPO_ROOT / "CHANGELOG.md").is_file()
+

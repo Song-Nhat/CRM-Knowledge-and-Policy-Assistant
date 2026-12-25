@@ -29,6 +29,7 @@ try {
       path.join(frontendRoot, "src", "types", "answer.ts"),
       path.join(frontendRoot, "src", "lib", "format.ts"),
       path.join(frontendRoot, "src", "lib", "api.ts"),
+      path.join(frontendRoot, "src", "lib", "latestLoader.ts"),
     ],
     {
       cwd: frontendRoot,
