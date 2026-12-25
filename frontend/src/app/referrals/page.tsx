@@ -2,10 +2,20 @@
 
 /**
  * Referrals & Feedback Workspace (/referrals) — Local Referral 3-state queue (KNW 05),
- * Feedback submission (KNW 07), and privileged Feedback Candidates / Unanswered Topics (Astryx).
+ * Feedback submission (KNW 01 / KNW 07), and privileged Feedback Candidates / Unanswered Topics.
  */
 
-import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from "react";
+import dynamic from "next/dynamic";
+import { usePathname, useRouter, useSearchParams } from "next/navigation";
+import {
+  Suspense,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type FormEvent,
+} from "react";
 
 import { Banner } from "@astryxdesign/core/Banner";
 import { Button } from "@astryxdesign/core/Button";
@@ -17,6 +27,7 @@ import { Heading } from "@astryxdesign/core/Heading";
 import { HStack } from "@astryxdesign/core/HStack";
 import { List, ListItem } from "@astryxdesign/core/List";
 import { Selector } from "@astryxdesign/core/Selector";
+import { StackItem } from "@astryxdesign/core/Stack";
 import { Tab, TabList } from "@astryxdesign/core/TabList";
 import { Text } from "@astryxdesign/core/Text";
 import { TextArea } from "@astryxdesign/core/TextArea";
@@ -26,30 +37,38 @@ import { Token } from "@astryxdesign/core/Token";
 import { VStack } from "@astryxdesign/core/VStack";
 import { EmptyState } from "../../components/ui/EmptyState";
 import { SkeletonCard } from "../../components/ui/Skeleton";
-import { StatusBadge, type StatusTone } from "../../components/ui/StatusBadge";
+import { StatusBadge, type StatusBadgeTone } from "../../components/ui/StatusBadge";
 import { useToast } from "../../components/ui/ToastProvider";
 import {
   ApiError,
-  createLocalReferral,
+  canManageKnowledgeOps,
   formatApiError,
-  getStoredUserProfile,
   listFeedbackCandidates,
   listLocalReferrals,
   listUnansweredTopics,
-  submitFeedback,
-  subscribeAuthChange,
+  submitKNW01Flag,
   updateLocalReferral,
-  type UserProfile,
+  useAuthSession,
 } from "../../lib/api";
-import { detectSuspectedPii, formatVnDateTime, normalizeVi } from "../../lib/format";
+import {
+  detectSuspectedPii,
+  formatOwnerRoleVi,
+  formatVnDateTime,
+  normalizeVi,
+  POLICY_FAMILY_LABELS_VI,
+} from "../../lib/format";
 import type {
   FeedbackCandidateItem,
   FeedbackReason,
-  PolicyFamily,
   ReferralItem,
   ReferralStatus,
+  StatusTone,
   UnansweredTopicCount,
 } from "../../types/answer";
+
+const ReferralCreateDialog = dynamic(() => import("./_components/ReferralCreateDialog"), {
+  ssr: false,
+});
 
 type TabKey = "referrals" | "feedback";
 type StatusFilter = "all" | ReferralStatus;
@@ -71,9 +90,9 @@ const REFERRAL_STATUS_META: Record<
   ReferralStatus,
   {
     label: string;
-    tone: StatusTone;
+    tone: StatusBadgeTone;
     priorityCue?: string;
-    priorityTone?: StatusTone;
+    priorityTone?: StatusBadgeTone;
   }
 > = {
   referred: {
@@ -86,7 +105,7 @@ const REFERRAL_STATUS_META: Record<
     label: "Chủ chính sách đã phản hồi",
     tone: "crit",
     priorityCue: "Chờ xác nhận đóng",
-    priorityTone: "crit",
+    priorityTone: "urgent",
   },
   closed: {
     label: "Đã đóng",
@@ -109,12 +128,6 @@ const FEEDBACK_REASON_META: Record<FeedbackReason, { label: string; tone: Status
   rejected: { label: "Không phù hợp / Từ chối", tone: "err" },
 };
 
-const POLICY_FAMILY_LABEL: Record<PolicyFamily, string> = {
-  commercial_quoting_approval: "Báo giá & Phê duyệt thương mại",
-  customer_info_handling: "Quản lý thông tin khách hàng",
-  service_warranty_routing: "Dịch vụ & Điều phối bảo hành",
-};
-
 const CANDIDATE_STATUS_LABEL: Record<string, string> = {
   feedback_candidate: "Chờ rà soát",
   owner_reviewed: "Đã rà soát",
@@ -122,36 +135,10 @@ const CANDIDATE_STATUS_LABEL: Record<string, string> = {
   rejected: "Đã từ chối",
 };
 
-const OWNER_LABEL: Record<string, string> = {
-  policy_owner: "Chủ sở hữu chính sách",
-  steward: "Quản trị tri thức (Steward)",
-  knowledge_steward: "Quản trị tri thức (Steward)",
-  administrator: "Quản trị viên hệ thống",
-  privacy_security_owner: "Phụ trách Bảo mật & Dữ liệu",
-};
-
-const POLICY_FAMILIES: PolicyFamily[] = [
-  "commercial_quoting_approval",
-  "customer_info_handling",
-  "service_warranty_routing",
-];
-
-const POLICY_FAMILY_OPTIONS = POLICY_FAMILIES.map((family) => ({
-  value: family,
-  label: POLICY_FAMILY_LABEL[family],
-}));
-
 const FEEDBACK_REASON_OPTIONS = Object.entries(FEEDBACK_REASON_META).map(([reason, meta]) => ({
   value: reason,
   label: meta.label,
 }));
-
-const INITIAL_REFERRAL = {
-  task_id: "",
-  target_owner: "",
-  policy_family: "commercial_quoting_approval" as PolicyFamily,
-  question_summary: "",
-};
 
 const INITIAL_FEEDBACK = {
   task_id: "",
@@ -167,10 +154,12 @@ const REFERRAL_HANDLER_ROLES = new Set([
   "administrator",
 ]);
 
-const FEEDBACK_QUEUE_ROLES = new Set(["steward", "policy_owner", "administrator"]);
+function parseTabParam(raw: string | null): TabKey {
+  return raw === "feedback" ? "feedback" : "referrals";
+}
 
-function formatOwnerLabel(owner: string): string {
-  return normalizeVi(OWNER_LABEL[owner] ?? owner);
+function parseStatusParam(raw: string | null): StatusFilter {
+  return raw === "referred" || raw === "owner_responded" || raw === "closed" ? raw : "all";
 }
 
 function parseTimestampMs(iso?: string | null): number {
@@ -179,44 +168,66 @@ function parseTimestampMs(iso?: string | null): number {
   return Number.isNaN(ms) ? 0 : ms;
 }
 
-export default function ReferralsTrackerPage() {
+function ReferralsTrackerContent() {
   const { showToast } = useToast();
-  const [profile, setProfile] = useState<UserProfile | null>(null);
-  const [authReady, setAuthReady] = useState(false);
-  const [activeTab, setActiveTab] = useState<TabKey>("referrals");
-  const [statusFilter, setStatusFilter] = useState<StatusFilter>("all");
-  const [showCreateForm, setShowCreateForm] = useState(false);
+  const router = useRouter();
+  const pathname = usePathname();
+  const searchParams = useSearchParams();
+  const { authReady, profile } = useAuthSession();
+
+  const urlTab = parseTabParam(searchParams.get("tab"));
+  const urlStatus = parseStatusParam(searchParams.get("status"));
+
+  const [activeTab, setActiveTab] = useState<TabKey>(urlTab);
+  const [statusFilter, setStatusFilter] = useState<StatusFilter>(urlStatus);
+  const [createDialogOpen, setCreateDialogOpen] = useState(false);
+  const [createDialogMounted, setCreateDialogMounted] = useState(false);
   const [referrals, setReferrals] = useState<ReferralItem[]>([]);
   const [candidates, setCandidates] = useState<FeedbackCandidateItem[]>([]);
   const [unansweredTopics, setUnansweredTopics] = useState<UnansweredTopicCount[]>([]);
   const [feedbackAccessDenied, setFeedbackAccessDenied] = useState(false);
   const [loading, setLoading] = useState(false);
-  const [creatingReferral, setCreatingReferral] = useState(false);
   const [updatingReferralId, setUpdatingReferralId] = useState<string | null>(null);
   const [submittingFeedback, setSubmittingFeedback] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [notice, setNotice] = useState<string | null>(null);
-  const [referralForm, setReferralForm] = useState(INITIAL_REFERRAL);
   const [referralDrafts, setReferralDrafts] = useState<Record<string, ReferralUpdateDraft>>({});
   const [feedbackForm, setFeedbackForm] = useState(INITIAL_FEEDBACK);
 
   const requestSeqRef = useRef(0);
 
   useEffect(() => {
-    const syncProfile = () => {
-      setProfile(getStoredUserProfile());
-      setAuthReady(true);
-    };
-    syncProfile();
-    return subscribeAuthChange(syncProfile);
-  }, []);
+    setActiveTab(urlTab);
+    setStatusFilter(urlStatus);
+  }, [urlTab, urlStatus]);
+
+  const syncUrlParams = useCallback(
+    (nextTab: TabKey, nextStatus: StatusFilter) => {
+      const params = new URLSearchParams(searchParams.toString());
+      if (nextTab === "referrals") {
+        params.delete("tab");
+      } else {
+        params.set("tab", nextTab);
+      }
+      if (nextStatus === "all") {
+        params.delete("status");
+      } else {
+        params.set("status", nextStatus);
+      }
+      const nextQs = params.toString();
+      const nextUrl = nextQs ? `${pathname}?${nextQs}` : pathname;
+      const currentQs = searchParams.toString();
+      const currentUrl = currentQs ? `${pathname}?${currentQs}` : pathname;
+      if (nextUrl !== currentUrl) {
+        router.replace(nextUrl, { scroll: false });
+      }
+    },
+    [pathname, router, searchParams]
+  );
 
   const isReferralHandler = Boolean(
     profile?.roles.some((role) => REFERRAL_HANDLER_ROLES.has(role))
   );
-  const canViewFeedbackQueue = Boolean(
-    profile?.roles.some((role) => FEEDBACK_QUEUE_ROLES.has(role))
-  );
+  const canViewFeedbackQueue = canManageKnowledgeOps(profile?.roles);
 
   const loadTab = useCallback(
     async (tab: TabKey) => {
@@ -275,45 +286,29 @@ export default function ReferralsTrackerPage() {
     void loadTab(activeTab);
   }, [authReady, activeTab, loadTab]);
 
-  function handleToggleCreateForm() {
-    if (activeTab !== "referrals") {
-      setActiveTab("referrals");
-      setShowCreateForm(true);
-      return;
-    }
-    setShowCreateForm((current) => !current);
+  function handleTabChange(nextTab: TabKey) {
+    setActiveTab(nextTab);
+    syncUrlParams(nextTab, statusFilter);
   }
 
-  async function handleCreateReferral(event: FormEvent<HTMLElement>) {
-    event.preventDefault();
-    const payload = {
-      ...referralForm,
-      task_id: referralForm.task_id.trim(),
-      target_owner: referralForm.target_owner.trim(),
-      question_summary: referralForm.question_summary.trim(),
-    };
-    if (!payload.task_id || !payload.target_owner || payload.question_summary.length < 5) {
-      setError("Vui lòng nhập Mã yêu cầu, Người xử lý và tóm tắt hợp lệ (tối thiểu 5 ký tự).");
-      return;
+  function handleStatusFilterChange(nextStatus: StatusFilter) {
+    setStatusFilter(nextStatus);
+    syncUrlParams(activeTab, nextStatus);
+  }
+
+  function handleOpenCreateDialog() {
+    if (activeTab !== "referrals") {
+      setActiveTab("referrals");
+      syncUrlParams("referrals", statusFilter);
     }
-    setCreatingReferral(true);
+    setCreateDialogMounted(true);
+    setCreateDialogOpen(true);
+  }
+
+  function handleReferralCreated(referral: ReferralItem) {
+    setReferrals((current) => [referral, ...current.filter((item) => item.id !== referral.id)]);
     setError(null);
-    setNotice(null);
-    try {
-      const referral = await createLocalReferral(payload);
-      setReferrals((current) => [referral, ...current.filter((item) => item.id !== referral.id)]);
-      setReferralForm(INITIAL_REFERRAL);
-      setShowCreateForm(false);
-      const message = `Đã tạo phiếu chuyển xử lý ${referral.id}.`;
-      setNotice(message);
-      showToast({ message, tone: "success" });
-    } catch (err) {
-      const errMsg = formatApiError(err, "Không thể tạo phiếu chuyển xử lý.");
-      setError(errMsg);
-      showToast({ message: errMsg, tone: "error" });
-    } finally {
-      setCreatingReferral(false);
-    }
+    showToast({ message: `Đã tạo phiếu chuyển xử lý ${referral.id}.`, tone: "success" });
   }
 
   function getReferralDraft(
@@ -345,6 +340,15 @@ export default function ReferralsTrackerPage() {
     const draft = getReferralDraft(ref);
     const ownerResponse = draft.owner_response.trim();
     const resolutionNote = draft.resolution_note.trim();
+    const draftContent = draft.status === "owner_responded" ? ownerResponse : resolutionNote;
+    const draftPiiHits = draftContent ? detectSuspectedPii(draftContent) : [];
+
+    if (draftPiiHits.length > 0) {
+      setError(
+        `Phát hiện thông tin cá nhân (${draftPiiHits.join(", ")}). Vui lòng ẩn danh trước khi lưu phản hồi.`
+      );
+      return;
+    }
 
     if (draft.status === "owner_responded" && ownerResponse.length < 3) {
       setError("Nội dung phản hồi của người xử lý phải có ít nhất 3 ký tự.");
@@ -353,7 +357,6 @@ export default function ReferralsTrackerPage() {
 
     setUpdatingReferralId(ref.id);
     setError(null);
-    setNotice(null);
     try {
       const updated = await updateLocalReferral(ref.id, {
         status: draft.status,
@@ -368,48 +371,66 @@ export default function ReferralsTrackerPage() {
         delete next[ref.id];
         return next;
       });
-      const message = `Đã cập nhật trạng thái phiếu ${updated.id}.`;
-      setNotice(message);
-      showToast({ message, tone: "success" });
+      showToast({
+        message: `Đã cập nhật trạng thái phiếu ${updated.id}.`,
+        tone: "success",
+      });
     } catch (err) {
-      const errMsg = formatApiError(err, "Không thể cập nhật phiếu chuyển xử lý.");
-      setError(errMsg);
-      showToast({ message: errMsg, tone: "error" });
+      setError(formatApiError(err, "Không thể cập nhật phiếu chuyển xử lý."));
     } finally {
       setUpdatingReferralId(null);
     }
   }
 
+  const feedbackCreatePiiHits = detectSuspectedPii(
+    `${feedbackForm.task_id} ${feedbackForm.comment} ${feedbackForm.unanswered_topic}`
+  );
+  const canSubmitFeedback =
+    !submittingFeedback &&
+    feedbackForm.task_id.trim().length > 0 &&
+    feedbackForm.comment.trim().length >= 3 &&
+    feedbackForm.comment.trim().length <= 2000 &&
+    feedbackCreatePiiHits.length === 0;
+
   async function handleSubmitFeedback(event: FormEvent<HTMLElement>) {
     event.preventDefault();
+    if (submittingFeedback) return;
+    if (feedbackCreatePiiHits.length > 0) {
+      setError(
+        `Phát hiện thông tin cá nhân (${feedbackCreatePiiHits.join(", ")}). Vui lòng ẩn danh trước khi gửi phản hồi.`
+      );
+      return;
+    }
     const taskId = feedbackForm.task_id.trim();
     const comment = feedbackForm.comment.trim();
     if (!taskId || comment.length < 3) {
       setError("Vui lòng nhập Mã yêu cầu và nội dung phản hồi hợp lệ (tối thiểu 3 ký tự).");
       return;
     }
+    if (comment.length > 2000) {
+      setError("Nội dung phản hồi không được vượt quá 2.000 ký tự.");
+      return;
+    }
     setSubmittingFeedback(true);
     setError(null);
-    setNotice(null);
     try {
-      await submitFeedback({
+      await submitKNW01Flag({
         task_id: taskId,
         reason: feedbackForm.reason,
         comment,
         unanswered_topic: feedbackForm.unanswered_topic.trim() || undefined,
       });
       setFeedbackForm(INITIAL_FEEDBACK);
-      const message =
-        "Đã gửi phản hồi vào hàng đợi rà soát; hệ thống không tự động thay đổi quy định.";
-      setNotice(message);
-      showToast({ message, tone: "success" });
-      if (!feedbackAccessDenied) {
+      showToast({
+        message:
+          "Đã gửi phản hồi vào hàng đợi rà soát; hệ thống không tự động thay đổi quy định.",
+        tone: "success",
+      });
+      if (canViewFeedbackQueue && !feedbackAccessDenied) {
         await loadTab("feedback");
       }
     } catch (err) {
-      const errMsg = formatApiError(err, "Không thể gửi phản hồi.");
-      setError(errMsg);
-      showToast({ message: errMsg, tone: "error" });
+      setError(formatApiError(err, "Không thể gửi phản hồi."));
     } finally {
       setSubmittingFeedback(false);
     }
@@ -446,22 +467,16 @@ export default function ReferralsTrackerPage() {
     [sortedReferrals, statusFilter]
   );
 
-  const isFormExpanded = activeTab === "referrals" && showCreateForm;
-  const referralCreatePiiHits = referralForm.question_summary.trim()
-    ? detectSuspectedPii(referralForm.question_summary)
-    : [];
-  const feedbackCreatePiiHits = detectSuspectedPii(
-    `${feedbackForm.comment} ${feedbackForm.unanswered_topic}`
-  );
-
   return (
     <VStack gap={4}>
       <Card padding={4}>
         <VStack gap={4}>
           <HStack as="header" justify="between" align="start" wrap="wrap" gap={3}>
             <VStack gap={1}>
-              <Heading level={1}>Chuyển xử lý &amp; Phản hồi</Heading>
-              <Text as="p" type="supporting" color="secondary">
+              <Heading level={1} textWrap="balance">
+                Chuyển xử lý &amp; Phản hồi
+              </Heading>
+              <Text as="p" type="supporting" color="secondary" textWrap="pretty">
                 Ưu tiên phiếu cần xử lý trước (Chờ xử lý → Chủ chính sách đã phản hồi → Đã đóng) và
                 tiếp nhận góp ý cải thiện tài liệu nội bộ.
               </Text>
@@ -469,11 +484,10 @@ export default function ReferralsTrackerPage() {
 
             <HStack align="center" wrap="wrap" gap={2}>
               <Button
-                label={isFormExpanded ? "Đóng biểu mẫu" : "Tạo phiếu mới"}
-                variant={isFormExpanded ? "secondary" : "primary"}
-                onClick={handleToggleCreateForm}
-                aria-expanded={isFormExpanded}
-                aria-controls="create-referral-form"
+                label="Tạo phiếu mới"
+                variant="primary"
+                aria-haspopup="dialog"
+                onClick={handleOpenCreateDialog}
               />
               <Button
                 label={loading ? "Đang tải..." : "Tải lại"}
@@ -487,17 +501,19 @@ export default function ReferralsTrackerPage() {
 
           <TabList
             value={activeTab}
-            onChange={(val) => setActiveTab(val as TabKey)}
+            onChange={(val) => handleTabChange(val as TabKey)}
             role="tablist"
             aria-label="Danh mục chuyển xử lý và phản hồi"
             hasDivider
           >
             <Tab
+              id="tab-referrals"
               value="referrals"
               panelId="panel-referrals"
               label={`Phiếu chuyển xử lý (${referrals.length})`}
             />
             <Tab
+              id="tab-feedback"
               value="feedback"
               panelId="panel-feedback"
               label="Hàng đợi phản hồi & Chủ đề chưa trả lời"
@@ -516,114 +532,15 @@ export default function ReferralsTrackerPage() {
         />
       )}
 
-      {notice && (
-        <Banner
-          status="success"
-          collapsible={false}
-          role="status"
-          title={notice}
-        />
-      )}
-
       {activeTab === "referrals" ? (
-        <VStack id="panel-referrals" role="tabpanel" gap={3}>
-          {showCreateForm && (
-            <Card padding={4} elevation="low">
-              <VStack
-                id="create-referral-form"
-                as="form"
-                gap={3}
-                onSubmit={handleCreateReferral}
-              >
-                <HStack justify="between" align="center" gap={2}>
-                  <Heading level={2}>Tạo phiếu chuyển xử lý</Heading>
-                  <Button
-                    label="Hủy"
-                    variant="ghost"
-                    size="sm"
-                    onClick={() => setShowCreateForm(false)}
-                  />
-                </HStack>
-
-                <Grid columns={{ minWidth: 190 }} gap={3}>
-                  <TextInput
-                    label="Mã yêu cầu"
-                    placeholder="Ví dụ: TASK-2026-001"
-                    isRequired
-                    value={referralForm.task_id}
-                    onChange={(val) =>
-                      setReferralForm((current) => ({ ...current, task_id: val.slice(0, 64) }))
-                    }
-                  />
-                  <TextInput
-                    label="Người xử lý"
-                    placeholder="Ví dụ: Chủ sở hữu chính sách hoặc email phụ trách"
-                    isRequired
-                    value={referralForm.target_owner}
-                    onChange={(val) =>
-                      setReferralForm((current) => ({
-                        ...current,
-                        target_owner: val.slice(0, 128),
-                      }))
-                    }
-                  />
-                  <Selector
-                    label="Nhóm chính sách"
-                    options={POLICY_FAMILY_OPTIONS}
-                    value={referralForm.policy_family}
-                    onChange={(val) => {
-                      if (val) {
-                        setReferralForm((current) => ({
-                          ...current,
-                          policy_family: val as PolicyFamily,
-                        }));
-                      }
-                    }}
-                  />
-                </Grid>
-
-                <TextArea
-                  label="Tóm tắt câu hỏi"
-                  placeholder="Mô tả ngắn gọn tình huống cần hỗ trợ (không nhập thông tin cá nhân khách hàng)"
-                  isRequired
-                  maxLength={2000}
-                  rows={3}
-                  value={referralForm.question_summary}
-                  onChange={(val) =>
-                    setReferralForm((current) => ({ ...current, question_summary: val }))
-                  }
-                />
-
-                {referralCreatePiiHits.length > 0 && (
-                  <Banner
-                    status="warning"
-                    collapsible={false}
-                    role="alert"
-                    data-testid="referral-create-pii-warning"
-                    title={`Cảnh báo bảo mật dữ liệu (SEC 02): phát hiện ${referralCreatePiiHits.join(", ")}`}
-                    description="Vui lòng ẩn danh thông tin nhạy cảm trước khi gửi phiếu."
-                  />
-                )}
-
-                <HStack gap={2} align="center">
-                  <Button
-                    type="submit"
-                    label={creatingReferral ? "Đang gửi..." : "Tạo phiếu"}
-                    variant="primary"
-                    isLoading={creatingReferral}
-                    isDisabled={creatingReferral}
-                  />
-                </HStack>
-              </VStack>
-            </Card>
-          )}
-
+        <VStack id="panel-referrals" role="tabpanel" aria-labelledby="tab-referrals" gap={3}>
           <HStack
             role="group"
             aria-label="Lọc phiếu theo trạng thái"
             wrap="wrap"
             gap={2}
             align="center"
+            style={{ fontVariantNumeric: "tabular-nums" }}
           >
             {STATUS_FILTERS.map((status) => (
               <ToggleButton
@@ -631,7 +548,7 @@ export default function ReferralsTrackerPage() {
                 size="sm"
                 label={`${STATUS_FILTER_LABEL[status]} (${statusCounts[status]})`}
                 isPressed={statusFilter === status}
-                onPressedChange={() => setStatusFilter(status)}
+                onPressedChange={() => handleStatusFilterChange(status)}
               />
             ))}
           </HStack>
@@ -650,7 +567,7 @@ export default function ReferralsTrackerPage() {
                   title={`Không có phiếu ở trạng thái "${STATUS_FILTER_LABEL[statusFilter]}"`}
                   description="Chọn lại bộ lọc Tất cả để xem toàn bộ danh sách phiếu chuyển xử lý hiện có."
                   actionLabel="Xem tất cả phiếu"
-                  onAction={() => setStatusFilter("all")}
+                  onAction={() => handleStatusFilterChange("all")}
                 />
               ) : (
                 <EmptyState
@@ -658,7 +575,7 @@ export default function ReferralsTrackerPage() {
                   title="Chưa có phiếu chuyển xử lý nào"
                   description="Khi gặp tình huống ngoài phạm vi tài liệu hoặc cần duyệt ngoại lệ, hãy tạo phiếu để chuyển trực tiếp tới chủ sở hữu chính sách."
                   actionLabel="Tạo phiếu mới"
-                  onAction={() => setShowCreateForm(true)}
+                  onAction={handleOpenCreateDialog}
                 />
               )}
             </Card>
@@ -667,7 +584,7 @@ export default function ReferralsTrackerPage() {
               {filteredReferrals.map((ref) => {
                 const statusMeta = REFERRAL_STATUS_META[ref.status] ?? {
                   label: ref.status,
-                  tone: "neutral" as StatusTone,
+                  tone: "neutral" as StatusBadgeTone,
                 };
                 const isUpdating = updatingReferralId === ref.id;
                 const canUpdateThis =
@@ -692,36 +609,38 @@ export default function ReferralsTrackerPage() {
                     <VStack as="article" gap={2}>
                       <HStack justify="between" align="center" wrap="wrap" gap={2}>
                         <HStack align="center" wrap="wrap" gap={2}>
-                          <Code>{ref.id}</Code>
+                          <Code style={{ fontVariantNumeric: "tabular-nums" }}>{ref.id}</Code>
                           <Token
-                            label={POLICY_FAMILY_LABEL[ref.policy_family] ?? ref.policy_family}
+                            label={POLICY_FAMILY_LABELS_VI[ref.policy_family] ?? ref.policy_family}
                             size="sm"
                           />
                           {statusMeta.priorityCue && statusMeta.priorityTone && (
                             <StatusBadge
                               tone={statusMeta.priorityTone}
                               label={statusMeta.priorityCue}
-                              dot={false}
+                              dot={statusMeta.priorityTone === "urgent"}
                             />
                           )}
                         </HStack>
                         <StatusBadge tone={statusMeta.tone} label={statusMeta.label} />
                       </HStack>
 
-                      <Text as="p">{normalizeVi(ref.question_summary)}</Text>
+                      <Text as="p" textWrap="pretty">
+                        {normalizeVi(ref.question_summary)}
+                      </Text>
 
                       <HStack align="center" wrap="wrap" gap={3}>
                         <Text type="supporting" color="secondary">
                           Người xử lý:{" "}
                           <Text weight="semibold" color="primary">
-                            {formatOwnerLabel(ref.target_owner)}
+                            {formatOwnerRoleVi(ref.target_owner)}
                           </Text>
                         </Text>
                         {ref.owner_role && ref.owner_role !== ref.target_owner && (
                           <Text type="supporting" color="secondary">
                             Vai trò phụ trách:{" "}
                             <Text weight="semibold" color="primary">
-                              {formatOwnerLabel(ref.owner_role)}
+                              {formatOwnerRoleVi(ref.owner_role)}
                             </Text>
                           </Text>
                         )}
@@ -731,7 +650,7 @@ export default function ReferralsTrackerPage() {
                           </Text>
                           <Code color="secondary">{ref.task_id}</Code>
                         </HStack>
-                        <Text type="supporting" color="secondary">
+                        <Text type="supporting" color="secondary" hasTabularNumbers>
                           Tạo lúc: {formatVnDateTime(ref.created_at)}
                         </Text>
                       </HStack>
@@ -748,12 +667,13 @@ export default function ReferralsTrackerPage() {
                       {ref.owner_response && (
                         <Card variant="muted" padding={3}>
                           <VStack gap={1}>
-                            <Text as="p" type="supporting">
+                            <Text as="p" type="supporting" textWrap="pretty">
                               Phản hồi xử lý: {normalizeVi(ref.owner_response)}
                             </Text>
                             {(ref.responded_by || ref.owner_responded_at) && (
                               <Code
                                 color="secondary"
+                                style={{ fontVariantNumeric: "tabular-nums" }}
                                 data-testid={`referral-responded-audit-${ref.id}`}
                               >
                                 {ref.responded_by ? `Người phản hồi: ${ref.responded_by}` : ""}
@@ -770,13 +690,14 @@ export default function ReferralsTrackerPage() {
                       {(ref.resolution_note || ref.closed_by || ref.closed_at) && (
                         <VStack gap={1}>
                           {ref.resolution_note && (
-                            <Text as="p" type="supporting" color="secondary">
+                            <Text as="p" type="supporting" color="secondary" textWrap="pretty">
                               Ghi chú đóng phiếu: {normalizeVi(ref.resolution_note)}
                             </Text>
                           )}
                           {(ref.closed_by || ref.closed_at) && (
                             <Code
                               color="secondary"
+                              style={{ fontVariantNumeric: "tabular-nums" }}
                               data-testid={`referral-closed-audit-${ref.id}`}
                             >
                               {ref.closed_by ? `Người đóng phiếu: ${ref.closed_by}` : ""}
@@ -805,48 +726,54 @@ export default function ReferralsTrackerPage() {
                               }}
                             />
 
-                            {draft.status === "owner_responded" ? (
-                              <TextInput
-                                label={`Phản hồi xử lý cho ${ref.id}`}
-                                isLabelHidden
-                                size="sm"
-                                placeholder="Phản hồi của người xử lý (tối thiểu 3 ký tự)..."
-                                value={draft.owner_response}
-                                isDisabled={isUpdating}
-                                onChange={(val) => setReferralDraft(ref, { owner_response: val })}
-                                containerStyle={{ flex: "1 1 auto" }}
-                              />
-                            ) : (
-                              <TextInput
-                                label={`Ghi chú đóng phiếu cho ${ref.id}`}
-                                isLabelHidden
-                                size="sm"
-                                placeholder="Ghi chú đóng phiếu (tùy chọn)..."
-                                value={draft.resolution_note}
-                                isDisabled={isUpdating}
-                                onChange={(val) => setReferralDraft(ref, { resolution_note: val })}
-                                containerStyle={{ flex: "1 1 auto" }}
-                              />
-                            )}
+                            <StackItem size="fill" style={{ minWidth: "min(220px, 100%)" }}>
+                              {draft.status === "owner_responded" ? (
+                                <TextInput
+                                  label={`Phản hồi xử lý cho ${ref.id}`}
+                                  isLabelHidden
+                                  size="sm"
+                                  width="100%"
+                                  placeholder="Phản hồi của người xử lý (tối thiểu 3 ký tự)..."
+                                  value={draft.owner_response}
+                                  isDisabled={isUpdating}
+                                  onChange={(val) =>
+                                    setReferralDraft(ref, { owner_response: val })
+                                  }
+                                />
+                              ) : (
+                                <TextInput
+                                  label={`Ghi chú đóng phiếu cho ${ref.id}`}
+                                  isLabelHidden
+                                  size="sm"
+                                  width="100%"
+                                  placeholder="Ghi chú đóng phiếu (tùy chọn)..."
+                                  value={draft.resolution_note}
+                                  isDisabled={isUpdating}
+                                  onChange={(val) =>
+                                    setReferralDraft(ref, { resolution_note: val })
+                                  }
+                                />
+                              )}
+                            </StackItem>
 
                             <Button
                               label={isUpdating ? "Đang lưu..." : "Cập nhật"}
                               variant="secondary"
                               size="sm"
                               isLoading={isUpdating}
-                              isDisabled={isUpdating}
+                              isDisabled={isUpdating || draftPiiHits.length > 0}
                               onClick={() => void handleUpdateReferral(ref)}
                             />
                           </HStack>
 
                           {draftPiiHits.length > 0 && (
                             <Banner
-                              status="warning"
+                              status="error"
                               collapsible={false}
                               role="alert"
                               data-testid={`referral-update-pii-warning-${ref.id}`}
                               title={`Cảnh báo SEC 02: phát hiện ${draftPiiHits.join(", ")}`}
-                              description="Vui lòng ẩn danh thông tin nhạy cảm trước khi lưu phản hồi."
+                              description="Vui lòng ẩn danh thông tin cá nhân khách hàng trước khi lưu phản hồi."
                             />
                           )}
                         </VStack>
@@ -859,7 +786,7 @@ export default function ReferralsTrackerPage() {
           )}
         </VStack>
       ) : (
-        <VStack id="panel-feedback" role="tabpanel" gap={4}>
+        <VStack id="panel-feedback" role="tabpanel" aria-labelledby="tab-feedback" gap={4}>
           <Card padding={4}>
             <VStack as="form" gap={3} onSubmit={handleSubmitFeedback}>
               <Heading level={2}>Gửi phản hồi mới</Heading>
@@ -869,6 +796,7 @@ export default function ReferralsTrackerPage() {
                   label="Mã yêu cầu"
                   placeholder="Ví dụ: TASK-2026-001"
                   isRequired
+                  isDisabled={submittingFeedback}
                   value={feedbackForm.task_id}
                   onChange={(val) =>
                     setFeedbackForm((current) => ({ ...current, task_id: val.slice(0, 64) }))
@@ -878,6 +806,7 @@ export default function ReferralsTrackerPage() {
                   label="Phân loại phản hồi"
                   options={FEEDBACK_REASON_OPTIONS}
                   value={feedbackForm.reason}
+                  isDisabled={submittingFeedback}
                   onChange={(val) => {
                     if (val) {
                       setFeedbackForm((current) => ({
@@ -895,6 +824,7 @@ export default function ReferralsTrackerPage() {
                 isRequired
                 maxLength={2000}
                 rows={3}
+                isDisabled={submittingFeedback}
                 value={feedbackForm.comment}
                 onChange={(val) => setFeedbackForm((current) => ({ ...current, comment: val }))}
               />
@@ -902,6 +832,7 @@ export default function ReferralsTrackerPage() {
               <TextInput
                 label="Chủ đề chưa trả lời"
                 isOptional
+                isDisabled={submittingFeedback}
                 placeholder="Ghi tên chủ đề nếu hệ thống chưa có tài liệu hướng dẫn"
                 value={feedbackForm.unanswered_topic}
                 onChange={(val) =>
@@ -914,12 +845,12 @@ export default function ReferralsTrackerPage() {
 
               {feedbackCreatePiiHits.length > 0 && (
                 <Banner
-                  status="warning"
+                  status="error"
                   collapsible={false}
                   role="alert"
                   data-testid="feedback-create-pii-warning"
                   title={`Cảnh báo bảo mật dữ liệu (SEC 02): phát hiện ${feedbackCreatePiiHits.join(", ")}`}
-                  description="Vui lòng ẩn danh thông tin nhạy cảm trước khi gửi phản hồi."
+                  description="Vui lòng ẩn danh thông tin cá nhân khách hàng trước khi gửi phản hồi."
                 />
               )}
 
@@ -929,7 +860,7 @@ export default function ReferralsTrackerPage() {
                   label={submittingFeedback ? "Đang gửi..." : "Gửi phản hồi"}
                   variant="primary"
                   isLoading={submittingFeedback}
-                  isDisabled={submittingFeedback}
+                  isDisabled={!canSubmitFeedback}
                 />
               </HStack>
             </VStack>
@@ -949,7 +880,9 @@ export default function ReferralsTrackerPage() {
           {!feedbackAccessDenied && (
             <VStack gap={4}>
               <VStack as="section" gap={3}>
-                <Heading level={2}>Hàng đợi phản hồi chờ rà soát ({candidates.length})</Heading>
+                <Heading level={2} style={{ fontVariantNumeric: "tabular-nums" }}>
+                  Hàng đợi phản hồi chờ rà soát ({candidates.length})
+                </Heading>
                 {loading && candidates.length === 0 ? (
                   <VStack gap={3}>
                     <SkeletonCard lines={3} label="Đang tải hàng đợi phản hồi" />
@@ -975,7 +908,9 @@ export default function ReferralsTrackerPage() {
                           <VStack as="article" gap={2}>
                             <HStack justify="between" align="center" wrap="wrap" gap={2}>
                               <HStack align="center" wrap="wrap" gap={2}>
-                                <Code>{item.id}</Code>
+                                <Code style={{ fontVariantNumeric: "tabular-nums" }}>
+                                  {item.id}
+                                </Code>
                                 <Token
                                   label={
                                     CANDIDATE_STATUS_LABEL[item.candidate_status] ??
@@ -987,7 +922,9 @@ export default function ReferralsTrackerPage() {
                               <StatusBadge tone={reasonMeta.tone} label={reasonMeta.label} />
                             </HStack>
 
-                            <Text as="p">{normalizeVi(item.comment)}</Text>
+                            <Text as="p" textWrap="pretty">
+                              {normalizeVi(item.comment)}
+                            </Text>
 
                             <HStack align="center" wrap="wrap" gap={2}>
                               <HStack align="center" gap={1}>
@@ -1002,7 +939,7 @@ export default function ReferralsTrackerPage() {
                                   {item.reporter_id}
                                 </Text>
                               </Text>
-                              <Text type="supporting" color="secondary">
+                              <Text type="supporting" color="secondary" hasTabularNumbers>
                                 Gửi lúc: {formatVnDateTime(item.created_at)}
                               </Text>
                               {item.unanswered_topic && (
@@ -1020,7 +957,9 @@ export default function ReferralsTrackerPage() {
               </VStack>
 
               <VStack as="section" gap={3}>
-                <Heading level={2}>Chủ đề chưa trả lời (từ 5 lượt trở lên)</Heading>
+                <Heading level={2} style={{ fontVariantNumeric: "tabular-nums" }}>
+                  Chủ đề chưa trả lời (từ 5 lượt trở lên)
+                </Heading>
                 {loading && unansweredTopics.length === 0 ? (
                   <SkeletonCard lines={2} label="Đang tải chủ đề chưa trả lời" />
                 ) : unansweredTopics.length === 0 ? (
@@ -1055,6 +994,22 @@ export default function ReferralsTrackerPage() {
           )}
         </VStack>
       )}
+
+      {createDialogMounted && (
+        <ReferralCreateDialog
+          open={createDialogOpen}
+          onClose={() => setCreateDialogOpen(false)}
+          onCreated={handleReferralCreated}
+        />
+      )}
     </VStack>
+  );
+}
+
+export default function ReferralsTrackerPage() {
+  return (
+    <Suspense fallback={<SkeletonCard lines={4} label="Đang tải danh sách chuyển xử lý" />}>
+      <ReferralsTrackerContent />
+    </Suspense>
   );
 }
