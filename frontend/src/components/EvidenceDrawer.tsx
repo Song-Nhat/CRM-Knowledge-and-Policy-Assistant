@@ -34,6 +34,29 @@ export interface EvidenceDrawerProps {
   onClose: () => void;
 }
 
+const DESKTOP_MEDIA_QUERY = "(min-width: 1024px)";
+
+function useIsDesktopViewport(): boolean {
+  const [isDesktop, setIsDesktop] = useState(false);
+
+  useEffect(() => {
+    if (typeof window === "undefined" || typeof window.matchMedia !== "function") {
+      return;
+    }
+    const mq = window.matchMedia(DESKTOP_MEDIA_QUERY);
+    setIsDesktop(mq.matches);
+    const handleChange = (event: MediaQueryListEvent) => {
+      setIsDesktop(event.matches);
+    };
+    mq.addEventListener("change", handleChange);
+    return () => {
+      mq.removeEventListener("change", handleChange);
+    };
+  }, []);
+
+  return isDesktop;
+}
+
 function formatEffectiveDate(iso?: string | null): string {
   if (!iso) return "-";
   return iso.includes("T") ? formatVnDateTime(iso) : formatVnDate(iso);
@@ -107,9 +130,13 @@ function renderHighlightedContent(
         key={`hl-${idx}-${markCount}`}
         ref={isFirst ? firstMarkRef : undefined}
         style={{
-          backgroundColor: "var(--color-accent-muted)",
-          color: "var(--color-text-primary)",
-          borderRadius: "var(--radius-element)",
+          backgroundColor: "var(--color-warning-muted)",
+          color: "var(--color-on-warning-muted)",
+          paddingInline: "2px",
+          borderRadius: "3px",
+          border: "1px solid var(--color-border-yellow)",
+          boxDecorationBreak: "clone",
+          WebkitBoxDecorationBreak: "clone",
         }}
       >
         {normalizedContent.slice(idx, matchEnd)}
@@ -137,6 +164,7 @@ export default function EvidenceDrawer({
   const [error, setError] = useState<string | null>(null);
   const [terminalFailure, setTerminalFailure] = useState(false);
   const firstMarkRef = useRef<HTMLElement | null>(null);
+  const isDesktop = useIsDesktopViewport();
 
   const isOpen = Boolean(passageId);
 
@@ -149,15 +177,15 @@ export default function EvidenceDrawer({
       return;
     }
 
-    let cancelled = false;
+    const controller = new AbortController();
     setLoading(true);
     setError(null);
     setPassage(null);
     setTerminalFailure(false);
 
-    getPassageById(passageId, allowHistorical)
+    getPassageById(passageId, allowHistorical, controller.signal)
       .then((data) => {
-        if (cancelled) return;
+        if (controller.signal.aborted) return;
         if (data.status === "withdrawn" || data.is_tombstoned) {
           setPassage(null);
           setTerminalFailure(true);
@@ -169,7 +197,13 @@ export default function EvidenceDrawer({
         setPassage(data);
       })
       .catch((err: unknown) => {
-        if (cancelled) return;
+        if (
+          controller.signal.aborted ||
+          (err instanceof Error && err.name === "AbortError") ||
+          (err instanceof ApiError && err.isAborted)
+        ) {
+          return;
+        }
         setPassage(null);
         if (err instanceof ApiError) {
           if (err.status === 403) {
@@ -191,13 +225,13 @@ export default function EvidenceDrawer({
         }
       })
       .finally(() => {
-        if (!cancelled) {
+        if (!controller.signal.aborted) {
           setLoading(false);
         }
       });
 
     return () => {
-      cancelled = true;
+      controller.abort();
     };
   }, [passageId, allowHistorical]);
 
@@ -283,8 +317,9 @@ export default function EvidenceDrawer({
       onOpenChange={(nextOpen) => {
         if (!nextOpen) onClose();
       }}
+      hasScrim={!isDesktop}
       label="Xem nhanh chứng cứ gốc"
-      width={560}
+      width={480}
       data-testid="evidence-drawer"
     >
       <Layout
