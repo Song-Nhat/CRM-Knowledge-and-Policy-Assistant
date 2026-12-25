@@ -40,6 +40,7 @@ class _CacheEntry:
     passages: tuple[PassageSummary, ...]
     expires_at: float
     document_version_ids: frozenset[str]
+    policy_version_ids: frozenset[str]
     allowed_audiences: frozenset[str]
     user_id: str
 
@@ -69,7 +70,9 @@ class PermissionScopedRetrievalCache:
         self._max_entries = max_entries
         self._entries: OrderedDict[str, _CacheEntry] = OrderedDict()
         self._doc_version_index: dict[str, set[str]] = {}
+        self._policy_version_index: dict[str, set[str]] = {}
         self._withdrawn_doc_versions: set[str] = set()
+        self._withdrawn_policy_versions: set[str] = set()
         self._epoch: int = 0
         self._redis_client: Any | None = redis_client
         self._explicit_redis_client: bool = redis_client is not None
@@ -122,11 +125,18 @@ class PermissionScopedRetrievalCache:
             self._redis_backoff_until = 0.0
 
     @staticmethod
-    def _has_redis_tombstone(client: Any, doc_version_ids: Iterable[str]) -> bool:
+    def _has_redis_tombstone(
+        client: Any,
+        doc_version_ids: Iterable[str],
+        policy_version_ids: Iterable[str] = (),
+    ) -> bool:
         dvs = sorted({dv for dv in doc_version_ids if dv})
-        if not dvs:
+        pvs = sorted({pv for pv in policy_version_ids if pv})
+        tombstone_keys = [f"{_WITHDRAWN_DV_TOMBSTONE_PREFIX}{dv}" for dv in dvs] + [
+            f"{_WITHDRAWN_PV_TOMBSTONE_PREFIX}{pv}" for pv in pvs
+        ]
+        if not tombstone_keys:
             return False
-        tombstone_keys = [f"{_WITHDRAWN_DV_TOMBSTONE_PREFIX}{dv}" for dv in dvs]
         values = client.mget(tombstone_keys)
         return any(val is not None for val in values)
 
@@ -243,6 +253,10 @@ class PermissionScopedRetrievalCache:
                     cached_user_id = str(data["user_id"])
                     cached_audiences = frozenset(data["allowed_audiences"])
                     cached_dvs = frozenset(data["document_version_ids"])
+                    raw_pvs = data.get("policy_version_ids", ())
+                    if not isinstance(raw_pvs, list | tuple):
+                        raise TypeError("policy_version_ids must be a sequence")
+                    cached_pvs = frozenset(str(pv) for pv in raw_pvs if pv)
                     passages = [
                         PassageSummary.model_validate(item) for item in data["passages"]
                     ]
@@ -255,15 +269,19 @@ class PermissionScopedRetrievalCache:
                     return None
 
                 all_dvs = cached_dvs | {p.document_version_id for p in passages}
+                all_pvs = cached_pvs | frozenset(
+                    pv for pv in spec.applicable_version_ids if pv
+                )
                 with self._lock:
                     withdrawn_snapshot = frozenset(self._withdrawn_doc_versions)
-                if all_dvs & withdrawn_snapshot:
+                    withdrawn_pv_snapshot = frozenset(self._withdrawn_policy_versions)
+                if (all_dvs & withdrawn_snapshot) or (all_pvs & withdrawn_pv_snapshot):
                     self._evict_redis_key(client, key)
                     self._evict_local_keys(key, user, spec)
                     return None
 
                 try:
-                    tombstoned = self._has_redis_tombstone(client, all_dvs)
+                    tombstoned = self._has_redis_tombstone(client, all_dvs, all_pvs)
                 except (redis.RedisError, OSError):
                     self._note_redis_failure(client)
                     return None
@@ -290,7 +308,9 @@ class PermissionScopedRetrievalCache:
             if entry.user_id != user.user_id or entry.allowed_audiences != user.allowed_audiences:
                 return None
 
-            if entry.document_version_ids & self._withdrawn_doc_versions:
+            if (entry.document_version_ids & self._withdrawn_doc_versions) or (
+                entry.policy_version_ids & self._withdrawn_policy_versions
+            ):
                 self._evict_key_unlocked(key)
                 return None
 
@@ -307,12 +327,25 @@ class PermissionScopedRetrievalCache:
         user: AuthenticatedUser,
         spec: HybridQuerySpec,
         passages: list[PassageSummary],
+        *,
+        policy_version_ids: Iterable[str] | None = None,
     ) -> str:
-        """Store filtered passages in cache and index by document_version_id for instant purge."""
-        doc_versions = frozenset(p.document_version_id for p in passages)
+        """Store filtered passages in cache and index by document/policy version for purge."""
+        doc_versions = frozenset(p.document_version_id for p in passages if p.document_version_id)
+        pol_versions = frozenset(
+            pv
+            for pv in (
+                policy_version_ids
+                if policy_version_ids is not None
+                else spec.applicable_version_ids
+            )
+            if pv
+        )
         with self._lock:
             local_key = self._build_key_with_epoch(user, spec, epoch_part=f"epoch={self._epoch}")
-            if doc_versions & self._withdrawn_doc_versions:
+            if (doc_versions & self._withdrawn_doc_versions) or (
+                pol_versions & self._withdrawn_policy_versions
+            ):
                 return local_key
 
         key = local_key
@@ -321,7 +354,7 @@ class PermissionScopedRetrievalCache:
             try:
                 redis_epoch = self._read_redis_epoch(client)
                 key = self._build_key(user, spec, redis_epoch=redis_epoch)
-                if self._has_redis_tombstone(client, doc_versions):
+                if self._has_redis_tombstone(client, doc_versions, pol_versions):
                     return key
                 ttl_int = max(1, int(self._ttl_seconds))
                 index_ttl = ttl_int + 60
@@ -330,6 +363,7 @@ class PermissionScopedRetrievalCache:
                         "user_id": user.user_id,
                         "allowed_audiences": sorted(user.allowed_audiences),
                         "document_version_ids": sorted(doc_versions),
+                        "policy_version_ids": sorted(pol_versions),
                         "passages": [p.model_dump(mode="json") for p in passages],
                     },
                     ensure_ascii=False,
@@ -345,6 +379,13 @@ class PermissionScopedRetrievalCache:
                         pipe.expire(doc_set, index_ttl)
                         pipe.sadd(search_set, key)
                         pipe.expire(search_set, index_ttl)
+                    for pv in sorted(pol_versions):
+                        pol_set = f"{_POLICY_CACHE_INDEX_PREFIX}{pv}"
+                        pv_search_set = f"{_SEARCH_INDEX_CACHE_PREFIX}{pv}"
+                        pipe.sadd(pol_set, key)
+                        pipe.expire(pol_set, index_ttl)
+                        pipe.sadd(pv_search_set, key)
+                        pipe.expire(pv_search_set, index_ttl)
                     pipe.execute()
                 else:
                     client.setex(key, ttl_int, payload)
@@ -355,6 +396,13 @@ class PermissionScopedRetrievalCache:
                         client.expire(doc_set, index_ttl)
                         client.sadd(search_set, key)
                         client.expire(search_set, index_ttl)
+                    for pv in sorted(pol_versions):
+                        pol_set = f"{_POLICY_CACHE_INDEX_PREFIX}{pv}"
+                        pv_search_set = f"{_SEARCH_INDEX_CACHE_PREFIX}{pv}"
+                        client.sadd(pol_set, key)
+                        client.expire(pol_set, index_ttl)
+                        client.sadd(pv_search_set, key)
+                        client.expire(pv_search_set, index_ttl)
             except (redis.RedisError, OSError):
                 self._note_redis_failure(client)
                 key = local_key
@@ -363,7 +411,9 @@ class PermissionScopedRetrievalCache:
             return key
 
         with self._lock:
-            if doc_versions & self._withdrawn_doc_versions:
+            if (doc_versions & self._withdrawn_doc_versions) or (
+                pol_versions & self._withdrawn_policy_versions
+            ):
                 return key
             local_key = self._build_key_with_epoch(user, spec, epoch_part=f"epoch={self._epoch}")
             if local_key in self._entries:
@@ -376,11 +426,14 @@ class PermissionScopedRetrievalCache:
                 passages=tuple(passages),
                 expires_at=time.monotonic() + self._ttl_seconds,
                 document_version_ids=doc_versions,
+                policy_version_ids=pol_versions,
                 allowed_audiences=user.allowed_audiences,
                 user_id=user.user_id,
             )
             for dv in doc_versions:
                 self._doc_version_index.setdefault(dv, set()).add(local_key)
+            for pv in pol_versions:
+                self._policy_version_index.setdefault(pv, set()).add(local_key)
         return key
 
     def _purge_redis_sync(
@@ -426,11 +479,16 @@ class PermissionScopedRetrievalCache:
     ) -> int:
         """Immediately purge cached entries linked to withdrawn/superseded versions (KNW 04)."""
         with self._lock:
-            self._withdrawn_doc_versions.add(document_version_id)
-            keys = list(self._doc_version_index.get(document_version_id, ()))
-            for key in keys:
+            if document_version_id:
+                self._withdrawn_doc_versions.add(document_version_id)
+            if policy_version_id:
+                self._withdrawn_policy_versions.add(policy_version_id)
+            keys_set = set(self._doc_version_index.get(document_version_id, ())) | set(
+                self._policy_version_index.get(policy_version_id, ())
+            )
+            for key in keys_set:
                 self._evict_key_unlocked(key)
-            purged = len(keys)
+            purged = len(keys_set)
         redis_deleted = await asyncio.to_thread(
             self._purge_redis_sync, policy_version_id, document_version_id
         )
@@ -442,6 +500,7 @@ class PermissionScopedRetrievalCache:
             count = len(self._entries)
             self._entries.clear()
             self._doc_version_index.clear()
+            self._policy_version_index.clear()
             self._epoch += 1
         client = self._get_redis_client(bypass_backoff=True)
         if client is not None:
@@ -462,7 +521,9 @@ class PermissionScopedRetrievalCache:
         with self._lock:
             self._entries.clear()
             self._doc_version_index.clear()
+            self._policy_version_index.clear()
             self._withdrawn_doc_versions.clear()
+            self._withdrawn_policy_versions.clear()
             self._epoch = 0
             self._redis_backoff_until = 0.0
 
@@ -482,6 +543,13 @@ class PermissionScopedRetrievalCache:
                 empty_dvs.append(dv)
         for dv in empty_dvs:
             self._doc_version_index.pop(dv, None)
+        empty_pvs: list[str] = []
+        for pv, keys in self._policy_version_index.items():
+            keys.discard(key)
+            if not keys:
+                empty_pvs.append(pv)
+        for pv in empty_pvs:
+            self._policy_version_index.pop(pv, None)
 
 
 _SHARED_RETRIEVAL_CACHE: PermissionScopedRetrievalCache | None = None

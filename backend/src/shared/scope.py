@@ -429,6 +429,25 @@ def parse_scope_6dim(raw_scope: str) -> dict[str, set[str]]:
     return {k: set(v) for k, v in _parse_scope_6dim_cached(raw_scope).items()}
 
 
+def _has_malformed_delimited_scope_token(raw_scope: str) -> bool:
+    """Return True if a delimited scope string contains empty keys, empty values, or bad tokens."""
+    has_valid_pair = False
+    for token in raw_scope.split(";"):
+        part = token.strip()
+        if not part:
+            continue
+        if ":" not in part and "=" not in part:
+            return True
+        raw_key, raw_val = _SCOPE_KV_SPLIT_RE.split(part, maxsplit=1)
+        if not raw_key.strip():
+            return True
+        items = [item.strip() for item in _SCOPE_VAL_SPLIT_RE.split(raw_val) if item.strip()]
+        if not items:
+            return True
+        has_valid_pair = True
+    return not has_valid_pair
+
+
 def scope_matches_filter(
     candidate_scope: str,
     scope_filter: str,
@@ -447,6 +466,11 @@ def scope_matches_filter(
     req_dims = _parse_scope_6dim_cached(scope_filter)
     if not req_dims:
         return True
+
+    if (":" in clean_candidate or "=" in clean_candidate) and _has_malformed_delimited_scope_token(
+        candidate_scope
+    ):
+        return False
 
     cand_dims = _parse_scope_6dim_cached(candidate_scope)
     if not cand_dims:

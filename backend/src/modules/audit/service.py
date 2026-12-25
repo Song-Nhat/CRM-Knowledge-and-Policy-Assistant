@@ -6,6 +6,7 @@ import io
 import json
 import uuid
 import zipfile
+from collections import Counter
 from datetime import UTC, date, datetime
 from typing import Any, Literal, cast
 from zlib import crc32
@@ -114,6 +115,7 @@ _CRITICAL_FIELD_CSV_HEADERS: tuple[str, ...] = (
 _OPEN_EXIT_FULL_ROLES: frozenset[UserRole] = frozenset(
     {UserRole.ADMINISTRATOR, UserRole.PRIVACY_SECURITY_OWNER}
 )
+_OPEN_EXIT_K_ANONYMITY_MIN = 5
 _DETERMINISTIC_ZIP_DT: tuple[int, int, int, int, int, int] = (2026, 1, 1, 0, 0, 0)
 
 
@@ -1053,6 +1055,25 @@ class AuditService:
             .scalars()
             .all()
         )
+        if not is_full_exit_role:
+            referral_family_counts = Counter(
+                (r.policy_family or "").strip().lower() for r in referrals
+            )
+            referrals = [
+                r
+                for r in referrals
+                if referral_family_counts[(r.policy_family or "").strip().lower()]
+                >= _OPEN_EXIT_K_ANONYMITY_MIN
+            ]
+            feedback_topic_counts = Counter(
+                ((fb.unanswered_topic or fb.reason or "").strip().lower()) for fb in feedbacks
+            )
+            feedbacks = [
+                fb
+                for fb in feedbacks
+                if feedback_topic_counts[((fb.unanswered_topic or fb.reason or "").strip().lower())]
+                >= _OPEN_EXIT_K_ANONYMITY_MIN
+            ]
 
         passage_rows = [
             [
@@ -1121,17 +1142,17 @@ class AuditService:
                 "to_status": ev.to_status,
                 "actor_id": ev.actor_id,
                 "actor_role": ev.actor_role,
-                "reason": ev.reason,
+                "reason": _redact_pii_text(ev.reason),
                 "created_at": _dt_iso(ev.created_at),
             }
             for ev in lifecycle_events
         ]
-        referral_records = [
-            {
+        referral_records: list[dict[str, Any]] = []
+        for r in referrals:
+            ref_entry: dict[str, Any] = {
                 "id": r.id,
                 "task_id": r.task_id,
                 "answer_package_id": r.answer_package_id,
-                "requester_id": r.requester_id,
                 "owner_role": r.owner_role,
                 "target_owner": r.target_owner,
                 "policy_family": r.policy_family,
@@ -1147,14 +1168,16 @@ class AuditService:
                 "closed_by": r.closed_by,
                 "created_at": _dt_iso(r.created_at),
             }
-            for r in referrals
-        ]
-        feedback_records = [
-            {
+            if is_full_exit_role:
+                ref_entry["requester_id"] = r.requester_id
+            referral_records.append(ref_entry)
+
+        feedback_records: list[dict[str, Any]] = []
+        for fb in feedbacks:
+            fb_entry: dict[str, Any] = {
                 "id": fb.id,
                 "task_id": fb.task_id,
                 "answer_package_id": fb.answer_package_id,
-                "reporter_id": fb.reporter_id,
                 "reason": _redact_pii_text(fb.reason),
                 "unanswered_topic": _redact_pii_text(fb.unanswered_topic),
                 "comment": _redact_pii_text(fb.comment),
@@ -1162,8 +1185,9 @@ class AuditService:
                 "auto_applied": bool(fb.auto_applied),
                 "created_at": _dt_iso(fb.created_at),
             }
-            for fb in feedbacks
-        ]
+            if is_full_exit_role:
+                fb_entry["reporter_id"] = fb.reporter_id
+            feedback_records.append(fb_entry)
 
         datasets: list[tuple[str, Literal["csv", "jsonl"], int, bytes]] = [
             (
@@ -1217,8 +1241,8 @@ class AuditService:
                     "resource_type": a.resource_type,
                     "resource_id": a.resource_id,
                     "outcome": a.outcome,
-                    "detail": a.detail,
-                    "metadata": dict(a.metadata_json or {}),
+                    "detail": _redact_pii_text(a.detail),
+                    "metadata": _redact_pii_value(dict(a.metadata_json or {})),
                     "created_at": _dt_iso(a.created_at),
                 }
                 for a in audit_rows

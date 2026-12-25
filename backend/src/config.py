@@ -286,6 +286,11 @@ class Settings(BaseSettings):
                     f"SEC 06 violation: {env_norm} environment requires "
                     "OIDC_JWKS_JSON or OIDC_SHARED_SECRET."
                 )
+            if self.LOCAL_ONNX_RETRIEVAL_ENABLED and not self.LOCAL_ONNX_STRICT_STARTUP:
+                raise ValueError(
+                    f"SEC 06 violation: {env_norm} environment requires "
+                    "LOCAL_ONNX_STRICT_STARTUP=True when LOCAL_ONNX_RETRIEVAL_ENABLED=True."
+                )
         if env_norm != "production":
             for prod_host in self.PROD_DATABASE_HOST_DENYLIST:
                 if prod_host.lower() in db_lower:

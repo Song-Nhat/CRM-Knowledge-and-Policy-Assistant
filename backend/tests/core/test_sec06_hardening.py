@@ -32,6 +32,7 @@ def _hardened_settings_kwargs(env: str, **overrides: object) -> dict[str, object
         "OIDC_ISSUER": "https://sso.songnhat.vn/oauth2",
         "OIDC_AUDIENCE": "ckpa-crm-api",
         "OIDC_JWKS_JSON": '{"keys":[{"kty":"RSA","kid":"k1"}]}',
+        "LOCAL_ONNX_STRICT_STARTUP": True,
     }
     base.update(overrides)
     return base
