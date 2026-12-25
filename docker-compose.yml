@@ -8,6 +8,22 @@
 
 name: ckpa
 
+x-common-env: &common-env
+  TZ: Asia/Ho_Chi_Minh
+  APP_TIMEZONE: Asia/Ho_Chi_Minh
+  DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-ckpa}:${POSTGRES_PASSWORD:-ckpa_pass}@db:5432/${POSTGRES_DB:-ckpa_db}
+  REDIS_URL: redis://${REDIS_PASSWORD:+:${REDIS_PASSWORD}@}redis:6379/0
+  CELERY_BROKER_URL: redis://${REDIS_PASSWORD:+:${REDIS_PASSWORD}@}redis:6379/1
+  CELERY_RESULT_BACKEND: redis://${REDIS_PASSWORD:+:${REDIS_PASSWORD}@}redis:6379/2
+  LLM_ALLOW_TRAINING: "false"
+  LLM_ZERO_DATA_RETENTION: "true"
+  LLM_TELEMETRY_ENABLED: "false"
+  LOCAL_ONNX_RETRIEVAL_ENABLED: "${LOCAL_ONNX_RETRIEVAL_ENABLED:-true}"
+  LOCAL_ONNX_STRICT_STARTUP: "${LOCAL_ONNX_STRICT_STARTUP:-true}"
+  LOCAL_RERANKER_ENABLED: "${LOCAL_RERANKER_ENABLED:-false}"
+  LOCAL_ONNX_EXECUTION_PROVIDER: "${LOCAL_ONNX_EXECUTION_PROVIDER:-cpu}"
+  RETRIEVAL_RERANK_CANDIDATES: "${RETRIEVAL_RERANK_CANDIDATES:-25}"
+
 services:
   # ── Databases (luôn khởi động trong dev/test cô lập) ──────────────────────
   db:
@@ -67,20 +83,7 @@ services:
     restart: unless-stopped
     env_file: .env
     environment:
-      TZ: Asia/Ho_Chi_Minh
-      APP_TIMEZONE: Asia/Ho_Chi_Minh
-      DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-ckpa}:${POSTGRES_PASSWORD:-ckpa_pass}@db:5432/${POSTGRES_DB:-ckpa_db}
-      REDIS_URL: redis://${REDIS_PASSWORD:+:${REDIS_PASSWORD}@}redis:6379/0
-      CELERY_BROKER_URL: redis://${REDIS_PASSWORD:+:${REDIS_PASSWORD}@}redis:6379/1
-      CELERY_RESULT_BACKEND: redis://${REDIS_PASSWORD:+:${REDIS_PASSWORD}@}redis:6379/2
-      LLM_ALLOW_TRAINING: "false"
-      LLM_ZERO_DATA_RETENTION: "true"
-      LLM_TELEMETRY_ENABLED: "false"
-      LOCAL_ONNX_RETRIEVAL_ENABLED: "${LOCAL_ONNX_RETRIEVAL_ENABLED:-true}"
-      LOCAL_ONNX_STRICT_STARTUP: "${LOCAL_ONNX_STRICT_STARTUP:-true}"
-      LOCAL_RERANKER_ENABLED: "${LOCAL_RERANKER_ENABLED:-false}"
-      LOCAL_ONNX_EXECUTION_PROVIDER: "${LOCAL_ONNX_EXECUTION_PROVIDER:-cpu}"
-      RETRIEVAL_RERANK_CANDIDATES: "${RETRIEVAL_RERANK_CANDIDATES:-25}"
+      <<: *common-env
     security_opt:
       - no-new-privileges:true
     ports:
@@ -118,21 +121,8 @@ services:
     restart: unless-stopped
     env_file: .env
     environment:
-      TZ: Asia/Ho_Chi_Minh
-      APP_TIMEZONE: Asia/Ho_Chi_Minh
-      DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-ckpa}:${POSTGRES_PASSWORD:-ckpa_pass}@db:5432/${POSTGRES_DB:-ckpa_db}
-      REDIS_URL: redis://${REDIS_PASSWORD:+:${REDIS_PASSWORD}@}redis:6379/0
-      CELERY_BROKER_URL: redis://${REDIS_PASSWORD:+:${REDIS_PASSWORD}@}redis:6379/1
-      CELERY_RESULT_BACKEND: redis://${REDIS_PASSWORD:+:${REDIS_PASSWORD}@}redis:6379/2
+      <<: *common-env
       CKPA_BACKEND_ROOT: /backend
-      LLM_ALLOW_TRAINING: "false"
-      LLM_ZERO_DATA_RETENTION: "true"
-      LLM_TELEMETRY_ENABLED: "false"
-      LOCAL_ONNX_RETRIEVAL_ENABLED: "${LOCAL_ONNX_RETRIEVAL_ENABLED:-true}"
-      LOCAL_ONNX_STRICT_STARTUP: "${LOCAL_ONNX_STRICT_STARTUP:-true}"
-      LOCAL_RERANKER_ENABLED: "${LOCAL_RERANKER_ENABLED:-false}"
-      LOCAL_ONNX_EXECUTION_PROVIDER: "${LOCAL_ONNX_EXECUTION_PROVIDER:-cpu}"
-      RETRIEVAL_RERANK_CANDIDATES: "${RETRIEVAL_RERANK_CANDIDATES:-25}"
     security_opt:
       - no-new-privileges:true
     command: celery -A src.celery_app worker -l info --concurrency=${CELERY_WORKER_CONCURRENCY:-2}
@@ -164,20 +154,7 @@ services:
     restart: unless-stopped
     env_file: .env
     environment:
-      TZ: Asia/Ho_Chi_Minh
-      APP_TIMEZONE: Asia/Ho_Chi_Minh
-      DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-ckpa}:${POSTGRES_PASSWORD:-ckpa_pass}@db:5432/${POSTGRES_DB:-ckpa_db}
-      REDIS_URL: redis://${REDIS_PASSWORD:+:${REDIS_PASSWORD}@}redis:6379/0
-      CELERY_BROKER_URL: redis://${REDIS_PASSWORD:+:${REDIS_PASSWORD}@}redis:6379/1
-      CELERY_RESULT_BACKEND: redis://${REDIS_PASSWORD:+:${REDIS_PASSWORD}@}redis:6379/2
-      LLM_ALLOW_TRAINING: "false"
-      LLM_ZERO_DATA_RETENTION: "true"
-      LLM_TELEMETRY_ENABLED: "false"
-      LOCAL_ONNX_RETRIEVAL_ENABLED: "${LOCAL_ONNX_RETRIEVAL_ENABLED:-true}"
-      LOCAL_ONNX_STRICT_STARTUP: "${LOCAL_ONNX_STRICT_STARTUP:-true}"
-      LOCAL_RERANKER_ENABLED: "${LOCAL_RERANKER_ENABLED:-false}"
-      LOCAL_ONNX_EXECUTION_PROVIDER: "${LOCAL_ONNX_EXECUTION_PROVIDER:-cpu}"
-      RETRIEVAL_RERANK_CANDIDATES: "${RETRIEVAL_RERANK_CANDIDATES:-25}"
+      <<: *common-env
     security_opt:
       - no-new-privileges:true
     command: celery -A src.celery_app beat -l info -s /tmp/celerybeat-schedule

@@ -1,0 +1,3 @@
+# Graphify ignore patterns — exclude non-source lockfiles and immutable evidence (CKPA-194)
+frontend/package-lock.json
+ops/evidence/

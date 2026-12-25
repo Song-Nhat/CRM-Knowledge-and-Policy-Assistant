@@ -39,6 +39,7 @@ import { EmptyState } from "../../components/ui/EmptyState";
 import { SkeletonCard } from "../../components/ui/Skeleton";
 import { StatusBadge } from "../../components/ui/StatusBadge";
 import { useToast } from "../../components/ui/ToastProvider";
+import { useActiveViewGuard, type ActiveViewGuardContext } from "../../hooks/useActiveViewGuard";
 import { useEffortTimer } from "../../hooks/useEffortTimer";
 import {
   ApiError,
@@ -56,9 +57,6 @@ import {
 } from "../../lib/api";
 import { detectSuspectedPii, formatScopeValueVi, normalizeVi, toIsoDateString } from "../../lib/format";
 import type { AnswerPackage, FeedbackReason, PolicyFamily } from "../../types/answer";
-
-/** Lightweight authoritative status check (0 LLM tokens / 0 AnswerPackage quota). */
-const STALE_POLL_INTERVAL_MS = 60_000;
 
 const FUTURE_PREVIEW_ROLES = new Set(["administrator", "steward", "policy_owner"]);
 
@@ -225,7 +223,6 @@ export default function ChatWorkspacePage() {
   const [profile, setProfile] = useState<UserProfile | null>(null);
 
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
-  const pollRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const answerRef = useRef<AnswerPackage | null>(null);
   const reqSeqRef = useRef(0);
   const caseResetSeqRef = useRef(0);
@@ -303,18 +300,52 @@ export default function ChatWorkspacePage() {
     };
   }, [loading]);
 
-  const checkCitedPassagesStillValid = useCallback(async () => {
-    const current = answerRef.current;
-    if (!current || current.status === "stale" || current.citations.length === 0) {
-      return;
-    }
-    try {
-      const verification = await verifyAnswerCurrentState(current);
-      if (answerRef.current?.answer_id !== current.answer_id) return;
-      if (!verification.is_valid || verification.stale) {
-        const reason =
-          verification.errors.join(" ") ||
-          "Nguồn chính sách đã thay đổi trong lúc trang đang mở.";
+  const checkCitedPassagesStillValid = useCallback(
+    async ({ isCancelled }: ActiveViewGuardContext) => {
+      const current = answerRef.current;
+      if (!current || current.status === "stale" || current.citations.length === 0) {
+        return;
+      }
+      try {
+        const verification = await verifyAnswerCurrentState(current);
+        if (isCancelled() || answerRef.current?.answer_id !== current.answer_id) return;
+        if (!verification.is_valid || verification.stale) {
+          const reason =
+            verification.errors.join(" ") ||
+            "Nguồn chính sách đã thay đổi trong lúc trang đang mở.";
+          setDrawerPassageId(null);
+          setDrawerHighlightText(null);
+          setAnswer((prev) =>
+            prev && prev.answer_id === current.answer_id
+              ? {
+                  ...prev,
+                  status: "stale",
+                  guidance_text: STALE_GUIDANCE_MESSAGE,
+                  citations: [],
+                  verbatim_quotes: [],
+                  critical_fields: [],
+                  critical_field_cap_warning: null,
+                  missing_facts: [],
+                  uncertainty_note: null,
+                  o1_record: null,
+                  hold_reason: reason,
+                }
+              : prev
+          );
+          setErrorMessage(
+            "Nguồn chính sách hoặc quyền truy cập vừa thay đổi. Không sử dụng hướng dẫn cũ; vui lòng tra cứu lại."
+          );
+          showToast({
+            tone: "warning",
+            message: "Nguồn chính sách liên quan đã thay đổi — kết quả được đánh dấu hết hiệu lực.",
+          });
+        }
+      } catch (err) {
+        if (isCancelled() || answerRef.current?.answer_id !== current.answer_id) return;
+        const message =
+          err instanceof ApiError && err.status === 409
+            ? "Nguồn chính sách vừa bị thu hồi (HTTP 409)."
+            : "Không thể xác minh trạng thái nguồn hiện tại.";
         setDrawerPassageId(null);
         setDrawerHighlightText(null);
         setAnswer((prev) =>
@@ -330,70 +361,21 @@ export default function ChatWorkspacePage() {
                 missing_facts: [],
                 uncertainty_note: null,
                 o1_record: null,
-                hold_reason: reason,
+                hold_reason: message,
               }
             : prev
         );
-        setErrorMessage(
-          "Nguồn chính sách hoặc quyền truy cập vừa thay đổi. Không sử dụng hướng dẫn cũ; vui lòng tra cứu lại."
-        );
-        showToast({
-          tone: "warning",
-          message: "Nguồn chính sách liên quan đã thay đổi — kết quả được đánh dấu hết hiệu lực.",
-        });
+        setErrorMessage(`${message} Tạm ngưng sử dụng hướng dẫn cũ và tra cứu lại.`);
       }
-    } catch (err) {
-      if (answerRef.current?.answer_id !== current.answer_id) return;
-      const message =
-        err instanceof ApiError && err.status === 409
-          ? "Nguồn chính sách vừa bị thu hồi (HTTP 409)."
-          : "Không thể xác minh trạng thái nguồn hiện tại.";
-      setDrawerPassageId(null);
-      setDrawerHighlightText(null);
-      setAnswer((prev) =>
-        prev && prev.answer_id === current.answer_id
-          ? {
-              ...prev,
-              status: "stale",
-              guidance_text: STALE_GUIDANCE_MESSAGE,
-              citations: [],
-              verbatim_quotes: [],
-              critical_fields: [],
-              critical_field_cap_warning: null,
-              missing_facts: [],
-              uncertainty_note: null,
-              o1_record: null,
-              hold_reason: message,
-            }
-          : prev
-      );
-      setErrorMessage(`${message} Tạm ngưng sử dụng hướng dẫn cũ và tra cứu lại.`);
-    }
-  }, [showToast]);
+    },
+    [showToast]
+  );
 
-  useEffect(() => {
-    if (pollRef.current) clearInterval(pollRef.current);
-    if (answer && answer.status !== "stale" && answer.citations.length > 0) {
-      pollRef.current = setInterval(() => {
-        void checkCitedPassagesStillValid();
-      }, STALE_POLL_INTERVAL_MS);
-    }
-    const onFocus = () => {
-      void checkCitedPassagesStillValid();
-    };
-    const onVisibilityChange = () => {
-      if (document.visibilityState === "visible") {
-        void checkCitedPassagesStillValid();
-      }
-    };
-    window.addEventListener("focus", onFocus);
-    document.addEventListener("visibilitychange", onVisibilityChange);
-    return () => {
-      if (pollRef.current) clearInterval(pollRef.current);
-      window.removeEventListener("focus", onFocus);
-      document.removeEventListener("visibilitychange", onVisibilityChange);
-    };
-  }, [answer, checkCitedPassagesStillValid]);
+  useActiveViewGuard({
+    enabled: Boolean(answer && answer.status !== "stale" && answer.citations.length > 0),
+    onRevalidate: checkCitedPassagesStillValid,
+    resetKey: answer?.answer_id ?? null,
+  });
 
   const runQuery = useCallback(
     async (mode: "ask" | "follow_up" | "regenerate") => {
@@ -588,10 +570,6 @@ export default function ChatWorkspacePage() {
     queryBusyRef.current = false;
     referralBusyRef.current = false;
     setReferralSubmitting(false);
-    if (pollRef.current) {
-      clearInterval(pollRef.current);
-      pollRef.current = null;
-    }
     setLoading(false);
     setLoadingStep(0);
     answerRef.current = null;

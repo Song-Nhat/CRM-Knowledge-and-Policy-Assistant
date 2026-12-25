@@ -78,7 +78,7 @@ backend/src/modules/retrieval/service.py           |  34 ++++-
 backend/src/modules/selection/service.py           |  16 ++-
 backend/src/modules/selection/o1_context.py       | 168 ++++++++++++++++++++++
 backend/tests/test_selection_optimization_and_o1.py | 440 +++++++++++++++++++++++++++++++++++++++
-docs/work-packages/ckpa-78-toi-uu-selection-hold-va-kiem-thu-o1-report.md | Báo cáo nghiệm thu
+docs/archive/g1-g2/ckpa-78-toi-uu-selection-hold-va-kiem-thu-o1-report.md | Báo cáo nghiệm thu
 ```
 
 ---
