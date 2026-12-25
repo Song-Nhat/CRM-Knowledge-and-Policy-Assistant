@@ -30,6 +30,7 @@ try {
       path.join(frontendRoot, "src", "lib", "format.ts"),
       path.join(frontendRoot, "src", "lib", "api.ts"),
       path.join(frontendRoot, "src", "lib", "latestLoader.ts"),
+      path.join(frontendRoot, "src", "hooks", "useEffortTimer.ts"),
     ],
     {
       cwd: frontendRoot,
@@ -40,12 +41,17 @@ try {
     process.exit(compile.status ?? 1);
   }
 
+  const nodeModulesPath = path.join(frontendRoot, "node_modules");
+  const nodePath = process.env.NODE_PATH
+    ? `${nodeModulesPath}${path.delimiter}${process.env.NODE_PATH}`
+    : nodeModulesPath;
+
   const run = spawnSync(
     process.execPath,
     ["--test", path.join(__dirname, "format-and-api.test.mjs")],
     {
       cwd: frontendRoot,
-      env: { ...process.env, CKPA_UNIT_DIST: tmpDir },
+      env: { ...process.env, CKPA_UNIT_DIST: tmpDir, NODE_PATH: nodePath },
       stdio: "inherit",
     }
   );

@@ -1,7 +1,14 @@
 /**
  * Shared Vietnamese formatting, lifecycle metadata, scope labels, PII guard, and internal summary builder.
  */
-import type { AnswerPackage, PolicyLifecycleStatus, StatusTone } from "../types/answer";
+import type {
+  AnswerPackage,
+  CriticalFieldItem,
+  PilotEffortOutcome,
+  PolicyFamily,
+  PolicyLifecycleStatus,
+  StatusTone,
+} from "../types/answer";
 
 export type IsoDateString = `${number}${number}${number}${number}-${number}${number}-${number}${number}`;
 
@@ -100,6 +107,36 @@ export const LIFECYCLE_STATUS_META: Record<PolicyLifecycleStatus, LifecycleStatu
   feedback_candidate: { label: "Chờ rà soát phản hồi", shortLabel: "Chờ rà soát", tone: "warn" },
 };
 
+/** Vietnamese labels for the 3 SongNhat policy families. */
+export const POLICY_FAMILY_LABELS_VI: Record<PolicyFamily, string> = {
+  commercial_quoting_approval: "Báo giá & Phê duyệt thương mại",
+  customer_info_handling: "Quản lý thông tin khách hàng",
+  service_warranty_routing: "Dịch vụ & Điều phối bảo hành",
+};
+
+/** Vietnamese labels for standard owner / governance role identifiers. */
+export const OWNER_ROLE_LABELS_VI: Record<string, string> = {
+  policy_owner: "Chủ sở hữu chính sách",
+  steward: "Quản trị tri thức (Steward)",
+  knowledge_steward: "Quản trị tri thức (Steward)",
+  administrator: "Quản trị viên hệ thống",
+  privacy_security_owner: "Phụ trách Bảo mật & Dữ liệu",
+};
+
+/** Resolve a human-readable Vietnamese label for a policy/referral owner role. */
+export function formatOwnerRoleVi(owner: string): string {
+  const key = owner.trim();
+  return normalizeVi(OWNER_ROLE_LABELS_VI[owner] ?? OWNER_ROLE_LABELS_VI[key] ?? owner);
+}
+
+/** Vietnamese labels for the 4 canonical Pilot effort outcomes. */
+export const EFFORT_OUTCOME_LABELS_VI: Record<PilotEffortOutcome, string> = {
+  resolved: "Giải quyết được",
+  needs_referral: "Cần chuyển Referral",
+  manual_lookup_needed: "Phải tra tay thêm",
+  unused_or_abandoned: "Chưa sử dụng",
+};
+
 /** Vietnamese labels for the 6 policy scope dimensions. */
 export const SCOPE_DIMENSION_LABELS_VI: Record<string, string> = {
   company: "Công ty",
@@ -111,7 +148,7 @@ export const SCOPE_DIMENSION_LABELS_VI: Record<string, string> = {
 };
 
 /** Vietnamese labels for standard scope option values. */
-export const SCOPE_VALUE_LABELS_VI: Record<string, string> = {
+const SCOPE_VALUE_LABELS_VI: Record<string, string> = {
   all: "Tất cả",
   unspecified: "Chưa chỉ định",
   SN: "SongNhat",
@@ -163,7 +200,7 @@ export const SCOPE_VALUE_LABELS_VI: Record<string, string> = {
 };
 
 /** Combined lookup map for both 6-dimension scope keys and common option values. */
-export const SCOPE_LABELS_VI: Record<string, string> = {
+const SCOPE_LABELS_VI: Record<string, string> = {
   ...SCOPE_DIMENSION_LABELS_VI,
   ...SCOPE_VALUE_LABELS_VI,
 };
@@ -172,6 +209,79 @@ export const SCOPE_LABELS_VI: Record<string, string> = {
 export function formatScopeValueVi(value: string): string {
   const trimmed = value.trim();
   return SCOPE_LABELS_VI[trimmed] ?? SCOPE_LABELS_VI[trimmed.toLowerCase()] ?? trimmed;
+}
+
+export interface ScopePair {
+  key: string;
+  value: string;
+  label: string;
+  valueLabel: string;
+}
+
+/** Split semicolon-delimited `key=value` or `key:value` scope pairs with Vietnamese labels. */
+export function parseScopePairs(scope?: string | null): ScopePair[] {
+  if (!scope) return [];
+  const pairs: ScopePair[] = [];
+  for (const rawPart of normalizeVi(scope).split(";")) {
+    const part = rawPart.trim();
+    if (!part) continue;
+    const eqIdx = part.indexOf("=");
+    const colonIdx = part.indexOf(":");
+    const sepIdx =
+      eqIdx >= 0 && colonIdx >= 0 ? Math.min(eqIdx, colonIdx) : Math.max(eqIdx, colonIdx);
+    if (sepIdx <= 0) continue;
+    const rawKey = part.slice(0, sepIdx).trim().toLowerCase();
+    const key = rawKey === "customer_group" ? "customer_category" : rawKey;
+    const value = part.slice(sepIdx + 1).trim();
+    if (!key || !value) continue;
+    pairs.push({
+      key,
+      value,
+      label: SCOPE_DIMENSION_LABELS_VI[key] ?? key,
+      valueLabel: formatScopeValueVi(value),
+    });
+  }
+  return pairs;
+}
+
+/** Format a deterministic critical field value with case-insensitive single-suffix deduplication. */
+export function formatCriticalFieldValue(
+  cf: Pick<CriticalFieldItem, "operator" | "value" | "unit" | "currency">
+): string {
+  const operator = normalizeVi(cf.operator ?? "").trim();
+  const value = normalizeVi(cf.value ?? "").trim();
+  const unit = normalizeVi(cf.unit ?? "").trim();
+  const currency = normalizeVi(cf.currency ?? "").trim();
+
+  const dedupedSuffixes: string[] = [];
+  for (const candidate of [unit, currency]) {
+    if (!candidate) continue;
+    const lower = candidate.toLocaleLowerCase("vi-VN");
+    const existingIdx = dedupedSuffixes.findIndex(
+      (item) => item.toLocaleLowerCase("vi-VN") === lower
+    );
+    if (existingIdx >= 0) {
+      if (
+        candidate === candidate.toLocaleUpperCase("vi-VN") &&
+        dedupedSuffixes[existingIdx] !== dedupedSuffixes[existingIdx].toLocaleUpperCase("vi-VN")
+      ) {
+        dedupedSuffixes[existingIdx] = candidate;
+      }
+      continue;
+    }
+    dedupedSuffixes.push(candidate);
+  }
+
+  const valueLower = value.toLocaleLowerCase("vi-VN");
+  const finalSuffixes = dedupedSuffixes.filter((suffix) => {
+    if (suffix === "%" && value.endsWith("%")) {
+      return false;
+    }
+    const suffixLower = suffix.toLocaleLowerCase("vi-VN");
+    return valueLower !== suffixLower && !valueLower.endsWith(` ${suffixLower}`);
+  });
+
+  return [operator, value, ...finalSuffixes].filter(Boolean).join(" ") || "—";
 }
 
 // Aligned with backend/src/shared/pii_guard.py (VN mobile, landlines 024/028, email, 9/12-digit IDs).
@@ -210,13 +320,9 @@ export function buildInternalCopyText(pkg: AnswerPackage): string {
   if (pkg.critical_fields.length > 0) {
     lines.push("", "Thông số trọng yếu:");
     for (const cf of pkg.critical_fields) {
-      const unitParts =
-        cf.unit && cf.currency && cf.unit !== cf.currency
-          ? [cf.unit, cf.currency]
-          : [cf.unit ?? cf.currency ?? ""];
-      const valueText = [cf.operator, cf.value, ...unitParts].filter(Boolean).join(" ");
+      const valueText = formatCriticalFieldValue(cf);
       const parts = [
-        `${normalizeVi(cf.field_name)}: ${normalizeVi(valueText)}`,
+        `${normalizeVi(cf.field_name)}: ${valueText}`,
         `Duyệt: ${normalizeVi(cf.approval_role)}`,
       ];
       if (cf.time_limit) {
