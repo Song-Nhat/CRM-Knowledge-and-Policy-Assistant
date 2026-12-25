@@ -2568,3 +2568,293 @@ test("Slice 3: Mobile 390x844 responsive geometry and modal EvidenceDrawer", asy
   await expect(drawer).toBeHidden();
   await expect(clauseTrigger).toBeFocused();
 });
+
+test("Slice 4: AppShell Ctrl+K CommandPalette (INV-06 zero history, RBAC gating, layered Esc focus return) and /admin/users nav hygiene", async ({
+  page,
+}) => {
+  await seedAuthSession(page, {
+    ...MOCK_USER_PROFILE,
+    user_id: "p4-tra-my",
+    email: "tra.my@songnhat.vn",
+    roles: ["reader"],
+    allowed_audiences: ["reader", "sales"],
+  });
+
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await page.goto("/");
+
+  await expect(page.getByTestId("home-card-chat")).toBeVisible();
+  await expect(page.getByTestId("home-card-admin")).toHaveCount(0);
+
+  const paletteTrigger = page.getByTestId("command-palette-trigger");
+  await expect(paletteTrigger).toBeVisible();
+
+  const expectedReaderCommands = [
+    "Tổng quan",
+    "Tra cứu chính sách",
+    "Kho nguồn & Phiên bản",
+    "Chuyển xử lý & Phản hồi",
+    "Tài liệu dự phòng",
+    "Chiết khấu 12% B2B",
+    "Đổi mới lỗi 7 ngày",
+    "Xuất dữ liệu KH",
+    "Ngoại lệ báo giá VIP",
+  ];
+
+  // Ctrl+K opens CommandPalette with RBAC-filtered static commands only (0 user history per INV-06)
+  await page.keyboard.press("Control+k");
+  const palette = page.getByTestId("command-palette");
+  await expect(palette).toBeVisible();
+  await expect(palette.getByRole("option")).toHaveText(expectedReaderCommands);
+  await expect(palette).not.toContainText("Quản trị & Thu hồi");
+  await expect(palette).not.toContainText("Tài khoản & Quyền");
+
+  await page.keyboard.press("Escape");
+  await expect(palette).toBeHidden();
+
+  // Layered Escape: closing CommandPalette returns focus to trigger while keeping fallback banner open
+  await page.getByRole("button", { name: "Tài liệu dự phòng" }).click();
+  await expect(page.getByText("Tài liệu dự phòng thủ công:")).toBeVisible();
+
+  await paletteTrigger.click();
+  await expect(palette).toBeVisible();
+
+  await page.keyboard.press("Escape");
+  await expect(palette).toBeHidden();
+  await expect(paletteTrigger).toBeFocused();
+  await expect(page.getByText("Tài liệu dự phòng thủ công:")).toBeVisible();
+
+  // Dismiss fallback banner cleanly before navigating via CommandPalette
+  await page.getByRole("button", { name: "Đóng", exact: true }).click();
+  await expect(page.getByText("Tài liệu dự phòng thủ công:")).toBeHidden();
+
+  // Sample prompt from / navigates to /chat, prefills textarea, strips ?q= from URL, and focuses textarea
+  await paletteTrigger.click();
+  await expect(palette).toBeVisible();
+  await palette.getByRole("option", { name: "Chiết khấu 12% B2B" }).click();
+  await expect(palette).toBeHidden();
+
+  await expect(page).toHaveURL(/\/chat$/);
+  const questionInput = page.locator("form textarea").first();
+  await expect(questionInput).toHaveValue("Báo giá chiết khấu 12% cho khách B2B cần ai duyệt?");
+  await expect(questionInput).toBeFocused();
+
+  // INV-06: submitting a custom query never persists user query history into CommandPalette or storage
+  const customMarker = "INV06-CUSTOM-QUERY-NEVER-PERSIST";
+  await questionInput.fill(`Kiểm tra chính sách chiết khấu ${customMarker}`);
+  await page.getByRole("button", { name: "Tra cứu chính sách" }).click();
+  await expect(page.getByTestId("answer-status-badge")).toHaveText("Đã trả lời");
+
+  await page.keyboard.press("Control+k");
+  await expect(palette).toBeVisible();
+  await expect(palette.getByRole("option")).toHaveText(expectedReaderCommands);
+  await expect(palette).not.toContainText(customMarker);
+  const hasPersistedQuery = await page.evaluate((marker) => {
+    const localDump = Object.entries(window.localStorage)
+      .map(([k, v]) => `${k}:${v}`)
+      .join("\n");
+    const sessionDump = Object.entries(window.sessionStorage)
+      .map(([k, v]) => `${k}:${v}`)
+      .join("\n");
+    return localDump.includes(marker) || sessionDump.includes(marker);
+  }, customMarker);
+  expect(hasPersistedQuery).toBe(false);
+  await page.keyboard.press("Escape");
+  await expect(palette).toBeHidden();
+
+  // /admin/users nav hygiene as administrator: exact selection & SVG icon without selecting /admin
+  await page.route("**/api/v1/identity/users**", async (route) => {
+    if (route.request().method() === "GET") {
+      return route.fulfill({
+        json: { items: [], total: 0, active_count: 0, max_named_users: 20 },
+      });
+    }
+    return route.fallback();
+  });
+  await seedAuthSession(page, MOCK_USER_PROFILE);
+  await page.goto("/admin/users");
+
+  const sidebar = page.getByLabel("Điều hướng chính");
+  const usersNavLink = sidebar.getByRole("link", { name: "Tài khoản & Quyền" });
+  const adminNavLink = sidebar.getByRole("link", { name: "Quản trị" });
+  await expect(usersNavLink).toBeVisible();
+  await expect(adminNavLink).toBeVisible();
+  expect(await usersNavLink.locator("svg").count()).toBeGreaterThanOrEqual(1);
+  await expect(usersNavLink).toHaveAttribute("aria-current", "page");
+  await expect(adminNavLink).not.toHaveAttribute("aria-current", "page");
+
+  await page.keyboard.press("Control+k");
+  await expect(palette).toBeVisible();
+  await expect(palette.getByRole("option", { name: "Quản trị & Thu hồi" })).toBeVisible();
+  await expect(palette.getByRole("option", { name: "Tài khoản & Quyền" })).toBeVisible();
+});
+
+test("Slice 4: /login SEC 01 zero password fields, 5 CCU notice, zero pre-login emergency poll, deduplicated alert, and collapsible dev accounts", async ({
+  page,
+}) => {
+  const emergencyRequests: string[] = [];
+  const devUserRequests: string[] = [];
+  page.on("request", (req) => {
+    if (req.url().includes("/api/v1/admin/emergency-disable")) {
+      emergencyRequests.push(req.url());
+    }
+    if (req.url().includes("/api/v1/identity/dev-users")) {
+      devUserRequests.push(req.url());
+    }
+  });
+
+  await page.route("**/api/v1/identity/token", async (route) => {
+    await route.fulfill({
+      status: 401,
+      json: { detail: "Mã xác thực SSO không hợp lệ hoặc đã hết hạn." },
+    });
+  });
+
+  await page.goto("/login");
+  await expect(page.getByRole("heading", { name: "Đăng nhập SongNhat CKPA" })).toBeVisible();
+  await expect(page.locator('input[type="password"]')).toHaveCount(0);
+  await expect(page.getByText(/5\s*phiên/)).toBeVisible();
+  await page.keyboard.press("Control+k");
+  await expect(page.getByTestId("command-palette")).toHaveCount(0);
+  // Scope to main landmark to exclude Next.js's built-in root <next-route-announcer role="alert">
+  const loginAlerts = page.getByRole("main").getByRole("alert");
+  await expect(loginAlerts).toHaveCount(0);
+
+  const devCollapsible = page.getByTestId("dev-accounts-collapsible");
+  if ((await devCollapsible.count()) > 0) {
+    const devTrigger = devCollapsible.getByRole("button", {
+      name: /Tài khoản thử nghiệm môi trường phát triển/,
+    });
+    await expect(devTrigger).toHaveAttribute("aria-expanded", "false");
+    await expect(
+      devCollapsible.getByRole("button", { name: "reader (Nhân viên tra cứu)" })
+    ).toBeHidden();
+    await devTrigger.click();
+    await expect(devTrigger).toHaveAttribute("aria-expanded", "true");
+    await expect(
+      devCollapsible.getByRole("button", { name: "reader (Nhân viên tra cứu)" })
+    ).toBeVisible();
+    await expect(devCollapsible.getByRole("button", { name: /Phạm Trà My/ })).toBeVisible();
+  } else {
+    // Production build with NEXT_PUBLIC_ENABLE_DEV_LOGIN unset must hide dev quick-login controls
+    await expect(
+      page.getByRole("button", { name: "reader (Nhân viên tra cứu)" })
+    ).toHaveCount(0);
+    expect(devUserRequests).toEqual([]);
+  }
+
+  // Boundary (<16 disabled) + invalid >=16 token returning 401 renders exactly 1 [role="alert"]
+  const tokenInput = page.getByLabel("Mã xác thực SSO / OIDC");
+  const submitButton = page.getByRole("button", { name: "Đăng nhập" });
+  await expect(tokenInput).toHaveAttribute("type", "text");
+  await tokenInput.fill("short-token-123");
+  await expect(submitButton).toBeDisabled();
+
+  await tokenInput.fill("sso:songnhat:invalid-token-401");
+  await expect(submitButton).toBeEnabled();
+  await submitButton.click();
+
+  await expect(loginAlerts).toHaveCount(1);
+  await expect(loginAlerts.first()).toContainText("Xác thực không thành công");
+  await expect(loginAlerts.first()).toContainText("Mã xác thực SSO không hợp lệ hoặc đã hết hạn.");
+  expect(emergencyRequests).toEqual([]);
+});
+
+test("Slice 4: EffortBar leaf 1Hz live clock ticks and NumberInput rework validation (0-120)", async ({
+  page,
+}) => {
+  await seedAuthSession(page);
+  await page.goto("/chat");
+
+  await page.getByRole("button", { name: "Chiết khấu 12% B2B" }).click();
+  await page.getByRole("button", { name: "Tra cứu chính sách" }).click();
+  await expect(page.getByTestId("answer-status-badge")).toHaveText("Đã trả lời");
+
+  const effortBar = page.getByTestId("effort-bar");
+  await expect(effortBar).toBeVisible();
+
+  // Leaf 1Hz clock readout ticks live with tabular-nums
+  const clockCode = effortBar.locator("code").first();
+  await expect(clockCode).toContainText(/Đang tính giờ ca tra cứu · \d{2}:\d{2}/);
+  const clockFontVariantNumeric = await clockCode.evaluate(
+    (el) => getComputedStyle(el).fontVariantNumeric
+  );
+  expect(clockFontVariantNumeric).toContain("tabular-nums");
+
+  const parseMmSs = (text: string): number => {
+    const match = text.match(/(\d{2}):(\d{2})/);
+    expect(match).not.toBeNull();
+    return Number(match![1]) * 60 + Number(match![2]);
+  };
+
+  const initialClockText = (await clockCode.textContent()) ?? "";
+  const initialSeconds = parseMmSs(initialClockText);
+
+  await expect(clockCode).not.toHaveText(initialClockText, { timeout: 3500 });
+  const tickedClockText = (await clockCode.textContent()) ?? "";
+  expect(parseMmSs(tickedClockText)).toBeGreaterThan(initialSeconds);
+
+  // NumberInput boundary validation: 150 -> single alert + all 4 outcome buttons disabled; 5 -> 300s payload
+  await effortBar.getByRole("button", { name: "Thêm thời gian tra tay / ghi chú" }).click();
+  const reworkInput = effortBar.getByRole("spinbutton", { name: "Phút tra tay thêm (0–120)" });
+  await expect(reworkInput).toBeVisible();
+
+  const activeEffortAlerts = effortBar.getByRole("alert").filter({ hasText: /\S/ });
+  const resolvedButton = effortBar.getByRole("button", { name: "Giải quyết được" });
+
+  await reworkInput.fill("150");
+  await expect(effortBar.getByTestId("effort-rework-error")).toBeVisible();
+  await expect(activeEffortAlerts).toHaveCount(1);
+  await expect(resolvedButton).toBeDisabled();
+  await expect(effortBar.getByRole("button", { name: "Cần chuyển Referral" })).toBeDisabled();
+  await expect(effortBar.getByRole("button", { name: "Phải tra tay thêm" })).toBeDisabled();
+  await expect(effortBar.getByRole("button", { name: "Chưa sử dụng" })).toBeDisabled();
+
+  // vi-VN thousands grouping ("1.500") flags invalid until blur clamps to 120
+  await reworkInput.fill("1.500");
+  await expect(effortBar.getByTestId("effort-rework-error")).toBeVisible();
+  await expect(resolvedButton).toBeDisabled();
+  await reworkInput.blur();
+  await expect(reworkInput).toHaveValue("120");
+  await expect(effortBar.getByTestId("effort-rework-error")).toHaveCount(0);
+  await expect(resolvedButton).toBeEnabled();
+
+  // Commit 0, fill "-5", press ArrowDown -> clears invalid draft without false lockout
+  await reworkInput.fill("0");
+  await reworkInput.blur();
+  await expect(reworkInput).toHaveValue("0");
+  await reworkInput.fill("-5");
+  await expect(effortBar.getByTestId("effort-rework-error")).toBeVisible();
+  await expect(resolvedButton).toBeDisabled();
+  await reworkInput.press("ArrowDown");
+  await expect(effortBar.getByTestId("effort-rework-error")).toHaveCount(0);
+  await expect(resolvedButton).toBeEnabled();
+
+  // Unreadable "abc" + blur -> error banner uses role="note" with strictly 1 [role="alert"] in effort-bar
+  await reworkInput.fill("abc");
+  await reworkInput.blur();
+  await expect(effortBar.getByTestId("effort-rework-error")).toBeVisible();
+  await expect(effortBar.getByTestId("effort-rework-error")).toHaveAttribute("role", "note");
+  await expect(effortBar.locator('[role="alert"]')).toHaveCount(1);
+  await expect(resolvedButton).toBeDisabled();
+
+  await reworkInput.fill("5");
+  await expect(effortBar.getByTestId("effort-rework-error")).toHaveCount(0);
+  await expect(activeEffortAlerts).toHaveCount(0);
+  await expect(resolvedButton).toBeEnabled();
+
+  const effortReqPromise = page.waitForRequest(
+    (req) => req.method() === "POST" && req.url().includes("/api/v1/audit/effort-logs")
+  );
+  await resolvedButton.click();
+  const effortReq = await effortReqPromise;
+  const effortBody = effortReq.postDataJSON() as PilotEffortCreateRequest;
+  expect(effortBody).toMatchObject({
+    task_id: MOCK_ANSWER_PACKAGE.task_id,
+    answer_package_id: MOCK_ANSWER_PACKAGE.answer_id,
+    outcome: "resolved",
+    manual_rework_seconds: 300,
+  });
+  expect(effortBody.verify_seconds).toBeGreaterThanOrEqual(1);
+  await expect(page.getByTestId("effort-bar-saved")).toBeVisible();
+});

@@ -213,10 +213,9 @@ function detectPolicyFamily(pkg: AnswerPackage): PolicyFamily {
 export default function ChatWorkspacePage() {
   const { showToast } = useToast();
   const {
+    store: effortStore,
     taskId: effortTaskId,
     phase: effortPhase,
-    lookupSeconds,
-    verifySeconds,
     startLookup,
     markAnswerArrived,
     markLogged,
@@ -272,6 +271,37 @@ export default function ChatWorkspacePage() {
   useEffect(() => {
     answerRef.current = answer;
   }, [answer]);
+
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const url = new URL(window.location.href);
+    const initialQuery = url.searchParams.get("q")?.trim();
+    if (initialQuery) {
+      setQuestion(initialQuery.slice(0, 2000));
+      setErrorMessage(null);
+      url.searchParams.delete("q");
+      window.history.replaceState(
+        window.history.state,
+        "",
+        `${url.pathname}${url.search}${url.hash}`
+      );
+      window.requestAnimationFrame(() => {
+        textareaRef.current?.focus();
+      });
+    }
+
+    const handlePrefillEvent = (event: Event) => {
+      const detail = (event as CustomEvent<unknown>).detail;
+      if (typeof detail !== "string" || !detail.trim()) return;
+      setQuestion(detail.trim().slice(0, 2000));
+      setErrorMessage(null);
+      window.requestAnimationFrame(() => {
+        textareaRef.current?.focus();
+      });
+    };
+    window.addEventListener("ckpa-chat-prefill", handlePrefillEvent);
+    return () => window.removeEventListener("ckpa-chat-prefill", handlePrefillEvent);
+  }, []);
 
   useEffect(() => {
     let cancelled = false;
@@ -1037,8 +1067,7 @@ export default function ChatWorkspacePage() {
                 <EffortBar
                   taskId={answer.task_id || effortTaskId || ""}
                   answerPackageId={answer.answer_id}
-                  lookupSeconds={lookupSeconds}
-                  verifySeconds={verifySeconds}
+                  timerStore={effortStore}
                   logged={effortPhase === "logged"}
                   isStale={answer.status === "stale"}
                   onBeforeSubmit={flushAndReadSeconds}
