@@ -2,12 +2,15 @@
 
 import { Badge } from "@astryxdesign/core/Badge";
 import { Icon } from "@astryxdesign/core/Icon";
+import { Tooltip } from "@astryxdesign/core/Tooltip";
 import type { StatusTone } from "../../types/answer";
 
 export type { StatusTone };
 
+export type StatusBadgeTone = StatusTone | "urgent";
+
 export interface StatusBadgeProps {
-  tone: StatusTone;
+  tone: StatusBadgeTone;
   label: string;
   dot?: boolean;
   title?: string;
@@ -17,6 +20,7 @@ export interface StatusBadgeProps {
 const TONE_TO_VARIANT = {
   ok: "success",
   warn: "warning",
+  urgent: "orange",
   err: "error",
   crit: "info",
   neutral: "neutral",
@@ -25,6 +29,7 @@ const TONE_TO_VARIANT = {
 const TONE_TO_ICON = {
   ok: "success",
   warn: "warning",
+  urgent: "warning",
   err: "error",
   crit: "info",
   neutral: null,
@@ -39,15 +44,20 @@ export function StatusBadge({
   "data-testid": testId,
 }: StatusBadgeProps) {
   const iconName = dot ? TONE_TO_ICON[tone] : null;
-  return (
+  const hasTooltip = Boolean(title && title.trim().length > 0);
+  const badge = (
     <Badge
       variant={TONE_TO_VARIANT[tone]}
-      label={label}
+      label={hasTooltip ? <span>{label}</span> : label}
       icon={iconName ? <Icon icon={iconName} size="xsm" /> : undefined}
-      aria-description={title}
+      tabIndex={hasTooltip ? 0 : undefined}
       data-testid={testId}
     />
   );
-}
 
-export default StatusBadge;
+  if (hasTooltip) {
+    return <Tooltip content={title}>{badge}</Tooltip>;
+  }
+
+  return badge;
+}

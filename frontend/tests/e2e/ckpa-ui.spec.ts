@@ -1323,7 +1323,7 @@ test("Hardening: keyboard dropzone clear, withdrawn snippet fail-closed, and ind
 
   await dropCsv();
   const clearCsvBtn = page.getByRole("button", {
-    name: /Clear Tệp dữ liệu CSV|Bỏ chọn tệp dữ liệu CSV/i,
+    name: /Xóa Tệp dữ liệu CSV|Bỏ chọn tệp dữ liệu CSV/i,
   });
   await clearCsvBtn.focus();
   await page.keyboard.press("Enter");
@@ -2045,4 +2045,91 @@ test("OPS 08 Admin Handover ZIP v2.0 downloads /api/v1/audit/export-open/bundle 
       .filter({ hasText: "Đã xuất gói bàn giao ZIP v2.0 (ckpa-open-exit-bundle.zip)." })
       .first()
   ).toBeVisible();
+});
+
+test("Slice 1: vi-VN Astryx labels, ConfirmDialog Cancel autofocus + reset, and StatusBadge keyboard Tooltip", async ({
+  page,
+}) => {
+  await page.route("**/api/v1/identity/users**", async (route) => {
+    const req = route.request();
+    const url = new URL(req.url());
+    if (req.method() === "GET" && url.pathname.endsWith("/api/v1/identity/users")) {
+      return route.fulfill({
+        json: {
+          items: [
+            {
+              user_id: "p4-tra-my",
+              email: "tra.my@songnhat.vn",
+              full_name: "Phạm Trà My",
+              company: "SN",
+              branch: "HCM",
+              department: "sales",
+              is_active: true,
+              roles: ["reader"],
+              allowed_audiences: ["reader", "sales"],
+            },
+          ],
+          total: 1,
+          active_count: 1,
+          max_named_users: 20,
+        },
+      });
+    }
+    return route.fallback();
+  });
+
+  await seedAuthSession(page, MOCK_USER_PROFILE);
+  await page.goto("/admin/users");
+
+  // (a) 2-step ConfirmDialog: Cancel autofocus, Vietnamese Close ARIA label, Step 1 unchecked + Esc reset
+  const deactivateBtn = page
+    .getByTestId("user-row-p4-tra-my")
+    .getByRole("button", { name: "Vô hiệu hóa" });
+  await deactivateBtn.click();
+
+  const dialog = page.getByRole("dialog", { name: /Vô hiệu hóa tài khoản p4-tra-my/ });
+  await expect(dialog).toBeVisible();
+
+  const cancelBtn = dialog.getByRole("button", { name: "Hủy", exact: true });
+  await expect(cancelBtn).toHaveAttribute("data-autofocus", "");
+  await expect(cancelBtn).toBeFocused();
+
+  await expect(dialog.getByRole("button", { name: "Đóng", exact: true })).toBeVisible();
+  await expect(dialog.getByRole("button", { name: /^(Close|Dismiss)$/i })).toHaveCount(0);
+  await expect(dialog.locator('[aria-label="Close"], [aria-label="Dismiss"]')).toHaveCount(0);
+
+  const step1Checkbox = dialog.getByRole("checkbox");
+  await expect(step1Checkbox).not.toBeChecked();
+  await step1Checkbox.check();
+  await expect(step1Checkbox).toBeChecked();
+
+  await page.keyboard.press("Escape");
+  await expect(dialog).toBeHidden();
+  await expect(deactivateBtn).toBeFocused();
+
+  await deactivateBtn.click();
+  await expect(dialog).toBeVisible();
+  await expect(dialog.getByRole("checkbox")).not.toBeChecked();
+  await expect(dialog.getByRole("button", { name: "Hủy", exact: true })).toBeFocused();
+  await page.keyboard.press("Escape");
+  await expect(dialog).toBeHidden();
+
+  // (b) StatusBadge with title on /evidence: tabindex="0", no native title attr, keyboard-focus Astryx Tooltip
+  await page.goto("/evidence");
+  const freshnessBadge = page
+    .locator('[tabindex="0"]')
+    .filter({ hasText: "Dữ liệu cập nhật 2 giờ trước" });
+  await expect(freshnessBadge).toBeVisible();
+  await expect(freshnessBadge).toHaveAttribute("tabindex", "0");
+  expect(await freshnessBadge.getAttribute("title")).toBeNull();
+  await expect(freshnessBadge.locator("[title]")).toHaveCount(0);
+
+  const backLink = page.getByRole("link", { name: "Quay lại Tra cứu" });
+  await backLink.focus();
+  await page.keyboard.press("Shift+Tab");
+  await expect(freshnessBadge).toBeFocused();
+
+  const tooltip = page.getByRole("tooltip");
+  await expect(tooltip).toBeVisible();
+  await expect(tooltip).toContainText("Lần nhập gần nhất: 03/12/2026 04:00 (VN)");
 });
