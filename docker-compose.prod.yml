@@ -42,6 +42,7 @@ services:
     volumes: !override
       - ./data:/app/data
       - ./prompts:/app/prompts:ro
+      - ${CKPA_MODELS_HOST_DIR:-./models_cache}:/opt/ckpa/models:ro
 
   worker:
     environment:
@@ -49,6 +50,7 @@ services:
     volumes: !override
       - ./data:/app/data
       - ./backend:/backend:ro
+      - ${CKPA_MODELS_HOST_DIR:-./models_cache}:/opt/ckpa/models:ro
 
   beat:
     environment:
@@ -64,11 +66,17 @@ services:
     ports: !reset []
 
   nginx:
+    environment:
+      NGINX_SERVER_NAME: ${NGINX_SERVER_NAME:-ckpa.songnhat.local}
+    command:
+      - /bin/sh
+      - -c
+      - "envsubst '$$NGINX_SERVER_NAME' < /etc/nginx/nginx.prod.conf.template > /etc/nginx/nginx.conf && exec nginx -g 'daemon off;'"
     ports: !override
       - "80:80"
       - "443:443"
     volumes: !override
-      - ./infra/nginx/nginx.prod.conf:/etc/nginx/nginx.conf:ro
+      - ./infra/nginx/nginx.prod.conf:/etc/nginx/nginx.prod.conf.template:ro
       - ${TLS_CERT_DIR:-./infra/nginx/certs}:/etc/nginx/certs:ro
     healthcheck:
       test: ["CMD-SHELL", "nc -z 127.0.0.1 443 || exit 1"]

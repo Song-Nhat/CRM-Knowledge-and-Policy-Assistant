@@ -573,6 +573,48 @@ async def run_postgres_restore_replay(
     return ledger, report
 
 
+def _extract_redis_db_index(redis_url: str) -> int:
+    parsed = urlsplit(redis_url.strip())
+    path_seg = parsed.path.lstrip("/").split("/", 1)[0].strip()
+    if not path_seg:
+        return 0
+    try:
+        return int(path_seg)
+    except ValueError as exc:
+        raise ValueError(f"Invalid Redis DB index in --redis-url: {path_seg!r}") from exc
+
+
+def _normalize_pg_target(dsn: str) -> tuple[str, int, str]:
+    parsed = urlsplit(dsn.strip())
+    host = (parsed.hostname or "localhost").lower()
+    port = int(parsed.port or 5432)
+    dbname = parsed.path.lstrip("/").strip()
+    return host, port, dbname
+
+
+def _validate_isolated_postgres_drill_targets(
+    *,
+    database_url: str,
+    redis_url: str,
+    allow_prod_target: bool,
+) -> None:
+    redis_db = _extract_redis_db_index(redis_url)
+    if allow_prod_target:
+        return
+    if redis_db == 0 or redis_url.strip() == (settings.REDIS_URL or "").strip():
+        raise ValueError(
+            "Refusing --mode postgres against Redis DB 0 / configured REDIS_URL without "
+            "--allow-prod-target. Use an isolated drill Redis DB (recommended: DB 14)."
+        )
+    if settings.DATABASE_URL and (
+        _normalize_pg_target(database_url) == _normalize_pg_target(settings.DATABASE_URL)
+    ):
+        raise ValueError(
+            "Refusing --mode postgres against configured DATABASE_URL without "
+            "--allow-prod-target. Use an isolated drill PostgreSQL database."
+        )
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="OPS 07 DR backup, restore, and fail-closed post-restore replay gate."
@@ -583,7 +625,12 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--backup-file", type=Path, default=None)
     parser.add_argument("--ledger-file", type=Path, default=None)
     parser.add_argument("--rpo-hours", type=float, default=0.0)
-    parser.add_argument("--redis-url", type=str, default=settings.REDIS_URL)
+    parser.add_argument("--redis-url", type=str, default=None)
+    parser.add_argument(
+        "--allow-prod-target",
+        action="store_true",
+        help="Explicitly authorize live production DB / Redis DB 0 target during real DR.",
+    )
     parser.add_argument("--json-out", type=Path, default=None)
     parser.add_argument("--md-out", type=Path, default=None)
     return parser
@@ -612,8 +659,13 @@ def main(argv: list[str] | None = None) -> int:
             ):
                 raise ValueError(
                     "--mode postgres requires --database-url, --backup-file, "
-                    "--ledger-file, and non-empty --redis-url."
+                    "--ledger-file, and explicit non-empty --redis-url."
                 )
+            _validate_isolated_postgres_drill_targets(
+                database_url=args.database_url,
+                redis_url=args.redis_url,
+                allow_prod_target=bool(args.allow_prod_target),
+            )
             _, report = asyncio.run(
                 run_postgres_restore_replay(
                     database_url=args.database_url,

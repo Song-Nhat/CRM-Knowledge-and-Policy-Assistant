@@ -16,7 +16,7 @@ Phù hợp cho kỹ sư Build (`S2`, `S3`, `S5`) debug nhanh Backend/Worker cụ
 
 | Mục tiêu | Windows ([dev.ps1](../dev.ps1)) | Linux/macOS ([Makefile](../Makefile)) | Diễn giải |
 |---|---|---|---|
-| Bật DB & Redis | `.\dev.ps1 dev-db` | `make dev-db` | Chạy `db` (`pgvector/pgvector:pg16`, auto-chạy [infra/db/init.sql](../infra/db/init.sql) bật `vector`, `uuid-ossp`, `unaccent`, `pg_trgm`) và `redis` (`redis:7-alpine`: `DB 0` cache/emergency/sessions, `DB 1` Celery broker, `DB 2` Celery result; khi chạy test live nên tách CSDL riêng như `ckpa_test_docker` và `REDIS_URL=redis://127.0.0.1:6379/15` để không đụng `ckpa_db` / `DB 0`). |
+| Bật DB & Redis | `.\dev.ps1 dev-db` | `make dev-db` | Chạy `db` (`pgvector/pgvector:pg16`, auto-chạy [infra/db/init.sql](../infra/db/init.sql) bật `vector`, `uuid-ossp`, `unaccent`, `pg_trgm`) và `redis` (`redis:7-alpine`: `DB 0` cache/emergency/sessions, `DB 1` Celery broker, `DB 2` Celery result, `DB 14` cô lập riêng cho diễn tập khôi phục DR `OPS 07`, `DB 15` cho test live để không đụng `ckpa_db` / `DB 0`). |
 | Migrate DB | `.\dev.ps1 migrate` | `make migrate` | Chạy `alembic upgrade head` trong `backend/` (`10` migrations tới `20261211_01`; tự seed `20` user mẫu khi bảng `users` trống). |
 | Bật Backend API | `.\dev.ps1 dev` | `cd backend && uvicorn src.main:app --reload --port 8000` | Chạy FastAPI dev server tại `http://localhost:8000` (Swagger `/docs`, `/health`). |
 | Kiểm tra Lint & CSV | `.\dev.ps1 lint`, `.\dev.ps1 check-csv` | `make lint`, `make check-csv` | Chạy `ruff check .`, `mypy src`, `compileall worker/src`, `npm run lint` (`Makefile`) và kiểm tra header `21`/`23` cột CSV UTF-8. |
@@ -183,10 +183,22 @@ flowchart TD
 
 ### 4.1 Quy trình Backup & Restore Replay (`OPS 07`, Gate `G2` & `G4`)
 1. **Sao lưu xoay vòng (`35` ngày — Phụ lục C):** Snapshot hằng ngày PostgreSQL 16 (dữ liệu + `pgvector` + bảng audit/lifecycle), cấu hình Redis và thư mục `./data` (templates, manifest, export).
-2. **Quy trình Khôi phục Bắt buộc có Replay (`RTO <= 4h` hỗ trợ, `RPO <= 24h`):**
+2. **Quy trình Khôi phục Bắt buộc có Replay (`RTO <= 4h` hỗ trợ, `RPO <= 24h`) & Cô lập Diễn tập (`PG16` + `Redis DB 14`):**
    - Khôi phục DB và `./data` lên môi trường sạch ở chế độ **khóa traffic người dùng** (*maintenance lock*).
+   - **Chốt chặn cô lập diễn tập (`G4-07`):** CLI [backend/scripts/ops07_backup_restore_replay.py](../backend/scripts/ops07_backup_restore_replay.py) ở chế độ `--mode postgres` **từ chối mặc định** việc nối vào `DATABASE_URL` hiện hành hoặc `Redis DB 0` (tránh ghi đè nhầm dữ liệu/cache Production khi diễn tập). Mọi lần diễn tập DR trên PostgreSQL 16 bắt buộc truyền tường minh cơ sở dữ liệu drill riêng (ví dụ `ckpa_ops07_drill`) và **`--redis-url` trỏ vào `Redis DB 14`** (chỉ khi khôi phục thảm họa thật trên Production mới truyền cờ `--allow-prod-target`):
+     ```powershell
+     python backend/scripts/ops07_backup_restore_replay.py `
+       --mode postgres `
+       --database-url "postgresql+asyncpg://ckpa:<DRILL_PASS>@127.0.0.1:5432/ckpa_ops07_drill" `
+       --redis-url "redis://:<REDIS_PASS>@127.0.0.1:6379/14" `
+       --backup-file ops/evidence/local-runs/ckpa_staging.dump `
+       --ledger-file ops/evidence/local-runs/protection_ledger.json `
+       --rpo-hours 1.0 `
+       --json-out ops/evidence/local-runs/ops07-pg16-db14-drill.json `
+       --md-out ops/evidence/local-runs/ops07-pg16-db14-drill.md
+     ```
    - **Bước Replay bắt buộc trước khi mở lại API:** Chạy lại danh sách sự kiện sau thời điểm snapshot từ nhật ký kiểm soát/ledger bảo toàn: (a) các lệnh xóa `tombstone` và lịch sử xóa Annex C, (b) các lệnh thu hồi chính sách `withdrawn`, và (c) trạng thái phân quyền `RBAC` / thu hồi tài khoản hiện hành.
-   - **Tiêu chí đậu:** `0%` chính sách đã thu hồi, dữ liệu đã xóa hoặc quyền đã tước bị "sống lại" (*resurrected*); xóa sạch cache Redis trước khi mở cổng Nginx.
+   - **Tiêu chí đậu:** `0%` chính sách đã thu hồi, dữ liệu đã xóa hoặc quyền đã tước bị "sống lại" (*resurrected*), `cache_epoch_bumped=True` trên Redis mục tiêu, và xóa sạch cache trước khi mở cổng Nginx.
 
 ### 4.2 Quy trình Open Exit Export (`OPS 08`, Gate `G4`)
 - Sử dụng endpoint `GET /api/v1/audit/export-open` (`OpenExportResponse`: `format="json"`, `schema_version="1.0"`, liệt kê `passages_utf8_csv`, `critical_fields_utf8_csv`, `policy_lifecycle_events`, `referrals_and_feedback_candidates` cùng `record_counts` đếm trực tiếp `passages`, `critical_fields`, `referrals` từ DB) và công cụ xuất định dạng mở (`JSON` / `UTF-8 CSV` / `Markdown`) xuất trọn bộ dữ liệu bàn giao không khóa vendor. *(Gói xuất đầy đủ dạng ZIP v2.0 `GET /api/v1/audit/export-open/bundle` và script kiểm chứng trung lập nằm trong gói hardening G4 đang hợp nhất.)*
