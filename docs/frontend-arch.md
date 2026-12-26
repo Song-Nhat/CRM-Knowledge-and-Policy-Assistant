@@ -1,6 +1,6 @@
 # Kiến trúc Frontend Web App (Next.js 15 App Router + React 19 + Astryx v0.7.22)
 
-> **Trạng thái:** Kiến trúc Đã Triển Khai (Implemented Web-App Architecture — Base Scope `M` + Gate G3 Pilot Effort + Astryx Design System)
+> **Trạng thái:** Kiến trúc Đã Triển Khai (Implemented Web-App Architecture — Base Scope `M` + Gate G3 Pilot Effort + Astryx Design System Option D v2 / `v1.0.0-rc`)
 > **Phạm vi áp dụng:** Ứng dụng Web nội bộ **SongNhat CRM Knowledge & Policy Assistant (CKPA)** (`frontend/`), phục vụ nhân viên tra cứu (`reader`), chủ sở hữu chính sách (`policy_owner`), điều phối tri thức (`steward`), xử lý chuyển tuyến (`referral_handler`), quản trị (`administrator`), quyền riêng tư & bảo mật (`privacy_security_owner`) và đánh giá độc lập (`independent_evaluator`) trong Base Scope (`M`).
 > **Tài liệu liên quan:** [02-architecture.md](./02-architecture.md), [03-database-and-contracts.md](./03-database-and-contracts.md), [frontend/package.json](../frontend/package.json).
 
@@ -29,18 +29,18 @@ Kiến trúc Web App sử dụng **Next.js 15 App Router + React 19 + TypeScript
 flowchart TB
     subgraph Browser ["Trình duyệt Nội bộ (Desktop 1280/1440 & Mobile 390)"]
         subgraph App ["1. Next.js 15 App Router (src/app/)"]
-            LAYOUT["layout.tsx: Be Vietnam Pro + IBM Plex Mono,\nAstryxProviders + theme-neutral + globals.css,\nToastProvider, AppShell"]
+            LAYOUT["layout.tsx: Be Vietnam Pro + JetBrains Mono,\nAstryxProviders (vi-VN) + theme-neutral + globals.css,\nToastProvider, AppShell (+ Ctrl+K CommandPalette)"]
             PAGES["Routes: /login, /, /chat, /evidence, /referrals, /admin, /admin/users"]
         end
 
         subgraph Comps ["2. Components & Shared Deep UI Modules (src/components/)"]
-            DOMAIN["AnswerPackageRenderer (7 phần + Copy nội bộ),\nEvidenceDrawer (<mark> highlight + Esc),\nEffortBar (Gate G3), AppShell"]
+            DOMAIN["AnswerPackageRenderer (7 phần + Copy nội bộ),\nEvidenceDrawer (side-by-side + <mark> highlight + Esc),\nEffortBar (1Hz leaf store), AppShell"]
             UI["src/components/ui/: ToastProvider, ConfirmDialog (2-step),\nSkeleton, EmptyState, StatusBadge"]
         end
 
         subgraph Logic ["3. Hooks, API Client, Formatters & Types"]
-            HOOKS["src/hooks/useEffortTimer.ts\n(idle -> lookup -> verify -> logged, giữ task_id)"]
-            LIB["src/lib/api.ts (Native Fetch + Bearer sessionStorage + formatApiError)\nsrc/lib/format.ts (NFC, ngày VN, MM:SS, PII guard, buildInternalCopyText)"]
+            HOOKS["src/hooks/useEffortTimer.ts (external store 1Hz)\nsrc/hooks/useActiveViewGuard.ts (60s/focus anti-race)"]
+            LIB["src/lib/api.ts (Native Fetch + AbortSignal + useAuthSession + RBAC)\nsrc/lib/format.ts & latestLoader.ts (NFC, VN date, PII guard, debounce+abort)"]
             TYPES["src/types/answer.ts (1:1 với Pydantic schemas)"]
             THEME["src/astryx-themes.ts + globals.css (@astryxdesign/theme-neutral tokens)"]
         end
@@ -62,35 +62,37 @@ flowchart TB
 frontend/src/
 ├── astryx-themes.ts              # Khởi tạo Astryx Neutral theme provider tokens
 ├── app/
-│   ├── layout.tsx                # Root Layout: next/font (Be_Vietnam_Pro, IBM_Plex_Mono), AstryxProviders, ToastProvider, AppShell
-│   ├── globals.css               # Astryx CSS reset + token overrides (không chứa legacy ckpa-* / CSS Modules)
-│   ├── error.tsx / global-error.tsx / not-found.tsx  # Ranh giới khôi phục Fail-Closed tiếng Việt
-│   ├── login/page.tsx            # (/login) Đổi SSO/OIDC assertion, tải /identity/dev-users trong dev/test
+│   ├── layout.tsx                # Root Layout: next/font (Be_Vietnam_Pro, JetBrains_Mono), AstryxProviders (vi-VN), ToastProvider, AppShell
+│   ├── globals.css               # Astryx CSS reset + token overrides + scrollbar-gutter ổn định
+│   ├── error.tsx / global-error.tsx / not-found.tsx  # Ranh giới khôi phục Fail-Closed tiếng Việt (textWrap balance/pretty)
+│   ├── login/page.tsx            # (/login) Trọng tâm SSO/OIDC (0 ô mật khẩu SEC 01), Collapsible tài khoản dev
 │   ├── page.tsx                  # (/) Trang chủ 4 khu vực làm việc theo RBAC & lưu ý dự phòng CSV
-│   ├── chat/page.tsx             # (/chat) 3-layer Workspace + /selection/scope-options + EffortBar
-│   ├── evidence/page.tsx         # (/evidence) Kho nguồn lọc 7 trạng thái vòng đời, nguyên văn & lineage
-│   ├── referrals/page.tsx        # (/referrals) Hàng đợi phiếu chuyển xử lý & tab phản hồi
-│   ├── admin/page.tsx            # (/admin) 4-tab vận hành, định mức, tạm khóa, vector coverage & Effort
-│   └── admin/users/page.tsx      # (/admin/users) Quản trị danh bạ IAM DB, SoD & thu hồi token tức thời
+│   ├── chat/                     # (/chat) Bố cục bất đối xứng 360px/fluid (chat.module.css), hủy Esc INV-03, khóa PII SEC 02 & EffortBar
+│   ├── evidence/                 # (/evidence) Master-Detail 380px (evidence.module.css, _components/EvidenceDetailPane.tsx, loading.tsx), đồng bộ URL & 5xx resilience
+│   ├── referrals/                # (/referrals) Modal tạo phiếu tách lười (_components/ReferralCreateDialog.tsx, loading.tsx), khóa PII SEC 02 & huy hiệu cam urgent
+│   ├── admin/                    # (/admin) Shell 243 LOC tải lười 4 tab (_components/AdminOpsTab, AdminCostExitTab, AdminEmergencyEffortTabs, loading.tsx) + cách ly SoD [S4]
+│   └── admin/users/              # (/admin/users) Bảng zero-CLS aria-busy, hủy tìm kiếm AbortSignal & dialog tách lười (_components/IamUserDialogs.tsx)
 ├── components/
-│   ├── AstryxProviders.tsx       # Root Astryx Theme + ToastViewport wrapper
-│   ├── AppShell.tsx              # Sidebar RBAC, Topbar, mobile nav drawer, banner tài liệu dự phòng CSV
-│   ├── AnswerPackageRenderer.tsx # Render đủ 7 phần AnswerPackage, bảng critical_fields xác định, sao chép nội bộ, KNW 01
-│   ├── EvidenceDrawer.tsx        # Slide-over xem nhanh chứng cứ gốc, highlight <mark> an toàn, focus trap & Esc
-│   ├── EffortBar.tsx             # Thanh ghi nhận 1-click Gate G3 (Giải quyết được / Referral / Tra tay) + PII guard
+│   ├── AstryxProviders.tsx       # Root Astryx Theme + InternationalizationProvider (vi-VN) + ToastViewport
+│   ├── AppShell.tsx              # Sidebar RBAC, Topbar (mobile 2 hàng), Ctrl+K CommandPalette (INV-06 safe), OPS 05 polling 15s
+│   ├── AnswerPackageRenderer.tsx # Render đủ 7 phần AnswerPackage, bảng critical_fields căn phải tabular-nums bấm mở trích dẫn, sao chép nội bộ, KNW 01
+│   ├── EvidenceDrawer.tsx        # Side-pane desktop không che mờ bảng số / sheet mobile, highlight <mark> tương phản cao & Esc
+│   ├── EffortBar.tsx             # Thanh ghi nhận 1-click Gate G3 (đồng hồ 1Hz cô lập tại lá, NumberInput 0..120) + PII guard
 │   └── ui/
-│       ├── ToastProvider.tsx     # Global toast gắn Astryx useToast
-│       ├── ConfirmDialog.tsx     # Modal xác nhận 2 bước trên Astryx Dialog/DialogHeader
+│       ├── ToastProvider.tsx     # Global toast gắn Astryx ToastSurface (single live-region)
+│       ├── ConfirmDialog.tsx     # Modal xác nhận 2 bước (Cancel autofocus, Step 1 bỏ chọn mặc định, width mobile an toàn)
 │       ├── Skeleton.tsx          # SkeletonCard / loading placeholders
 │       ├── EmptyState.tsx        # Trạng thái trống có ngữ cảnh và CTA phục hồi
-│       └── StatusBadge.tsx       # Nhãn trạng thái ngữ nghĩa trên Astryx Badge
+│       └── StatusBadge.tsx       # Nhãn trạng thái ngữ nghĩa trên Astryx Badge (gồm tone urgent cam + Tooltip bàn phím)
 ├── hooks/
-│   └── useEffortTimer.ts         # Đồng hồ đo lookup_seconds & verify_seconds gắn vòng đời task_id
+│   ├── useEffortTimer.ts         # External store 1Hz đo lookup_seconds & verify_seconds gắn vòng đời task_id (0 re-render cha)
+│   └── useActiveViewGuard.ts     # Tái xác thực 60s/focus/visibilitychange chống race (INV-02/INV-06)
 ├── lib/
-│   ├── api.ts                    # Typed Fetch client cho /api/v1/*, sessionStorage auth, chuẩn hóa lỗi TV (formatApiError)
-│   └── format.ts                 # normalizeVi, formatVnDate/DateTime, formatDurationMmSs, LIFECYCLE_STATUS_META, SCOPE_LABELS_VI, detectSuspectedPii, buildInternalCopyText
+│   ├── api.ts                    # Typed Fetch client + AbortSignal + useAuthSession() + RBAC predicates + formatApiError
+│   ├── format.ts                 # normalizeVi, formatVnDate/DateTime, formatDurationMmSs, formatCriticalFieldValue, parseScopePairs, detectSuspectedPii, buildInternalCopyText
+│   └── latestLoader.ts           # Debounce 250ms + AbortController + monotonic sequence chống ghi đè kết quả tìm kiếm
 └── types/
-    └── answer.ts                 # TypeScript contracts đồng bộ 1:1 với Backend Pydantic schemas
+    └── answer.ts                 # TypeScript contracts đồng bộ 1:1 với Backend Pydantic schemas (gồm CostMeterSummary.total_estimated_cost_vnd)
 ```
 
 ---
@@ -98,8 +100,8 @@ frontend/src/
 ## 3. Thiết kế Kỹ thuật Trọng tâm
 
 ### 3.1 Hệ thống Styling Astryx Design System (`@astryxdesign/core` + `theme-neutral`)
-- **Zero legacy CSS & zero StyleX compiler runtime**: Toàn bộ UI sử dụng Astryx components (`Layout`, `Card`, `Grid`, `HStack`, `VStack`, `Table`, `Dialog`, `Selector`, `TextInput`, `CheckboxList`, `Banner`, `Button`, `Token`) và CSS design tokens `var(--color-*)`, `var(--spacing-*)`, `var(--radius-*)` từ `@astryxdesign/theme-neutral@0.7.22`. Tuyệt đối không dùng `stylex.create()`, `xstyle`, `className=` tùy biến, màu hex cứng hay `<main>` lồng nhau bên trong `AppShell`.
-- **Typography tiếng Việt (`src/app/layout.tsx`)**: nạp `Be_Vietnam_Pro` (`--font-sans`) và `IBM_Plex_Mono` (`--font-mono`) qua `next/font/google` với subset `vietnamese`, kết hợp `normalizeVi()` (Unicode NFC) để tránh lệch dấu tiếng Việt khi tìm kiếm hoặc highlight.
+- **Thuần Astryx + 2 CSS Modules bố cục tối giản**: Toàn bộ UI sử dụng Astryx components (`Layout`, `Card`, `Grid`, `HStack`, `VStack`, `Table`, `Dialog`, `Selector`, `TextInput`, `CheckboxList`, `Banner`, `Button`, `Token`) và CSS design tokens `var(--color-*)`, `var(--spacing-*)`, `var(--radius-*)` từ `@astryxdesign/theme-neutral@0.7.22` (kèm `InternationalizationProvider locale="vi-VN"`). Chỉ dùng 2 CSS Modules tối giản (`chat.module.css`, `evidence.module.css`) cho lưới split-pane responsive (`>= 1024px` / `>= 1280px`) và đệm focus-ring; tuyệt đối không dùng Tailwind CSS, màu hex cứng hay `<main>` lồng nhau bên trong `AppShell`.
+- **Typography tiếng Việt (`src/app/layout.tsx`)**: nạp `Be_Vietnam_Pro` (`--font-sans`) và `JetBrains_Mono` (`--font-mono`) qua `next/font/google` với subset `vietnamese`, kết hợp `tabular-nums` cho toàn bộ chỉ số tiền tệ `VND` / thời gian / hạn mức và `normalizeVi()` (Unicode NFC) để tránh lệch dấu tiếng Việt khi tìm kiếm hoặc highlight.
 - **Độ sạch & A11y tự động**: Xác minh bằng `npx astryx doctor` và `npx astryx doctor --built .next` bên cạnh Playwright E2E.
 
 ### 3.2 Shared Deep UI Modules
@@ -134,13 +136,14 @@ frontend/src/
 
 ## 4. Quy chuẩn Chất lượng, A11y & Kiểm thử Unit / E2E
 
-- **Kiểm tra tĩnh & Unit test bắt buộc**: `npm run lint` (`next lint`), `npx tsc --noEmit` và `npm test` (runner Node `node --test` không phụ thuộc gói ngoài, kiểm chứng `detectSuspectedPii`, `buildInternalCopyText` và `formatApiError` trên Node 20+) trong `frontend/` phải đạt exit code `0`.
+- **Kiểm tra tĩnh & Unit test bắt buộc**: `npm run lint` (`next lint`), `npx tsc --noEmit` và `npm test` (runner Node `node --test` không phụ thuộc gói ngoài, `16` unit test kiểm chứng `detectSuspectedPii`, `formatCriticalFieldValue`, `parseScopePairs`, `buildInternalCopyText`, `formatApiError`, `useEffortTimer` store và `createLatestDebouncedLoader` trên Node 20+) trong `frontend/` phải đạt exit code `0`.
 - **Chuẩn tiếp cận (A11y)**:
   - Mọi trang có thẻ `<h1>` hiển thị rõ; landmark `<aside aria-label="Điều hướng chính">`, `<main>`, `role="tablist"`/`role="tab"`/`role="tabpanel"` (gồm cả mobile tabs của `AnswerPackageRenderer`), `role="progressbar"`, `role="dialog" aria-modal="true"`.
   - Hỗ trợ đầy đủ thao tác bàn phím (`Esc` đóng `EvidenceDrawer`/`ConfirmDialog`/banner dự phòng, focus trap & focus restoration trong modal/drawer, phím mũi tên chuyển tab).
-- **Kiểm thử E2E Playwright (`frontend/tests/e2e/ckpa-ui.spec.ts`)**:
+- **Kiểm thử E2E Playwright (`frontend/tests/e2e/ckpa-ui.spec.ts` — `33` ca kiểm thử)**:
   - Mock đồng bộ 100% với quy tắc Backend thực tế (`RULE-11-04`, `CriticalFieldType`, giới hạn Pilot `20`/`5`/`300`, tìm kiếm `superseded` theo `governing_date`, lọc `pilot_arm`, `updated_at_vn`/`actor_id` Emergency Disable).
   - Bao phủ kịch bản cốt lõi lẫn hồi quy G2/G3: `/login` (kèm `?reason=expired`), `/` (`AppShell` + Topbar Emergency Disable + banner dự phòng CSV), `/chat` (6-dim scope, PII guard, 3-layer `AnswerPackage`, `INV-02` `503` fail-closed, `INV-06` `EvidenceDrawer` withdrawal/stale close, `EffortBar` 4 kết quả & khóa `STALE`), `/referrals` (lọc chip, PATCH + audit timestamps, chặn 403 tab Feedback cho `reader`), `/admin` (4 tab, 2-step `ConfirmDialog` cho cả `transition -> withdrawn` lẫn Thu hồi/Tạm khóa có báo lỗi inline, `steward` chỉ đọc Tab 3, lọc `pilot_arm` Tab 4), `/evidence` (lọc 7 trạng thái, `governing_date` lịch sử cho `reader`, redact `searchResults` & dừng polling khi `409`), và kiểm tra Responsive/A11y trên Desktop & Mobile với `0` lỗi console/pageerror và `0` tràn ngang.
 
-### 4.1 Điểm nợ kỹ thuật Frontend cần theo dõi (G3/G4)
-- **Độ lớn tệp màn hình:** Một số trang/component tập trung nhiều trạng thái và logic hiển thị (`admin/page.tsx` ~1.978 dòng, `AnswerPackageRenderer.tsx` ~1.241 dòng, `referrals/page.tsx` ~1.139 dòng, `evidence/page.tsx` ~1.101 dòng). Khuyến nghị tách thành sub-component theo tab/section sau khi chốt Gate G2 để giảm chi phí bảo trì mà không đổi hợp đồng API.
+### 4.1 Ghi chú Bảo trì Frontend (`v1.0.0-rc` / Feature `024`)
+- **Đã hoàn tất module hóa ở Feature `024` (Slices 1–6):** `admin/page.tsx` đã rút gọn từ `1.977` xuống `243` dòng (tải lười 4 tab `AdminOpsTab`, `AdminCostExitTab`, `AdminEmergencyEffortTabs` + cách ly SoD `[S4]`); tách `EvidenceDetailPane`, `ReferralCreateDialog`, `IamUserDialogs` (`Layout` mặc định `height="fill"` cuộn nội bộ + ghim footer ở `1440x900` & `390x844`) và cô lập đồng hồ 1Hz `EffortBar` qua external store.
+- **Theo dõi build offline:** `next/font/google` tải font lúc `next build` nên môi trường CI/Docker hoàn toàn offline nên cân nhắc chuyển sang `next/font/local` (bundle sẵn `.woff2` trong repo) ở đợt bảo trì sau.
