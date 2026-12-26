@@ -30,9 +30,12 @@ import { formatApiError } from "../lib/api";
 import {
   buildInternalCopyText,
   detectSuspectedPii,
+  formatCriticalFieldValue,
+  formatOwnerRoleVi,
   formatScopeValueVi,
   formatVnDate,
   normalizeVi,
+  parseScopePairs,
   SCOPE_DIMENSION_LABELS_VI,
 } from "../lib/format";
 import type {
@@ -41,8 +44,9 @@ import type {
   CriticalFieldItem,
   CustomerContextO1,
   FeedbackReason,
+  StatusTone,
 } from "../types/answer";
-import { StatusBadge, type StatusTone } from "./ui/StatusBadge";
+import { StatusBadge } from "./ui/StatusBadge";
 import { useToast } from "./ui/ToastProvider";
 
 /** 5 exact Backend FeedbackReason values (KNW 01 / KNW 07). */
@@ -62,13 +66,6 @@ const SCOPE_DIMENSION_KEYS = [
   "product",
   "transaction_scope",
 ] as const;
-
-const REFERRAL_TARGET_LABELS: Record<string, string> = {
-  policy_owner: "Chủ sở hữu chính sách",
-  steward: "Quản lý tri thức",
-  administrator: "Quản trị viên hệ thống",
-  referral_handler: "Đầu mối xử lý chuyển tuyến",
-};
 
 const MAX_CITATIONS = 8;
 const MAX_CRITICAL_FIELDS = 8;
@@ -101,7 +98,10 @@ function countWords(text: string): number {
 
 function formatReferralTarget(target?: string | null): string {
   if (!target) return "Không cần chuyển tuyến (đủ căn cứ)";
-  return REFERRAL_TARGET_LABELS[target] ?? normalizeVi(target);
+  if (target.trim() === "referral_handler") {
+    return "Đầu mối xử lý chuyển tuyến";
+  }
+  return formatOwnerRoleVi(target);
 }
 
 function parseScopeDimensions(pkg: AnswerPackage): Record<string, string> {
@@ -112,19 +112,67 @@ function parseScopeDimensions(pkg: AnswerPackage): Record<string, string> {
   for (const key of SCOPE_DIMENSION_KEYS) {
     result[key] = "unspecified";
   }
-  for (const part of pkg.scope.split(";")) {
-    const trimmed = part.trim();
-    if (!trimmed) continue;
-    const sepIdx = trimmed.includes(":") ? trimmed.indexOf(":") : trimmed.indexOf("=");
-    if (sepIdx <= 0) continue;
-    let key = trimmed.slice(0, sepIdx).trim().toLowerCase();
-    const val = trimmed.slice(sepIdx + 1).trim();
-    if (key === "customer_group") key = "customer_category";
-    if (key in result && val) {
-      result[key] = val;
+  for (const pair of parseScopePairs(pkg.scope)) {
+    if (pair.key in result && pair.value) {
+      result[pair.key] = pair.value;
     }
   }
   return result;
+}
+
+function normalizeClauseRef(value?: string | null): string {
+  return normalizeVi(value ?? "")
+    .trim()
+    .replace(/\s+/g, " ")
+    .toLocaleLowerCase("vi-VN");
+}
+
+function matchCitationForField(
+  cf: CriticalFieldItem,
+  citations: AnswerCitation[]
+): AnswerCitation | null {
+  if (citations.length === 0) return null;
+  const cfClause = normalizeClauseRef(cf.source_clause);
+  const cfDocVer = cf.document_version_id?.trim() ?? "";
+
+  if (cfDocVer && cfClause) {
+    const exact = citations.find(
+      (cit) =>
+        cit.document_version_id.trim() === cfDocVer &&
+        normalizeClauseRef(cit.clause_ref) === cfClause
+    );
+    if (exact) return exact;
+  }
+  if (cfClause) {
+    const byClause = citations.find(
+      (cit) => normalizeClauseRef(cit.clause_ref) === cfClause
+    );
+    if (byClause) return byClause;
+  }
+  if (cfDocVer) {
+    const byDocVer = citations.find((cit) => cit.document_version_id.trim() === cfDocVer);
+    if (byDocVer) return byDocVer;
+  }
+  return null;
+}
+
+function hasOpenOverlayDialog(): boolean {
+  if (
+    document.querySelector(
+      '[role="dialog"][aria-modal="true"], dialog[open], [role="combobox"][aria-expanded="true"]'
+    )
+  ) {
+    return true;
+  }
+  try {
+    return Boolean(
+      document.querySelector(
+        'dialog:popover-open, [role="dialog"]:popover-open, :popover-open [role="listbox"]'
+      )
+    );
+  } catch {
+    return false;
+  }
 }
 
 function resolveDisplayStatus(pkg: AnswerPackage): DisplayStatusKey {
@@ -439,7 +487,11 @@ function Layer1GuidanceSummary({
             padding={4}
             data-testid="ai-guidance-box"
           >
-            <Text as="p" style={{ whiteSpace: "pre-wrap" }}>
+            <Text
+              as="p"
+              textWrap="pretty"
+              style={{ whiteSpace: "pre-wrap", maxWidth: "70ch" }}
+            >
               {normalizedGuidance.trim()
                 ? normalizedGuidance
                 : pkg.hold_reason
@@ -485,44 +537,19 @@ function Layer1GuidanceSummary({
 // ---------------------------------------------------------------------------
 // Layer 2: Thông số trọng yếu (Deterministic Critical Fields — ONLY <table> on /chat)
 // ---------------------------------------------------------------------------
-function formatCriticalFieldValue(cf: CriticalFieldItem): string {
-  const operator = normalizeVi(cf.operator).trim();
-  const value = normalizeVi(cf.value).trim();
-  const unit = normalizeVi(cf.unit ?? "").trim();
-  const currency = normalizeVi(cf.currency ?? "").trim();
-
-  const dedupedSuffixes: string[] = [];
-  for (const candidate of [unit, currency]) {
-    if (!candidate) continue;
-    const lower = candidate.toLocaleLowerCase("vi-VN");
-    const existingIdx = dedupedSuffixes.findIndex(
-      (item) => item.toLocaleLowerCase("vi-VN") === lower
-    );
-    if (existingIdx >= 0) {
-      if (
-        candidate === candidate.toUpperCase() &&
-        dedupedSuffixes[existingIdx] !== dedupedSuffixes[existingIdx].toUpperCase()
-      ) {
-        dedupedSuffixes[existingIdx] = candidate;
-      }
-      continue;
-    }
-    dedupedSuffixes.push(candidate);
-  }
-
-  const valueLower = value.toLocaleLowerCase("vi-VN");
-  const finalSuffixes = dedupedSuffixes.filter((suffix) => {
-    const suffixLower = suffix.toLocaleLowerCase("vi-VN");
-    return valueLower !== suffixLower && !valueLower.endsWith(` ${suffixLower}`);
-  });
-
-  return [operator, value, ...finalSuffixes].filter(Boolean).join(" ") || "—";
-}
-
-function CriticalFieldRow({ cf }: { cf: CriticalFieldItem }) {
+function CriticalFieldRow({
+  cf,
+  matchedCitation,
+  onOpenEvidence,
+}: {
+  cf: CriticalFieldItem;
+  matchedCitation: AnswerCitation | null;
+  onOpenEvidence?: (passageId: string, quotedText?: string) => void;
+}) {
   const charCount = criticalFieldUnicodeLength(cf);
   const exceedsLimit = charCount > MAX_FIELD_CHARS;
   const valueParts = formatCriticalFieldValue(cf);
+  const normalizedClause = normalizeVi(cf.source_clause);
 
   return (
     <TableRow>
@@ -541,8 +568,10 @@ function CriticalFieldRow({ cf }: { cf: CriticalFieldItem }) {
           )}
         </VStack>
       </TableCell>
-      <TableCell>
-        <Code>{valueParts || "—"}</Code>
+      <TableCell style={{ textAlign: "end" }}>
+        <Text as="span" type="code" hasTabularNumbers justify="end" display="block">
+          {valueParts}
+        </Text>
       </TableCell>
       <TableCell>
         <Text>{normalizeVi(cf.approval_role)}</Text>
@@ -561,7 +590,20 @@ function CriticalFieldRow({ cf }: { cf: CriticalFieldItem }) {
         </Text>
       </TableCell>
       <TableCell>
-        <Code>{normalizeVi(cf.source_clause)}</Code>
+        {matchedCitation && onOpenEvidence ? (
+          <Button
+            variant="ghost"
+            size="sm"
+            label={normalizedClause}
+            data-testid={`cf-clause-trigger-${cf.field_id}`}
+            aria-label={`Xem chứng cứ ${normalizedClause}`}
+            onClick={() =>
+              onOpenEvidence(matchedCitation.passage_id, matchedCitation.quoted_text)
+            }
+          />
+        ) : (
+          <Code>{normalizedClause}</Code>
+        )}
       </TableCell>
     </TableRow>
   );
@@ -569,14 +611,19 @@ function CriticalFieldRow({ cf }: { cf: CriticalFieldItem }) {
 
 function Layer2CriticalFields({
   fields,
+  citations,
   capWarning,
   isStale,
+  onOpenEvidence,
 }: {
   fields: CriticalFieldItem[];
+  citations: AnswerCitation[];
   capWarning?: string | null;
   isStale: boolean;
+  onOpenEvidence?: (passageId: string, quotedText?: string) => void;
 }) {
   const safeFields = isStale ? [] : fields;
+  const safeCitations = isStale ? [] : citations;
   const shown = safeFields.slice(0, MAX_CRITICAL_FIELDS);
   const overflow = safeFields.length > MAX_CRITICAL_FIELDS;
 
@@ -617,7 +664,7 @@ function Layer2CriticalFields({
               <TableHeader>
                 <TableRow>
                   <TableHeaderCell>Thông số</TableHeaderCell>
-                  <TableHeaderCell>Ngưỡng · Giá trị</TableHeaderCell>
+                  <TableHeaderCell style={{ textAlign: "end" }}>Ngưỡng · Giá trị</TableHeaderCell>
                   <TableHeaderCell>Thẩm quyền duyệt</TableHeaderCell>
                   <TableHeaderCell>Thời hạn</TableHeaderCell>
                   <TableHeaderCell>Ngoại lệ</TableHeaderCell>
@@ -627,7 +674,12 @@ function Layer2CriticalFields({
               </TableHeader>
               <TableBody>
                 {shown.map((cf) => (
-                  <CriticalFieldRow key={cf.field_id} cf={cf} />
+                  <CriticalFieldRow
+                    key={cf.field_id}
+                    cf={cf}
+                    matchedCitation={matchCitationForField(cf, safeCitations)}
+                    onOpenEvidence={onOpenEvidence}
+                  />
                 ))}
               </TableBody>
             </Table>
@@ -660,8 +712,8 @@ const CitationCard = memo(function CitationCard({
     <Card variant="muted" padding={3}>
       <VStack gap={2}>
         <HStack justify="between" align="start" wrap="wrap" gap={2}>
-          <HStack align="center" gap={1.5}>
-            <Code>[{index + 1}]</Code>
+          <HStack align="start" gap={1.5}>
+            <Code style={{ whiteSpace: "nowrap", flexShrink: 0 }}>[{index + 1}]</Code>
             <Text weight="semibold">{normalizeVi(cit.title)}</Text>
           </HStack>
 
@@ -693,7 +745,7 @@ const CitationCard = memo(function CitationCard({
           />
           <Token
             label={`Chủ sở hữu: ${
-              cit.owner ? normalizeVi(cit.owner) : "Chủ sở hữu chính sách"
+              cit.owner ? formatOwnerRoleVi(cit.owner) : "Chủ sở hữu chính sách"
             }`}
             size="sm"
           />
@@ -735,7 +787,7 @@ function Layer3Citations({
   return (
     <Card padding={4} aria-label="Lớp 3: Trích dẫn nguyên văn liên kết">
       <VStack gap={3}>
-        <HStack justify="between" align="center" gap={2}>
+        <HStack justify="between" align="center" wrap="wrap" gap={2}>
           <Heading level={2}>Trích dẫn nguyên văn liên kết</Heading>
           <Token label={`${shown.length}/${MAX_CITATIONS} nguồn`} size="sm" />
         </HStack>
@@ -816,15 +868,34 @@ function ActionFooterBar({
 
   useEffect(() => {
     if (!flagOpen) return;
+    let overlayOpenOnEscape = false;
+    const handleKeyDownCapture = (event: KeyboardEvent) => {
+      if (event.key !== "Escape") return;
+      overlayOpenOnEscape = hasOpenOverlayDialog();
+    };
     const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.key !== "Escape" || flagBusyRef.current) return;
-      if (document.querySelector('[role="dialog"][aria-modal="true"]')) return;
+      if (event.key !== "Escape") return;
+      const hadOpenOverlay = overlayOpenOnEscape;
+      overlayOpenOnEscape = false;
+      if (
+        event.defaultPrevented ||
+        event.isComposing ||
+        flagBusyRef.current ||
+        hadOpenOverlay ||
+        hasOpenOverlayDialog()
+      ) {
+        return;
+      }
       event.preventDefault();
       setFlagOpen(false);
       setFlagError(null);
     };
+    window.addEventListener("keydown", handleKeyDownCapture, true);
     window.addEventListener("keydown", handleKeyDown);
-    return () => window.removeEventListener("keydown", handleKeyDown);
+    return () => {
+      window.removeEventListener("keydown", handleKeyDownCapture, true);
+      window.removeEventListener("keydown", handleKeyDown);
+    };
   }, [flagOpen]);
 
   async function handleSubmitFlag() {
@@ -832,6 +903,13 @@ function ActionFooterBar({
     const trimmed = comment.trim();
     if (trimmed.length < 3) {
       setFlagError("Vui lòng mô tả ngắn gọn ít nhất 3 ký tự.");
+      return;
+    }
+    const piiHits = detectSuspectedPii(trimmed);
+    if (piiHits.length > 0) {
+      setFlagError(
+        `Phát hiện dữ liệu nhạy cảm (${piiHits.join(", ")}). Vui lòng ẩn danh trước khi gửi.`
+      );
       return;
     }
     flagBusyRef.current = true;
@@ -932,7 +1010,7 @@ function ActionFooterBar({
 
             {flagPiiHits.length > 0 && (
               <Banner
-                status="warning"
+                status="error"
                 collapsible={false}
                 role="alert"
                 data-testid="flag-pii-warning"
@@ -954,10 +1032,10 @@ function ActionFooterBar({
             <HStack gap={2}>
               <Button
                 label={sendingFlag ? "Đang gửi..." : "Gửi phản hồi"}
-                variant="destructive"
+                variant="primary"
                 size="sm"
                 isLoading={sendingFlag}
-                isDisabled={sendingFlag || comment.trim().length < 3}
+                isDisabled={sendingFlag || comment.trim().length < 3 || flagPiiHits.length > 0}
                 onClick={() => void handleSubmitFlag()}
               />
               <Button
@@ -1007,8 +1085,10 @@ const AnswerPackageRenderer = memo(function AnswerPackageRenderer({
 
       <Layer2CriticalFields
         fields={pkg.status === "stale" ? [] : pkg.critical_fields}
+        citations={pkg.status === "stale" ? [] : pkg.citations}
         capWarning={pkg.status === "stale" ? null : pkg.critical_field_cap_warning}
         isStale={pkg.status === "stale"}
+        onOpenEvidence={onOpenEvidence}
       />
 
       <Layer3Citations

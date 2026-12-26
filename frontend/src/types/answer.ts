@@ -11,7 +11,7 @@
 
 export type StatusTone = "ok" | "warn" | "err" | "crit" | "neutral";
 
-export type AnswerStatus =
+type AnswerStatus =
   | "answered"
   | "answered_with_conditions"
   | "hold_and_refer"
@@ -75,7 +75,7 @@ export interface AnswerCitation {
 // Critical Field (Part 5) — Deterministic, 0% LLM
 // ---------------------------------------------------------------------------
 
-export type CriticalFieldType =
+type CriticalFieldType =
   | "number"
   | "currency"
   | "duration"
@@ -84,7 +84,7 @@ export type CriticalFieldType =
   | "boolean"
   | "text_rule";
 
-export type ComparisonOperator =
+type ComparisonOperator =
   | "<="
   | "<"
   | ">="
@@ -307,6 +307,7 @@ export interface CostMeterSummary {
   total_output_tokens: number;
   hold_count: number;
   error_count: number;
+  total_estimated_cost_vnd?: number;
 }
 
 export interface QuarantineItem {
@@ -419,7 +420,7 @@ export interface PilotEffortLogItem {
   created_at: string;
 }
 
-export interface PilotEffortSummary {
+interface PilotEffortSummary {
   distinct_tasks: number;
   total_logs: number;
   avg_total_seconds: number;
@@ -509,12 +510,12 @@ export interface DevUserItem {
   roles: SystemUserRole[];
 }
 
-export interface ScopeOptionItem {
+interface ScopeOptionItem {
   value: string;
   label_vi: string;
 }
 
-export interface ScopeDimensionOptions {
+interface ScopeDimensionOptions {
   key: "company" | "branch" | "role" | "customer_category" | "product" | "transaction_scope";
   label_vi: string;
   options: ScopeOptionItem[];

@@ -11,6 +11,7 @@ if (!distRoot) {
 const require = createRequire(import.meta.url);
 const formatMod = require(path.join(distRoot, "lib", "format.js"));
 const apiMod = require(path.join(distRoot, "lib", "api.js"));
+const { createLatestDebouncedLoader } = require(path.join(distRoot, "lib", "latestLoader.js"));
 
 const { detectSuspectedPii, buildInternalCopyText } = formatMod;
 const { ApiError, fetchWithTimeout, formatApiError, getSnapshotAge } = apiMod;
@@ -281,7 +282,6 @@ test("fetchWithTimeout distinguishes internal timeout vs caller AbortError vs ne
 });
 
 test("G4-15 createLatestDebouncedLoader debounces rapid queries, drops stale responses, and cancels on cleanup", async () => {
-  const { createLatestDebouncedLoader } = require(path.join(distRoot, "lib", "latestLoader.js"));
   const applied = [];
   const calls = [];
   const resolvers = new Map();
@@ -321,4 +321,882 @@ test("G4-15 createLatestDebouncedLoader debounces rapid queries, drops stale res
   loader.dispose();
   await new Promise((r) => setTimeout(r, 45));
   assert.deepEqual(calls, ["tra", "tra-my"]);
+});
+
+// ---------------------------------------------------------------------------
+// Slice 2 (T015) — Formatters, AbortSignal, FormData/Blob Auth, RBAC,
+// LatestLoader AbortController, and Isolated EffortTimer Store
+// ---------------------------------------------------------------------------
+
+const { createHash } = require("node:crypto");
+const {
+  formatCriticalFieldValue,
+  parseScopePairs,
+  POLICY_FAMILY_LABELS_VI,
+  OWNER_ROLE_LABELS_VI,
+  formatOwnerRoleVi,
+  EFFORT_OUTCOME_LABELS_VI,
+} = formatMod;
+const {
+  canAccessAdminConsole,
+  canManageKnowledgeOps,
+  canGovernUsers,
+  consumeSessionExpiredFlag,
+  downloadOpenExportBundle,
+  exchangeToken,
+  getDocumentLineage,
+  getPassageById,
+  getStoredAccessToken,
+  getStoredUserProfile,
+  importCsvBatch,
+  listIdentityUsers,
+  logoutSession,
+  searchPassages,
+  subscribeAuthChange,
+} = apiMod;
+const { createEffortTimerStore } = require(path.join(distRoot, "hooks", "useEffortTimer.js"));
+
+async function withMockWindow(initialEntries, fn) {
+  const prevWindow = globalThis.window;
+  const storage = new Map(Object.entries(initialEntries));
+  const events = new EventTarget();
+  const mockWindow = {
+    sessionStorage: {
+      getItem: (key) => (storage.has(key) ? storage.get(key) : null),
+      setItem: (key, value) => {
+        storage.set(key, String(value));
+      },
+      removeItem: (key) => {
+        storage.delete(key);
+      },
+      clear: () => {
+        storage.clear();
+      },
+    },
+    addEventListener: events.addEventListener.bind(events),
+    removeEventListener: events.removeEventListener.bind(events),
+    dispatchEvent: events.dispatchEvent.bind(events),
+  };
+  globalThis.window = mockWindow;
+  try {
+    return await fn({ storage, mockWindow });
+  } finally {
+    if (prevWindow === undefined) {
+      delete globalThis.window;
+    } else {
+      globalThis.window = prevWindow;
+    }
+  }
+}
+
+function makeAbortError(message = "Aborted") {
+  const err = new Error(message);
+  err.name = "AbortError";
+  return err;
+}
+
+test("T015-01 formatCriticalFieldValue deduplicates suffixes, prefers uppercase, handles %, NFC, and empty fallback", () => {
+  // Identical suffixes collapse to a single VND
+  assert.equal(
+    formatCriticalFieldValue({ operator: "<=", value: "500000", unit: "VND", currency: "VND" }),
+    "<= 500000 VND"
+  );
+
+  // Case-insensitive duplicates prefer uppercase in either order
+  assert.equal(
+    formatCriticalFieldValue({ operator: "<=", value: "500000", unit: "vnd", currency: "VND" }),
+    "<= 500000 VND"
+  );
+  assert.equal(
+    formatCriticalFieldValue({ operator: "<=", value: "500000", unit: "VND", currency: "vnd" }),
+    "<= 500000 VND"
+  );
+  assert.equal(
+    formatCriticalFieldValue({ operator: "<=", value: "500000", unit: "Vnd", currency: "VND" }),
+    "<= 500000 VND"
+  );
+
+  // Value already ending with suffix does not append duplicate suffix
+  assert.equal(
+    formatCriticalFieldValue({ operator: "<=", value: "500000 VND", currency: "VND" }),
+    "<= 500000 VND"
+  );
+  assert.equal(
+    formatCriticalFieldValue({ operator: "<=", value: "500000 vnd", unit: "VND", currency: "VND" }),
+    "<= 500000 vnd"
+  );
+  assert.equal(
+    formatCriticalFieldValue({ operator: "", value: "VND", currency: "VND" }),
+    "VND"
+  );
+
+  // Percent suffix deduplication when value ends with % vs bare number
+  assert.equal(
+    formatCriticalFieldValue({ operator: "<=", value: "12%", unit: "%" }),
+    "<= 12%"
+  );
+  assert.equal(
+    formatCriticalFieldValue({ operator: "<=", value: "12", unit: "%" }),
+    "<= 12 %"
+  );
+
+  // Distinct unit + currency are both preserved, with NFD Vietnamese normalized to NFC
+  assert.equal(
+    formatCriticalFieldValue({ operator: "<=", value: "500000", unit: "/ngày", currency: "VND" }),
+    "<= 500000 /ngày VND"
+  );
+  assert.equal(
+    formatCriticalFieldValue({
+      operator: "<=",
+      value: "500000",
+      unit: "/nga\u0300y",
+      currency: "VND",
+    }),
+    "<= 500000 /ngày VND"
+  );
+
+  // Empty / whitespace / null fields fall back to em dash
+  assert.equal(
+    formatCriticalFieldValue({ operator: "", value: "", unit: null, currency: null }),
+    "—"
+  );
+  assert.equal(
+    formatCriticalFieldValue({ operator: "  ", value: "   ", unit: " ", currency: "" }),
+    "—"
+  );
+});
+
+test("T015-02 buildInternalCopyText emits single-suffix critical fields with zero VND VND duplication", () => {
+  const pkg = {
+    answer_id: "ANS-DEDUP",
+    task_id: "TASK-DEDUP",
+    status: "answered",
+    original_question: "Hạn mức chiết khấu và phí phạt?",
+    governing_date: "2026-12-08",
+    timezone: "Asia/Ho_Chi_Minh",
+    scope: "company:SN",
+    is_historical: false,
+    is_future_preview: false,
+    guidance_text: "Áp dụng theo quy định thương mại.",
+    verbatim_quotes: [],
+    citations: [],
+    critical_fields: [
+      {
+        field_id: "CF-1",
+        policy_id: "POL-1",
+        policy_version_id: "PVER-1",
+        document_version_id: "DVER-1",
+        field_name: "Hạn mức duyệt",
+        field_type: "currency",
+        operator: "<=",
+        value: "500000",
+        unit: "VND",
+        currency: "VND",
+        approval_role: "Giám đốc Kinh doanh",
+        required_documents: [],
+        source_clause: "Điều 3.1",
+        status: "effective",
+      },
+      {
+        field_id: "CF-2",
+        policy_id: "POL-1",
+        policy_version_id: "PVER-1",
+        document_version_id: "DVER-1",
+        field_name: "Đặt cọc tối thiểu",
+        field_type: "currency",
+        operator: ">=",
+        value: "1000000 VND",
+        unit: "vnd",
+        currency: "VND",
+        approval_role: "Trưởng phòng KD",
+        required_documents: [],
+        source_clause: "Điều 3.2",
+        status: "effective",
+      },
+      {
+        field_id: "CF-3",
+        policy_id: "POL-1",
+        policy_version_id: "PVER-1",
+        document_version_id: "DVER-1",
+        field_name: "Chiết khấu tối đa",
+        field_type: "number",
+        operator: "<=",
+        value: "12%",
+        unit: "%",
+        currency: null,
+        approval_role: "Giám đốc Kinh doanh",
+        required_documents: [],
+        source_clause: "Điều 3.3",
+        status: "effective",
+      },
+    ],
+    missing_facts: [],
+    internal_use_warning: "Chỉ dùng nội bộ.",
+    llm_calls_used: 1,
+  };
+
+  const text = buildInternalCopyText(pkg);
+  assert.match(text, /Hạn mức duyệt: <= 500000 VND \|/);
+  assert.match(text, /Đặt cọc tối thiểu: >= 1000000 VND \|/);
+  assert.match(text, /Chiết khấu tối đa: <= 12% \|/);
+  assert.doesNotMatch(text, /VND\s+VND/i);
+  assert.doesNotMatch(text, /%\s*%/);
+});
+
+test("T015-03 parseScopePairs and Vietnamese domain label maps resolve canonical labels and skip malformed segments", () => {
+  const parsed = parseScopePairs(
+    "company=SN; branch:HCM; role = technical_sales ; customer_category: b2b_key_account; product=motor_3phase; transaction_scope:standard_discount"
+  );
+  assert.deepEqual(parsed, [
+    { key: "company", value: "SN", label: "Công ty", valueLabel: "SongNhat" },
+    { key: "branch", value: "HCM", label: "Chi nhánh", valueLabel: "TP. HCM" },
+    { key: "role", value: "technical_sales", label: "Vai trò", valueLabel: "Kinh doanh Kỹ thuật" },
+    {
+      key: "customer_category",
+      value: "b2b_key_account",
+      label: "Nhóm KH",
+      valueLabel: "B2B Key Account",
+    },
+    { key: "product", value: "motor_3phase", label: "Sản phẩm", valueLabel: "Động cơ 3 pha" },
+    {
+      key: "transaction_scope",
+      value: "standard_discount",
+      label: "Phạm vi GD",
+      valueLabel: "Chiết khấu tiêu chuẩn",
+    },
+  ]);
+
+  // Malformed, empty, and unknown segments; earliest delimiter wins when value contains ':'
+  const edgeParsed = parseScopePairs(
+    " ; orphan ; =missing_key ; :missing_key2 ; branch= ; company:   ; custom_dim = CustomVal ; transaction_scope=contract:v2 ; "
+  );
+  assert.deepEqual(edgeParsed, [
+    { key: "custom_dim", value: "CustomVal", label: "custom_dim", valueLabel: "CustomVal" },
+    {
+      key: "transaction_scope",
+      value: "contract:v2",
+      label: "Phạm vi GD",
+      valueLabel: "contract:v2",
+    },
+  ]);
+
+  // Real G1 corpus alias (customer_group -> customer_category) and mixed-case key normalization
+  assert.deepEqual(parseScopePairs("customer_group:b2b"), [
+    { key: "customer_category", value: "b2b", label: "Nhóm KH", valueLabel: "B2B" },
+  ]);
+  assert.deepEqual(parseScopePairs("COMPANY:SN; Customer_Group=VIP"), [
+    { key: "company", value: "SN", label: "Công ty", valueLabel: "SongNhat" },
+    { key: "customer_category", value: "VIP", label: "Nhóm KH", valueLabel: "VIP" },
+  ]);
+
+  assert.deepEqual(parseScopePairs(null), []);
+  assert.deepEqual(parseScopePairs(undefined), []);
+  assert.deepEqual(parseScopePairs("  ; ; "), []);
+
+  // Policy family labels (3 SongNhat families)
+  assert.deepEqual(POLICY_FAMILY_LABELS_VI, {
+    commercial_quoting_approval: "Báo giá & Phê duyệt thương mại",
+    customer_info_handling: "Quản lý thông tin khách hàng",
+    service_warranty_routing: "Dịch vụ & Điều phối bảo hành",
+  });
+
+  // Owner role labels + formatOwnerRoleVi trimming, fallback, and NFC normalization
+  assert.equal(OWNER_ROLE_LABELS_VI.policy_owner, "Chủ sở hữu chính sách");
+  assert.equal(OWNER_ROLE_LABELS_VI.steward, "Quản trị tri thức (Steward)");
+  assert.equal(OWNER_ROLE_LABELS_VI.knowledge_steward, "Quản trị tri thức (Steward)");
+  assert.equal(OWNER_ROLE_LABELS_VI.administrator, "Quản trị viên hệ thống");
+  assert.equal(OWNER_ROLE_LABELS_VI.privacy_security_owner, "Phụ trách Bảo mật & Dữ liệu");
+  assert.equal(formatOwnerRoleVi("  steward  "), "Quản trị tri thức (Steward)");
+  assert.equal(formatOwnerRoleVi("privacy_security_owner"), "Phụ trách Bảo mật & Dữ liệu");
+  assert.equal(formatOwnerRoleVi("custom_owner"), "custom_owner");
+  assert.equal(formatOwnerRoleVi("Gia\u0301m \u0111\u00f4\u0301c"), "Giám đốc");
+
+  // Pilot effort outcome labels (4 canonical outcomes)
+  assert.deepEqual(EFFORT_OUTCOME_LABELS_VI, {
+    resolved: "Giải quyết được",
+    needs_referral: "Cần chuyển Referral",
+    manual_lookup_needed: "Phải tra tay thêm",
+    unused_or_abandoned: "Chưa sử dụng",
+  });
+});
+
+test("T015-04 searchPassages, listIdentityUsers, getPassageById, and getDocumentLineage propagate caller AbortSignal as AbortError", async () => {
+  const originalFetch = globalThis.fetch;
+  try {
+    const cases = [
+      {
+        name: "searchPassages (options.signal)",
+        invoke: (signal) => searchPassages("chiết khấu B2B", { topK: 5, signal }),
+      },
+      {
+        name: "searchPassages (positional signal)",
+        invoke: (signal) => searchPassages("chiết khấu B2B", { topK: 5 }, signal),
+      },
+      {
+        name: "listIdentityUsers",
+        invoke: (signal) => listIdentityUsers({ search: "nhi", include_inactive: false }, signal),
+      },
+      {
+        name: "getPassageById",
+        invoke: (signal) => getPassageById("PSG-001", false, signal),
+      },
+      {
+        name: "getDocumentLineage",
+        invoke: (signal) => getDocumentLineage("DOC-001", signal),
+      },
+    ];
+
+    // 1) Mid-flight caller abort propagates to fetch signal and rejects with AbortError (never ApiError)
+    for (const tc of cases) {
+      let seenSignal = null;
+      let startedFetch;
+      const fetchStarted = new Promise((resolve) => {
+        startedFetch = resolve;
+      });
+
+      globalThis.fetch = (_url, init) =>
+        new Promise((_resolve, reject) => {
+          seenSignal = init?.signal ?? null;
+          startedFetch();
+          if (seenSignal?.aborted) {
+            reject(makeAbortError());
+            return;
+          }
+          seenSignal?.addEventListener("abort", () => reject(makeAbortError()), { once: true });
+        });
+
+      const caller = new AbortController();
+      const pending = tc.invoke(caller.signal);
+      await fetchStarted;
+      assert.ok(seenSignal instanceof AbortSignal, `${tc.name}: fetch should receive AbortSignal`);
+      assert.equal(seenSignal.aborted, false, `${tc.name}: signal starts active`);
+
+      caller.abort();
+      assert.equal(seenSignal.aborted, true, `${tc.name}: caller abort propagates to fetch signal`);
+
+      await assert.rejects(
+        () => pending,
+        (err) =>
+          err instanceof Error &&
+          err.name === "AbortError" &&
+          !(err instanceof ApiError) &&
+          err.errorCode !== "REQUEST_TIMEOUT" &&
+          err.errorCode !== "NETWORK_ERROR",
+        `${tc.name}: must reject with AbortError, not timeout/network ApiError`
+      );
+    }
+
+    // 2) Already-aborted caller signal forwards aborted state immediately without misclassifying
+    let preAbortedSeen = false;
+    globalThis.fetch = (_url, init) => {
+      preAbortedSeen = Boolean(init?.signal?.aborted);
+      return Promise.reject(makeAbortError("Already aborted"));
+    };
+    const preAborted = new AbortController();
+    preAborted.abort();
+    await assert.rejects(
+      () => getPassageById("PSG-002", true, preAborted.signal),
+      (err) => err instanceof Error && err.name === "AbortError" && !(err instanceof ApiError)
+    );
+    assert.equal(preAbortedSeen, true);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("T015-05 requestAuthorizedResponse omits JSON Content-Type on FormData/Blob, attaches Bearer token, and enforces 401 expiry guard", async () => {
+  const originalFetch = globalThis.fetch;
+  try {
+    await withMockWindow(
+      {
+        ckpa_access_token: "tok-steward-1",
+        ckpa_user_profile: JSON.stringify({
+          user_id: "u-steward",
+          email: "steward@songnhat.vn",
+          roles: ["steward"],
+          company: "SN",
+          branch: "HCM",
+          allowed_audiences: ["internal"],
+        }),
+      },
+      async ({ storage }) => {
+        const csvFile = new File(["passage_id,text\nPSG-1,Noi dung\n"], "passages.csv", {
+          type: "text/csv",
+        });
+        const manifestFile = new File(['{"batch":"2026-12"}'], "manifest.json", {
+          type: "application/json",
+        });
+
+        // 1) importCsvBatch attaches Authorization and NEVER forces Content-Type on FormData
+        let capturedUrl = "";
+        let capturedInit = null;
+        globalThis.fetch = async (url, init) => {
+          capturedUrl = String(url);
+          capturedInit = init;
+          return new Response(
+            JSON.stringify({
+              batch_id: "BATCH-1",
+              rows_total: 1,
+              rows_accepted: 1,
+              rows_quarantined: 0,
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } }
+          );
+        };
+
+        const report = await importCsvBatch({
+          sourceType: "passages",
+          batchType: "delta",
+          idempotencyKey: "idem-001",
+          file: csvFile,
+          manifestFile,
+        });
+        assert.equal(report.batch_id, "BATCH-1");
+        assert.match(capturedUrl, /\/api\/v1\/ingestion\/csv\/import\?/);
+        assert.equal(capturedInit.method, "POST");
+        assert.ok(capturedInit.body instanceof FormData);
+        assert.equal(capturedInit.headers.Authorization, "Bearer tok-steward-1");
+        assert.equal(
+          Object.keys(capturedInit.headers).some((k) => k.toLowerCase() === "content-type"),
+          false,
+          "FormData upload must not set Content-Type header"
+        );
+
+        // 2) downloadOpenExportBundle attaches Authorization without forcing JSON Content-Type
+        let blobInit = null;
+        const zipBytes = new TextEncoder().encode("PK\x03\x04ckpa-open-exit-v2");
+        const expectedSha = createHash("sha256").update(zipBytes).digest("hex");
+        globalThis.fetch = async (_url, init) => {
+          blobInit = init;
+          return new Response(zipBytes, {
+            status: 200,
+            headers: {
+              "Content-Disposition": "attachment; filename*=UTF-8''ckpa-exit-2026.zip",
+            },
+          });
+        };
+
+        const download = await downloadOpenExportBundle();
+        assert.equal(blobInit.method, "GET");
+        assert.equal(blobInit.headers.Authorization, "Bearer tok-steward-1");
+        assert.equal(
+          Object.keys(blobInit.headers).some((k) => k.toLowerCase() === "content-type"),
+          false,
+          "Blob download must not force Content-Type header"
+        );
+        assert.equal(download.filename, "ckpa-exit-2026.zip");
+        assert.equal(download.sizeBytes, zipBytes.byteLength);
+        assert.equal(download.sha256, expectedSha);
+        assert.ok(download.blob instanceof Blob);
+
+        // 3) 401 on importCsvBatch triggers session expiry cleanup + auth-change notification
+        let authEvents = 0;
+        const unsubAuth = subscribeAuthChange(() => {
+          authEvents += 1;
+        });
+        globalThis.fetch = async () =>
+          new Response(JSON.stringify({ detail: "Token expired" }), {
+            status: 401,
+            headers: { "Content-Type": "application/json" },
+          });
+
+        await assert.rejects(
+          () =>
+            importCsvBatch({
+              sourceType: "passages",
+              batchType: "delta",
+              idempotencyKey: "idem-401",
+              file: csvFile,
+              manifestFile,
+            }),
+          (err) => err instanceof ApiError && err.status === 401
+        );
+        unsubAuth();
+
+        assert.equal(getStoredAccessToken(), null);
+        assert.equal(getStoredUserProfile(), null);
+        assert.equal(authEvents, 1);
+        assert.equal(consumeSessionExpiredFlag(), true);
+        assert.equal(consumeSessionExpiredFlag(), false);
+
+        // 4) Stale 401 from an older token must NOT wipe a newer rotated token
+        storage.set("ckpa_access_token", "tok-old");
+        globalThis.fetch = async () => {
+          storage.set("ckpa_access_token", "tok-new");
+          return new Response(JSON.stringify({ detail: "Old token expired" }), { status: 401 });
+        };
+        await assert.rejects(
+          () =>
+            importCsvBatch({
+              sourceType: "passages",
+              batchType: "delta",
+              idempotencyKey: "idem-stale-401",
+              file: csvFile,
+              manifestFile,
+            }),
+          (err) => err instanceof ApiError && err.status === 401
+        );
+        assert.equal(getStoredAccessToken(), "tok-new");
+        assert.equal(consumeSessionExpiredFlag(), false);
+
+        // 5) exchangeToken (/identity/token, skipAuth: true) omits Authorization even with stored token and never sets expired flag on 401
+        let tokenExchangeInit = null;
+        globalThis.fetch = async (_url, init) => {
+          tokenExchangeInit = init;
+          return new Response(JSON.stringify({ detail: "Invalid OIDC assertion" }), {
+            status: 401,
+            headers: { "Content-Type": "application/json" },
+          });
+        };
+        await assert.rejects(
+          () => exchangeToken("bad-oidc-token"),
+          (err) => err instanceof ApiError && err.status === 401
+        );
+        assert.equal(
+          Object.keys(tokenExchangeInit?.headers ?? {}).some(
+            (k) => k.toLowerCase() === "authorization"
+          ),
+          false,
+          "/identity/token must omit Authorization header when skipAuth is true"
+        );
+        assert.equal(storage.get("ckpa_session_expired"), undefined);
+        assert.equal(consumeSessionExpiredFlag(), false);
+        assert.equal(getStoredAccessToken(), "tok-new");
+
+        // 6) 401 on /identity/logout clears auth cleanly without setting ckpa_session_expired = "1"
+        const expiredFlagsDuringLogout = [];
+        const unsubLogout = subscribeAuthChange(() => {
+          expiredFlagsDuringLogout.push(storage.get("ckpa_session_expired"));
+        });
+        globalThis.fetch = async () =>
+          new Response(JSON.stringify({ detail: "Already revoked" }), {
+            status: 401,
+            headers: { "Content-Type": "application/json" },
+          });
+        await logoutSession();
+        unsubLogout();
+
+        assert.equal(getStoredAccessToken(), null);
+        assert.deepEqual(expiredFlagsDuringLogout, [undefined]);
+        assert.equal(storage.get("ckpa_session_expired"), undefined);
+        assert.equal(consumeSessionExpiredFlag(), false);
+      }
+    );
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("T015-06 canonical RBAC predicates enforce exact 7-role SoD matrix and fail closed on invalid inputs", () => {
+  const roleMatrix = [
+    { role: "reader", admin: false, knowledgeOps: false, governUsers: false },
+    { role: "referral_handler", admin: false, knowledgeOps: false, governUsers: false },
+    { role: "steward", admin: true, knowledgeOps: true, governUsers: false },
+    { role: "policy_owner", admin: true, knowledgeOps: true, governUsers: false },
+    { role: "administrator", admin: true, knowledgeOps: true, governUsers: true },
+    { role: "privacy_security_owner", admin: true, knowledgeOps: false, governUsers: true },
+    { role: "independent_evaluator", admin: true, knowledgeOps: false, governUsers: false },
+  ];
+
+  for (const row of roleMatrix) {
+    assert.equal(
+      canAccessAdminConsole([row.role]),
+      row.admin,
+      `canAccessAdminConsole([${row.role}])`
+    );
+    assert.equal(
+      canManageKnowledgeOps([row.role]),
+      row.knowledgeOps,
+      `canManageKnowledgeOps([${row.role}])`
+    );
+    assert.equal(canGovernUsers([row.role]), row.governUsers, `canGovernUsers([${row.role}])`);
+  }
+
+  // Negative & adversarial inputs fail closed
+  for (const invalid of [null, undefined, [], [""], ["ADMIN"], ["superadmin"], ["administrator "]]) {
+    assert.equal(canAccessAdminConsole(invalid), false);
+    assert.equal(canManageKnowledgeOps(invalid), false);
+    assert.equal(canGovernUsers(invalid), false);
+  }
+
+  // Multi-role union preserves SoD isolation
+  assert.equal(canAccessAdminConsole(["reader", "independent_evaluator"]), true);
+  assert.equal(canManageKnowledgeOps(["reader", "independent_evaluator"]), false);
+  assert.equal(canGovernUsers(["reader", "independent_evaluator"]), false);
+
+  assert.equal(canAccessAdminConsole(["reader", "privacy_security_owner"]), true);
+  assert.equal(canManageKnowledgeOps(["reader", "privacy_security_owner"]), false);
+  assert.equal(canGovernUsers(["reader", "privacy_security_owner"]), true);
+});
+
+test("T015-07 createLatestDebouncedLoader aborts superseded, cancelled, and disposed in-flight signals without firing callbacks", async () => {
+  const signals = new Map();
+  const rejectors = new Map();
+  const resolvers = new Map();
+  const events = [];
+  let waitForRun = null;
+
+  const loader = createLatestDebouncedLoader({
+    delayMs: 15,
+    run: (arg, signal) =>
+      new Promise((resolve, reject) => {
+        assert.ok(signal instanceof AbortSignal);
+        assert.equal(signal.aborted, false);
+        signals.set(arg, signal);
+        resolvers.set(arg, resolve);
+        rejectors.set(arg, reject);
+        signal.addEventListener(
+          "abort",
+          () => {
+            reject(makeAbortError(`aborted:${arg}`));
+          },
+          { once: true }
+        );
+        waitForRun?.(arg);
+      }),
+    onSuccess: (res) => events.push(`success:${res}`),
+    onError: (err) => events.push(`error:${err instanceof Error ? err.message : String(err)}`),
+    onSettled: () => events.push("settled"),
+  });
+
+  // 1) runImmediate("first") superseded by runImmediate("second") aborts first signal immediately
+  const p1 = loader.runImmediate("first");
+  assert.equal(signals.get("first").aborted, false);
+
+  const p2 = loader.runImmediate("second");
+  assert.equal(signals.get("first").aborted, true);
+  await p1;
+  assert.deepEqual(events, [], "Aborted superseded request must fire zero callbacks");
+
+  // 2) schedule("third") immediately aborts in-flight "second" and later resolves "third"
+  const thirdStarted = new Promise((resolve) => {
+    waitForRun = (arg) => {
+      if (arg === "third") resolve();
+    };
+  });
+  loader.schedule("third");
+  assert.equal(signals.get("second").aborted, true);
+  await p2;
+  assert.deepEqual(events, [], "Request aborted by schedule() must fire zero callbacks");
+
+  await thirdStarted;
+  waitForRun = null;
+  resolvers.get("third")("OK:third");
+  await new Promise((r) => setTimeout(r, 10));
+  assert.deepEqual(events, ["success:OK:third", "settled"]);
+
+  // 3) Active non-abort error fires onError + onSettled
+  events.length = 0;
+  const pErr = loader.runImmediate("boom");
+  rejectors.get("boom")(new Error("server-500"));
+  await pErr;
+  assert.deepEqual(events, ["error:server-500", "settled"]);
+
+  // 4) cancelPending() aborts active in-flight signal + cancels queued timer, while keeping loader reusable
+  events.length = 0;
+  const pCancel = loader.runImmediate("in-flight-cancel");
+  loader.cancelPending();
+  assert.equal(signals.get("in-flight-cancel").aborted, true);
+  await pCancel;
+  assert.deepEqual(events, []);
+
+  loader.schedule("queued-cancel");
+  loader.cancelPending();
+  await new Promise((r) => setTimeout(r, 35));
+  assert.equal(signals.has("queued-cancel"), false);
+
+  const pAfterCancel = loader.runImmediate("reusable");
+  resolvers.get("reusable")("OK:reusable");
+  await pAfterCancel;
+  assert.deepEqual(events, ["success:OK:reusable", "settled"]);
+
+  // 5) dispose() aborts active in-flight signal and permanently ignores subsequent calls
+  events.length = 0;
+  const pDispose = loader.runImmediate("in-flight-dispose");
+  loader.dispose();
+  assert.equal(signals.get("in-flight-dispose").aborted, true);
+  await pDispose;
+  assert.deepEqual(events, []);
+
+  loader.schedule("after-dispose");
+  await loader.runImmediate("immediate-after-dispose");
+  await new Promise((r) => setTimeout(r, 35));
+  assert.equal(signals.has("after-dispose"), false);
+  assert.equal(signals.has("immediate-after-dispose"), false);
+});
+
+test("T015-08 createEffortTimerStore isolates subscribeState from 1Hz ticks and preserves tick snapshot identity", () => {
+  let now = 10_000;
+  const store = createEffortTimerStore({ now: () => now });
+
+  let stateNotifications = 0;
+  let tickNotifications = 0;
+  const unsubState = store.subscribeState(() => {
+    stateNotifications += 1;
+  });
+  const unsubTicks = store.subscribeTicks(() => {
+    tickNotifications += 1;
+  });
+
+  // Idle ticks emit nothing
+  now += 5_000;
+  store.tick();
+  assert.equal(stateNotifications, 0);
+  assert.equal(tickNotifications, 0);
+
+  // startLookup triggers subscribeState once, subscribeTicks zero times (still 0s)
+  const taskId = store.startLookup("TASK-ISO-1");
+  assert.equal(taskId, "TASK-ISO-1");
+  assert.equal(stateNotifications, 1);
+  assert.equal(tickNotifications, 0);
+  assert.deepEqual(store.getStateSnapshot(), { taskId: "TASK-ISO-1", phase: "lookup" });
+
+  // Sub-second tick keeps getTickSnapshot() referentially identical (React 19 useSyncExternalStore safety)
+  const snap0 = store.getTickSnapshot();
+  now += 650;
+  store.tick();
+  const snap0Again = store.getTickSnapshot();
+  assert.equal(snap0Again, snap0);
+  assert.equal(stateNotifications, 1);
+  assert.equal(tickNotifications, 0);
+
+  // Repeated 1Hz ticks notify ONLY subscribeTicks; subscribeState stays at 0 extra calls (SC-002)
+  const stateCountBeforeTicks = stateNotifications;
+  now += 400; // 1.05s total -> 1s
+  store.tick();
+  const snap1 = store.getTickSnapshot();
+  assert.deepEqual(snap1, { lookupSeconds: 1, verifySeconds: 0 });
+  assert.notEqual(snap1, snap0);
+
+  now += 300; // 1.35s total -> still 1s (referentially stable)
+  store.tick();
+  assert.equal(store.getTickSnapshot(), snap1);
+
+  now += 2_000; // 3.35s total -> 3s
+  store.tick();
+  assert.deepEqual(store.getTickSnapshot(), { lookupSeconds: 3, verifySeconds: 0 });
+
+  assert.equal(
+    stateNotifications,
+    stateCountBeforeTicks,
+    "subscribeState must fire 0 times across tick() calls"
+  );
+  assert.equal(tickNotifications, 2);
+
+  // markAnswerArrived transitions to verify; verify ticks still never notify subscribeState
+  now += 700; // 4.05s lookup flushed -> 4s
+  store.markAnswerArrived("TASK-SRV-1");
+  assert.deepEqual(store.getStateSnapshot(), { taskId: "TASK-SRV-1", phase: "verify" });
+  assert.equal(stateNotifications, 2);
+  assert.equal(tickNotifications, 3);
+
+  const stateBeforeVerifyTicks = stateNotifications;
+  now += 2_200; // 2.2s verify -> 2s
+  store.tick();
+  now += 1_100; // 3.3s verify -> 3s
+  store.tick();
+  assert.equal(stateNotifications, stateBeforeVerifyTicks);
+  assert.equal(tickNotifications, 5);
+  assert.deepEqual(store.getTickSnapshot(), { lookupSeconds: 4, verifySeconds: 3 });
+
+  // markLogged fires subscribeState and stops further ticks
+  store.markLogged();
+  assert.equal(stateNotifications, 3);
+  assert.equal(store.getStateSnapshot().phase, "logged");
+  now += 10_000;
+  store.tick();
+  assert.equal(tickNotifications, 5);
+  assert.deepEqual(store.getTickSnapshot(), { lookupSeconds: 4, verifySeconds: 3 });
+
+  // resetCase fires both listeners; repeated resetCase is a no-op
+  store.resetCase();
+  assert.equal(stateNotifications, 4);
+  assert.equal(tickNotifications, 6);
+  assert.deepEqual(store.getStateSnapshot(), { taskId: null, phase: "idle" });
+  assert.deepEqual(store.getTickSnapshot(), { lookupSeconds: 0, verifySeconds: 0 });
+
+  store.resetCase();
+  assert.equal(stateNotifications, 4);
+  assert.equal(tickNotifications, 6);
+
+  // Unsubscribe stops further notifications
+  unsubState();
+  unsubTicks();
+  store.startLookup("TASK-UNSUB");
+  now += 2_000;
+  store.tick();
+  assert.equal(stateNotifications, 4);
+  assert.equal(tickNotifications, 6);
+});
+
+test("T015-09 createEffortTimerStore handles visibility pauses, 0..7200s clamping, and follow-up vs post-logged lifecycle", () => {
+  let now = 50_000;
+  const store = createEffortTimerStore({ now: () => now });
+
+  // 1) setVisible(false) flushes sub-second ms and pauses accumulation until setVisible(true)
+  store.startLookup("TASK-CASE-1");
+  now += 3_400; // 3.4s active
+  store.setVisible(false);
+  assert.deepEqual(store.getTickSnapshot(), { lookupSeconds: 3, verifySeconds: 0 });
+
+  now += 60_000; // 60s hidden must not accumulate
+  store.tick();
+  assert.deepEqual(store.flushAndReadSeconds(), { lookupSeconds: 3, verifySeconds: 0 });
+
+  store.setVisible(true);
+  now += 600; // 3400ms + 600ms = 4000ms -> 4s (proves sub-second ms flushed cleanly)
+  store.tick();
+  assert.deepEqual(store.getTickSnapshot(), { lookupSeconds: 4, verifySeconds: 0 });
+
+  // 2) Follow-up startLookup() while in "verify" preserves taskId and accumulated seconds
+  store.markAnswerArrived();
+  now += 5_000; // 5s verify
+  store.tick();
+  assert.deepEqual(store.getTickSnapshot(), { lookupSeconds: 4, verifySeconds: 5 });
+
+  const followUpTaskId = store.startLookup();
+  assert.equal(followUpTaskId, "TASK-CASE-1");
+  assert.deepEqual(store.getStateSnapshot(), { taskId: "TASK-CASE-1", phase: "lookup" });
+  assert.deepEqual(store.getTickSnapshot(), { lookupSeconds: 4, verifySeconds: 5 });
+
+  now += 2_000;
+  store.tick();
+  assert.deepEqual(store.getTickSnapshot(), { lookupSeconds: 6, verifySeconds: 5 });
+
+  // 3) Starting after "logged" resets seconds to 0 and allocates a fresh taskId
+  store.markLogged();
+  const nextCaseId = store.startLookup();
+  assert.notEqual(nextCaseId, "TASK-CASE-1");
+  assert.match(nextCaseId, /^TASK-/);
+  assert.deepEqual(store.getStateSnapshot(), { taskId: nextCaseId, phase: "lookup" });
+  assert.deepEqual(store.getTickSnapshot(), { lookupSeconds: 0, verifySeconds: 0 });
+
+  // 4) Negative clock skew clamps to 0; > 7200s clamps to 7200 for both lookup and verify
+  now -= 5_000;
+  store.tick();
+  assert.deepEqual(store.getTickSnapshot(), { lookupSeconds: 0, verifySeconds: 0 });
+
+  now += 7_199_000; // 7199s elapsed from recovered segmentStart
+  store.tick();
+  assert.equal(store.getTickSnapshot().lookupSeconds, 7199);
+
+  now += 1_000; // 7200s exact boundary
+  store.tick();
+  const capSnap = store.getTickSnapshot();
+  assert.equal(capSnap.lookupSeconds, 7200);
+
+  now += 500_000; // 7700s -> clamped at 7200, snapshot remains referentially identical
+  store.tick();
+  assert.equal(store.getTickSnapshot(), capSnap);
+  assert.equal(store.getTickSnapshot().lookupSeconds, 7200);
+
+  store.markAnswerArrived();
+  now += 9_000_000; // 9000s verify -> clamped at 7200
+  store.tick();
+  assert.deepEqual(store.getTickSnapshot(), { lookupSeconds: 7200, verifySeconds: 7200 });
+
+  // 5) resetCase() clears back to idle, null taskId, and 0s
+  store.resetCase();
+  assert.deepEqual(store.getStateSnapshot(), { taskId: null, phase: "idle" });
+  assert.deepEqual(store.getTickSnapshot(), { lookupSeconds: 0, verifySeconds: 0 });
 });

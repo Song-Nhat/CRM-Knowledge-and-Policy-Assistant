@@ -5,18 +5,17 @@
  * SEC 01 (zero passwords), RULE-11-04/05 (SoD), 20-user cap, anti-lockout, INV-06 revocation.
  */
 
-import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from "react";
+import dynamic from "next/dynamic";
+import { usePathname, useRouter, useSearchParams } from "next/navigation";
+import { Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import { Banner } from "@astryxdesign/core/Banner";
 import { Button } from "@astryxdesign/core/Button";
 import { Card } from "@astryxdesign/core/Card";
-import { CheckboxList, CheckboxListItem } from "@astryxdesign/core/CheckboxList";
 import { Code } from "@astryxdesign/core/Code";
-import { Dialog, DialogHeader } from "@astryxdesign/core/Dialog";
 import { Grid } from "@astryxdesign/core/Grid";
 import { Heading } from "@astryxdesign/core/Heading";
 import { HStack } from "@astryxdesign/core/HStack";
-import { Layout, LayoutContent, LayoutFooter } from "@astryxdesign/core/Layout";
 import { ProgressBar } from "@astryxdesign/core/ProgressBar";
 import { ScrollableArea } from "@astryxdesign/core/ScrollableArea";
 import { Selector } from "@astryxdesign/core/Selector";
@@ -39,356 +38,229 @@ import { SkeletonCard } from "../../../components/ui/Skeleton";
 import { StatusBadge } from "../../../components/ui/StatusBadge";
 import { useToast } from "../../../components/ui/ToastProvider";
 import {
-  createIdentityUser,
+  canGovernUsers,
   formatApiError,
-  getStoredUserProfile,
   listIdentityUsers,
   setIdentityUserStatus,
-  subscribeAuthChange,
-  updateIdentityUser,
-  updateIdentityUserRoles,
-  type UserProfile,
+  useAuthSession,
 } from "../../../lib/api";
 import { createLatestDebouncedLoader } from "../../../lib/latestLoader";
 import type { IdentityUserItem, SystemUserRole } from "../../../types/answer";
 
-const ALL_SYSTEM_ROLES: { value: SystemUserRole; label: string; description: string }[] = [
-  { value: "reader", label: "reader · Nhân viên tra cứu", description: "Hỏi đáp chính sách, bằng chứng, chuyển tuyến" },
-  { value: "policy_owner", label: "policy_owner · Chủ sở hữu chính sách", description: "Duyệt vòng đời, thu hồi khẩn cấp, xử lý chuyển tuyến" },
-  { value: "steward", label: "steward · Quản lý tri thức", description: "Nạp CSV, xử lý Quarantine, xuất curation" },
-  { value: "referral_handler", label: "referral_handler · Xử lý chuyển tuyến", description: "Tiếp nhận và đóng phiếu Local & Annex B" },
-  { value: "administrator", label: "administrator · Quản trị hệ thống", description: "Quản trị tài khoản, vận hành & OPS 05/06/08" },
-  { value: "privacy_security_owner", label: "privacy_security_owner · Quyền riêng tư & Bảo mật", description: "Kiểm toán Audit Log, IAM & xuất bàn giao mở" },
-  { value: "independent_evaluator", label: "independent_evaluator · Đánh giá độc lập (S4)", description: "Chạy đánh giá Chinese Wall (không được kiêm vai trò khác)" },
-];
+const IamUserDialogs = dynamic(() => import("./_components/IamUserDialogs"), { ssr: false });
 
-const COMPATIBLE_COMBINED_PAIRS: readonly [SystemUserRole, SystemUserRole][] = [
-  ["reader", "policy_owner"],
-  ["reader", "steward"],
-  ["policy_owner", "referral_handler"],
-  ["steward", "referral_handler"],
-  ["administrator", "privacy_security_owner"],
-];
+type RoleFilter = "all" | SystemUserRole;
+type StatusFilter = "all" | "active" | "inactive";
 
-const ROLE_FILTER_OPTIONS = [
+const ROLE_FILTER_OPTIONS: { value: RoleFilter; label: string }[] = [
   { value: "all", label: "Tất cả vai trò" },
-  ...ALL_SYSTEM_ROLES.map((item) => ({ value: item.value, label: item.label })),
+  { value: "reader", label: "reader · Nhân viên tra cứu" },
+  { value: "policy_owner", label: "policy_owner · Chủ sở hữu chính sách" },
+  { value: "steward", label: "steward · Quản lý tri thức" },
+  { value: "referral_handler", label: "referral_handler · Xử lý chuyển tuyến" },
+  { value: "administrator", label: "administrator · Quản trị hệ thống" },
+  { value: "privacy_security_owner", label: "privacy_security_owner · Quyền riêng tư & Bảo mật" },
+  { value: "independent_evaluator", label: "independent_evaluator · Đánh giá độc lập (S4)" },
 ];
 
-const STATUS_FILTER_OPTIONS = [
+const VALID_SYSTEM_ROLES = new Set<string>(
+  ROLE_FILTER_OPTIONS.filter((o) => o.value !== "all").map((o) => o.value)
+);
+
+const STATUS_FILTER_OPTIONS: { value: StatusFilter; label: string }[] = [
   { value: "all", label: "Tất cả trạng thái" },
   { value: "active", label: "Đang hoạt động" },
   { value: "inactive", label: "Đã vô hiệu hóa" },
 ];
 
-function validateCompatibleRolesClient(roles: SystemUserRole[]): { valid: boolean; reason?: string } {
-  const unique = Array.from(new Set(roles));
-  if (unique.length === 0) {
-    return { valid: false, reason: "Phải chọn ít nhất 1 vai trò RBAC." };
-  }
-  if (unique.includes("independent_evaluator") && unique.length > 1) {
-    return {
-      valid: false,
-      reason:
-        "Vi phạm SoD (RULE-11-05): vai trò independent_evaluator (S4) không được kết hợp với bất kỳ vai trò nào khác.",
-    };
-  }
-  if (unique.length === 1) {
-    return { valid: true };
-  }
-  if (unique.length === 2) {
-    const matched = COMPATIBLE_COMBINED_PAIRS.some(
-      ([a, b]) => unique.includes(a) && unique.includes(b)
-    );
-    if (matched) return { valid: true };
-  }
-  return {
-    valid: false,
-    reason:
-      "Tổ hợp vai trò không nằm trong ma trận tương thích RULE-11-04 (chỉ hỗ trợ 1 vai trò hoặc 5 cặp kiêm nhiệm chuẩn).",
-  };
+const TABULAR_NOWRAP_CODE_STYLE = { fontVariantNumeric: "tabular-nums", whiteSpace: "nowrap" } as const;
+const AUDIENCE_WRAP_CODE_STYLE = { whiteSpace: "normal", overflowWrap: "anywhere" } as const;
+const NOWRAP_STYLE = { whiteSpace: "nowrap" } as const;
+
+function parseRoleParam(raw: string | null): RoleFilter {
+  return raw && VALID_SYSTEM_ROLES.has(raw) ? (raw as SystemUserRole) : "all";
 }
 
-function defaultAudiencesForRoles(roles: SystemUserRole[]): string {
-  const set = new Set<string>(["reader", ...roles]);
-  return Array.from(set).sort().join(", ");
+function parseStatusParam(raw: string | null): StatusFilter {
+  return raw === "active" || raw === "inactive" ? raw : "all";
 }
 
-function parseAudiencesInput(raw: string, roles: SystemUserRole[]): string[] {
-  const tokens = raw
-    .split(/[,;]/)
-    .map((item) => item.trim().toLowerCase())
-    .filter(Boolean);
-  const set = new Set<string>(["reader", ...roles, ...tokens]);
-  return Array.from(set).sort();
-}
-
-export default function AdminUsersPage() {
+function AdminUsersContent() {
   const { showToast } = useToast();
-  const [profile, setProfile] = useState<UserProfile | null>(null);
+  const router = useRouter();
+  const pathname = usePathname();
+  const searchParams = useSearchParams();
+  const searchParamsString = searchParams.toString();
+  const { authReady, profile } = useAuthSession();
+
   const [users, setUsers] = useState<IdentityUserItem[]>([]);
   const [activeCount, setActiveCount] = useState(0);
   const [maxNamedUsers, setMaxNamedUsers] = useState(20);
+  const [initialLoaded, setInitialLoaded] = useState(false);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
 
-  const [searchQuery, setSearchQuery] = useState("");
-  const [roleFilter, setRoleFilter] = useState<string>("all");
-  const [statusFilter, setStatusFilter] = useState<"all" | "active" | "inactive">("all");
+  const [searchQuery, setSearchQuery] = useState(() => searchParams.get("q") ?? "");
+  const [roleFilter, setRoleFilter] = useState<RoleFilter>(() => parseRoleParam(searchParams.get("role")));
+  const [statusFilter, setStatusFilter] = useState<StatusFilter>(() => parseStatusParam(searchParams.get("status")));
 
-  // Create / Edit Profile Dialog state
+  // Lazy-mounted dialog state (stays mounted after first open to preserve Esc focus return)
+  const [dialogsMounted, setDialogsMounted] = useState(false);
   const [formOpen, setFormOpen] = useState(false);
   const [editingUser, setEditingUser] = useState<IdentityUserItem | null>(null);
-  const [formUserId, setFormUserId] = useState("");
-  const [formEmail, setFormEmail] = useState("");
-  const [formFullName, setFormFullName] = useState("");
-  const [formCompany, setFormCompany] = useState("SN");
-  const [formBranch, setFormBranch] = useState("all");
-  const [formDepartment, setFormDepartment] = useState("crm");
-  const [formRoles, setFormRoles] = useState<SystemUserRole[]>(["reader"]);
-  const [formAudiences, setFormAudiences] = useState("reader");
-  const [formReason, setFormReason] = useState("");
-  const [formBusy, setFormBusy] = useState(false);
-  const [formError, setFormError] = useState<string | null>(null);
-
-  // Edit Roles Dialog state
   const [rolesOpen, setRolesOpen] = useState(false);
   const [rolesTarget, setRolesTarget] = useState<IdentityUserItem | null>(null);
-  const [rolesSelected, setRolesSelected] = useState<SystemUserRole[]>([]);
-  const [rolesAudiences, setRolesAudiences] = useState("");
-  const [rolesReason, setRolesReason] = useState("");
-  const [rolesBusy, setRolesBusy] = useState(false);
-  const [rolesError, setRolesError] = useState<string | null>(null);
 
-  // Status Toggle ConfirmDialog state
   const [statusTarget, setStatusTarget] = useState<IdentityUserItem | null>(null);
   const [statusBusy, setStatusBusy] = useState(false);
   const [statusError, setStatusError] = useState<string | null>(null);
 
-  useEffect(() => {
-    const sync = () => setProfile(getStoredUserProfile());
-    sync();
-    return subscribeAuthChange(sync);
-  }, []);
-
   const isAdministrator = Boolean(profile?.roles?.includes("administrator"));
-  const canViewUsers = Boolean(
-    profile?.roles?.some((r) => r === "administrator" || r === "privacy_security_owner")
+  const canViewUsers = canGovernUsers(profile?.roles);
+
+  const prevSearchParamsRef = useRef(searchParamsString);
+  const searchParamsStringRef = useRef(searchParamsString);
+  const lastPushedQueryRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    searchParamsStringRef.current = searchParamsString;
+  }, [searchParamsString]);
+
+  useEffect(() => {
+    if (searchParamsString === prevSearchParamsRef.current) return;
+    prevSearchParamsRef.current = searchParamsString;
+    if (lastPushedQueryRef.current === searchParamsString) {
+      lastPushedQueryRef.current = null;
+      return;
+    }
+    lastPushedQueryRef.current = null;
+    const params = new URLSearchParams(searchParamsString);
+    setSearchQuery(params.get("q") ?? "");
+    setRoleFilter(parseRoleParam(params.get("role")));
+    setStatusFilter(parseStatusParam(params.get("status")));
+  }, [searchParamsString]);
+
+  const syncUrlParams = useCallback(
+    (updates: { q?: string; role?: RoleFilter; status?: StatusFilter }) => {
+      const currentQs =
+        typeof window !== "undefined"
+          ? window.location.search.replace(/^\?/, "")
+          : searchParamsStringRef.current;
+      const next = new URLSearchParams(currentQs);
+      if (updates.q !== undefined) {
+        const trimmed = updates.q.trim();
+        if (trimmed) next.set("q", trimmed);
+        else next.delete("q");
+      }
+      if (updates.role !== undefined) {
+        if (updates.role !== "all") next.set("role", updates.role);
+        else next.delete("role");
+      }
+      if (updates.status !== undefined) {
+        if (updates.status !== "all") next.set("status", updates.status);
+        else next.delete("status");
+      }
+      const nextQs = next.toString();
+      if (nextQs === currentQs) return;
+      lastPushedQueryRef.current = nextQs;
+      router.replace(nextQs ? `${pathname}?${nextQs}` : pathname, { scroll: false });
+    },
+    [pathname, router]
   );
+
+  useEffect(() => {
+    if (!authReady || !canViewUsers) return;
+    const timer = window.setTimeout(() => syncUrlParams({ q: searchQuery }), 250);
+    return () => window.clearTimeout(timer);
+  }, [authReady, canViewUsers, searchQuery, syncUrlParams]);
 
   const hasLoadedOnceRef = useRef(false);
   const loaderRef = useRef(
     createLatestDebouncedLoader<
-      {
-        statusFilter: "all" | "active" | "inactive";
-        search: string;
-        roleFilter: string;
-      },
+      { statusFilter: StatusFilter; search: string; roleFilter: RoleFilter },
       Awaited<ReturnType<typeof listIdentityUsers>>
     >({
       delayMs: 250,
-      run: (params) =>
-        listIdentityUsers({
-          include_inactive: params.statusFilter !== "active",
-          search: params.search.trim() || undefined,
-          role: params.roleFilter !== "all" ? (params.roleFilter as SystemUserRole) : undefined,
-        }),
-      onStart: () => {
-        setLoading(true);
-        setError(null);
-      },
+      run: (params, signal) =>
+        listIdentityUsers(
+          {
+            include_inactive: params.statusFilter !== "active",
+            search: params.search.trim() || undefined,
+            role: params.roleFilter !== "all" ? params.roleFilter : undefined,
+          },
+          signal
+        ),
+      onStart: () => { setLoading(true); setError(null); },
       onSuccess: (data) => {
         setUsers(data.items);
         setActiveCount(data.active_count);
         setMaxNamedUsers(data.max_named_users);
       },
-      onError: (err) => {
-        setError(formatApiError(err, "Không tải được danh bạ tài khoản IAM."));
-      },
-      onSettled: () => {
-        setLoading(false);
-      },
+      onError: (err) => setError(formatApiError(err, "Không tải được danh bạ tài khoản IAM.")),
+      onSettled: () => { setInitialLoaded(true); setLoading(false); },
     })
   );
 
   useEffect(() => {
     const loader = loaderRef.current;
-    return () => {
-      loader.dispose();
-    };
+    return () => loader.dispose();
   }, []);
 
   const loadUsers = useCallback(async () => {
-    if (!canViewUsers) {
+    if (!authReady || !canViewUsers) {
       loaderRef.current.cancelPending();
-      setLoading(false);
+      if (authReady) setLoading(false);
       return;
     }
     hasLoadedOnceRef.current = true;
-    await loaderRef.current.runImmediate({
-      statusFilter,
-      search: searchQuery,
-      roleFilter,
-    });
-  }, [canViewUsers, roleFilter, searchQuery, statusFilter]);
+    await loaderRef.current.runImmediate({ statusFilter, search: searchQuery, roleFilter });
+  }, [authReady, canViewUsers, roleFilter, searchQuery, statusFilter]);
 
   useEffect(() => {
     const loader = loaderRef.current;
+    if (!authReady) return;
     if (!canViewUsers) {
       loader.cancelPending();
+      hasLoadedOnceRef.current = false;
       setLoading(false);
       return;
     }
-    const params = {
-      statusFilter,
-      search: searchQuery,
-      roleFilter,
-    };
+    const params = { statusFilter, search: searchQuery, roleFilter };
     if (!hasLoadedOnceRef.current) {
       hasLoadedOnceRef.current = true;
       void loader.runImmediate(params);
       return;
     }
     loader.schedule(params);
-  }, [canViewUsers, roleFilter, searchQuery, statusFilter]);
+  }, [authReady, canViewUsers, roleFilter, searchQuery, statusFilter]);
 
   const filteredUsers = useMemo(() => {
-    if (statusFilter === "inactive") {
-      return users.filter((u) => !u.is_active);
-    }
-    if (statusFilter === "active") {
-      return users.filter((u) => u.is_active);
-    }
+    if (statusFilter === "inactive") return users.filter((u) => !u.is_active);
+    if (statusFilter === "active") return users.filter((u) => u.is_active);
     return users;
   }, [statusFilter, users]);
 
-  const createSodCheck = useMemo(() => validateCompatibleRolesClient(formRoles), [formRoles]);
-  const editSodCheck = useMemo(() => validateCompatibleRolesClient(rolesSelected), [rolesSelected]);
-
-  function openCreateDialog() {
-    setEditingUser(null);
-    setFormUserId("");
-    setFormEmail("");
-    setFormFullName("");
-    setFormCompany("SN");
-    setFormBranch("all");
-    setFormDepartment("crm");
-    setFormRoles(["reader"]);
-    setFormAudiences("reader");
-    setFormReason("");
-    setFormError(null);
-    setFormOpen(true);
-  }
-
-  function openEditDialog(user: IdentityUserItem) {
-    setEditingUser(user);
-    setFormUserId(user.user_id);
-    setFormEmail(user.email);
-    setFormFullName(user.full_name);
-    setFormCompany(user.company);
-    setFormBranch(user.branch);
-    setFormDepartment(user.department);
-    setFormRoles(user.roles);
-    setFormAudiences(user.allowed_audiences.join(", "));
-    setFormReason("");
-    setFormError(null);
-    setFormOpen(true);
-  }
-
-  function openRolesDialog(user: IdentityUserItem) {
-    setRolesTarget(user);
-    setRolesSelected(user.roles);
-    setRolesAudiences(user.allowed_audiences.join(", "));
-    setRolesReason("");
-    setRolesError(null);
-    setRolesOpen(true);
-  }
-
-  async function handleFormSubmit(e?: FormEvent) {
-    e?.preventDefault();
-    if (!editingUser && !createSodCheck.valid) {
-      setFormError(createSodCheck.reason ?? "Tổ hợp vai trò không hợp lệ.");
-      return;
-    }
-    setFormBusy(true);
-    setFormError(null);
-    try {
-      if (editingUser) {
-        await updateIdentityUser(editingUser.user_id, {
-          email: formEmail.trim().toLowerCase(),
-          full_name: formFullName.trim(),
-          company: formCompany.trim(),
-          branch: formBranch.trim(),
-          department: formDepartment.trim(),
-          reason: formReason.trim() || undefined,
-        });
-        showToast({ tone: "success", message: `Đã cập nhật thông tin tài khoản ${editingUser.user_id}.` });
-      } else {
-        await createIdentityUser({
-          user_id: formUserId.trim(),
-          email: formEmail.trim().toLowerCase(),
-          full_name: formFullName.trim(),
-          company: formCompany.trim() || "SN",
-          branch: formBranch.trim() || "all",
-          department: formDepartment.trim() || "crm",
-          roles: formRoles,
-          allowed_audiences: parseAudiencesInput(formAudiences, formRoles),
-          reason: formReason.trim() || undefined,
-        });
-        showToast({ tone: "success", message: `Đã tạo tài khoản ${formUserId.trim()} vào PostgreSQL IAM.` });
-      }
-      setFormOpen(false);
+  const handleDialogSaved = useCallback(
+    async (message: string) => {
+      showToast({ tone: "success", message });
       await loadUsers();
-    } catch (err) {
-      setFormError(formatApiError(err, "Không thể lưu tài khoản IAM."));
-    } finally {
-      setFormBusy(false);
-    }
-  }
-
-  async function handleRolesSubmit(e?: FormEvent) {
-    e?.preventDefault();
-    if (!rolesTarget) return;
-    if (!editSodCheck.valid) {
-      setRolesError(editSodCheck.reason ?? "Tổ hợp vai trò không hợp lệ.");
-      return;
-    }
-    setRolesBusy(true);
-    setRolesError(null);
-    try {
-      await updateIdentityUserRoles(rolesTarget.user_id, {
-        roles: rolesSelected,
-        allowed_audiences: parseAudiencesInput(rolesAudiences, rolesSelected),
-        reason: rolesReason.trim() || undefined,
-      });
-      showToast({
-        tone: "success",
-        message: `Đã cập nhật quyền cho ${rolesTarget.user_id} và thu hồi phiên đăng nhập cũ tức thời.`,
-      });
-      setRolesOpen(false);
-      await loadUsers();
-    } catch (err) {
-      setRolesError(formatApiError(err, "Không thể cập nhật vai trò RBAC."));
-    } finally {
-      setRolesBusy(false);
-    }
-  }
+    },
+    [loadUsers, showToast]
+  );
 
   async function handleStatusConfirm(reason: string) {
     if (!statusTarget) return;
     const nextActive = !statusTarget.is_active;
+    const targetUserId = statusTarget.user_id;
     setStatusBusy(true);
     setStatusError(null);
     try {
-      await setIdentityUserStatus(statusTarget.user_id, {
-        is_active: nextActive,
-        reason,
-      });
+      await setIdentityUserStatus(targetUserId, { is_active: nextActive, reason });
       showToast({
         tone: "success",
         message: nextActive
-          ? `Đã kích hoạt lại tài khoản ${statusTarget.user_id}.`
-          : `Đã vô hiệu hóa ${statusTarget.user_id} và thu hồi JWT tức thời.`,
+          ? `Đã kích hoạt lại tài khoản ${targetUserId}.`
+          : `Đã vô hiệu hóa ${targetUserId} và thu hồi JWT tức thời.`,
       });
       setStatusTarget(null);
       await loadUsers();
@@ -399,7 +271,11 @@ export default function AdminUsersPage() {
     }
   }
 
-  if (profile && !canViewUsers) {
+  if (!authReady) {
+    return <SkeletonCard lines={4} label="Đang tải danh bạ tài khoản IAM" />;
+  }
+
+  if (!canViewUsers) {
     return (
       <VStack gap={4} data-testid="admin-users-forbidden">
         <Banner
@@ -419,8 +295,10 @@ export default function AdminUsersPage() {
     <VStack gap={4} data-testid="admin-users-page">
       <HStack justify="between" align="center" wrap="wrap" gap={3}>
         <VStack gap={1}>
-          <Heading level={1}>Tài khoản &amp; Phân quyền RBAC</Heading>
-          <Text as="p" color="secondary">
+          <Heading level={1} textWrap="balance">
+            Tài khoản &amp; Phân quyền RBAC
+          </Heading>
+          <Text as="p" color="secondary" textWrap="pretty">
             Danh bạ IAM hợp nhất trong PostgreSQL (SEC 01 · không lưu mật khẩu nội bộ · thu hồi
             JWT tức thời qua Redis khi đổi quyền/vô hiệu hóa).
           </Text>
@@ -445,7 +323,11 @@ export default function AdminUsersPage() {
                   ? `Đã đạt định mức tối đa ${maxNamedUsers} tài khoản hoạt động`
                   : undefined
               }
-              onClick={openCreateDialog}
+              onClick={() => {
+                setDialogsMounted(true);
+                setEditingUser(null);
+                setFormOpen(true);
+              }}
             />
           )}
         </HStack>
@@ -477,7 +359,9 @@ export default function AdminUsersPage() {
               Định mức tài khoản hoạt động
             </Text>
             <Heading level={2} data-testid="active-users-kpi">
-              {activeCount} / {maxNamedUsers}
+              <Text type="inherit" hasTabularNumbers>
+                {activeCount} / {maxNamedUsers}
+              </Text>
             </Heading>
             <ProgressBar
               label="Định mức 20 named users"
@@ -490,8 +374,12 @@ export default function AdminUsersPage() {
             <Text type="supporting" color="secondary">
               Kết quả đang hiển thị
             </Text>
-            <Heading level={2}>{filteredUsers.length}</Heading>
-            <Text type="supporting" color="secondary">
+            <Heading level={2}>
+              <Text type="inherit" hasTabularNumbers>
+                {filteredUsers.length}
+              </Text>
+            </Heading>
+            <Text type="supporting" color="secondary" hasTabularNumbers>
               Tổng danh bạ (bao gồm đã vô hiệu hóa): {users.length}
             </Text>
           </VStack>
@@ -504,6 +392,8 @@ export default function AdminUsersPage() {
             <TextInput
               label="Tìm kiếm tài khoản"
               placeholder="ID, email hoặc họ tên..."
+              startIcon="search"
+              hasClear
               value={searchQuery}
               onChange={(val) => setSearchQuery(val)}
             />
@@ -511,16 +401,20 @@ export default function AdminUsersPage() {
               label="Lọc theo vai trò RBAC"
               options={ROLE_FILTER_OPTIONS}
               value={roleFilter}
-              onChange={(val) => setRoleFilter(val)}
+              onChange={(val) => {
+                const nextRole = parseRoleParam(val);
+                setRoleFilter(nextRole);
+                syncUrlParams({ q: searchQuery, role: nextRole });
+              }}
             />
             <Selector
               label="Trạng thái"
               options={STATUS_FILTER_OPTIONS}
               value={statusFilter}
               onChange={(val) => {
-                if (val === "all" || val === "active" || val === "inactive") {
-                  setStatusFilter(val);
-                }
+                const nextStatus = parseStatusParam(val);
+                setStatusFilter(nextStatus);
+                syncUrlParams({ q: searchQuery, status: nextStatus });
               }}
             />
           </Grid>
@@ -535,361 +429,139 @@ export default function AdminUsersPage() {
             />
           )}
 
-          {loading ? (
-            <SkeletonCard />
-          ) : filteredUsers.length === 0 ? (
+          {!initialLoaded && loading ? (
+            <SkeletonCard lines={4} label="Đang tải danh bạ tài khoản IAM" />
+          ) : filteredUsers.length === 0 && !loading ? (
             <EmptyState
               title="Không có tài khoản phù hợp"
               description="Thử thay đổi bộ lọc tìm kiếm hoặc trạng thái hiển thị."
             />
           ) : (
-            <ScrollableArea axis="inline" label="Bảng danh bạ tài khoản IAM">
-              <Table data-testid="iam-users-table" hasHover isStriped>
-                <TableHeader>
-                  <TableRow>
-                    <TableHeaderCell>Tài khoản</TableHeaderCell>
-                    <TableHeaderCell>Email &amp; Đơn vị</TableHeaderCell>
-                    <TableHeaderCell>Vai trò RBAC</TableHeaderCell>
-                    <TableHeaderCell>Phạm vi Audience</TableHeaderCell>
-                    <TableHeaderCell>Trạng thái</TableHeaderCell>
-                    {isAdministrator && <TableHeaderCell>Thao tác</TableHeaderCell>}
-                  </TableRow>
-                </TableHeader>
-                <TableBody>
-                  {filteredUsers.map((user) => (
-                    <TableRow key={user.user_id} data-testid={`user-row-${user.user_id}`}>
-                      <TableCell>
-                        <VStack gap={0.5}>
-                          <Text weight="semibold">{user.full_name}</Text>
-                          <Code>{user.user_id}</Code>
-                        </VStack>
-                      </TableCell>
-                      <TableCell>
-                        <VStack gap={0.5}>
-                          <Text>{user.email}</Text>
-                          <Text type="supporting" color="secondary">
-                            {user.company} · Chi nhánh: {user.branch} · {user.department}
-                          </Text>
-                        </VStack>
-                      </TableCell>
-                      <TableCell>
-                        <HStack gap={1} wrap="wrap">
-                          {user.roles.map((r) => (
-                            <Token key={r} label={r} size="sm" />
-                          ))}
-                        </HStack>
-                      </TableCell>
-                      <TableCell>
-                        <Code>{user.allowed_audiences.join(", ")}</Code>
-                      </TableCell>
-                      <TableCell>
-                        <StatusBadge
-                          tone={user.is_active ? "ok" : "neutral"}
-                          label={user.is_active ? "Hoạt động" : "Vô hiệu"}
-                        />
-                      </TableCell>
-                      {isAdministrator && (
-                        <TableCell>
-                          <HStack gap={1.5} wrap="wrap">
-                            <Button
-                              label="Sửa"
-                              variant="secondary"
-                              size="sm"
-                              onClick={() => openEditDialog(user)}
-                            />
-                            <Button
-                              label="Phân quyền"
-                              variant="secondary"
-                              size="sm"
-                              onClick={() => openRolesDialog(user)}
-                            />
-                            <Button
-                              label={user.is_active ? "Vô hiệu hóa" : "Kích hoạt lại"}
-                              variant={user.is_active ? "ghost" : "primary"}
-                              size="sm"
-                              isDisabled={
-                                user.is_active && user.user_id === profile?.user_id
-                              }
-                              tooltip={
-                                user.is_active && user.user_id === profile?.user_id
-                                  ? "Không thể tự vô hiệu hóa tài khoản đang đăng nhập"
-                                  : undefined
-                              }
-                              onClick={() => {
-                                setStatusError(null);
-                                setStatusTarget(user);
-                              }}
-                            />
-                          </HStack>
-                        </TableCell>
-                      )}
+            <VStack style={{ opacity: loading ? 0.65 : 1, transition: "opacity 150ms ease" }}>
+              <ScrollableArea axis="inline" label="Bảng danh bạ tài khoản IAM">
+                <Table
+                  data-testid="iam-users-table"
+                  density="compact"
+                  hasHover
+                  isStriped
+                  aria-busy={loading || undefined}
+                  aria-label="Bảng danh bạ tài khoản IAM"
+                >
+                  <TableHeader>
+                    <TableRow>
+                      <TableHeaderCell>Tài khoản</TableHeaderCell>
+                      <TableHeaderCell>Email &amp; Đơn vị</TableHeaderCell>
+                      <TableHeaderCell>Vai trò RBAC</TableHeaderCell>
+                      <TableHeaderCell>Phạm vi Audience</TableHeaderCell>
+                      <TableHeaderCell>Trạng thái</TableHeaderCell>
+                      {isAdministrator && <TableHeaderCell>Thao tác</TableHeaderCell>}
                     </TableRow>
-                  ))}
-                </TableBody>
-              </Table>
-            </ScrollableArea>
+                  </TableHeader>
+                  <TableBody>
+                    {filteredUsers.map((user) => {
+                      const selfLockoutBlocked =
+                        user.is_active && user.user_id === profile?.user_id;
+                      return (
+                        <TableRow key={user.user_id} data-testid={`user-row-${user.user_id}`}>
+                          <TableCell>
+                            <VStack gap={0.5}>
+                              <Text weight="semibold">{user.full_name}</Text>
+                              <Code style={TABULAR_NOWRAP_CODE_STYLE}>{user.user_id}</Code>
+                            </VStack>
+                          </TableCell>
+                          <TableCell>
+                            <VStack gap={0.5}>
+                              <Text>{user.email}</Text>
+                              <Text type="supporting" color="secondary">
+                                {user.company} · Chi nhánh: {user.branch} · {user.department}
+                              </Text>
+                            </VStack>
+                          </TableCell>
+                          <TableCell>
+                            <HStack gap={1} wrap="wrap">
+                              {user.roles.map((r) => (
+                                <Token key={r} label={r} size="sm" />
+                              ))}
+                            </HStack>
+                          </TableCell>
+                          <TableCell>
+                            <VStack maxWidth={180}>
+                              <Code style={AUDIENCE_WRAP_CODE_STYLE}>
+                                {user.allowed_audiences.join(", ")}
+                              </Code>
+                            </VStack>
+                          </TableCell>
+                          <TableCell>
+                            <HStack style={NOWRAP_STYLE}>
+                              <StatusBadge
+                                tone={user.is_active ? "ok" : "neutral"}
+                                label={user.is_active ? "Hoạt động" : "Vô hiệu"}
+                              />
+                            </HStack>
+                          </TableCell>
+                          {isAdministrator && (
+                            <TableCell>
+                              <HStack gap={2} wrap="wrap">
+                                <Button
+                                  label="Sửa"
+                                  variant="secondary"
+                                  size="sm"
+                                  onClick={() => {
+                                    setDialogsMounted(true);
+                                    setEditingUser(user);
+                                    setFormOpen(true);
+                                  }}
+                                />
+                                <Button
+                                  label="Phân quyền"
+                                  variant="secondary"
+                                  size="sm"
+                                  onClick={() => {
+                                    setDialogsMounted(true);
+                                    setRolesTarget(user);
+                                    setRolesOpen(true);
+                                  }}
+                                />
+                                <Button
+                                  label={user.is_active ? "Vô hiệu hóa" : "Kích hoạt lại"}
+                                  variant={user.is_active ? "ghost" : "primary"}
+                                  size="sm"
+                                  isDisabled={selfLockoutBlocked}
+                                  tooltip={
+                                    selfLockoutBlocked
+                                      ? "Không thể tự vô hiệu hóa tài khoản đang đăng nhập"
+                                      : undefined
+                                  }
+                                  onClick={() => {
+                                    setStatusError(null);
+                                    setStatusTarget(user);
+                                  }}
+                                />
+                              </HStack>
+                            </TableCell>
+                          )}
+                        </TableRow>
+                      );
+                    })}
+                  </TableBody>
+                </Table>
+              </ScrollableArea>
+            </VStack>
           )}
         </VStack>
       </Card>
 
-      {/* Create / Edit Metadata Dialog */}
-      <Dialog
-        isOpen={formOpen}
-        onOpenChange={(open) => {
-          if (!formBusy) setFormOpen(open);
-        }}
-        width={600}
-        purpose="form"
-        aria-label={editingUser ? "Cập nhật thông tin tài khoản" : "Tạo tài khoản IAM mới"}
-      >
-        <Layout
-          height="auto"
-          header={
-            <DialogHeader
-              title={
-                editingUser
-                  ? `Cập nhật tài khoản: ${editingUser.user_id}`
-                  : "Tạo tài khoản IAM mới"
-              }
-              subtitle="Không lưu mật khẩu nội bộ — xác thực qua OIDC/SSO (SEC 01)."
-              onOpenChange={formBusy ? undefined : (open) => setFormOpen(open)}
-              hasDivider
-            />
-          }
-          content={
-            <LayoutContent padding={4}>
-              <VStack as="form" id="iam-user-form" gap={3} onSubmit={handleFormSubmit}>
-                {!editingUser && (
-                  <TextInput
-                    label="Mã tài khoản (user_id / OIDC sub)"
-                    placeholder="vd: p4-staff-sales-03"
-                    value={formUserId}
-                    isRequired
-                    isDisabled={formBusy}
-                    onChange={(v) => setFormUserId(v.trim())}
-                  />
-                )}
-                <TextInput
-                  label="Email doanh nghiệp"
-                  placeholder="name@songnhat.vn"
-                  value={formEmail}
-                  isRequired
-                  isDisabled={formBusy}
-                  onChange={(v) => setFormEmail(v)}
-                />
-                <TextInput
-                  label="Họ và tên"
-                  placeholder="Nguyễn Văn A"
-                  value={formFullName}
-                  isRequired
-                  isDisabled={formBusy}
-                  onChange={(v) => setFormFullName(v)}
-                />
-                <Grid columns={{ minWidth: 160 }} gap={2}>
-                  <TextInput
-                    label="Công ty"
-                    value={formCompany}
-                    isDisabled={formBusy}
-                    onChange={(v) => setFormCompany(v)}
-                  />
-                  <TextInput
-                    label="Chi nhánh"
-                    value={formBranch}
-                    isDisabled={formBusy}
-                    onChange={(v) => setFormBranch(v)}
-                  />
-                  <TextInput
-                    label="Phòng ban"
-                    value={formDepartment}
-                    isDisabled={formBusy}
-                    onChange={(v) => setFormDepartment(v)}
-                  />
-                </Grid>
-
-                {!editingUser && (
-                  <>
-                    <CheckboxList
-                      label="Vai trò RBAC"
-                      value={formRoles}
-                      isRequired
-                      isDisabled={formBusy}
-                      hasDividers
-                      status={
-                        createSodCheck.valid
-                          ? undefined
-                          : { type: "error", message: createSodCheck.reason }
-                      }
-                      onChange={(vals) => {
-                        const typed = vals as SystemUserRole[];
-                        setFormRoles(typed);
-                        setFormAudiences(defaultAudiencesForRoles(typed));
-                      }}
-                    >
-                      {ALL_SYSTEM_ROLES.map((item) => (
-                        <CheckboxListItem
-                          key={item.value}
-                          value={item.value}
-                          label={item.label}
-                          description={item.description}
-                        />
-                      ))}
-                    </CheckboxList>
-
-                    <TextInput
-                      label="Phạm vi Audience (phân tách bằng dấu phẩy)"
-                      value={formAudiences}
-                      isDisabled={formBusy}
-                      onChange={(v) => setFormAudiences(v)}
-                    />
-                  </>
-                )}
-
-                <TextInput
-                  label="Lý do / Ghi chú kiểm toán (SEC 08)"
-                  placeholder="Ghi nhận nguyên nhân cấp hoặc cập nhật tài khoản..."
-                  value={formReason}
-                  isDisabled={formBusy}
-                  onChange={(v) => setFormReason(v)}
-                />
-
-                {formError && (
-                  <Banner
-                    status="error"
-                    collapsible={false}
-                    role="alert"
-                    title="Không thể lưu"
-                    description={formError}
-                  />
-                )}
-              </VStack>
-            </LayoutContent>
-          }
-          footer={
-            <LayoutFooter padding={3}>
-              <HStack justify="end" gap={2}>
-                <Button
-                  label="Hủy"
-                  variant="secondary"
-                  isDisabled={formBusy}
-                  onClick={() => setFormOpen(false)}
-                />
-                <Button
-                  type="button"
-                  label={formBusy ? "Đang lưu..." : editingUser ? "Lưu thay đổi" : "Tạo tài khoản"}
-                  variant="primary"
-                  isLoading={formBusy}
-                  isDisabled={
-                    formBusy ||
-                    (!editingUser && (!formUserId.trim() || !createSodCheck.valid)) ||
-                    !formEmail.trim() ||
-                    !formFullName.trim()
-                  }
-                  onClick={() => void handleFormSubmit()}
-                />
-              </HStack>
-            </LayoutFooter>
-          }
+      {dialogsMounted && (
+        <IamUserDialogs
+          formOpen={formOpen}
+          editingUser={editingUser}
+          onFormClose={() => setFormOpen(false)}
+          rolesOpen={rolesOpen}
+          rolesTarget={rolesTarget}
+          onRolesClose={() => setRolesOpen(false)}
+          onSaved={handleDialogSaved}
         />
-      </Dialog>
-
-      {/* Edit Roles Dialog */}
-      <Dialog
-        isOpen={rolesOpen}
-        onOpenChange={(open) => {
-          if (!rolesBusy) setRolesOpen(open);
-        }}
-        width={600}
-        purpose="form"
-        aria-label="Phân quyền RBAC"
-      >
-        <Layout
-          height="auto"
-          header={
-            <DialogHeader
-              title={`Cập nhật vai trò RBAC: ${rolesTarget?.user_id ?? ""}`}
-              subtitle="Lưu thay đổi sẽ thu hồi phiên JWT hiện tại của người dùng này ngay lập tức (INV-06)."
-              onOpenChange={rolesBusy ? undefined : (open) => setRolesOpen(open)}
-              hasDivider
-            />
-          }
-          content={
-            <LayoutContent padding={4}>
-              <VStack as="form" id="iam-roles-form" gap={3} onSubmit={handleRolesSubmit}>
-                <CheckboxList
-                  label="Chọn vai trò RBAC"
-                  value={rolesSelected}
-                  isRequired
-                  isDisabled={rolesBusy}
-                  hasDividers
-                  status={
-                    editSodCheck.valid
-                      ? undefined
-                      : { type: "error", message: editSodCheck.reason }
-                  }
-                  onChange={(vals) => {
-                    const typed = vals as SystemUserRole[];
-                    setRolesSelected(typed);
-                    setRolesAudiences(defaultAudiencesForRoles(typed));
-                  }}
-                >
-                  {ALL_SYSTEM_ROLES.map((item) => (
-                    <CheckboxListItem
-                      key={item.value}
-                      value={item.value}
-                      label={item.label}
-                      description={item.description}
-                    />
-                  ))}
-                </CheckboxList>
-
-                <TextInput
-                  label="Phạm vi Audience"
-                  value={rolesAudiences}
-                  isDisabled={rolesBusy}
-                  onChange={(v) => setRolesAudiences(v)}
-                />
-
-                <TextInput
-                  label="Lý do phân quyền (SEC 08)"
-                  value={rolesReason}
-                  isDisabled={rolesBusy}
-                  onChange={(v) => setRolesReason(v)}
-                />
-
-                {rolesError && (
-                  <Banner
-                    status="error"
-                    collapsible={false}
-                    role="alert"
-                    title="Không thể cập nhật vai trò"
-                    description={rolesError}
-                  />
-                )}
-              </VStack>
-            </LayoutContent>
-          }
-          footer={
-            <LayoutFooter padding={3}>
-              <HStack justify="end" gap={2}>
-                <Button
-                  label="Hủy"
-                  variant="secondary"
-                  isDisabled={rolesBusy}
-                  onClick={() => setRolesOpen(false)}
-                />
-                <Button
-                  type="button"
-                  label={rolesBusy ? "Đang cập nhật..." : "Lưu phân quyền"}
-                  variant="primary"
-                  isLoading={rolesBusy}
-                  isDisabled={rolesBusy || !editSodCheck.valid}
-                  onClick={() => void handleRolesSubmit()}
-                />
-              </HStack>
-            </LayoutFooter>
-          }
-        />
-      </Dialog>
+      )}
 
       {/* Soft Deactivate / Reactivate 2-Step ConfirmDialog */}
       <ConfirmDialog
@@ -916,11 +588,17 @@ export default function AdminUsersPage() {
         reasonPlaceholder="Ví dụ: Nhân viên chuyển bộ phận / kết thúc Pilot..."
         busy={statusBusy}
         errorMessage={statusError}
-        onCancel={() => {
-          if (!statusBusy) setStatusTarget(null);
-        }}
+        onCancel={() => { if (!statusBusy) setStatusTarget(null); }}
         onConfirm={(reason) => handleStatusConfirm(reason)}
       />
     </VStack>
+  );
+}
+
+export default function AdminUsersPage() {
+  return (
+    <Suspense fallback={<SkeletonCard lines={4} label="Đang tải danh bạ tài khoản IAM" />}>
+      <AdminUsersContent />
+    </Suspense>
   );
 }

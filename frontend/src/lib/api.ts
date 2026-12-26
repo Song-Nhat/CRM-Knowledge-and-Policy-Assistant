@@ -2,6 +2,8 @@
  * CKPA-91 · G2-AC01 — API client synced with FastAPI /api/v1 endpoints.
  * Assignee: [S3] Phạm Lương Yến Nhi
  */
+import { useSyncExternalStore } from "react";
+
 import type {
   AdminOpsSummary,
   AnswerPackage,
@@ -120,6 +122,107 @@ export function subscribeAuthChange(listener: () => void): () => void {
   if (typeof window === "undefined") return () => {};
   window.addEventListener(AUTH_EVENT_NAME, listener);
   return () => window.removeEventListener(AUTH_EVENT_NAME, listener);
+}
+
+export interface AuthSessionState {
+  authReady: boolean;
+  hasToken: boolean;
+  profile: UserProfile | null;
+}
+
+const SERVER_AUTH_SESSION_SNAPSHOT: AuthSessionState = {
+  authReady: false,
+  hasToken: false,
+  profile: null,
+};
+
+let cachedRawToken: string | null | undefined;
+let cachedRawProfile: string | null | undefined;
+let cachedClientAuthSnapshot: AuthSessionState | null = null;
+
+function getClientAuthSessionSnapshot(): AuthSessionState {
+  if (typeof window === "undefined") {
+    return SERVER_AUTH_SESSION_SNAPSHOT;
+  }
+  let rawToken: string | null = null;
+  let rawProfile: string | null = null;
+  try {
+    rawToken = window.sessionStorage.getItem(AUTH_TOKEN_KEY);
+    rawProfile = window.sessionStorage.getItem(AUTH_PROFILE_KEY);
+  } catch {
+    rawToken = null;
+    rawProfile = null;
+  }
+  if (
+    cachedClientAuthSnapshot !== null &&
+    rawToken === cachedRawToken &&
+    rawProfile === cachedRawProfile
+  ) {
+    return cachedClientAuthSnapshot;
+  }
+  let parsedProfile: UserProfile | null = null;
+  if (rawProfile) {
+    try {
+      parsedProfile = JSON.parse(rawProfile) as UserProfile;
+    } catch {
+      parsedProfile = null;
+    }
+  }
+  cachedRawToken = rawToken;
+  cachedRawProfile = rawProfile;
+  cachedClientAuthSnapshot = {
+    authReady: true,
+    hasToken: Boolean(rawToken),
+    profile: parsedProfile,
+  };
+  return cachedClientAuthSnapshot;
+}
+
+function getServerAuthSessionSnapshot(): AuthSessionState {
+  return SERVER_AUTH_SESSION_SNAPSHOT;
+}
+
+/** Subscribe to sessionStorage auth state with SSR-safe hydration and stable client snapshots. */
+export function useAuthSession(): AuthSessionState {
+  return useSyncExternalStore(
+    subscribeAuthChange,
+    getClientAuthSessionSnapshot,
+    getServerAuthSessionSnapshot
+  );
+}
+
+const ADMIN_CONSOLE_ROLES = new Set<string>([
+  "administrator",
+  "steward",
+  "policy_owner",
+  "privacy_security_owner",
+  "independent_evaluator",
+]);
+
+const KNOWLEDGE_OPS_ROLES = new Set<string>([
+  "administrator",
+  "steward",
+  "policy_owner",
+]);
+
+const USER_GOVERNANCE_ROLES = new Set<string>([
+  "administrator",
+  "privacy_security_owner",
+]);
+
+/** Whether the user can enter the `/admin` governance console. */
+export function canAccessAdminConsole(roles?: readonly string[] | null): boolean {
+  return Boolean(roles?.some((role) => ADMIN_CONSOLE_ROLES.has(role)));
+}
+
+/** Whether the user can manage knowledge ingestion, lifecycle, or future previews. */
+export function canManageKnowledgeOps(roles?: readonly string[] | null): boolean {
+  return Boolean(roles?.some((role) => KNOWLEDGE_OPS_ROLES.has(role)));
+}
+
+/** Whether the user can access the `/admin/users` IAM directory. */
+export function canGovernUsers(roles?: readonly string[] | null): boolean {
+  return Boolean(roles?.some((role) => USER_GOVERNANCE_ROLES.has(role)));
 }
 
 export const DEFAULT_REQUEST_TIMEOUT_MS = 45_000;
@@ -477,26 +580,47 @@ export function formatApiError(
   return fallback;
 }
 
-async function requestJson<T>(
+async function requestAuthorizedResponse(
   path: string,
   init?: RequestInit,
-  timeoutMs = DEFAULT_REQUEST_TIMEOUT_MS
-): Promise<T> {
-  const token = path === "/identity/token" ? null : getStoredAccessToken();
+  options?: { timeoutMs?: number; skipAuth?: boolean; isJson?: boolean }
+): Promise<Response> {
+  const timeoutMs = options?.timeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS;
+  const skipAuth = options?.skipAuth ?? false;
+  const isJson = options?.isJson ?? false;
+  const token = skipAuth ? null : getStoredAccessToken();
+
+  const headers: Record<string, string> = {};
+  if (isJson) {
+    headers["Content-Type"] = "application/json";
+  }
+  if (token) {
+    headers.Authorization = `Bearer ${token}`;
+  }
+  if (init?.headers) {
+    if (init.headers instanceof Headers) {
+      init.headers.forEach((value, key) => {
+        headers[key] = value;
+      });
+    } else if (Array.isArray(init.headers)) {
+      for (const [key, value] of init.headers) {
+        headers[key] = value;
+      }
+    } else {
+      Object.assign(headers, init.headers);
+    }
+  }
+
   const response = await fetchWithTimeout(
     `${API_BASE}/api/v1${path}`,
     {
       ...init,
-      headers: {
-        "Content-Type": "application/json",
-        ...(token ? { Authorization: `Bearer ${token}` } : {}),
-        ...(init?.headers ?? {}),
-      },
+      headers: Object.keys(headers).length > 0 ? headers : undefined,
     },
     timeoutMs
   );
 
-  if (response.status === 401 && path !== "/identity/token" && path !== "/identity/logout") {
+  if (response.status === 401 && !skipAuth && path !== "/identity/logout") {
     if (!token || token === getStoredAccessToken()) {
       clearStoredAuth("expired");
     }
@@ -506,6 +630,19 @@ async function requestJson<T>(
     const meta = extractErrorMeta(text, response);
     throw new ApiError(response.status, `API ${response.status}: ${text}`, meta);
   }
+  return response;
+}
+
+async function requestJson<T>(
+  path: string,
+  init?: RequestInit,
+  timeoutMs = DEFAULT_REQUEST_TIMEOUT_MS
+): Promise<T> {
+  const response = await requestAuthorizedResponse(path, init, {
+    timeoutMs,
+    skipAuth: path === "/identity/token",
+    isJson: true,
+  });
   return await parseJsonResponse<T>(response);
 }
 
@@ -642,7 +779,7 @@ export async function submitKNW01Flag(payload: KNW01FlagRequest): Promise<Feedba
   });
 }
 
-/** Alias kept for backward compatibility. */
+/** @deprecated Use submitKNW01Flag; removed in Slice 5. */
 export const submitFeedback = submitKNW01Flag;
 
 export async function createLocalReferral(payload: {
@@ -741,10 +878,14 @@ export async function withdrawPolicyImmediately(
  */
 export async function getPassageById(
   passageId: string,
-  allowHistorical = false
+  allowHistorical = false,
+  signal?: AbortSignal
 ): Promise<PassageSummary> {
   const qs = allowHistorical ? "?allow_historical=true" : "";
-  return requestJson<PassageSummary>(`/knowledge/passages/${encodeURIComponent(passageId)}${qs}`);
+  return requestJson<PassageSummary>(
+    `/knowledge/passages/${encodeURIComponent(passageId)}${qs}`,
+    signal ? { signal } : undefined
+  );
 }
 
 export interface SearchPassagesOptions {
@@ -754,19 +895,16 @@ export interface SearchPassagesOptions {
   scopeFilter?: string;
   allowHistorical?: boolean;
   allowFuturePreview?: boolean;
+  signal?: AbortSignal;
 }
 
 /** Search curated knowledge passages for direct lookup in the Evidence Viewer (supports 7-state filtering). */
 export async function searchPassages(
   query: string,
-  topKOrOptions: number | SearchPassagesOptions = 8,
-  statuses?: PolicyLifecycleStatus[]
+  options?: SearchPassagesOptions,
+  signal?: AbortSignal
 ): Promise<{ passages: PassageSummary[]; total_candidates_filtered: number }> {
-  const opts: SearchPassagesOptions =
-    typeof topKOrOptions === "number"
-      ? { topK: topKOrOptions, statuses }
-      : { ...topKOrOptions, statuses: topKOrOptions.statuses ?? statuses };
-
+  const opts = options ?? {};
   const body: RetrievalSearchRequest = {
     query,
     top_k: opts.topK ?? 8,
@@ -784,6 +922,7 @@ export async function searchPassages(
     {
       method: "POST",
       body: JSON.stringify(body),
+      signal: signal ?? opts.signal,
     }
   );
 }
@@ -820,9 +959,13 @@ export async function verifyAnswerCurrentState(answer: AnswerPackage): Promise<{
 /**
  * Document version lineage guarded by audience & unpublished status filtering.
  */
-export async function getDocumentLineage(documentId: string): Promise<DocumentLineageResponse> {
+export async function getDocumentLineage(
+  documentId: string,
+  signal?: AbortSignal
+): Promise<DocumentLineageResponse> {
   return requestJson<DocumentLineageResponse>(
-    `/knowledge/documents/${encodeURIComponent(documentId)}/lineage`
+    `/knowledge/documents/${encodeURIComponent(documentId)}/lineage`,
+    signal ? { signal } : undefined
   );
 }
 
@@ -850,24 +993,7 @@ async function requestBlobResponse(
   path: string,
   timeoutMs = UPLOAD_REQUEST_TIMEOUT_MS
 ): Promise<Response> {
-  const token = getStoredAccessToken();
-  const response = await fetchWithTimeout(
-    `${API_BASE}/api/v1${path}`,
-    {
-      method: "GET",
-      headers: token ? { Authorization: `Bearer ${token}` } : undefined,
-    },
-    timeoutMs
-  );
-  if (response.status === 401 && (!token || token === getStoredAccessToken())) {
-    clearStoredAuth("expired");
-  }
-  if (!response.ok) {
-    const text = await response.text();
-    const meta = extractErrorMeta(text, response);
-    throw new ApiError(response.status, `API ${response.status}: ${text}`, meta);
-  }
-  return response;
+  return requestAuthorizedResponse(path, { method: "GET" }, { timeoutMs, isJson: false });
 }
 
 function parseContentDispositionFilename(
@@ -954,24 +1080,14 @@ export async function importCsvBatch(params: {
   form.append("file", params.file);
   form.append("manifest_file", params.manifestFile);
 
-  const token = getStoredAccessToken();
-  const response = await fetchWithTimeout(
-    `${API_BASE}/api/v1/ingestion/csv/import?${qs.toString()}`,
+  const response = await requestAuthorizedResponse(
+    `/ingestion/csv/import?${qs.toString()}`,
     {
       method: "POST",
-      headers: token ? { Authorization: `Bearer ${token}` } : undefined,
       body: form,
     },
-    UPLOAD_REQUEST_TIMEOUT_MS
+    { timeoutMs: UPLOAD_REQUEST_TIMEOUT_MS, isJson: false }
   );
-  if (response.status === 401 && (!token || token === getStoredAccessToken())) {
-    clearStoredAuth("expired");
-  }
-  if (!response.ok) {
-    const text = await response.text();
-    const meta = extractErrorMeta(text, response);
-    throw new ApiError(response.status, `API ${response.status}: ${text}`, meta);
-  }
   return await parseJsonResponse<CsvValidationReport>(response);
 }
 
@@ -1035,7 +1151,8 @@ export interface ListIdentityUsersParams {
 
 /** List DB-backed named users and RBAC grants (administrator / privacy_security_owner). */
 export async function listIdentityUsers(
-  params?: ListIdentityUsersParams
+  params?: ListIdentityUsersParams,
+  signal?: AbortSignal
 ): Promise<IdentityUserListResponse> {
   const qs = new URLSearchParams();
   if (typeof params?.include_inactive === "boolean") {
@@ -1048,7 +1165,10 @@ export async function listIdentityUsers(
     qs.set("role", params.role);
   }
   const suffix = qs.toString();
-  return requestJson<IdentityUserListResponse>(`/identity/users${suffix ? `?${suffix}` : ""}`);
+  return requestJson<IdentityUserListResponse>(
+    `/identity/users${suffix ? `?${suffix}` : ""}`,
+    signal ? { signal } : undefined
+  );
 }
 
 /** Create a new named user + RBAC roles in PostgreSQL (administrator only). */

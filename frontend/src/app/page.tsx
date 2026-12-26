@@ -1,7 +1,5 @@
 "use client";
 
-import { useEffect, useState } from "react";
-
 import { Banner } from "@astryxdesign/core/Banner";
 import { ClickableCard } from "@astryxdesign/core/ClickableCard";
 import { Grid } from "@astryxdesign/core/Grid";
@@ -10,20 +8,9 @@ import { HStack } from "@astryxdesign/core/HStack";
 import { Icon } from "@astryxdesign/core/Icon";
 import { Text } from "@astryxdesign/core/Text";
 import { VStack } from "@astryxdesign/core/VStack";
-import { StatusBadge, type StatusTone } from "../components/ui/StatusBadge";
-import {
-  getStoredUserProfile,
-  subscribeAuthChange,
-  type UserProfile,
-} from "../lib/api";
-
-const ADMIN_ROLES = new Set([
-  "administrator",
-  "steward",
-  "policy_owner",
-  "privacy_security_owner",
-  "independent_evaluator",
-]);
+import { StatusBadge } from "../components/ui/StatusBadge";
+import { canAccessAdminConsole, useAuthSession } from "../lib/api";
+import type { StatusTone } from "../types/answer";
 
 interface WorkspaceCardItem {
   href: string;
@@ -86,15 +73,9 @@ const WORKSPACES: WorkspaceCardItem[] = [
 ];
 
 export default function HomePage() {
-  const [profile, setProfile] = useState<UserProfile | null>(null);
+  const { profile } = useAuthSession();
 
-  useEffect(() => {
-    const syncProfile = () => setProfile(getStoredUserProfile());
-    syncProfile();
-    return subscribeAuthChange(syncProfile);
-  }, []);
-
-  const canAccessAdmin = Boolean(profile?.roles?.some((role) => ADMIN_ROLES.has(role)));
+  const canAccessAdmin = canAccessAdminConsole(profile?.roles);
   const visibleWorkspaces = canAccessAdmin
     ? WORKSPACES
     : WORKSPACES.filter((item) => !item.adminOnly);
@@ -102,8 +83,15 @@ export default function HomePage() {
   return (
     <VStack gap={6}>
       <VStack gap={2}>
-        <Heading level={1}>Không gian tra cứu chính sách SongNhat</Heading>
-        <Text as="p" color="secondary">
+        <Heading level={1} textWrap="balance">
+          Không gian tra cứu chính sách SongNhat
+        </Heading>
+        <Text
+          as="p"
+          color="secondary"
+          textWrap="pretty"
+          style={{ maxWidth: "65ch" }}
+        >
           Chọn khu vực làm việc phù hợp để tra cứu quy định CRM đang hiệu lực, kiểm tra điều khoản
           gốc hoặc theo dõi yêu cầu chuyển xử lý.
         </Text>
@@ -131,7 +119,7 @@ export default function HomePage() {
 
                 <VStack gap={1}>
                   <Heading level={2}>{item.title}</Heading>
-                  <Text as="p" type="supporting" color="secondary">
+                  <Text as="p" type="supporting" color="secondary" textWrap="pretty">
                     {item.description}
                   </Text>
                 </VStack>

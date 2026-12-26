@@ -1,2 +1,16 @@
 @import "@astryxdesign/core/reset.css";
 @import "@astryxdesign/core/astryx.css";
+
+html {
+  scrollbar-gutter: stable;
+}
+
+/* Unlayered override wins over @layer astryx-theme on both desktop and coarse-pointer media queries. */
+[data-astryx-theme="neutral"] {
+  --font-family-body: var(--font-be-vietnam-pro, Figtree), -apple-system, BlinkMacSystemFont,
+    "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+  --font-family-heading: var(--font-be-vietnam-pro, Figtree), -apple-system, BlinkMacSystemFont,
+    "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+  --font-family-code: var(--font-jetbrains-mono, ui-monospace), "SF Mono", Monaco, Consolas,
+    "Liberation Mono", "Courier New", monospace;
+}
