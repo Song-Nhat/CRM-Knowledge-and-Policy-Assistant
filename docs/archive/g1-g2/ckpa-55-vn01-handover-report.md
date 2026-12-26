@@ -42,8 +42,8 @@ Tập 100 câu hỏi thực tế được chọn lọc và kiểm duyệt từ k
 - **Trạng thái đồng thuận:** 100% câu hỏi đã có trạng thái đồng thuận nhãn điều khoản vàng (`Gold_Clause_IDs`), phiên bản vàng (`Gold_Version`) và trường trọng yếu (`Gold_Critical_Field_IDs`) bởi Chủ sở hữu chính sách P2 và Quản lý dữ liệu P3 (`AGREED_BY_P2_AND_P3`).
 
 ### 2.3 Tệp dữ liệu lưu trữ
-- **Định dạng CSV UTF-8 BOM:** [`data/eval/100_real_questions_clean_pii.csv`](../../data/eval/100_real_questions_clean_pii.csv)
-- **Định dạng JSON Programmatic:** [`data/eval/100_real_questions_clean_pii.json`](../../data/eval/100_real_questions_clean_pii.json)
+- **Định dạng CSV UTF-8 BOM:** `data/eval/100_real_questions_clean_pii.csv`
+- **Định dạng JSON Programmatic:** `data/eval/100_real_questions_clean_pii.json`
 
 ---
 
@@ -83,8 +83,8 @@ Cung cấp bản đồ ánh xạ 30 cụm từ không dấu sang có dấu chu�
 > Việc loại bỏ từ phủ định sẽ làm đảo ngược hoàn toàn câu hỏi (ví dụ: *"khách hàng không thuộc diện VIP..."* bị hiểu nhầm thành *"khách hàng diện VIP"*).
 
 ### 3.5 Tệp lưu trữ và Mã nguồn tích hợp
-- **Tệp từ điển chuẩn:** [`data/eval/vn01_crm_dictionary.json`](../../data/eval/vn01_crm_dictionary.json)
-- **Tích hợp mã nguồn trực tiếp cho S3:** Đã cập nhật vào [`backend/src/modules/retrieval/models.py`](../../backend/src/modules/retrieval/models.py) (`VIETNAMESE_CRM_SYNONYMS` và `VIETNAMESE_NEGATIONS`).
+- **Tệp từ điển chuẩn:** [`data/eval/vn01_crm_dictionary.json`](../../../data/eval/vn01_crm_dictionary.json)
+- **Tích hợp mã nguồn trực tiếp cho S3:** Đã cập nhật vào [`backend/src/shared/vn_glossary.py`](../../../backend/src/shared/vn_glossary.py) (`VIETNAMESE_CRM_SYNONYMS` và `VIETNAMESE_NEGATIONS`).
 
 ---
 

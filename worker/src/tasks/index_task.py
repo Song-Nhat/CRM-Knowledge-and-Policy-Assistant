@@ -1002,6 +1002,8 @@ async def _activate_scheduled_policies(database_url: str) -> dict[str, object]:
 @app.task(
     bind=True,
     max_retries=3,
+    soft_time_limit=60,
+    time_limit=90,
     name="src.tasks.index_task.withdraw_and_purge_cache",
 )
 def withdraw_and_purge_cache(
@@ -1047,6 +1049,7 @@ def withdraw_and_purge_cache(
             if keys_to_delete:
                 purged_keys = int(client.delete(*keys_to_delete))
             cleared_sets = int(client.delete(*dict.fromkeys(index_sets)))
+            client.incr(RETRIEVAL_CACHE_EPOCH_KEY)
         finally:
             client.close()
 

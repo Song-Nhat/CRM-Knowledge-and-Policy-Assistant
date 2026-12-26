@@ -29,8 +29,6 @@ export type FeedbackReason =
   | "missing_exception"
   | "rejected";
 
-export type KNW01FlagReason = FeedbackReason;
-
 export type ReferralStatus = "referred" | "owner_responded" | "closed";
 
 export type PolicyFamily =
@@ -311,14 +309,6 @@ export interface CostMeterSummary {
   error_count: number;
 }
 
-export interface OpenExportBundle {
-  format: string;
-  schema_version: string;
-  timezone: string;
-  included_datasets: string[];
-  record_counts: Record<string, number>;
-}
-
 export interface QuarantineItem {
   id: number;
   batch_id: string;
@@ -361,8 +351,6 @@ export interface EmergencyDisableState {
   referral_endpoint?: string;
   source?: string;
 }
-
-export type EmergencyDisableStatus = EmergencyDisableState;
 
 export interface ChangeImpactReportItem {
   id: string;

@@ -1,16 +1,24 @@
 """Shared 5-layer architecture value objects and runtime-checkable module ports."""
 
+from __future__ import annotations
+
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import date
-from typing import Protocol, runtime_checkable
+from typing import TYPE_CHECKING, Protocol, runtime_checkable
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from src.modules.answer.schemas import AnswerCitation, AnswerPackage
-from src.modules.knowledge.schemas import PassageSummary
-from src.modules.policy.schemas import ApplicabilityCandidate, CriticalFieldItem
 from src.shared.auth import AuthenticatedUser
+from src.shared.dto import (
+    AnswerCitation,
+    ApplicabilityCandidate,
+    CriticalFieldItem,
+    PassageSummary,
+)
+
+if TYPE_CHECKING:
+    from src.modules.answer.schemas import AnswerPackage
 
 
 @dataclass(frozen=True, slots=True)

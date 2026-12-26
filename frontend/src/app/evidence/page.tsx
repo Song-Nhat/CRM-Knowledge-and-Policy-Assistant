@@ -39,6 +39,7 @@ import { EmptyState } from "../../components/ui/EmptyState";
 import { SkeletonCard } from "../../components/ui/Skeleton";
 import { StatusBadge } from "../../components/ui/StatusBadge";
 import { useToast } from "../../components/ui/ToastProvider";
+import { useActiveViewGuard, type ActiveViewGuardContext } from "../../hooks/useActiveViewGuard";
 import {
   ApiError,
   formatApiError,
@@ -115,8 +116,6 @@ const AUTHORITY_TIER_LABELS: Record<AuthorityTier, string> = {
   customer_contract: "Hợp đồng khách hàng",
   staff_note: "Ghi chú nội bộ",
 };
-
-const ACTIVE_VIEW_REFRESH_INTERVAL_MS = 60_000;
 
 function LifecycleBadge({ status }: { status: PolicyLifecycleStatus }) {
   const meta = LIFECYCLE_STATUS_META[status] ?? {
@@ -352,13 +351,12 @@ function EvidenceViewerContent() {
     };
   }, [passageId, allowHistorical, redactPassageInSearchResults]);
 
-  useEffect(() => {
-    if (!passageId || withdrawnFailClosed || terminalLoadError) return;
-    let cancelled = false;
-    const refreshPassage = async () => {
+  const refreshPassage = useCallback(
+    async ({ isCancelled }: ActiveViewGuardContext) => {
+      if (!passageId) return;
       try {
         const latest = await getPassageById(passageId, allowHistorical);
-        if (cancelled) return;
+        if (isCancelled()) return;
         if (latest.status === "withdrawn" || latest.is_tombstoned) {
           selectedSummaryRef.current = null;
           redactPassageInSearchResults(latest.passage_id, latest.document_version_id);
@@ -377,7 +375,7 @@ function EvidenceViewerContent() {
         setWithdrawnFailClosed(false);
         setError(null);
       } catch (err) {
-        if (cancelled) return;
+        if (isCancelled()) return;
         if (err instanceof ApiError && err.status === 409) {
           const fallback =
             selectedSummaryRef.current?.passage_id === passageId
@@ -399,7 +397,7 @@ function EvidenceViewerContent() {
             setError(null);
             void getDocumentLineage(fallback.document_id)
               .then((lin) => {
-                if (!cancelled) setLineage(lin);
+                if (!isCancelled()) setLineage(lin);
               })
               .catch(() => null);
             return;
@@ -417,32 +415,15 @@ function EvidenceViewerContent() {
         setLineage(null);
         setError(formatApiError(err, "Không thể xác minh trạng thái tài liệu hiện tại."));
       }
-    };
-    const onFocus = () => void refreshPassage();
-    const onVisibilityChange = () => {
-      if (document.visibilityState === "visible") {
-        void refreshPassage();
-      }
-    };
-    const intervalId = window.setInterval(
-      () => void refreshPassage(),
-      ACTIVE_VIEW_REFRESH_INTERVAL_MS
-    );
-    window.addEventListener("focus", onFocus);
-    document.addEventListener("visibilitychange", onVisibilityChange);
-    return () => {
-      cancelled = true;
-      window.clearInterval(intervalId);
-      window.removeEventListener("focus", onFocus);
-      document.removeEventListener("visibilitychange", onVisibilityChange);
-    };
-  }, [
-    passageId,
-    allowHistorical,
-    withdrawnFailClosed,
-    terminalLoadError,
-    redactPassageInSearchResults,
-  ]);
+    },
+    [passageId, allowHistorical, redactPassageInSearchResults]
+  );
+
+  useActiveViewGuard({
+    enabled: Boolean(passageId && !withdrawnFailClosed && !terminalLoadError),
+    onRevalidate: refreshPassage,
+    resetKey: `${passageId ?? ""}:${String(allowHistorical)}`,
+  });
 
   const runSearch = useCallback(
     async (rawQuery: string, filterKey: LifecycleFilterKey, dateOverride?: string) => {
@@ -506,16 +487,15 @@ function EvidenceViewerContent() {
     [searchResults]
   );
 
-  useEffect(() => {
-    if (!hasVisibleActiveSearchResults || !lastSearchContextRef.current) return;
-    let cancelled = false;
-    const revalidateSearchResults = async () => {
+  const revalidateSearchResults = useCallback(
+    async ({ isCancelled }: ActiveViewGuardContext) => {
       const ctx = lastSearchContextRef.current;
       if (!ctx) return;
       const chip = LIFECYCLE_FILTER_CHIPS.find((c) => c.key === ctx.filterKey);
       const effectiveKey: LifecycleFilterKey =
         !isPrivileged && chip?.privilegedOnly ? "all" : ctx.filterKey;
       const effectiveChip = LIFECYCLE_FILTER_CHIPS.find((c) => c.key === effectiveKey);
+      const reqSeq = searchRequestSeqRef.current;
       try {
         const res = await searchPassages(ctx.query, {
           topK: 8,
@@ -525,34 +505,22 @@ function EvidenceViewerContent() {
           allowFuturePreview:
             isPrivileged && (effectiveKey === "all" || effectiveKey === "scheduled"),
         });
-        if (!cancelled) {
+        if (!isCancelled() && reqSeq === searchRequestSeqRef.current) {
           setSearchResults(sanitizeSearchResults(res.passages));
         }
       } catch {
-        if (!cancelled) {
+        if (!isCancelled() && reqSeq === searchRequestSeqRef.current) {
           setSearchResults([]);
         }
       }
-    };
-    const onFocus = () => void revalidateSearchResults();
-    const onVisibilityChange = () => {
-      if (document.visibilityState === "visible") {
-        void revalidateSearchResults();
-      }
-    };
-    const intervalId = window.setInterval(
-      () => void revalidateSearchResults(),
-      ACTIVE_VIEW_REFRESH_INTERVAL_MS
-    );
-    window.addEventListener("focus", onFocus);
-    document.addEventListener("visibilitychange", onVisibilityChange);
-    return () => {
-      cancelled = true;
-      window.clearInterval(intervalId);
-      window.removeEventListener("focus", onFocus);
-      document.removeEventListener("visibilitychange", onVisibilityChange);
-    };
-  }, [hasVisibleActiveSearchResults, isPrivileged, sanitizeSearchResults]);
+    },
+    [isPrivileged, sanitizeSearchResults]
+  );
+
+  useActiveViewGuard({
+    enabled: hasVisibleActiveSearchResults,
+    onRevalidate: revalidateSearchResults,
+  });
 
   function handleSearch(event: FormEvent<HTMLElement>) {
     event.preventDefault();

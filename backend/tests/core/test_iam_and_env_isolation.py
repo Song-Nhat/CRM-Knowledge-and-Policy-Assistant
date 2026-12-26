@@ -328,6 +328,7 @@ def test_g1_sub01_logout_releases_session_slot_and_sealed100_denies_admin(
     monkeypatch.setattr(settings, "OIDC_ISSUER", "https://idp.songnhat.vn")
     monkeypatch.setattr(settings, "OIDC_AUDIENCE", "ckpa-prod")
     monkeypatch.setattr(settings, "OIDC_SHARED_SECRET", "prod-oidc-signing-secret-2026")
+    monkeypatch.setattr(settings, "LOCAL_ONNX_STRICT_STARTUP", True)
     with pytest.raises(Exception) as exc_info:
         identity_service.exchange_token(f"{SSO_ASSERTION_PREFIX}s5-ngoc-duy")
     assert "Static G1 SSO assertion prefix is forbidden in production." in str(exc_info.value)
@@ -498,6 +499,7 @@ async def test_ckpa114_oidc_signed_id_token_db_backed_login_succeeds_in_producti
     monkeypatch.setattr(settings, "OIDC_ISSUER", "https://sso.songnhat.vn")
     monkeypatch.setattr(settings, "OIDC_AUDIENCE", "ckpa-api")
     monkeypatch.setattr(settings, "OIDC_JWKS_JSON", "")
+    monkeypatch.setattr(settings, "LOCAL_ONNX_STRICT_STARTUP", True)
 
     identity_service.reset_sessions()
     reset_revoked_tokens()
@@ -583,6 +585,7 @@ async def test_ckpa114_production_fails_closed_503_when_redis_unavailable(
     monkeypatch.setattr(settings, "OIDC_ISSUER", "https://idp.songnhat.vn")
     monkeypatch.setattr(settings, "OIDC_AUDIENCE", "ckpa-prod")
     monkeypatch.setattr(settings, "OIDC_JWKS_JSON", "")
+    monkeypatch.setattr(settings, "LOCAL_ONNX_STRICT_STARTUP", True)
 
     # 1. Token exchange fails closed with 503 when Redis ZSET session store is unreachable
     db_user = SimpleNamespace(

@@ -32,6 +32,7 @@ def _hardened_settings_kwargs(env: str, **overrides: object) -> dict[str, object
         "OIDC_ISSUER": "https://sso.songnhat.vn/oauth2",
         "OIDC_AUDIENCE": "ckpa-crm-api",
         "OIDC_JWKS_JSON": '{"keys":[{"kty":"RSA","kid":"k1"}]}',
+        "LOCAL_ONNX_STRICT_STARTUP": True,
     }
     base.update(overrides)
     return base
@@ -287,8 +288,15 @@ def test_docker_compose_loopback_and_prod_overlay_contracts() -> None:
     assert "CORS_ORIGINS:?" in prod_compose
     assert prod_compose.count('NEXT_PUBLIC_API_URL: "${NEXT_PUBLIC_API_URL:-}"') == 2
     assert "--requirepass" in prod_compose
-    assert "nginx.prod.conf:/etc/nginx/nginx.conf:ro" in prod_compose
+    assert "nginx.prod.conf:" in prod_compose
     assert ":/etc/nginx/certs:ro" in prod_compose
+    assert prod_compose.count("${CKPA_MODELS_HOST_DIR:-./models_cache}:/opt/ckpa/models:ro") == 2
+
+    env_example = (REPO_ROOT / ".env.example").read_text(encoding="utf-8")
+    assert "vietnamese-embedding" in env_example
+    assert "multilingual-e5-small" not in env_example
+    assert "mmarco-minilm-reranker" not in env_example
+    assert "NGINX_SERVER_NAME=" in env_example
 
 
 def test_nginx_configs_enforce_security_headers_and_tls() -> None:

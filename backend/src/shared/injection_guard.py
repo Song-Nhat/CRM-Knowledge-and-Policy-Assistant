@@ -17,6 +17,7 @@ Design decisions:
 from __future__ import annotations
 
 import base64
+import hashlib
 import logging
 import re
 from dataclasses import dataclass, field
@@ -323,11 +324,13 @@ def scan_llm_output_for_leaks(output_text: str) -> OutputLeakScanResult:
     is_clean = not signals
 
     if not is_clean:
+        output_sha256 = hashlib.sha256(output_text.encode("utf-8")).hexdigest()
         logger.error(
             "CKPA-97 injection_guard: output leak signals detected — blocking delivery (SC-09)",
             extra={
                 "leak_signals": signals,
-                "output_preview": output_text[:300],
+                "output_length": len(output_text),
+                "output_sha256": output_sha256,
             },
         )
 

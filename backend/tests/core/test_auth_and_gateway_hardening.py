@@ -47,6 +47,7 @@ def test_staging_rejects_weak_app_secret_key() -> None:
         OIDC_ISSUER="https://sso.staging.songnhat.vn/oauth2",
         OIDC_AUDIENCE="ckpa-staging-api",
         OIDC_JWKS_JSON='{"keys":[{"kty":"RSA","kid":"staging-k1"}]}',
+        LOCAL_ONNX_STRICT_STARTUP=True,
     )
     iso = strong.verify_sec06_test_prod_isolation()
     assert iso["app_env"] == "staging"

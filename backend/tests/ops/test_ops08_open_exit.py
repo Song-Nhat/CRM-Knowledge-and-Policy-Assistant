@@ -644,7 +644,7 @@ async def test_ops08_export_redacts_pii_in_referrals_and_feedback_jsonl() -> Non
         ) as client:
             resp = await client.get(
                 "/api/v1/audit/export-open/bundle",
-                headers=_bearer_headers(UserRole.POLICY_OWNER),
+                headers=_bearer_headers(UserRole.PRIVACY_SECURITY_OWNER),
             )
             assert resp.status_code == 200
             with zipfile.ZipFile(io.BytesIO(resp.content), "r") as zf:

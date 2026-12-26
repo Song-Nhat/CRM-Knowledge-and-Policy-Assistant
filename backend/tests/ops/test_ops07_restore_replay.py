@@ -1251,3 +1251,125 @@ def test_backend_dockerfile_installs_postgresql_client_before_appuser() -> None:
     assert user_match is not None
     assert pg_idx < user_match.start()
     assert "rm -rf /var/lib/apt/lists/*" in dockerfile_text
+
+
+def test_g4_07_cli_postgres_rejects_default_or_db0_target_and_accepts_db14(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    backup_file = tmp_path / "g4_07.dump"
+    ledger_file = tmp_path / "g4_07_ledger.json"
+    backup_file.write_bytes(b"PGDMP")
+    ledger_file.write_text("{}", encoding="utf-8")
+
+    called_kwargs: list[dict[str, Any]] = []
+
+    async def _fake_pg_replay(**kwargs: Any) -> tuple[Any, Any]:
+        called_kwargs.append(kwargs)
+        return None, SimpleNamespace(
+            gate_passed=True,
+            access_unlocked=True,
+            model_dump_json=lambda indent=2: '{"gate_passed": true, "access_unlocked": true}',
+        )
+
+    monkeypatch.setattr(ops07_cli, "run_postgres_restore_replay", _fake_pg_replay)
+
+    # 1. Omitting --redis-url fails closed (no implicit fallback to prod settings.REDIS_URL).
+    assert (
+        ops07_cli.main(
+            [
+                "--mode",
+                "postgres",
+                "--database-url",
+                "postgresql+asyncpg://ckpa:pass@localhost:5432/ckpa_drill",
+                "--backup-file",
+                str(backup_file),
+                "--ledger-file",
+                str(ledger_file),
+            ]
+        )
+        == 1
+    )
+    assert called_kwargs == []
+
+    # 2. Passing Redis DB 0 without --allow-prod-target fails closed.
+    assert (
+        ops07_cli.main(
+            [
+                "--mode",
+                "postgres",
+                "--database-url",
+                "postgresql+asyncpg://ckpa:pass@localhost:5432/ckpa_drill",
+                "--backup-file",
+                str(backup_file),
+                "--ledger-file",
+                str(ledger_file),
+                "--redis-url",
+                "redis://localhost:6379/0",
+            ]
+        )
+        == 1
+    )
+    assert called_kwargs == []
+
+    # 3. DATABASE_URL matching settings.DATABASE_URL without --allow-prod-target fails closed.
+    assert (
+        ops07_cli.main(
+            [
+                "--mode",
+                "postgres",
+                "--database-url",
+                settings.DATABASE_URL,
+                "--backup-file",
+                str(backup_file),
+                "--ledger-file",
+                str(ledger_file),
+                "--redis-url",
+                "redis://localhost:6379/14",
+            ]
+        )
+        == 1
+    )
+    assert called_kwargs == []
+
+    # 4. Isolated drill DB + Redis DB 14 succeeds cleanly.
+    assert (
+        ops07_cli.main(
+            [
+                "--mode",
+                "postgres",
+                "--database-url",
+                "postgresql+asyncpg://ckpa:pass@localhost:5432/ckpa_drill",
+                "--backup-file",
+                str(backup_file),
+                "--ledger-file",
+                str(ledger_file),
+                "--redis-url",
+                "redis://localhost:6379/14",
+            ]
+        )
+        == 0
+    )
+    assert len(called_kwargs) == 1
+    assert called_kwargs[0]["redis_url"] == "redis://localhost:6379/14"
+
+    # 5. Explicit --allow-prod-target permits DB 0 during authorized live disaster recovery.
+    assert (
+        ops07_cli.main(
+            [
+                "--mode",
+                "postgres",
+                "--database-url",
+                settings.DATABASE_URL,
+                "--backup-file",
+                str(backup_file),
+                "--ledger-file",
+                str(ledger_file),
+                "--redis-url",
+                "redis://localhost:6379/0",
+                "--allow-prod-target",
+            ]
+        )
+        == 0
+    )
+    assert len(called_kwargs) == 2
+
