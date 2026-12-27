@@ -565,6 +565,10 @@ async def test_p1b_future_preview_rbac_blocks_reader_403_and_allows_policy_owner
                         "src.modules.answer.router.service.execute_pipeline_with_timings",
                         new=AsyncMock(return_value=(dummy_pkg, dummy_timings)),
                     ),
+                    patch(
+                        "src.modules.answer.router._resolve_snapshot_age_hours",
+                        new=AsyncMock(return_value=None),
+                    ),
                 ):
                     resp_priv = await client.post("/api/v1/answer", json=payload)
                     assert resp_priv.status_code == 200
