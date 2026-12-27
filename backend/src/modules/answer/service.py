@@ -1868,6 +1868,7 @@ class AnswerOrchestratorService:
                         ),
                         "citations": [],
                         "verbatim_quotes": [],
+                        "critical_fields": [],
                         "guidance_text": hold_guidance,
                         "guidance_word_count": count_vietnamese_words(hold_guidance),
                         "referral_target": package.referral_target or "policy_owner",

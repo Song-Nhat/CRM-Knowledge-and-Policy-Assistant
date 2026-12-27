@@ -1481,8 +1481,9 @@ class RetrievalService:
                 if p.status == PolicyLifecycleStatus.SCHEDULED:
                     if not allow_future_preview:
                         continue
-                    eff_start = _to_vn_date(p.effective_from, tz)
-                    if target_date < eff_start and not allow_future_preview:
+                    if p.effective_to is not None and target_date > _to_vn_date(
+                        p.effective_to, tz
+                    ):
                         continue
 
                 # 5d. Superseded policies (historical)

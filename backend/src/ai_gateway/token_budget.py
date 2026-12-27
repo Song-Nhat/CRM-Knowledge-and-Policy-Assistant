@@ -137,9 +137,6 @@ def prune_passages_to_budget(
         else:
             high = mid - 1
 
-    if low > 1:
-        best_env, best_env_tok, best_total = _measure(low)
-
     kept = passage_tuple[:low]
     dropped = tuple(p.passage_id for p in passage_tuple[low:])
     return PassageBudgetResult(

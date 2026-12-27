@@ -2,7 +2,7 @@
 
 import asyncio
 import os
-from datetime import datetime
+from datetime import datetime, timezone
 from zoneinfo import ZoneInfo
 
 import structlog
@@ -98,11 +98,14 @@ async def _check_staleness_async(
         snapshot_age_hours: float | None = None
         is_stale = True
     else:
-        latest_vn = (
-            latest_ts.replace(tzinfo=VN_TZ)
+        if isinstance(latest_ts, str):
+            latest_ts = datetime.fromisoformat(latest_ts.replace("Z", "+00:00"))
+        aware = (
+            latest_ts.replace(tzinfo=timezone.utc)
             if latest_ts.tzinfo is None
-            else latest_ts.astimezone(VN_TZ)
+            else latest_ts
         )
+        latest_vn = aware.astimezone(VN_TZ)
         last_successful_import_at = latest_vn.isoformat()
         age_hours = round((now_vn - latest_vn).total_seconds() / 3600.0, 2)
         snapshot_age_hours = max(0.0, age_hours)

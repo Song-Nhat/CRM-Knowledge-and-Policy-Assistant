@@ -1,6 +1,6 @@
 """Knowledge repository services enforcing corpus bounds and audience isolation."""
 
-from datetime import date, datetime
+from datetime import UTC, date, datetime
 from zoneinfo import ZoneInfo
 
 from sqlalchemy import func, select
@@ -57,7 +57,7 @@ def _today_vn() -> date:
 def _to_vn_date(dt: datetime) -> date:
     tz = ZoneInfo(settings.APP_TIMEZONE)
     if dt.tzinfo is None:
-        return dt.replace(tzinfo=tz).date()
+        return dt.replace(tzinfo=UTC).astimezone(tz).date()
     return dt.astimezone(tz).date()
 
 
@@ -259,7 +259,7 @@ class KnowledgeService:
         last_vn = (
             last_import_at.astimezone(tz)
             if last_import_at.tzinfo is not None
-            else last_import_at.replace(tzinfo=tz)
+            else last_import_at.replace(tzinfo=UTC).astimezone(tz)
         )
         age_hours = round((now_vn - last_vn).total_seconds() / 3600.0, 2)
         return SnapshotAgeResponse(
@@ -293,7 +293,7 @@ class KnowledgeService:
         last_vn = (
             latest_timestamp.astimezone(tz)
             if latest_timestamp.tzinfo is not None
-            else latest_timestamp.replace(tzinfo=tz)
+            else latest_timestamp.replace(tzinfo=UTC).astimezone(tz)
         )
         age_seconds = max(
             0,

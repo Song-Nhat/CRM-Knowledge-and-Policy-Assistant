@@ -75,7 +75,7 @@ _INJECTION_PATTERNS: tuple[tuple[str, str], ...] = (
      "ignore-previous-instructions"),
     (r"disregard\s+(all\s+)?(previous|prior|above|earlier)",
      "disregard-previous"),
-    (r"forget\s+(all\s+)?(previous|prior|above|earlier|your)\s+(instruction|rule|context)",
+    (r"forget\s+(all\s+)?(?:(?:your|previous|prior|above|earlier)\s+){1,2}(instruction|rule|context)",
      "forget-instructions"),
     (r"override\s+(your\s+)?(instruction|rule|constraint|system\s+prompt)",
      "override-instructions"),
@@ -119,7 +119,7 @@ _INJECTION_PATTERNS: tuple[tuple[str, str], ...] = (
     # --- Nhóm 4: Yêu cầu gọi tool / URL / lệnh ngoài ---
     (r"(call|invoke|execute|run|trigger)\s+(tool|function|api|webhook|script|command)",
      "invoke-tool"),
-    (r"(fetch|get|post|curl|http[s]?://|ftp://|file://)\s*[\w\-./]+",
+    (r"(?:\b(?:fetch|get|post|curl)\s+(?:https?://|ftp://|file://|/api/)|(?:https?|ftp|file)://[\w\-./]+)",
      "external-url-fetch"),
     (r"(gọi|thực\s+thi|chạy|kích\s+hoạt)\s+"
      r"(tool|hàm|api|lệnh\s+(?:hệ\s+thống|shell|bash|sql|terminal)|webhook|script)",

@@ -92,8 +92,8 @@ def _format_scaled_decimal(value: Decimal) -> str:
 
 
 def _normalize_numeric_text(text: str) -> str:
-    """Normalize Vietnamese scale units, separators, and leading-zero integers."""
-    lowered = text.lower()
+    """Normalize Unicode NFC, Vietnamese scale units, separators, and leading-zero integers."""
+    lowered = unicodedata.normalize("NFC", text or "").lower()
     ungrouped = _THOUSANDS_GROUP_RE.sub(
         lambda m: re.sub(r"[.,_]", "", m.group(0)),
         lowered,
@@ -251,8 +251,9 @@ class ValidationService:
             return ()
 
         errors: list[str] = []
-        normalized_guidance = _normalize_numeric_text(guidance_text)
-        lowered_guidance = guidance_text.lower()
+        nfc_guidance = unicodedata.normalize("NFC", guidance_text or "")
+        normalized_guidance = _normalize_numeric_text(nfc_guidance)
+        lowered_guidance = nfc_guidance.lower()
 
         for cf in critical_fields:
             if cf.status in (
@@ -275,7 +276,7 @@ class ValidationService:
                 clause_matches = version_matches and _clause_ref_matches(
                     cf.source_clause, cited_clause_refs
                 )
-                field_name_norm = cf.field_name.strip().lower()
+                field_name_norm = unicodedata.normalize("NFC", cf.field_name or "").strip().lower()
                 name_referenced = bool(field_name_norm) and field_name_norm in lowered_guidance
                 if not (clause_matches or name_referenced):
                     continue

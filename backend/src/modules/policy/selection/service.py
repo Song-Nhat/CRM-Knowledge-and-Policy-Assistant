@@ -24,7 +24,7 @@ import math
 import re
 import uuid
 from datetime import date, datetime
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from functools import lru_cache
 from zoneinfo import ZoneInfo
 
@@ -459,7 +459,13 @@ class SelectionService:
             ):
                 num_str = num_str.replace(".", "")
 
-        return Decimal(num_str)
+        try:
+            parsed = Decimal(num_str)
+        except InvalidOperation as exc:
+            raise ValueError(f"Invalid numeric value: {raw}") from exc
+        if not parsed.is_finite():
+            raise ValueError(f"Non-finite numeric value: {raw}")
+        return parsed
 
     def evaluate_numeric_threshold(
         self,
