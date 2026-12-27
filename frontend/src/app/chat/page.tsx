@@ -6,6 +6,7 @@
  * Invariants: non-streaming (INV-03), no client persistence (INV-06), 60s STALE verification.
  */
 
+import dynamic from "next/dynamic";
 import {
   useCallback,
   useEffect,
@@ -33,9 +34,6 @@ import { TextArea } from "@astryxdesign/core/TextArea";
 import { TextInput } from "@astryxdesign/core/TextInput";
 import { Token } from "@astryxdesign/core/Token";
 import { VStack } from "@astryxdesign/core/VStack";
-import AnswerPackageRenderer from "../../components/AnswerPackageRenderer";
-import EffortBar from "../../components/EffortBar";
-import EvidenceDrawer from "../../components/EvidenceDrawer";
 import { EmptyState } from "../../components/ui/EmptyState";
 import { SkeletonCard } from "../../components/ui/Skeleton";
 import { StatusBadge } from "../../components/ui/StatusBadge";
@@ -64,6 +62,18 @@ import {
 } from "../../lib/format";
 import type { AnswerPackage, FeedbackReason, PolicyFamily } from "../../types/answer";
 import styles from "./chat.module.css";
+
+const AnswerPackageRenderer = dynamic(
+  () => import("../../components/AnswerPackageRenderer"),
+  { ssr: false }
+);
+const EffortBar = dynamic(() => import("../../components/EffortBar"), {
+  ssr: false,
+});
+const EvidenceDrawer = dynamic(
+  () => import("../../components/EvidenceDrawer"),
+  { ssr: false }
+);
 
 const STALE_GUIDANCE_MESSAGE =
   "Nội dung hướng dẫn trước đó đã bị vô hiệu hóa vì nguồn chính sách vừa thay đổi hoặc bị thu hồi. Vui lòng tạo lại câu trả lời để kiểm tra nguồn hiệu lực hiện tại.";
@@ -247,6 +257,7 @@ export default function ChatWorkspacePage() {
 
   const [drawerPassageId, setDrawerPassageId] = useState<string | null>(null);
   const [drawerHighlightText, setDrawerHighlightText] = useState<string | null>(null);
+  const [drawerHasOpened, setDrawerHasOpened] = useState(false);
 
   const [answer, setAnswer] = useState<AnswerPackage | null>(null);
   const [loading, setLoading] = useState(false);
@@ -579,6 +590,7 @@ export default function ChatWorkspacePage() {
   }
 
   const handleOpenEvidence = useCallback((passageId: string, quotedText?: string) => {
+    setDrawerHasOpened(true);
     setDrawerPassageId(passageId);
     setDrawerHighlightText(quotedText ?? null);
   }, []);
@@ -1080,12 +1092,14 @@ export default function ChatWorkspacePage() {
         </VStack>
       </div>
 
-      <EvidenceDrawer
-        passageId={drawerPassageId}
-        highlightText={drawerHighlightText}
-        allowHistorical={answer?.is_historical}
-        onClose={handleCloseEvidence}
-      />
+      {drawerHasOpened ? (
+        <EvidenceDrawer
+          passageId={drawerPassageId}
+          highlightText={drawerHighlightText}
+          allowHistorical={answer?.is_historical}
+          onClose={handleCloseEvidence}
+        />
+      ) : null}
     </VStack>
   );
 }

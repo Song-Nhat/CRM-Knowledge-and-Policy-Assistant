@@ -285,8 +285,8 @@ export function formatCriticalFieldValue(
 }
 
 // Aligned with backend/src/shared/pii_guard.py (VN mobile, landlines 024/028, email, 9/12-digit IDs).
-const VN_PHONE_REGEX = /(?<!\d)(?:\+?84|0)(?:[\s.-]?\d){8,10}(?!\d)/;
-const VN_PHONE_REGEX_GLOBAL = /(?<!\d)(?:\+?84|0)(?:[\s.-]?\d){8,10}(?!\d)/g;
+const VN_PHONE_REGEX = /(?<![\d.,])(?:\+?84|0)[\s.-]?[1-9](?:[\s.-]?\d){7,9}(?!\d)/;
+const VN_PHONE_REGEX_GLOBAL = /(?<![\d.,])(?:\+?84|0)[\s.-]?[1-9](?:[\s.-]?\d){7,9}(?!\d)/g;
 const EMAIL_REGEX = /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/;
 const VN_ID_REGEX = /\b\d{9}\b|\b\d{12}\b/;
 

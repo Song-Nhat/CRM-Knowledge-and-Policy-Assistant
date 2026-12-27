@@ -5,6 +5,7 @@
  * URL-synchronized state, non-blocking document lineage, and resilient INV-06 background polling.
  */
 
+import dynamic from "next/dynamic";
 import { usePathname, useRouter, useSearchParams } from "next/navigation";
 import { Suspense, useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 
@@ -40,6 +41,7 @@ import {
 import {
   formatVnDate,
   formatVnDateTime,
+  LIFECYCLE_STATUS_META,
   normalizeVi,
   toIsoDateString,
 } from "../../lib/format";
@@ -50,9 +52,22 @@ import type {
   PolicyLifecycleStatus,
   SnapshotAgeResponse,
 } from "../../types/answer";
-import { EvidenceDetailPane, LifecycleBadge } from "./_components/EvidenceDetailPane";
 import styles from "./evidence.module.css";
 import EvidenceLoading from "./loading";
+
+const EvidenceDetailPane = dynamic(
+  () => import("./_components/EvidenceDetailPane").then((m) => m.EvidenceDetailPane),
+  { ssr: false }
+);
+
+function LifecycleBadge({ status }: { status: PolicyLifecycleStatus }) {
+  const meta = LIFECYCLE_STATUS_META[status] ?? {
+    label: status,
+    shortLabel: status,
+    tone: "neutral" as const,
+  };
+  return <StatusBadge tone={meta.tone} label={meta.label} />;
+}
 
 type LifecycleFilterKey =
   | "all"
@@ -205,6 +220,8 @@ function EvidenceViewerContent() {
   const searchRequestSeqRef = useRef(0);
   const searchAbortRef = useRef<AbortController | null>(null);
   const revalidateAbortRef = useRef<AbortController | null>(null);
+  const jumpAbortRef = useRef<AbortController | null>(null);
+  const jumpSeqRef = useRef(0);
   const searchInFlightRef = useRef<Promise<void> | null>(null);
   const selectedSummaryRef = useRef<PassageSummary | null>(null);
   const passageRef = useRef<PassageSummary | null>(null);
@@ -230,6 +247,7 @@ function EvidenceViewerContent() {
     return () => {
       searchAbortRef.current?.abort();
       revalidateAbortRef.current?.abort();
+      jumpAbortRef.current?.abort();
     };
   }, []);
 
@@ -350,6 +368,9 @@ function EvidenceViewerContent() {
 
       searchAbortRef.current?.abort();
       revalidateAbortRef.current?.abort();
+      jumpAbortRef.current?.abort();
+      jumpSeqRef.current += 1;
+      setJumpingVersionId(null);
       const controller = new AbortController();
       searchAbortRef.current = controller;
 
@@ -764,7 +785,10 @@ function EvidenceViewerContent() {
 
   function handleGoverningDateChange(nextDate: string) {
     setGoverningDate(nextDate);
-    updateUrl({ status: statusFilter, governing_date: nextDate }, "replace");
+    updateUrl({ q: searchQuery, status: statusFilter, governing_date: nextDate }, "replace");
+    if (searchQuery.trim()) {
+      void runSearch(searchQuery, statusFilter, nextDate);
+    }
   }
 
   function handleClearGoverningDate() {
@@ -779,6 +803,9 @@ function EvidenceViewerContent() {
 
   const handleSelectPassage = useCallback(
     (selected: PassageSummary) => {
+      jumpAbortRef.current?.abort();
+      jumpSeqRef.current += 1;
+      setJumpingVersionId(null);
       const needsHistorical = selected.status === "superseded";
       selectedSummaryRef.current = selected;
       setPassageId(selected.passage_id);
@@ -793,6 +820,9 @@ function EvidenceViewerContent() {
   );
 
   function handleClosePassageDetail() {
+    jumpAbortRef.current?.abort();
+    jumpSeqRef.current += 1;
+    setJumpingVersionId(null);
     selectedSummaryRef.current = null;
     setPassageId(null);
     setAllowHistorical(false);
@@ -807,17 +837,26 @@ function EvidenceViewerContent() {
 
   async function handleJumpToVersion(targetVersion: DocumentLineageVersion) {
     if (!passage) return;
+    jumpAbortRef.current?.abort();
+    const controller = new AbortController();
+    jumpAbortRef.current = controller;
+    const seq = ++jumpSeqRef.current;
     setJumpingVersionId(targetVersion.document_version_id);
     try {
       const queryTitle = normalizeVi(lineage?.title ?? passage.title);
-      const res = await searchPassages(queryTitle, {
-        topK: 8,
-        statuses: [targetVersion.status],
-        governingDate:
-          targetVersion.status === "superseded" ? targetVersion.effective_from : undefined,
-        allowHistorical: targetVersion.status === "superseded",
-        allowFuturePreview: isPrivileged && targetVersion.status === "scheduled",
-      });
+      const res = await searchPassages(
+        queryTitle,
+        {
+          topK: 8,
+          statuses: [targetVersion.status],
+          governingDate:
+            targetVersion.status === "superseded" ? targetVersion.effective_from : undefined,
+          allowHistorical: targetVersion.status === "superseded",
+          allowFuturePreview: isPrivileged && targetVersion.status === "scheduled",
+        },
+        controller.signal
+      );
+      if (controller.signal.aborted || seq !== jumpSeqRef.current) return;
       const matched =
         res.passages.find(
           (item) => item.document_version_id === targetVersion.document_version_id
@@ -868,12 +907,14 @@ function EvidenceViewerContent() {
         });
       }
     } catch (err) {
+      if (controller.signal.aborted || isAbortError(err) || seq !== jumpSeqRef.current) return;
       showToast({
         tone: "error",
         message: formatApiError(err, "Không thể chuyển sang phiên bản đã chọn."),
       });
     } finally {
-      setJumpingVersionId(null);
+      if (jumpAbortRef.current === controller) jumpAbortRef.current = null;
+      if (seq === jumpSeqRef.current) setJumpingVersionId(null);
     }
   }
 

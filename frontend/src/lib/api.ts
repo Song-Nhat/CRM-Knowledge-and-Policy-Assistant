@@ -449,6 +449,9 @@ export function formatApiError(
         requestId
       );
     }
+    if (codeUpper === "STORAGE_UNAVAILABLE" && err.message) {
+      return err.message;
+    }
 
     if (err.status === 401) {
       if (parsedDetail) {
@@ -646,18 +649,25 @@ async function requestJson<T>(
   return await parseJsonResponse<T>(response);
 }
 
+const SESSION_STORAGE_ERROR_MESSAGE =
+  "Trình duyệt không cho phép lưu phiên đăng nhập (sessionStorage bị chặn hoặc đầy).";
+
 /** Best-effort backend revocation without mutating local storage (avoids clearing a newer token on 401). */
 async function revokeTokenBestEffort(token: string): Promise<void> {
   try {
-    await fetch(`${API_BASE}/api/v1/identity/logout`, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        Authorization: `Bearer ${token}`,
+    await fetchWithTimeout(
+      `${API_BASE}/api/v1/identity/logout`,
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${token}`,
+        },
       },
-    });
+      5_000
+    );
   } catch {
-    // Ignore network/expiry errors on best-effort revocation
+    // Ignore network/timeout/expiry errors on best-effort revocation
   }
 }
 
@@ -691,8 +701,15 @@ export async function exchangeToken(idToken: string): Promise<UserProfile> {
   }
 
   if (typeof window !== "undefined") {
-    window.sessionStorage.setItem(AUTH_TOKEN_KEY, tokenRes.access_token);
-    window.sessionStorage.removeItem(AUTH_EXPIRED_KEY);
+    try {
+      window.sessionStorage.setItem(AUTH_TOKEN_KEY, tokenRes.access_token);
+      window.sessionStorage.removeItem(AUTH_EXPIRED_KEY);
+    } catch {
+      await revokeTokenBestEffort(tokenRes.access_token);
+      throw new ApiError(0, SESSION_STORAGE_ERROR_MESSAGE, {
+        errorCode: "STORAGE_UNAVAILABLE",
+      });
+    }
   }
   if (previousToken && !previousRevoked && previousToken !== tokenRes.access_token) {
     await revokeTokenBestEffort(previousToken);
@@ -700,7 +717,13 @@ export async function exchangeToken(idToken: string): Promise<UserProfile> {
   try {
     const profile = await requestJson<UserProfile>("/identity/me");
     if (typeof window !== "undefined") {
-      window.sessionStorage.setItem(AUTH_PROFILE_KEY, JSON.stringify(profile));
+      try {
+        window.sessionStorage.setItem(AUTH_PROFILE_KEY, JSON.stringify(profile));
+      } catch {
+        throw new ApiError(0, SESSION_STORAGE_ERROR_MESSAGE, {
+          errorCode: "STORAGE_UNAVAILABLE",
+        });
+      }
     }
     notifyAuthChange();
     return profile;

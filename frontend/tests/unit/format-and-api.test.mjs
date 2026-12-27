@@ -1200,3 +1200,236 @@ test("T015-09 createEffortTimerStore handles visibility pauses, 0..7200s clampin
   assert.deepEqual(store.getStateSnapshot(), { taskId: null, phase: "idle" });
   assert.deepEqual(store.getTickSnapshot(), { lookupSeconds: 0, verifySeconds: 0 });
 });
+
+// ---------------------------------------------------------------------------
+// Spec 027 (PR-3, T007) — Dot-Grouped Currency PII Guard, Storage Rollback,
+// and Bounded-Timeout Best-Effort Token Revocation
+// ---------------------------------------------------------------------------
+
+test("T007-01 detectSuspectedPii ignores dot-grouped VND currency while matching spaced/dotted VN phones", () => {
+  // Dot-grouped and comma-grouped VND amounts must NOT be false-flagged
+  assert.deepEqual(detectSuspectedPii("Ngân sách 1.000.000.000 đồng cho chiến dịch"), []);
+  assert.deepEqual(detectSuspectedPii("Giá trị hợp đồng 2.500.000.000 VND"), []);
+  assert.deepEqual(detectSuspectedPii("Hạn mức 1,000,000,000 đồng"), []);
+
+  // VN mobile and landline numbers with spaces, hyphens, or dots MUST be flagged
+  assert.deepEqual(detectSuspectedPii("+84 912 345 678"), ["SĐT"]);
+  assert.deepEqual(detectSuspectedPii("0 912 345 678"), ["SĐT"]);
+  assert.deepEqual(detectSuspectedPii("024-3825-1234"), ["SĐT"]);
+  assert.deepEqual(detectSuspectedPii("028.1234.5678"), ["SĐT"]);
+
+  // Currency figure alongside a real phone still flags the phone
+  assert.deepEqual(
+    detectSuspectedPii("Ngân sách 1.000.000.000 đồng, liên hệ 028.1234.5678"),
+    ["SĐT"]
+  );
+});
+
+test("T007-02 exchangeToken revokes minted token and throws STORAGE_UNAVAILABLE when sessionStorage.setItem fails", async () => {
+  const originalFetch = globalThis.fetch;
+  try {
+    for (const errName of ["QuotaExceededError", "SecurityError"]) {
+      const mintedToken = `tok-minted-${errName}`;
+      const calls = [];
+
+      await withMockWindow({}, async ({ mockWindow }) => {
+        mockWindow.sessionStorage.setItem = () => {
+          const storageErr = new Error(`Storage blocked: ${errName}`);
+          storageErr.name = errName;
+          throw storageErr;
+        };
+
+        globalThis.fetch = async (url, init) => {
+          const urlStr = String(url);
+          calls.push({ url: urlStr, method: init?.method, headers: init?.headers, signal: init?.signal });
+          if (urlStr.endsWith("/api/v1/identity/token")) {
+            return new Response(
+              JSON.stringify({
+                access_token: mintedToken,
+                token_type: "bearer",
+                expires_in_seconds: 3600,
+              }),
+              { status: 200, headers: { "Content-Type": "application/json" } }
+            );
+          }
+          if (urlStr.endsWith("/api/v1/identity/logout")) {
+            return new Response(JSON.stringify({ status: "revoked" }), {
+              status: 200,
+              headers: { "Content-Type": "application/json" },
+            });
+          }
+          throw new Error(`Unexpected fetch URL: ${urlStr}`);
+        };
+
+        let caught = null;
+        try {
+          await exchangeToken("oidc-assertion-valid");
+        } catch (err) {
+          caught = err;
+        }
+
+        assert.ok(caught instanceof ApiError, `${errName}: must reject with ApiError`);
+        assert.equal(caught.status, 0);
+        assert.equal(caught.errorCode, "STORAGE_UNAVAILABLE");
+
+        const formatted = formatApiError(caught);
+        assert.match(formatted, /sessionStorage/i);
+        assert.doesNotMatch(formatted, /\{|QuotaExceededError|SecurityError/);
+
+        const logoutCall = calls.find((c) => c.url.endsWith("/api/v1/identity/logout"));
+        assert.ok(logoutCall, `${errName}: must revoke minted token via /identity/logout`);
+        assert.equal(logoutCall.method, "POST");
+        assert.equal(logoutCall.headers?.Authorization, `Bearer ${mintedToken}`);
+        assert.ok(logoutCall.signal instanceof AbortSignal);
+
+        const meCall = calls.find((c) => c.url.endsWith("/api/v1/identity/me"));
+        assert.equal(meCall, undefined, `${errName}: must not fetch /identity/me after storage failure`);
+        assert.equal(getStoredAccessToken(), null);
+      });
+    }
+
+    // Also verify rollback when AUTH_TOKEN_KEY succeeds but AUTH_PROFILE_KEY write throws QuotaExceededError
+    const profileToken = "tok-minted-profile-quota";
+    const profileCalls = [];
+    await withMockWindow({}, async ({ storage, mockWindow }) => {
+      const origSetItem = mockWindow.sessionStorage.setItem;
+      mockWindow.sessionStorage.setItem = (key, value) => {
+        if (key === "ckpa_user_profile") {
+          const storageErr = new Error("Quota exceeded on profile");
+          storageErr.name = "QuotaExceededError";
+          throw storageErr;
+        }
+        origSetItem(key, value);
+      };
+
+      globalThis.fetch = async (url, init) => {
+        const urlStr = String(url);
+        profileCalls.push({ url: urlStr, method: init?.method, headers: init?.headers });
+        if (urlStr.endsWith("/api/v1/identity/token")) {
+          return new Response(
+            JSON.stringify({
+              access_token: profileToken,
+              token_type: "bearer",
+              expires_in_seconds: 3600,
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } }
+          );
+        }
+        if (urlStr.endsWith("/api/v1/identity/me")) {
+          return new Response(
+            JSON.stringify({
+              user_id: "u-1",
+              email: "sales@songnhat.vn",
+              roles: ["reader"],
+              company: "SN",
+              branch: "HCM",
+              allowed_audiences: ["internal"],
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } }
+          );
+        }
+        if (urlStr.endsWith("/api/v1/identity/logout")) {
+          return new Response(JSON.stringify({ status: "revoked" }), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          });
+        }
+        throw new Error(`Unexpected fetch URL: ${urlStr}`);
+      };
+
+      await assert.rejects(
+        () => exchangeToken("oidc-assertion-profile"),
+        (err) => err instanceof ApiError && err.errorCode === "STORAGE_UNAVAILABLE"
+      );
+
+      const logoutCall = profileCalls.find((c) => c.url.endsWith("/api/v1/identity/logout"));
+      assert.ok(logoutCall, "profile setItem failure must trigger logoutSession revocation");
+      assert.equal(logoutCall.headers?.Authorization, `Bearer ${profileToken}`);
+      assert.equal(storage.get("ckpa_access_token"), undefined);
+    });
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("T007-03 revokeTokenBestEffort passes bounded fetchWithTimeout AbortSignal and does not hang exchangeToken", async () => {
+  const originalFetch = globalThis.fetch;
+  const originalSetTimeout = globalThis.setTimeout;
+  const scheduledTimeouts = [];
+  let logoutSignal = null;
+  let logoutAborted = false;
+  let logoutAuthHeader = null;
+
+  try {
+    // Accelerate only the 5_000ms revokeTokenBestEffort timeout so the test is deterministic and fast
+    globalThis.setTimeout = (fn, ms, ...args) => {
+      scheduledTimeouts.push(ms);
+      const effectiveMs = ms === 5_000 ? 5 : ms;
+      return originalSetTimeout(fn, effectiveMs, ...args);
+    };
+
+    await withMockWindow({ ckpa_access_token: "tok-existing-prev" }, async () => {
+      globalThis.fetch = (url, init) => {
+        const urlStr = String(url);
+        if (urlStr.endsWith("/api/v1/identity/token")) {
+          return Promise.resolve(
+            new Response(
+              JSON.stringify({
+                access_token: "tok-fresh-next",
+                token_type: "bearer",
+                expires_in_seconds: 3600,
+              }),
+              { status: 200, headers: { "Content-Type": "application/json" } }
+            )
+          );
+        }
+        if (urlStr.endsWith("/api/v1/identity/logout")) {
+          logoutSignal = init?.signal ?? null;
+          logoutAuthHeader = init?.headers?.Authorization ?? null;
+          // Hang until aborted by fetchWithTimeout's AbortSignal
+          return new Promise((_resolve, reject) => {
+            init?.signal?.addEventListener(
+              "abort",
+              () => {
+                logoutAborted = true;
+                reject(makeAbortError("Logout timeout abort"));
+              },
+              { once: true }
+            );
+          });
+        }
+        if (urlStr.endsWith("/api/v1/identity/me")) {
+          return Promise.resolve(
+            new Response(
+              JSON.stringify({
+                user_id: "u-rotate",
+                email: "rotate@songnhat.vn",
+                roles: ["reader"],
+                company: "SN",
+                branch: "HCM",
+                allowed_audiences: ["internal"],
+              }),
+              { status: 200, headers: { "Content-Type": "application/json" } }
+            )
+          );
+        }
+        return Promise.reject(new Error(`Unexpected fetch URL: ${urlStr}`));
+      };
+
+      const profile = await exchangeToken("oidc-assertion-rotate");
+      assert.equal(profile.user_id, "u-rotate");
+      assert.equal(getStoredAccessToken(), "tok-fresh-next");
+      assert.equal(logoutAuthHeader, "Bearer tok-existing-prev");
+      assert.ok(logoutSignal instanceof AbortSignal, "revokeTokenBestEffort must pass an AbortSignal");
+      assert.equal(logoutSignal.aborted, true, "hanging /identity/logout must be aborted by timeout signal");
+      assert.equal(logoutAborted, true);
+      assert.ok(
+        scheduledTimeouts.includes(5_000),
+        "revokeTokenBestEffort must schedule a bounded 5000ms timeout via fetchWithTimeout"
+      );
+    });
+  } finally {
+    globalThis.setTimeout = originalSetTimeout;
+    globalThis.fetch = originalFetch;
+  }
+});
