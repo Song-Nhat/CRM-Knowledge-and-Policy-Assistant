@@ -788,6 +788,8 @@ async def _activate_scheduled_policies(database_url: str) -> dict[str, object]:
                         UPDATE passages
                         SET status = 'effective', updated_at = now()
                         WHERE document_version_id = :document_version_id
+                          AND is_tombstoned = FALSE
+                          AND status = 'scheduled'
                         """
                     ),
                     {"document_version_id": document_version_id},
@@ -798,6 +800,8 @@ async def _activate_scheduled_policies(database_url: str) -> dict[str, object]:
                         UPDATE critical_fields
                         SET status = 'effective', updated_at = now()
                         WHERE policy_version_id = :policy_version_id
+                          AND is_tombstoned = FALSE
+                          AND status = 'scheduled'
                         """
                     ),
                     {"policy_version_id": policy_version_id},
@@ -898,6 +902,8 @@ async def _activate_scheduled_policies(database_url: str) -> dict[str, object]:
                             UPDATE passages
                             SET status = 'superseded', updated_at = now()
                             WHERE document_version_id = :document_version_id
+                              AND is_tombstoned = FALSE
+                              AND status = 'effective'
                             """
                         ),
                         {"document_version_id": previous_document_version_id},
@@ -908,6 +914,8 @@ async def _activate_scheduled_policies(database_url: str) -> dict[str, object]:
                             UPDATE critical_fields
                             SET status = 'superseded', updated_at = now()
                             WHERE policy_version_id = :policy_version_id
+                              AND is_tombstoned = FALSE
+                              AND status = 'effective'
                             """
                         ),
                         {"policy_version_id": previous_id},
