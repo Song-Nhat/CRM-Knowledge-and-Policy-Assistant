@@ -1,0 +1,332 @@
+"""Regression and contract tests for production Docker Compose and Nginx hardening."""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import shutil
+import subprocess
+from pathlib import Path
+from typing import Any
+
+import pytest
+import yaml
+
+REPO_ROOT = Path(__file__).resolve().parents[3]
+PROD_COMPOSE_PATH = REPO_ROOT / "docker-compose.prod.yml"
+BASE_COMPOSE_PATH = REPO_ROOT / "docker-compose.yml"
+NGINX_PROD_CONF_PATH = REPO_ROOT / "infra" / "nginx" / "nginx.prod.conf"
+
+IMMUTABLE_PROD_ENV: dict[str, str] = {
+    "HF_HUB_OFFLINE": "1",
+    "TRANSFORMERS_OFFLINE": "1",
+    "HF_HUB_DISABLE_TELEMETRY": "1",
+    "ENABLE_ANSWER_STREAMING": "false",
+    "ENABLE_O1_CONTEXT_IMPORT": "false",
+    "LLM_ALLOW_TRAINING": "false",
+    "LLM_ZERO_DATA_RETENTION": "true",
+    "LLM_TELEMETRY_ENABLED": "false",
+}
+
+HOSTILE_ENV_OVERRIDES: dict[str, str] = {
+    "HF_HUB_OFFLINE": "0",
+    "TRANSFORMERS_OFFLINE": "0",
+    "HF_HUB_DISABLE_TELEMETRY": "0",
+    "ENABLE_ANSWER_STREAMING": "true",
+    "ENABLE_O1_CONTEXT_IMPORT": "true",
+    "LLM_ALLOW_TRAINING": "true",
+    "LLM_ZERO_DATA_RETENTION": "false",
+    "LLM_TELEMETRY_ENABLED": "true",
+}
+
+PYTHON_SERVICES = ("backend", "worker", "beat")
+CAP_DROP_SERVICES = ("backend", "worker", "beat", "frontend", "nginx")
+NON_NGINX_CAP_DROP_SERVICES = ("backend", "worker", "beat", "frontend")
+ALLOWED_NGINX_CAPS = {"NET_BIND_SERVICE", "CHOWN", "SETGID", "SETUID"}
+FORBIDDEN_CAPS = {
+    "SYS_ADMIN",
+    "NET_RAW",
+    "NET_ADMIN",
+    "SYS_PTRACE",
+    "DAC_OVERRIDE",
+    "SYS_MODULE",
+}
+
+REQUIRED_SECURITY_HEADERS: tuple[tuple[str, str], ...] = (
+    ("Strict-Transport-Security", "max-age=31536000; includeSubDomains"),
+    ("X-Content-Type-Options", "nosniff"),
+    ("X-Frame-Options", "DENY"),
+    ("Referrer-Policy", "no-referrer"),
+    ("Content-Security-Policy", "default-src 'self'"),
+    ("Permissions-Policy", "camera=()"),
+    ("Cache-Control", "no-store"),
+)
+
+REQUIRED_PROXY_HIDE_HEADERS: tuple[str, ...] = (
+    "Strict-Transport-Security",
+    "X-Content-Type-Options",
+    "X-Frame-Options",
+    "Referrer-Policy",
+    "Content-Security-Policy",
+    "Permissions-Policy",
+    "Cache-Control",
+)
+
+
+class _ComposeSafeLoader(yaml.SafeLoader):
+    """YAML SafeLoader supporting Docker Compose !override and !reset tags."""
+
+
+def _construct_compose_tag(loader: yaml.SafeLoader, node: yaml.Node) -> Any:
+    if isinstance(node, yaml.SequenceNode):
+        return loader.construct_sequence(node, deep=True)
+    if isinstance(node, yaml.MappingNode):
+        return loader.construct_mapping(node, deep=True)
+    return loader.construct_scalar(node)
+
+
+_ComposeSafeLoader.add_constructor("!override", _construct_compose_tag)
+_ComposeSafeLoader.add_constructor("!reset", _construct_compose_tag)
+
+
+def _load_prod_compose() -> dict[str, Any]:
+    raw = PROD_COMPOSE_PATH.read_text(encoding="utf-8")
+    loaded = yaml.load(raw, Loader=_ComposeSafeLoader)
+    assert isinstance(loaded, dict), "docker-compose.prod.yml must parse as a YAML mapping"
+    return loaded
+
+
+def _strip_nginx_comments(source: str) -> str:
+    return "\n".join(line.split("#", 1)[0] for line in source.splitlines())
+
+
+def _extract_location_block(source: str, location_header: str) -> str:
+    """Extract the brace-delimited body for an exact nginx location directive."""
+    cleaned = _strip_nginx_comments(source)
+    pattern = re.compile(rf"\blocation\s+{re.escape(location_header)}\s*\{{")
+    match = pattern.search(cleaned)
+    assert match is not None, f"Missing nginx block: location {location_header}"
+
+    start = match.end()
+    depth = 1
+    idx = start
+    while idx < len(cleaned) and depth > 0:
+        ch = cleaned[idx]
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+        idx += 1
+
+    assert depth == 0, f"Unclosed braces in nginx block: location {location_header}"
+    return cleaned[start : idx - 1]
+
+
+def test_prod_compose_pins_all_eight_immutable_env_vars_on_python_services() -> None:
+    compose = _load_prod_compose()
+    services = compose["services"]
+
+    for service_name in PYTHON_SERVICES:
+        env = services[service_name].get("environment", {})
+        assert isinstance(env, dict), f"{service_name}.environment must be a mapping"
+        for key, expected_value in IMMUTABLE_PROD_ENV.items():
+            actual = env.get(key)
+            assert actual == expected_value, (
+                f"{service_name} must pin {key}={expected_value!r}, got {actual!r}"
+            )
+            assert "${" not in str(actual), (
+                f"{service_name}.{key} must be a literal constant, not interpolated"
+            )
+
+
+def test_prod_compose_drops_all_capabilities_on_app_services() -> None:
+    compose = _load_prod_compose()
+    services = compose["services"]
+
+    for service_name in CAP_DROP_SERVICES:
+        cap_drop = services[service_name].get("cap_drop")
+        assert cap_drop == ["ALL"], (
+            f"{service_name} must declare cap_drop: ['ALL'], got {cap_drop!r}"
+        )
+
+    for service_name in NON_NGINX_CAP_DROP_SERVICES:
+        cap_add = services[service_name].get("cap_add") or []
+        assert cap_add == [], (
+            f"{service_name} must not add Linux capabilities, got {cap_add!r}"
+        )
+
+
+def test_prod_compose_nginx_only_adds_minimal_required_capabilities() -> None:
+    compose = _load_prod_compose()
+    nginx = compose["services"]["nginx"]
+    cap_add = nginx.get("cap_add")
+    assert isinstance(cap_add, list), "nginx must declare cap_add as a list"
+
+    cap_set = set(cap_add)
+    assert cap_set == ALLOWED_NGINX_CAPS, (
+        f"nginx cap_add must equal {sorted(ALLOWED_NGINX_CAPS)}, got {sorted(cap_set)}"
+    )
+    assert cap_set.isdisjoint(FORBIDDEN_CAPS), (
+        f"nginx must not include forbidden capabilities: {sorted(cap_set & FORBIDDEN_CAPS)}"
+    )
+
+
+def test_nginx_prod_conf_has_balanced_braces() -> None:
+    cleaned = _strip_nginx_comments(NGINX_PROD_CONF_PATH.read_text(encoding="utf-8"))
+    depth = 0
+    open_count = 0
+    close_count = 0
+    for ch in cleaned:
+        if ch == "{":
+            depth += 1
+            open_count += 1
+        elif ch == "}":
+            depth -= 1
+            close_count += 1
+            assert depth >= 0, "nginx.prod.conf has an unexpected closing brace '}'"
+
+    assert open_count > 0, "nginx.prod.conf must contain configuration blocks"
+    assert open_count == close_count and depth == 0, (
+        f"nginx.prod.conf braces are unbalanced: open={open_count}, close={close_count}"
+    )
+
+
+def test_nginx_prod_conf_defines_rate_limit_status_and_zones() -> None:
+    cleaned = _strip_nginx_comments(NGINX_PROD_CONF_PATH.read_text(encoding="utf-8"))
+
+    assert re.search(r"\blimit_req_status\s+429\s*;", cleaned), (
+        "nginx.prod.conf must set limit_req_status 429;"
+    )
+    assert re.search(
+        r"\blimit_req_zone\s+\$binary_remote_addr\s+zone=answer_limit:[^\s;]+\s+rate=10r/m\s*;",
+        cleaned,
+    ), "nginx.prod.conf must define answer_limit zone at 10r/m"
+    assert re.search(
+        r"\blimit_req_zone\s+\$binary_remote_addr\s+zone=api_limit:[^\s;]+\s+rate=60r/m\s*;",
+        cleaned,
+    ), "nginx.prod.conf must define api_limit zone at 60r/m"
+
+
+def test_nginx_prod_conf_answer_location_enforces_rate_limit_and_security_headers() -> None:
+    source = NGINX_PROD_CONF_PATH.read_text(encoding="utf-8")
+    block = _extract_location_block(source, "/api/v1/answer")
+
+    assert re.search(r"\blimit_req\s+zone=answer_limit\b[^;]*;", block), (
+        "location /api/v1/answer must apply limit_req zone=answer_limit"
+    )
+    assert re.search(r"\bproxy_pass\s+http://backend:8000\s*;", block), (
+        "location /api/v1/answer must proxy_pass to http://backend:8000"
+    )
+
+    for header_name, expected_fragment in REQUIRED_SECURITY_HEADERS:
+        header_pattern = re.compile(
+            rf'\badd_header\s+{re.escape(header_name)}\s+"[^"]*{re.escape(expected_fragment)}[^"]*"\s+always\s*;'
+        )
+        assert header_pattern.search(block), (
+            f"location /api/v1/answer must preserve add_header {header_name} ... always;"
+        )
+
+    for header_name in REQUIRED_PROXY_HIDE_HEADERS:
+        hide_pattern = re.compile(rf"\bproxy_hide_header\s+{re.escape(header_name)}\s*;")
+        assert hide_pattern.search(block), (
+            f"location /api/v1/answer must include proxy_hide_header {header_name};"
+        )
+
+
+def test_nginx_prod_conf_api_location_enforces_rate_limit_and_security_headers() -> None:
+    source = NGINX_PROD_CONF_PATH.read_text(encoding="utf-8")
+    block = _extract_location_block(source, "/api/")
+
+    assert re.search(r"\blimit_req\s+zone=api_limit\b[^;]*;", block), (
+        "location /api/ must apply limit_req zone=api_limit"
+    )
+
+    for header_name, expected_fragment in REQUIRED_SECURITY_HEADERS:
+        header_pattern = re.compile(
+            rf'\badd_header\s+{re.escape(header_name)}\s+"[^"]*{re.escape(expected_fragment)}[^"]*"\s+always\s*;'
+        )
+        assert header_pattern.search(block), (
+            f"location /api/ must preserve add_header {header_name} ... always;"
+        )
+
+    for header_name in REQUIRED_PROXY_HIDE_HEADERS:
+        hide_pattern = re.compile(rf"\bproxy_hide_header\s+{re.escape(header_name)}\s*;")
+        assert hide_pattern.search(block), (
+            f"location /api/ must include proxy_hide_header {header_name};"
+        )
+
+
+@pytest.mark.skipif(shutil.which("docker") is None, reason="Docker CLI is not installed")
+def test_merged_prod_compose_resists_hostile_env_overrides(tmp_path: Path) -> None:
+    hostile_env_file = tmp_path / "hostile.env"
+    hostile_env_file.write_text(
+        "\n".join(f"{k}={v}" for k, v in HOSTILE_ENV_OVERRIDES.items()) + "\n",
+        encoding="utf-8",
+    )
+    env_file_overlay = tmp_path / "hostile_env_file_overlay.yml"
+    env_file_overlay.write_text(
+        "services:\n"
+        f"  backend:\n    env_file: !override [{hostile_env_file.as_posix()}]\n"
+        f"  worker:\n    env_file: !override [{hostile_env_file.as_posix()}]\n"
+        f"  beat:\n    env_file: !override [{hostile_env_file.as_posix()}]\n"
+        f"  frontend:\n    env_file: !override [{hostile_env_file.as_posix()}]\n",
+        encoding="utf-8",
+    )
+
+    proc_env = os.environ.copy()
+    proc_env.update(
+        {
+            "APP_SECRET_KEY": "test-secret-key-for-compose-config-only",
+            "POSTGRES_PASSWORD": "test-postgres-password-only",
+            "REDIS_PASSWORD": "test-redis-password-only",
+            "CORS_ORIGINS": "https://ckpa.songnhat.local",
+        }
+    )
+    proc_env.update(HOSTILE_ENV_OVERRIDES)
+
+    result = subprocess.run(
+        [
+            "docker",
+            "compose",
+            "-f",
+            str(BASE_COMPOSE_PATH),
+            "-f",
+            str(PROD_COMPOSE_PATH),
+            "-f",
+            str(env_file_overlay),
+            "--profile",
+            "app",
+            "config",
+            "--format",
+            "json",
+        ],
+        cwd=REPO_ROOT,
+        env=proc_env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if result.returncode != 0:
+        pytest.fail(
+            f"docker compose config failed (exit {result.returncode}): {result.stderr.strip()}",
+            pytrace=False,
+        )
+
+    config = json.loads(result.stdout)
+    services = config["services"]
+
+    for service_name in PYTHON_SERVICES:
+        env = services[service_name]["environment"]
+        for key, expected_value in IMMUTABLE_PROD_ENV.items():
+            assert env.get(key) == expected_value, (
+                f"Merged prod config for {service_name} failed to pin {key}={expected_value!r}, "
+                f"got {env.get(key)!r}"
+            )
+
+    for service_name in CAP_DROP_SERVICES:
+        assert services[service_name].get("cap_drop") == ["ALL"], service_name
+
+    nginx_caps = set(services["nginx"].get("cap_add", []))
+    assert nginx_caps == ALLOWED_NGINX_CAPS
+    assert nginx_caps.isdisjoint(FORBIDDEN_CAPS)
