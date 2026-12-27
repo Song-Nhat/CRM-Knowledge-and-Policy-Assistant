@@ -17,6 +17,11 @@ REPO_ROOT = Path(__file__).resolve().parents[3]
 PROD_COMPOSE_PATH = REPO_ROOT / "docker-compose.prod.yml"
 BASE_COMPOSE_PATH = REPO_ROOT / "docker-compose.yml"
 NGINX_PROD_CONF_PATH = REPO_ROOT / "infra" / "nginx" / "nginx.prod.conf"
+FRONTEND_MIDDLEWARE_PATH = REPO_ROOT / "frontend" / "src" / "middleware.ts"
+
+API_STRICT_CSP = (
+    "default-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'none';"
+)
 
 IMMUTABLE_PROD_ENV: dict[str, str] = {
     "HF_HUB_OFFLINE": "1",
@@ -53,12 +58,21 @@ FORBIDDEN_CAPS = {
     "SYS_MODULE",
 }
 
+REQUIRED_NON_CSP_SECURITY_HEADERS: tuple[tuple[str, str], ...] = (
+    ("Strict-Transport-Security", "max-age=31536000; includeSubDomains"),
+    ("X-Content-Type-Options", "nosniff"),
+    ("X-Frame-Options", "DENY"),
+    ("Referrer-Policy", "no-referrer"),
+    ("Permissions-Policy", "camera=()"),
+    ("Cache-Control", "no-store"),
+)
+
 REQUIRED_SECURITY_HEADERS: tuple[tuple[str, str], ...] = (
     ("Strict-Transport-Security", "max-age=31536000; includeSubDomains"),
     ("X-Content-Type-Options", "nosniff"),
     ("X-Frame-Options", "DENY"),
     ("Referrer-Policy", "no-referrer"),
-    ("Content-Security-Policy", "default-src 'self'"),
+    ("Content-Security-Policy", API_STRICT_CSP),
     ("Permissions-Policy", "camera=()"),
     ("Cache-Control", "no-store"),
 )
@@ -255,6 +269,98 @@ def test_nginx_prod_conf_api_location_enforces_rate_limit_and_security_headers()
         assert hide_pattern.search(block), (
             f"location /api/ must include proxy_hide_header {header_name};"
         )
+
+
+def test_nginx_prod_conf_forbids_unsafe_inline_anywhere() -> None:
+    source = NGINX_PROD_CONF_PATH.read_text(encoding="utf-8")
+    assert "unsafe-inline" not in source.lower(), (
+        "infra/nginx/nginx.prod.conf must contain zero occurrences of 'unsafe-inline'"
+    )
+
+
+@pytest.mark.parametrize(
+    "location_header",
+    [
+        "= /api/v1/identity/token",
+        "/api/v1/answer",
+        "/api/",
+    ],
+)
+def test_nginx_prod_conf_api_locations_enforce_exact_strict_csp(
+    location_header: str,
+) -> None:
+    source = NGINX_PROD_CONF_PATH.read_text(encoding="utf-8")
+    block = _extract_location_block(source, location_header)
+
+    exact_csp_pattern = re.compile(
+        rf'\badd_header\s+Content-Security-Policy\s+"{re.escape(API_STRICT_CSP)}"\s+always\s*;'
+    )
+    assert exact_csp_pattern.search(block), (
+        f"location {location_header} must set exact strict Content-Security-Policy "
+        f'"{API_STRICT_CSP}" always;'
+    )
+
+    for header_name, expected_fragment in REQUIRED_NON_CSP_SECURITY_HEADERS:
+        header_pattern = re.compile(
+            rf'\badd_header\s+{re.escape(header_name)}\s+"[^"]*{re.escape(expected_fragment)}[^"]*"\s+always\s*;'
+        )
+        assert header_pattern.search(block), (
+            f"location {location_header} must preserve add_header {header_name} ... always;"
+        )
+
+
+def test_nginx_prod_conf_root_location_passes_through_nextjs_nonce_csp() -> None:
+    source = NGINX_PROD_CONF_PATH.read_text(encoding="utf-8")
+    block = _extract_location_block(source, "/")
+
+    assert not re.search(r"\badd_header\s+Content-Security-Policy\b", block, re.IGNORECASE), (
+        "location / must not set a static add_header Content-Security-Policy so Next.js "
+        "per-request nonce CSP passes through untouched"
+    )
+    assert not re.search(
+        r"\bproxy_hide_header\s+Content-Security-Policy\b", block, re.IGNORECASE
+    ), "location / must not strip upstream Next.js Content-Security-Policy header"
+
+    for header_name, expected_fragment in REQUIRED_NON_CSP_SECURITY_HEADERS:
+        header_pattern = re.compile(
+            rf'\badd_header\s+{re.escape(header_name)}\s+"[^"]*{re.escape(expected_fragment)}[^"]*"\s+always\s*;'
+        )
+        assert header_pattern.search(block), (
+            f"location / must preserve add_header {header_name} ... always;"
+        )
+
+
+def test_frontend_middleware_sets_nonce_strict_dynamic_prod_script_src() -> None:
+    assert FRONTEND_MIDDLEWARE_PATH.is_file(), (
+        f"Missing Next.js CSP middleware: {FRONTEND_MIDDLEWARE_PATH}"
+    )
+    source = FRONTEND_MIDDLEWARE_PATH.read_text(encoding="utf-8")
+
+    assert re.search(r'response\.headers\.set\(\s*["\']Content-Security-Policy["\']', source), (
+        "frontend/src/middleware.ts must set Content-Security-Policy on the response"
+    )
+
+    match = re.search(r"isProduction\s*\?\s*`([^`]*)`\s*:\s*`([^`]*)`", source)
+    assert match is not None, (
+        "frontend/src/middleware.ts must define a production script-src CSP branch"
+    )
+    prod_script_src = match.group(1)
+
+    assert "script-src" in prod_script_src, (
+        f"Production CSP branch must define script-src, got: {prod_script_src!r}"
+    )
+    assert "'nonce-" in prod_script_src, (
+        f"Production script-src must include a per-request 'nonce-...', got: {prod_script_src!r}"
+    )
+    assert "'strict-dynamic'" in prod_script_src, (
+        f"Production script-src must include 'strict-dynamic', got: {prod_script_src!r}"
+    )
+    assert "'unsafe-inline'" not in prod_script_src, (
+        f"Production script-src must not allow 'unsafe-inline', got: {prod_script_src!r}"
+    )
+    assert "'unsafe-eval'" not in prod_script_src, (
+        f"Production script-src must not allow 'unsafe-eval', got: {prod_script_src!r}"
+    )
 
 
 @pytest.mark.skipif(shutil.which("docker") is None, reason="Docker CLI is not installed")
