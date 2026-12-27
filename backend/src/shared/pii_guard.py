@@ -1,6 +1,7 @@
 """PII detection & data minimization helpers for Base Scope (SEC 02)."""
 
 import re
+import unicodedata
 from dataclasses import dataclass
 
 _BRANCH_MST_PATTERN = re.compile(r"\b\d{10}-\d{3}\b")
@@ -30,6 +31,7 @@ class PIIScanResult:
 
 def scan_query_for_pii(text: str) -> PIIScanResult:
     """Detect common VN phone numbers, emails, and national/tax IDs before LLM transmission."""
+    text = unicodedata.normalize("NFC", text)
     categories: list[str] = []
     redacted = text
     id_detected = False

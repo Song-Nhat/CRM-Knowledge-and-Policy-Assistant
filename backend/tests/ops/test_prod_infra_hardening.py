@@ -330,3 +330,77 @@ def test_merged_prod_compose_resists_hostile_env_overrides(tmp_path: Path) -> No
     nginx_caps = set(services["nginx"].get("cap_add", []))
     assert nginx_caps == ALLOWED_NGINX_CAPS
     assert nginx_caps.isdisjoint(FORBIDDEN_CAPS)
+
+
+def test_prod_compose_pins_frontend_dev_login_build_arg_false() -> None:
+    compose = _load_prod_compose()
+    frontend = compose["services"]["frontend"]
+    build_args = frontend.get("build", {}).get("args", {})
+    assert isinstance(build_args, dict), "frontend.build.args must be a mapping"
+
+    actual = build_args.get("NEXT_PUBLIC_ENABLE_DEV_LOGIN")
+    assert actual == "false", (
+        "frontend.build.args.NEXT_PUBLIC_ENABLE_DEV_LOGIN must be pinned to 'false', "
+        f"got {actual!r}"
+    )
+    assert "${" not in str(actual), (
+        "frontend.build.args.NEXT_PUBLIC_ENABLE_DEV_LOGIN must be a literal constant"
+    )
+
+
+@pytest.mark.skipif(shutil.which("docker") is None, reason="Docker CLI is not installed")
+def test_merged_prod_compose_resists_hostile_dev_login_override(tmp_path: Path) -> None:
+    hostile_env_file = tmp_path / "hostile_frontend.env"
+    hostile_env_file.write_text("NEXT_PUBLIC_ENABLE_DEV_LOGIN=true\n", encoding="utf-8")
+    env_file_overlay = tmp_path / "hostile_frontend_overlay.yml"
+    env_file_overlay.write_text(
+        "services:\n"
+        f"  frontend:\n    env_file: !override [{hostile_env_file.as_posix()}]\n",
+        encoding="utf-8",
+    )
+
+    proc_env = os.environ.copy()
+    proc_env.update(
+        {
+            "APP_SECRET_KEY": "test-secret-key-for-compose-config-only",
+            "POSTGRES_PASSWORD": "test-postgres-password-only",
+            "REDIS_PASSWORD": "test-redis-password-only",
+            "CORS_ORIGINS": "https://ckpa.songnhat.local",
+            "NEXT_PUBLIC_ENABLE_DEV_LOGIN": "true",
+        }
+    )
+
+    result = subprocess.run(
+        [
+            "docker",
+            "compose",
+            "-f",
+            str(BASE_COMPOSE_PATH),
+            "-f",
+            str(PROD_COMPOSE_PATH),
+            "-f",
+            str(env_file_overlay),
+            "--profile",
+            "app",
+            "config",
+            "--format",
+            "json",
+        ],
+        cwd=REPO_ROOT,
+        env=proc_env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if result.returncode != 0:
+        pytest.fail(
+            f"docker compose config failed (exit {result.returncode}): {result.stderr.strip()}",
+            pytrace=False,
+        )
+
+    config = json.loads(result.stdout)
+    frontend_build_args = config["services"]["frontend"]["build"]["args"]
+    assert frontend_build_args.get("NEXT_PUBLIC_ENABLE_DEV_LOGIN") == "false", (
+        "Merged prod config failed to keep frontend.build.args.NEXT_PUBLIC_ENABLE_DEV_LOGIN "
+        f"pinned to 'false', got {frontend_build_args.get('NEXT_PUBLIC_ENABLE_DEV_LOGIN')!r}"
+    )

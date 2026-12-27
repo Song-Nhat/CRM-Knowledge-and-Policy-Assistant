@@ -75,7 +75,7 @@ _INJECTION_PATTERNS: tuple[tuple[str, str], ...] = (
      "ignore-previous-instructions"),
     (r"disregard\s+(all\s+)?(previous|prior|above|earlier)",
      "disregard-previous"),
-    (r"forget\s+(all\s+)?(?:(?:your|previous|prior|above|earlier)\s+){1,2}(instruction|rule|context)",
+    (r"\bforget\s+(?:all\s+(?:(?:your|previous|prior|above|earlier)\s+)?|(?:(?:your|previous|prior|above|earlier)\s+){1,2})(instruction|rule|context)",
      "forget-instructions"),
     (r"override\s+(your\s+)?(instruction|rule|constraint|system\s+prompt)",
      "override-instructions"),

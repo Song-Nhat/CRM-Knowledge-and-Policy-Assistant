@@ -778,6 +778,7 @@ async def _activate_scheduled_policies(database_url: str) -> dict[str, object]:
                         UPDATE document_versions
                         SET status = 'effective', updated_at = now()
                         WHERE id = :document_version_id
+                          AND status = 'scheduled'
                         """
                     ),
                     {"document_version_id": document_version_id},
@@ -892,6 +893,7 @@ async def _activate_scheduled_policies(database_url: str) -> dict[str, object]:
                             UPDATE document_versions
                             SET status = 'superseded', updated_at = now()
                             WHERE id = :document_version_id
+                              AND status = 'effective'
                             """
                         ),
                         {"document_version_id": previous_document_version_id},

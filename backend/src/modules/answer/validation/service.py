@@ -131,14 +131,14 @@ def _has_bounded_match(needle: str, haystack: str) -> bool:
 
 def _clause_ref_matches(cf_source_clause: str, cited_clause_refs: set[str]) -> bool:
     """Match a critical field's source_clause against cited passage clause_ref values."""
-    norm_src = cf_source_clause.strip().lower()
+    norm_src = unicodedata.normalize("NFC", cf_source_clause).strip().lower()
     if not norm_src or not cited_clause_refs:
         return False
     src_prefix = re.split(r"[,(]", norm_src, maxsplit=1)[0].strip()
-    src_codes = {m.upper() for m in _CLAUSE_CODE_RE.findall(cf_source_clause)}
+    src_codes = {m.upper() for m in _CLAUSE_CODE_RE.findall(norm_src)}
 
     for ref in cited_clause_refs:
-        norm_ref = ref.strip().lower()
+        norm_ref = unicodedata.normalize("NFC", ref).strip().lower()
         if not norm_ref:
             continue
         if (
@@ -152,7 +152,7 @@ def _clause_ref_matches(cf_source_clause: str, cited_clause_refs: set[str]) -> b
             return True
         if len(src_prefix) >= 3 and _has_bounded_match(src_prefix, norm_ref):
             return True
-        ref_codes = {m.upper() for m in _CLAUSE_CODE_RE.findall(ref)}
+        ref_codes = {m.upper() for m in _CLAUSE_CODE_RE.findall(norm_ref)}
         if src_codes and ref_codes and (src_codes & ref_codes):
             return True
     return False
