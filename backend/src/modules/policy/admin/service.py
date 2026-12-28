@@ -52,8 +52,25 @@ from src.shared.exceptions import (
     PolicyNotFound,
     SourceConflict,
 )
+from src.shared.text_utils import normalize_text_nfc
 
 _ORIGINAL_REDIS_FROM_URL = redis.from_url
+_NON_INDEXABLE_PASSAGE_STATUSES: tuple[str, ...] = (
+    PolicyLifecycleStatus.WITHDRAWN.value,
+    PolicyLifecycleStatus.QUARANTINED.value,
+)
+_REDIS_RETENTION_TTL_SECONDS = 40 * 86400
+
+
+def _set_redis_with_ttl(client: Any, key: str, value: str, ttl_seconds: int) -> None:
+    """Write a Redis key with TTL while staying compatible with minimal test fakes."""
+    try:
+        client.set(key, value, ex=ttl_seconds)
+    except TypeError:
+        client.set(key, value)
+        expire_fn = getattr(client, "expire", None)
+        if callable(expire_fn):
+            expire_fn(key, ttl_seconds)
 
 _TRANSITION_ROLES_BY_TARGET: dict[PolicyLifecycleStatus, frozenset[UserRole]] = {
     PolicyLifecycleStatus.DRAFT: frozenset(
@@ -133,6 +150,21 @@ class AdminService:
         end = cls._parse_hhmm(settings.SUPPORT_HOURS_END)
         return start <= current.time().replace(tzinfo=None) <= end
 
+    @staticmethod
+    async def _lock_policy_version(
+        db: AsyncSession,
+        policy_version_id: str,
+    ) -> PolicyVersion | None:
+        if isinstance(db, AsyncSession):
+            result = await db.execute(
+                select(PolicyVersion)
+                .where(PolicyVersion.id == policy_version_id)
+                .with_for_update()
+                .execution_options(populate_existing=True)
+            )
+            return result.scalar_one_or_none()
+        return await db.get(PolicyVersion, policy_version_id)
+
     async def transition_policy_status(
         self,
         db: AsyncSession,
@@ -143,7 +175,7 @@ class AdminService:
         cache_purger: CachePurgePort | None = None,
     ) -> LifecycleTransitionResponse:
         """Advance a policy version strictly along allowed KNW 03 transitions."""
-        version = await db.get(PolicyVersion, policy_version_id)
+        version = await self._lock_policy_version(db, policy_version_id)
         if version is None:
             raise PolicyNotFound(f"Policy version {policy_version_id} was not found.")
 
@@ -173,6 +205,46 @@ class AdminService:
             raise AccessDenied(
                 f"Transition to {target_status.value} requires one of these roles: {permitted}."
             )
+
+        if target_status in {
+            PolicyLifecycleStatus.APPROVED,
+            PolicyLifecycleStatus.SCHEDULED,
+            PolicyLifecycleStatus.EFFECTIVE,
+        }:
+            actor_identities = {
+                normalize_text_nfc(user.user_id).strip().casefold(),
+                normalize_text_nfc(user.email).strip().casefold(),
+            }
+            owner_raw = getattr(version, "owner", None)
+            owner_norm = (
+                normalize_text_nfc(owner_raw).strip().casefold()
+                if isinstance(owner_raw, str)
+                else ""
+            )
+            if owner_norm and owner_norm in actor_identities:
+                raise AccessDenied(
+                    "KNW 03 SoD violation: policy owner cannot self-approve, "
+                    "self-schedule, or self-activate their own PolicyVersion."
+                )
+            if isinstance(db, AsyncSession) and hasattr(db, "execute"):
+                reviewer_result = await db.execute(
+                    select(PolicyLifecycleEvent.actor_id)
+                    .where(
+                        PolicyLifecycleEvent.policy_version_id == policy_version_id,
+                        PolicyLifecycleEvent.to_status
+                        == PolicyLifecycleStatus.OWNER_REVIEWED.value,
+                    )
+                    .order_by(PolicyLifecycleEvent.id.desc())
+                    .limit(1)
+                )
+                last_reviewer = reviewer_result.scalar_one_or_none()
+                if isinstance(last_reviewer, str):
+                    reviewer_norm = normalize_text_nfc(last_reviewer).strip().casefold()
+                    if reviewer_norm and reviewer_norm in actor_identities:
+                        raise AccessDenied(
+                            "KNW 03 SoD violation: actor who performed owner_reviewed "
+                            "cannot approve, schedule, or activate the same PolicyVersion."
+                        )
 
         if target_status == PolicyLifecycleStatus.EFFECTIVE:
             tz = ZoneInfo(settings.APP_TIMEZONE)
@@ -260,7 +332,7 @@ class AdminService:
     ) -> InstantWithdrawalResponse:
         """Update authoritative DB to withdrawn first, invalidate answers, and trigger purge."""
         e2e_start = time.perf_counter()
-        version = await db.get(PolicyVersion, policy_version_id)
+        version = await self._lock_policy_version(db, policy_version_id)
         if version is None:
             raise PolicyNotFound(f"Policy version {policy_version_id} was not found.")
 
@@ -430,22 +502,17 @@ class AdminService:
         if not previous_document_version_id:
             return
 
-        previous_versions = (
-            (
-                await db.execute(
-                    select(PolicyVersion).where(
-                        PolicyVersion.policy_id == version.policy_id,
-                        or_(
-                            PolicyVersion.document_version_id == previous_document_version_id,
-                            PolicyVersion.id == previous_document_version_id,
-                        ),
-                        PolicyVersion.status == PolicyLifecycleStatus.EFFECTIVE.value,
-                    )
-                )
-            )
-            .scalars()
-            .all()
+        previous_query = select(PolicyVersion).where(
+            PolicyVersion.policy_id == version.policy_id,
+            or_(
+                PolicyVersion.document_version_id == previous_document_version_id,
+                PolicyVersion.id == previous_document_version_id,
+            ),
+            PolicyVersion.status == PolicyLifecycleStatus.EFFECTIVE.value,
         )
+        if isinstance(db, AsyncSession):
+            previous_query = previous_query.with_for_update()
+        previous_versions = (await db.execute(previous_query)).scalars().all()
         for previous in previous_versions:
             previous.status = PolicyLifecycleStatus.SUPERSEDED.value
             await self._sync_authoritative_status(
@@ -492,8 +559,18 @@ class AdminService:
         client = redis.from_url(settings.REDIS_URL, socket_connect_timeout=0.5, socket_timeout=0.5)
         try:
             now_vn = datetime.now(ZoneInfo(settings.APP_TIMEZONE)).isoformat()
-            client.set(f"ckpa:withdrawn:pv:{policy_version_id}", now_vn)
-            client.set(f"ckpa:withdrawn:dv:{document_version_id}", now_vn)
+            _set_redis_with_ttl(
+                client,
+                f"ckpa:withdrawn:pv:{policy_version_id}",
+                now_vn,
+                _REDIS_RETENTION_TTL_SECONDS,
+            )
+            _set_redis_with_ttl(
+                client,
+                f"ckpa:withdrawn:dv:{document_version_id}",
+                now_vn,
+                _REDIS_RETENTION_TTL_SECONDS,
+            )
             keys_to_delete: set[str | bytes] = set()
             for set_key in index_sets:
                 members = client.smembers(set_key)
@@ -539,37 +616,44 @@ class AdminService:
                 broker=settings.CELERY_BROKER_URL,
                 backend=settings.CELERY_RESULT_BACKEND,
             )
-            purge_app.conf.broker_connection_retry = False
-            purge_app.conf.broker_connection_max_retries = 0
-            purge_app.conf.broker_transport_options = {
-                "socket_connect_timeout": 0.5,
-                "socket_timeout": 0.5,
-                "max_retries": 0,
-            }
-            async_result = await asyncio.wait_for(
-                asyncio.to_thread(
-                    purge_app.send_task,
-                    "src.tasks.index_task.withdraw_and_purge_cache",
-                    args=(policy_version_id, document_version_id),
-                    retry=False,
-                ),
-                timeout=1.5,
-            )
-            task_payload = await asyncio.wait_for(
-                asyncio.to_thread(async_result.get, timeout=3.0),
-                timeout=3.5,
-            )
-            if isinstance(task_payload, dict):
-                raw_elapsed = task_payload.get("elapsed_seconds")
-                return {
-                    "purged_keys": task_payload.get("purged_keys", 0),
-                    "worker_duration_seconds": (
-                        float(raw_elapsed) if isinstance(raw_elapsed, int | float) else None
-                    ),
-                    "completed_at": task_payload.get("completed_at_vn"),
-                    "source": "celery_worker",
+            try:
+                purge_app.conf.broker_connection_retry = False
+                purge_app.conf.broker_connection_max_retries = 0
+                purge_app.conf.broker_transport_options = {
+                    "socket_connect_timeout": 0.5,
+                    "socket_timeout": 0.5,
+                    "max_retries": 0,
                 }
-            return {"source": "celery_queued_no_worker_reply"}
+                async_result = await asyncio.wait_for(
+                    asyncio.to_thread(
+                        purge_app.send_task,
+                        "src.tasks.index_task.withdraw_and_purge_cache",
+                        args=(policy_version_id, document_version_id),
+                        retry=False,
+                    ),
+                    timeout=1.5,
+                )
+                task_payload = await asyncio.wait_for(
+                    asyncio.to_thread(async_result.get, timeout=3.0),
+                    timeout=3.5,
+                )
+                if isinstance(task_payload, dict):
+                    raw_elapsed = task_payload.get("elapsed_seconds")
+                    return {
+                        "purged_keys": task_payload.get("purged_keys", 0),
+                        "worker_duration_seconds": (
+                            float(raw_elapsed)
+                            if isinstance(raw_elapsed, int | float)
+                            else None
+                        ),
+                        "completed_at": task_payload.get("completed_at_vn"),
+                        "source": "celery_worker",
+                    }
+                return {"source": "celery_queued_no_worker_reply"}
+            finally:
+                close_fn = getattr(purge_app, "close", None)
+                if callable(close_fn):
+                    close_fn()
         except (KombuError, CeleryError, TimeoutError, OSError) as exc:
             logging.getLogger(__name__).warning(
                 "withdrawal_cache_purge_celery_failed_attempting_direct_redis "
@@ -866,7 +950,7 @@ class AdminService:
                     await db.execute(
                         select(func.count(Passage.id)).where(
                             Passage.is_tombstoned.is_(False),
-                            Passage.status != PolicyLifecycleStatus.WITHDRAWN.value,
+                            Passage.status.notin_(_NON_INDEXABLE_PASSAGE_STATUSES),
                         )
                     )
                 ).scalar_one()
@@ -879,7 +963,7 @@ class AdminService:
                         .join(Passage, Passage.id == PassageEmbedding.passage_id)
                         .where(
                             Passage.is_tombstoned.is_(False),
-                            Passage.status != PolicyLifecycleStatus.WITHDRAWN.value,
+                            Passage.status.notin_(_NON_INDEXABLE_PASSAGE_STATUSES),
                         )
                     )
                 ).scalar_one()
@@ -915,7 +999,7 @@ class AdminService:
             select(Passage.id, Passage.document_version_id)
             .where(
                 Passage.is_tombstoned.is_(False),
-                Passage.status != PolicyLifecycleStatus.WITHDRAWN.value,
+                Passage.status.notin_(_NON_INDEXABLE_PASSAGE_STATUSES),
             )
         )
         indexed_ids_subq = select(PassageEmbedding.passage_id)
@@ -935,19 +1019,49 @@ class AdminService:
             if dispatcher is not None:
                 dispatched = int(dispatcher(dv_ids))
             else:
-                client = Celery(
-                    "ckpa_backend_dispatch",
-                    broker=settings.CELERY_BROKER_URL,
-                    backend=settings.CELERY_RESULT_BACKEND,
-                )
-                for dv_id in dv_ids:
+                def _dispatch_reindex_sync(version_ids: list[str]) -> int:
+                    sent = 0
+                    client = Celery(
+                        "ckpa_backend_dispatch",
+                        broker=settings.CELERY_BROKER_URL,
+                        backend=settings.CELERY_RESULT_BACKEND,
+                    )
                     try:
-                        client.send_task("src.tasks.index_task.index_passages", args=[dv_id])
-                        dispatched += 1
-                    except (CeleryError, KombuError, OSError) as exc:
-                        logging.getLogger(__name__).warning(
-                            "admin_reindex_dispatch_failed dv_id=%s error=%s", dv_id, exc
-                        )
+                        conf = getattr(client, "conf", None)
+                        if conf is not None:
+                            conf.broker_connection_retry = False
+                            conf.broker_transport_options = {
+                                "socket_connect_timeout": 1.0,
+                                "socket_timeout": 1.0,
+                                "max_retries": 0,
+                            }
+                        for dv_id in version_ids:
+                            try:
+                                try:
+                                    client.send_task(
+                                        "src.tasks.index_task.index_passages",
+                                        args=[dv_id],
+                                        retry=False,
+                                    )
+                                except TypeError:
+                                    client.send_task(
+                                        "src.tasks.index_task.index_passages",
+                                        args=[dv_id],
+                                    )
+                                sent += 1
+                            except (CeleryError, KombuError, OSError) as exc:
+                                logging.getLogger(__name__).warning(
+                                    "admin_reindex_dispatch_failed dv_id=%s error_type=%s",
+                                    dv_id,
+                                    type(exc).__name__,
+                                )
+                    finally:
+                        close_fn = getattr(client, "close", None)
+                        if callable(close_fn):
+                            close_fn()
+                    return sent
+
+                dispatched = await asyncio.to_thread(_dispatch_reindex_sync, dv_ids)
 
         db.add(
             AuditLog(
@@ -1016,6 +1130,9 @@ class AdminService:
                     try:
                         if record_sample and in_window:
                             t_probes = int(redis_client.hincrby(day_key, "total", 1))
+                            expire_fn = getattr(redis_client, "expire", None)
+                            if callable(expire_fn):
+                                expire_fn(day_key, _REDIS_RETENTION_TTL_SECONDS)
                             if h_ok:
                                 h_probes = int(redis_client.hincrby(day_key, "healthy", 1))
                             else:

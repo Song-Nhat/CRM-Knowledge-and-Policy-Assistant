@@ -577,11 +577,12 @@ class IdentityService:
                 detail="Identity database session unavailable (fail-closed SEC 01).",
             )
 
+        email_verified = claims.get("email_verified") is True
         return await self._load_active_db_user_with_sod(
             db,
             sub=sub,
-            email=email,
-            require_verified_email_fallback=True,
+            email=email if email_verified else None,
+            require_verified_email_fallback=False,
         )
 
     async def _load_active_db_user_with_sod(
@@ -607,9 +608,6 @@ class IdentityService:
                     select(User).where(User.is_active.is_(True), func.lower(User.email) == email)
                 )
                 db_user = email_result.scalar_one_or_none()
-            elif db_user is None and email and require_verified_email_fallback:
-                # _resolve_oidc_user verified email fallback already handled above
-                pass
         except MultipleResultsFound as exc:
             self._record_sec08_audit(
                 actor_id=sub or email or "unknown",
@@ -1255,11 +1253,14 @@ class IdentityService:
         if payload.allowed_audiences is not None:
             aud_csv = self._normalize_audiences(payload.allowed_audiences, list(target_roles))
         else:
+            removed_roles = {r.strip().lower() for r in current_role_names} - {
+                r.value.lower() for r in target_roles
+            }
             existing_aud = [
                 part.strip()
                 for a in existing_assignments
                 for part in re.split(r"[,;]", a.allowed_audiences or "")
-                if part.strip()
+                if part.strip() and part.strip().lower() not in removed_roles
             ]
             aud_csv = self._normalize_audiences(existing_aud, list(target_roles))
 

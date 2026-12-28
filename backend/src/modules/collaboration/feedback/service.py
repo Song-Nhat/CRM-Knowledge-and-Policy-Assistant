@@ -20,6 +20,7 @@ from src.modules.collaboration.feedback.schemas import (
 from src.shared.auth import AuthenticatedUser
 from src.shared.enums import FeedbackReason, PolicyLifecycleStatus
 from src.shared.pii_guard import scan_query_for_pii
+from src.shared.text_utils import normalize_text_nfc
 
 _ANONYMOUS_TOPIC_MIN_COUNT = 5
 
@@ -35,12 +36,12 @@ class FeedbackService:
     ) -> FeedbackCandidateResponse:
         """Persist staff feedback strictly as a review candidate (auto_applied=False)."""
         safe_topic = (
-            scan_query_for_pii(payload.unanswered_topic).redacted_preview
+            scan_query_for_pii(normalize_text_nfc(payload.unanswered_topic)).redacted_preview
             if payload.unanswered_topic is not None
             else None
         )
         safe_comment = (
-            scan_query_for_pii(payload.comment).redacted_preview
+            scan_query_for_pii(normalize_text_nfc(payload.comment)).redacted_preview
             if payload.comment is not None
             else None
         )
@@ -86,7 +87,7 @@ class FeedbackService:
         for topic in topics:
             if not topic or not topic.strip():
                 continue
-            safe_topic = scan_query_for_pii(topic).redacted_preview
+            safe_topic = scan_query_for_pii(normalize_text_nfc(topic)).redacted_preview
             normalized_topic = re.sub(r"\s+", " ", safe_topic.strip()).casefold()
             if normalized_topic:
                 normalized.append(normalized_topic)
@@ -108,11 +109,15 @@ class FeedbackService:
             item.model_copy(
                 update={
                     "unanswered_topic": (
-                        scan_query_for_pii(item.unanswered_topic).redacted_preview
+                        scan_query_for_pii(
+                            normalize_text_nfc(item.unanswered_topic)
+                        ).redacted_preview
                         if item.unanswered_topic is not None
                         else None
                     ),
-                    "comment": scan_query_for_pii(item.comment).redacted_preview,
+                    "comment": scan_query_for_pii(
+                        normalize_text_nfc(item.comment)
+                    ).redacted_preview,
                     "auto_applied": False,
                 }
             )

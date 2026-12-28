@@ -140,13 +140,15 @@ def _resolve_log_level(raw_level: object) -> int:
 
 def _configure_logging() -> None:
     """Configure root/ckpa logging and health access-log filtering idempotently."""
+    from src.logging_config import build_stdlib_formatter
+    from src.logging_config import configure_logging as configure_structlog
+
+    configure_structlog()
     level = _resolve_log_level(getattr(settings, "LOG_LEVEL", "INFO"))
     root = logging.getLogger()
     if not root.handlers:
         handler = logging.StreamHandler()
-        handler.setFormatter(
-            logging.Formatter("%(asctime)s %(levelname)s %(name)s %(message)s")
-        )
+        handler.setFormatter(build_stdlib_formatter())
         root.addHandler(handler)
     root.setLevel(level)
     logging.getLogger("ckpa").setLevel(level)

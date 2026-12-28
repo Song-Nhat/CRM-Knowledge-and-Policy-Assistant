@@ -187,7 +187,8 @@ function ReferralsTrackerContent() {
   const [unansweredTopics, setUnansweredTopics] = useState<UnansweredTopicCount[]>([]);
   const [feedbackAccessDenied, setFeedbackAccessDenied] = useState(false);
   const [loading, setLoading] = useState(false);
-  const [updatingReferralId, setUpdatingReferralId] = useState<string | null>(null);
+  const updatingIdsRef = useRef<Set<string>>(new Set());
+  const [updatingReferralIds, setUpdatingReferralIds] = useState<Set<string>>(() => new Set());
   const [submittingFeedback, setSubmittingFeedback] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [referralDrafts, setReferralDrafts] = useState<Record<string, ReferralUpdateDraft>>({});
@@ -335,7 +336,7 @@ function ReferralsTrackerContent() {
   }
 
   async function handleUpdateReferral(ref: ReferralItem) {
-    if (updatingReferralId === ref.id) return;
+    if (updatingIdsRef.current.has(ref.id)) return;
 
     const draft = getReferralDraft(ref);
     const ownerResponse = draft.owner_response.trim();
@@ -355,7 +356,12 @@ function ReferralsTrackerContent() {
       return;
     }
 
-    setUpdatingReferralId(ref.id);
+    updatingIdsRef.current.add(ref.id);
+    setUpdatingReferralIds((prev) => {
+      const next = new Set(prev);
+      next.add(ref.id);
+      return next;
+    });
     setError(null);
     try {
       const updated = await updateLocalReferral(ref.id, {
@@ -378,7 +384,13 @@ function ReferralsTrackerContent() {
     } catch (err) {
       setError(formatApiError(err, "Không thể cập nhật phiếu chuyển xử lý."));
     } finally {
-      setUpdatingReferralId(null);
+      updatingIdsRef.current.delete(ref.id);
+      setUpdatingReferralIds((prev) => {
+        if (!prev.has(ref.id)) return prev;
+        const next = new Set(prev);
+        next.delete(ref.id);
+        return next;
+      });
     }
   }
 
@@ -586,7 +598,7 @@ function ReferralsTrackerContent() {
                   label: ref.status,
                   tone: "neutral" as StatusBadgeTone,
                 };
-                const isUpdating = updatingReferralId === ref.id;
+                const isUpdating = updatingReferralIds.has(ref.id);
                 const canUpdateThis =
                   ref.status !== "closed" &&
                   isReferralHandler &&

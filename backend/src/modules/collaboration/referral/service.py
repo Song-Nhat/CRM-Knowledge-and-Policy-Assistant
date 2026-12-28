@@ -28,6 +28,7 @@ from src.shared.auth import AuthenticatedUser
 from src.shared.enums import PolicyFamily, ReferralStatus, UserRole
 from src.shared.exceptions import AccessDenied, PolicyNotFound, SourceConflict
 from src.shared.pii_guard import scan_query_for_pii
+from src.shared.text_utils import normalize_text_nfc
 
 _REFERRAL_PRIVILEGED_ROLES: frozenset[UserRole] = frozenset(
     {
@@ -50,19 +51,22 @@ def _sanitize_optional_text(value: str | None) -> str | None:
     """Strip suspected customer PII from optional free-text referral notes (SEC 02)."""
     if not value:
         return value
-    scan = scan_query_for_pii(value)
-    return scan.redacted_preview if scan.has_suspected_pii else value
+    normalized = normalize_text_nfc(value)
+    scan = scan_query_for_pii(normalized)
+    return scan.redacted_preview if scan.has_suspected_pii else normalized
 
 
 def _sanitize_context_value(value: Any) -> Any:
     """Recursively strip suspected PII from minimal_context values (SEC 02)."""
     if isinstance(value, str):
-        scan = scan_query_for_pii(value)
-        return scan.redacted_preview if scan.has_suspected_pii else value
+        return _sanitize_optional_text(value)
     if isinstance(value, list):
         return [_sanitize_context_value(item) for item in value]
     if isinstance(value, dict):
-        return {str(k): _sanitize_context_value(v) for k, v in value.items()}
+        return {
+            str(_sanitize_optional_text(str(k)) or ""): _sanitize_context_value(v)
+            for k, v in value.items()
+        }
     return value
 
 
@@ -80,11 +84,12 @@ class ReferralService:
         Saves PII-minimized question, minimal_context, hold_reason, and owner_role.
         Does NOT send messages, create CRM tasks, or self-approve.
         """
-        question_scan = scan_query_for_pii(payload.question_summary)
+        normalized_question = normalize_text_nfc(payload.question_summary)
+        question_scan = scan_query_for_pii(normalized_question)
         safe_question = (
             question_scan.redacted_preview
             if question_scan.has_suspected_pii
-            else payload.question_summary
+            else normalized_question
         )
         safe_context = _sanitize_context_value(payload.minimal_context)
         safe_hold_reason = _sanitize_optional_text(payload.hold_reason)

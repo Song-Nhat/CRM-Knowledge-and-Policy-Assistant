@@ -11,7 +11,7 @@ import time
 import unicodedata
 import urllib.error
 import urllib.request
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from datetime import datetime
 from datetime import time as dt_time
 from typing import Any
@@ -22,18 +22,17 @@ import redis
 import structlog
 from celery import Task
 from sqlalchemy import create_engine, text
+from sqlalchemy.engine import RowMapping
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import create_async_engine
 
 from src.celery_app import app
 
+_eh_mod: Any
 try:
-    from src.tasks._error_handling import (
-        DEFAULT_MAX_RETRIES,
-        WorkerPermanentError,
-        WorkerTransientError,
-        handle_task_exception,
-    )
+    from src.tasks import _error_handling as _imported_eh
+
+    _eh_mod = _imported_eh
 except ModuleNotFoundError:
     # Loaded standalone by file path (backend tests) where `src` is the backend package.
     import importlib.util
@@ -47,10 +46,11 @@ except ModuleNotFoundError:
     _eh_mod = importlib.util.module_from_spec(_eh_spec)
     sys.modules[_eh_spec.name] = _eh_mod
     _eh_spec.loader.exec_module(_eh_mod)
-    DEFAULT_MAX_RETRIES = _eh_mod.DEFAULT_MAX_RETRIES
-    WorkerPermanentError = _eh_mod.WorkerPermanentError
-    WorkerTransientError = _eh_mod.WorkerTransientError
-    handle_task_exception = _eh_mod.handle_task_exception
+
+DEFAULT_MAX_RETRIES = _eh_mod.DEFAULT_MAX_RETRIES
+WorkerPermanentError = _eh_mod.WorkerPermanentError
+WorkerTransientError = _eh_mod.WorkerTransientError
+handle_task_exception = _eh_mod.handle_task_exception
 
 
 def _load_embedding_config_module() -> Any:
@@ -96,6 +96,42 @@ DOC_CACHE_INDEX_PREFIX = "doc_cache_keys:"
 SEARCH_INDEX_CACHE_PREFIX = "search_index_keys:"
 WITHDRAWN_TOMBSTONE_PREFIX = "ckpa:withdrawn:"
 RETRIEVAL_CACHE_EPOCH_KEY = "ckpa:retrieval_cache:epoch"
+_REDIS_RETENTION_TTL_SECONDS = 40 * 86400
+
+
+def _env_int(name: str, default: int) -> int:
+    raw = (os.getenv(name) or "").strip()
+    if not raw:
+        return default
+    try:
+        return int(raw)
+    except ValueError:
+        logger.warning("invalid_int_env_var", env_var=name, default=default)
+        return default
+
+
+def _parse_hhmm(raw: str, default: tuple[int, int]) -> dt_time:
+    cleaned = raw.strip()
+    if not cleaned:
+        return dt_time(*default)
+    parts = cleaned.split(":")
+    if len(parts) != 2:
+        return dt_time(*default)
+    try:
+        return dt_time(int(parts[0].strip()), int(parts[1].strip()))
+    except ValueError:
+        return dt_time(*default)
+
+
+def _set_redis_with_ttl(client: Any, key: str, value: str, ttl_seconds: int) -> None:
+    """Write a Redis key with TTL while staying compatible with minimal test fakes."""
+    try:
+        client.set(key, value, ex=ttl_seconds)
+    except TypeError:
+        client.set(key, value)
+        expire_fn = getattr(client, "expire", None)
+        if callable(expire_fn):
+            expire_fn(key, ttl_seconds)
 
 
 def _bump_retrieval_cache_epoch() -> int | None:
@@ -111,7 +147,7 @@ def _bump_retrieval_cache_epoch() -> int | None:
         logger.warning(
             "retrieval_cache_epoch_bump_failed",
             key=RETRIEVAL_CACHE_EPOCH_KEY,
-            error=str(exc),
+            error_type=type(exc).__name__,
         )
         return None
 
@@ -214,7 +250,7 @@ def _generate_embeddings(
     api_key = emb_cfg.api_key
     api_base = emb_cfg.base_url
     model = os.getenv("EMBEDDING_MODEL", "text-embedding-3-small")
-    batch_size = int(os.getenv("EMBEDDING_BATCH_SIZE", "64"))
+    batch_size = _env_int("EMBEDDING_BATCH_SIZE", 64)
     if batch_size < 1:
         raise ValueError("EMBEDDING_BATCH_SIZE must be greater than zero.")
 
@@ -429,8 +465,8 @@ async def _index_passages_async(
     embed_batch_fn: Callable[[list[str]], tuple[list[list[float]], str]] | None = None,
 ) -> dict[str, object]:
     """Upsert current pgvector embeddings for passages in one document version (SHA-256 delta)."""
-    dim = int(os.getenv("EMBEDDING_DIM", "1536"))
-    max_concurrency = max(1, int(os.getenv("EMBEDDING_MAX_CONCURRENCY", "2")))
+    dim = _env_int("EMBEDDING_DIM", 1536)
+    max_concurrency = max(1, _env_int("EMBEDDING_MAX_CONCURRENCY", 2))
     engine = create_async_engine(database_url)
     indexed_count = 0
     deleted_count = 0
@@ -549,7 +585,7 @@ async def _index_passages_async(
             dirty_passages.append((dict(row), contextual_text, expected_sha))
 
         if dirty_passages:
-            batch_size = max(1, int(os.getenv("EMBEDDING_BATCH_SIZE", "64")))
+            batch_size = max(1, _env_int("EMBEDDING_BATCH_SIZE", 64))
             sem = asyncio.Semaphore(max_concurrency)
 
             async def _embed_chunk(
@@ -616,34 +652,32 @@ async def _index_passages_async(
             )
 
         if prepared:
+            upsert_stmt = text(
+                """
+                INSERT INTO passage_embeddings (
+                    passage_id,
+                    embedding_model,
+                    content_sha256,
+                    embedding,
+                    created_at,
+                    updated_at
+                )
+                SELECT p.id, :model, :sha, CAST(:vec AS vector), now(), now()
+                FROM passages AS p
+                WHERE p.id = :pid
+                  AND p.document_version_id = :dv_id
+                  AND p.is_tombstoned = FALSE
+                  AND p.status NOT IN ('withdrawn', 'quarantined')
+                ON CONFLICT (passage_id) DO UPDATE
+                SET embedding_model = EXCLUDED.embedding_model,
+                    content_sha256 = EXCLUDED.content_sha256,
+                    embedding = EXCLUDED.embedding,
+                    updated_at = now()
+                """
+            )
             async with engine.begin() as connection:
-                for row in prepared:
-                    result = await connection.execute(
-                        text(
-                            """
-                            INSERT INTO passage_embeddings (
-                                passage_id,
-                                embedding_model,
-                                content_sha256,
-                                embedding,
-                                created_at,
-                                updated_at
-                            )
-                            SELECT p.id, :model, :sha, CAST(:vec AS vector), now(), now()
-                            FROM passages AS p
-                            WHERE p.id = :pid
-                              AND p.document_version_id = :dv_id
-                              AND p.is_tombstoned = FALSE
-                              AND p.status NOT IN ('withdrawn', 'quarantined')
-                            ON CONFLICT (passage_id) DO UPDATE
-                            SET embedding_model = EXCLUDED.embedding_model,
-                                content_sha256 = EXCLUDED.content_sha256,
-                                embedding = EXCLUDED.embedding,
-                                updated_at = now()
-                            """
-                        ),
-                        row,
-                    )
+                for param_row in prepared:
+                    result = await connection.execute(upsert_stmt, param_row)
                     indexed_count += max(0, int(result.rowcount or 0))
     finally:
         await engine.dispose()
@@ -751,7 +785,7 @@ async def _activate_scheduled_policies(database_url: str) -> dict[str, object]:
                     version["supersedes_version_id"]
                     or version["source_supersedes_version_id"]
                 )
-                previous_versions = []
+                previous_versions: Sequence[RowMapping] = ()
                 if supersedes_id:
                     previous_versions = (
                         await connection.execute(
@@ -778,6 +812,7 @@ async def _activate_scheduled_policies(database_url: str) -> dict[str, object]:
                         UPDATE document_versions
                         SET status = 'effective', updated_at = now()
                         WHERE id = :document_version_id
+                          AND status = 'scheduled'
                         """
                     ),
                     {"document_version_id": document_version_id},
@@ -788,6 +823,8 @@ async def _activate_scheduled_policies(database_url: str) -> dict[str, object]:
                         UPDATE passages
                         SET status = 'effective', updated_at = now()
                         WHERE document_version_id = :document_version_id
+                          AND is_tombstoned = FALSE
+                          AND status = 'scheduled'
                         """
                     ),
                     {"document_version_id": document_version_id},
@@ -798,6 +835,8 @@ async def _activate_scheduled_policies(database_url: str) -> dict[str, object]:
                         UPDATE critical_fields
                         SET status = 'effective', updated_at = now()
                         WHERE policy_version_id = :policy_version_id
+                          AND is_tombstoned = FALSE
+                          AND status = 'scheduled'
                         """
                     ),
                     {"policy_version_id": policy_version_id},
@@ -824,7 +863,7 @@ async def _activate_scheduled_policies(database_url: str) -> dict[str, object]:
                         text(
                             """
                             UPDATE answer_packages
-                            SET is_stale = true, updated_at = now()
+                            SET is_stale = true, status = 'stale', updated_at = now()
                             WHERE id IN (
                                 SELECT answer_package_id
                                 FROM answer_citations
@@ -888,6 +927,7 @@ async def _activate_scheduled_policies(database_url: str) -> dict[str, object]:
                             UPDATE document_versions
                             SET status = 'superseded', updated_at = now()
                             WHERE id = :document_version_id
+                              AND status = 'effective'
                             """
                         ),
                         {"document_version_id": previous_document_version_id},
@@ -898,6 +938,8 @@ async def _activate_scheduled_policies(database_url: str) -> dict[str, object]:
                             UPDATE passages
                             SET status = 'superseded', updated_at = now()
                             WHERE document_version_id = :document_version_id
+                              AND is_tombstoned = FALSE
+                              AND status = 'effective'
                             """
                         ),
                         {"document_version_id": previous_document_version_id},
@@ -908,6 +950,8 @@ async def _activate_scheduled_policies(database_url: str) -> dict[str, object]:
                             UPDATE critical_fields
                             SET status = 'superseded', updated_at = now()
                             WHERE policy_version_id = :policy_version_id
+                              AND is_tombstoned = FALSE
+                              AND status = 'effective'
                             """
                         ),
                         {"policy_version_id": previous_id},
@@ -933,7 +977,7 @@ async def _activate_scheduled_policies(database_url: str) -> dict[str, object]:
                             text(
                                 """
                                 UPDATE answer_packages
-                                SET is_stale = true, updated_at = now()
+                                SET is_stale = true, status = 'stale', updated_at = now()
                                 WHERE id IN (
                                     SELECT answer_package_id
                                     FROM answer_citations
@@ -1015,7 +1059,7 @@ def withdraw_and_purge_cache(
 ) -> dict[str, object]:
     """Physically purge Redis cache & search index within <= 5 minutes (OPS 05, fail-closed)."""
     started = time.perf_counter()
-    sla_max_seconds = int(os.getenv("CACHE_WITHDRAWAL_MAX_SECONDS", "300"))
+    sla_max_seconds = _env_int("CACHE_WITHDRAWAL_MAX_SECONDS", 300)
     redis_url = os.getenv("REDIS_URL", "redis://localhost:6379/0")
 
     index_sets = [
@@ -1037,9 +1081,19 @@ def withdraw_and_purge_cache(
         client = redis.from_url(redis_url, socket_connect_timeout=2, socket_timeout=2)
         try:
             now_vn_iso = datetime.now(VN_TZ).isoformat()
-            client.set(f"{WITHDRAWN_TOMBSTONE_PREFIX}pv:{policy_version_id}", now_vn_iso)
+            _set_redis_with_ttl(
+                client,
+                f"{WITHDRAWN_TOMBSTONE_PREFIX}pv:{policy_version_id}",
+                now_vn_iso,
+                _REDIS_RETENTION_TTL_SECONDS,
+            )
             if document_version_id:
-                client.set(f"{WITHDRAWN_TOMBSTONE_PREFIX}dv:{document_version_id}", now_vn_iso)
+                _set_redis_with_ttl(
+                    client,
+                    f"{WITHDRAWN_TOMBSTONE_PREFIX}dv:{document_version_id}",
+                    now_vn_iso,
+                    _REDIS_RETENTION_TTL_SECONDS,
+                )
 
             keys_to_delete: set[str | bytes] = set()
             for set_key in dict.fromkeys(index_sets):
@@ -1091,11 +1145,9 @@ def withdraw_and_purge_cache(
 
 def _within_vn_support_hours(now_vn: datetime) -> bool:
     """Return True if timestamp is inside 08:00-17:00 Asia/Ho_Chi_Minh (OPS 06)."""
-    start_raw = os.getenv("SUPPORT_HOURS_START", "08:00")
-    end_raw = os.getenv("SUPPORT_HOURS_END", "17:00")
-    sh, sm = (int(p) for p in start_raw.split(":", maxsplit=1))
-    eh, em = (int(p) for p in end_raw.split(":", maxsplit=1))
-    return dt_time(sh, sm) <= now_vn.time().replace(tzinfo=None) <= dt_time(eh, em)
+    start_time = _parse_hhmm(os.getenv("SUPPORT_HOURS_START", "08:00"), (8, 0))
+    end_time = _parse_hhmm(os.getenv("SUPPORT_HOURS_END", "17:00"), (17, 0))
+    return start_time <= now_vn.time().replace(tzinfo=None) <= end_time
 
 
 @app.task(name="src.tasks.index_task.probe_ops06_uptime")
@@ -1131,6 +1183,9 @@ def probe_ops06_uptime() -> dict[str, object]:
             day_key = f"ckpa:ops06:uptime:{now_vn.strftime('%Y-%m-%d')}"
             if in_window and redis_ok:
                 total_probes = int(client.hincrby(day_key, "total", 1))
+                expire_fn = getattr(client, "expire", None)
+                if callable(expire_fn):
+                    expire_fn(day_key, _REDIS_RETENTION_TTL_SECONDS)
                 if healthy:
                     healthy_probes = int(client.hincrby(day_key, "healthy", 1))
                 else:

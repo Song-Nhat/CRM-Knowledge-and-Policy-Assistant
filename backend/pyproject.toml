@@ -42,6 +42,14 @@ dev = [
     "jsonschema>=4.23",
 ]
 prod = []
+# Dev/build-only: scripts/export_onnx_models.py. Never installed in runtime images.
+export = [
+    "torch>=2.4",
+    "transformers>=4.44",
+    "onnx>=1.16",
+    "onnxscript>=0.1",
+    "onnxconverter-common>=1.14",
+]
 
 [tool.setuptools.packages.find]
 where = ["."]

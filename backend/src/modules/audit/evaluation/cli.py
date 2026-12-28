@@ -4,11 +4,14 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import csv
 import ipaddress
 import json
 import os
+import re
 import sys
 from collections.abc import Sequence
+from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
 from typing import Literal
@@ -20,7 +23,7 @@ import httpx
 from src.ai_gateway.gateway import DEFAULT_OPENAI_BASE_URL, OpenAICompatibleGateway
 from src.ai_gateway.local_onnx import effective_min_cosine, effective_min_logit
 from src.config import settings
-from src.modules.answer.schemas import AnswerPackage, AnswerQueryRequest
+from src.modules.answer.schemas import AnswerCitation, AnswerPackage, AnswerQueryRequest
 from src.modules.answer.service import AnswerOrchestratorService
 from src.modules.audit.evaluation.harness import (
     AnswerRunner,
@@ -40,6 +43,8 @@ from src.shared.auth import AuthenticatedUser, check_policy_audience
 from src.shared.contracts import (
     AuditMeterPort,
     HybridQuerySpec,
+    LLMGenerationRequest,
+    LLMGenerationResult,
     LLMGeneratorPort,
     QuotaStatus,
     RetrievalPort,
@@ -131,6 +136,105 @@ def _infer_authority_tier(passage: PassageSummary) -> AuthorityTier:
     return AuthorityTier.POLICY
 
 
+_POLICY_TO_PRIMARY_DOC: dict[str, str] = {
+    "POL-001": "DOC-001",
+    "POL-002": "DOC-002",
+    "POL-003": "DOC-003",
+}
+
+
+def load_critical_field_audiences_csv(csv_path: str | Path) -> dict[str, tuple[str, ...]]:
+    """Load per-field audience tuples from a G1 Critical_Fields CSV keyed by field_id."""
+    audiences_by_field: dict[str, tuple[str, ...]] = {}
+    with Path(csv_path).open("r", encoding="utf-8-sig", newline="") as handle:
+        for row in csv.DictReader(handle):
+            action = (row.get("record_action") or "").strip().lower()
+            if action in {"tombstone", "delete"}:
+                continue
+            field_id = (row.get("field_id") or "").strip()
+            if not field_id:
+                continue
+            raw_audience = row.get("audience") or ""
+            parsed = tuple(
+                part.strip()
+                for part in re.split(r"[,;]", raw_audience)
+                if part.strip()
+            )
+            audiences_by_field[field_id] = parsed or ("reader",)
+    return audiences_by_field
+
+
+def _compose_offline_version_id(doc_id: str, ver_id: str) -> str:
+    """Namespace bare offline CSV version IDs as '<doc_id>:<ver_id>'."""
+    clean_doc = doc_id.strip()
+    clean_ver = ver_id.strip()
+    if ":" in clean_ver or not clean_doc:
+        return clean_ver
+    return f"{clean_doc}:{clean_ver}"
+
+
+def _namespace_offline_corpus_and_cfs(
+    corpus: Sequence[PassageSummary],
+    critical_fields: Sequence[CriticalFieldItem],
+) -> tuple[list[PassageSummary], list[CriticalFieldItem], dict[str, str]]:
+    """Disambiguate bare offline document_version_id values across policy families."""
+    ns_corpus: list[PassageSummary] = []
+    raw_ver_by_namespaced: dict[str, str] = {}
+    ns_versions_by_raw: dict[str, set[str]] = {}
+    ns_versions_by_policy_and_raw: dict[tuple[str, str], set[str]] = {}
+
+    for passage in corpus:
+        raw_ver = passage.document_version_id.strip()
+        ns_ver = _compose_offline_version_id(passage.document_id, raw_ver)
+        raw_ver_by_namespaced[ns_ver] = raw_ver
+        ns_versions_by_raw.setdefault(raw_ver, set()).add(ns_ver)
+        policy_family = _resolve_policy_family(
+            None, document_id=passage.document_id, source_ref=passage.source_ref
+        ).value.upper()
+        ns_versions_by_policy_and_raw.setdefault((policy_family, raw_ver), set()).add(ns_ver)
+        ns_corpus.append(
+            passage
+            if ns_ver == passage.document_version_id
+            else passage.model_copy(update={"document_version_id": ns_ver})
+        )
+
+    ns_cfs: list[CriticalFieldItem] = []
+    for cf in critical_fields:
+        raw_ver = cf.document_version_id.strip()
+        if ":" in raw_ver:
+            ns_ver = raw_ver
+        else:
+            matching_ns = ns_versions_by_raw.get(raw_ver, set())
+            primary_doc = _POLICY_TO_PRIMARY_DOC.get(cf.policy_id.strip().upper())
+            primary_candidate = (
+                _compose_offline_version_id(primary_doc, raw_ver)
+                if primary_doc is not None
+                else None
+            )
+            if primary_candidate is not None and primary_candidate in matching_ns:
+                ns_ver = primary_candidate
+            elif len(matching_ns) == 1:
+                ns_ver = next(iter(matching_ns))
+            else:
+                policy_matches = ns_versions_by_policy_and_raw.get(
+                    (cf.policy_id.strip().upper(), raw_ver), set()
+                )
+                if len(policy_matches) == 1:
+                    ns_ver = next(iter(policy_matches))
+                elif primary_candidate is not None:
+                    ns_ver = primary_candidate
+                else:
+                    ns_ver = raw_ver
+        raw_ver_by_namespaced.setdefault(ns_ver, raw_ver)
+        ns_cfs.append(
+            cf
+            if ns_ver == cf.document_version_id
+            else cf.model_copy(update={"document_version_id": ns_ver})
+        )
+
+    return ns_corpus, ns_cfs, raw_ver_by_namespaced
+
+
 def _build_applicability_candidates(
     corpus: Sequence[PassageSummary],
 ) -> list[ApplicabilityCandidate]:
@@ -171,10 +275,29 @@ def _build_applicability_candidates(
 class _OfflineCsvRetrievalPort(RetrievalPort):
     """Offline RetrievalPort backed by loaded G1 corpus passages without Postgres."""
 
-    def __init__(self, retrieval: RetrievalService, corpus: Sequence[PassageSummary]) -> None:
+    def __init__(
+        self,
+        retrieval: RetrievalService,
+        corpus: Sequence[PassageSummary],
+        *,
+        critical_fields: Sequence[CriticalFieldItem] = (),
+        cf_audiences: dict[str, tuple[str, ...]] | None = None,
+    ) -> None:
         self._retrieval = retrieval
         self._corpus = list(corpus)
         self._by_id = {p.passage_id: p for p in corpus}
+        self._critical_fields = list(critical_fields)
+        self._cf_audiences = dict(cf_audiences) if cf_audiences is not None else {}
+
+    def visible_cfs(self, user: AuthenticatedUser) -> list[CriticalFieldItem]:
+        """Return only critical fields allowed for the current user's audience (SEC 01)."""
+        return [
+            cf
+            for cf in self._critical_fields
+            if check_policy_audience(
+                user, list(self._cf_audiences.get(cf.field_id, ("reader",)))
+            )
+        ]
 
     def compute_rrf_score(
         self,
@@ -195,7 +318,13 @@ class _OfflineCsvRetrievalPort(RetrievalPort):
         query_embedding: Sequence[float] | None = None,
     ) -> list[PassageSummary]:
         _ = db, query_embedding
-        return self._retrieval.search_prefiltered_candidates(user, spec, self._corpus)
+        return await asyncio.to_thread(
+            self._retrieval.search_prefiltered_candidates,
+            user,
+            spec,
+            self._corpus,
+            critical_fields=self.visible_cfs(user) or None,
+        )
 
     async def fetch_authoritative_passages(
         self,
@@ -210,6 +339,32 @@ class _OfflineCsvRetrievalPort(RetrievalPort):
             if passage is not None and check_policy_audience(user, passage.audience):
                 authorized[pid] = passage
         return authorized
+
+
+class _OfflineNamespacedLLMGenerator:
+    """Normalize bare stub-LLM citation version IDs to '<doc_id>:<ver_id>' before Layer 6b."""
+
+    def __init__(self, inner: LLMGeneratorPort) -> None:
+        self._inner = inner
+
+    async def generate(self, request: LLMGenerationRequest) -> LLMGenerationResult:
+        res = await self._inner.generate(request)
+        if not res.citations:
+            return res
+        normalized: list[AnswerCitation] = []
+        changed = False
+        for citation in res.citations:
+            if ":" not in citation.document_version_id and citation.document_id:
+                ns_ver = _compose_offline_version_id(
+                    citation.document_id, citation.document_version_id
+                )
+                normalized.append(citation.model_copy(update={"document_version_id": ns_ver}))
+                changed = True
+            else:
+                normalized.append(citation)
+        if not changed:
+            return res
+        return replace(res, citations=tuple(normalized))
 
 
 class _OfflineInMemoryAuditMeter(AuditMeterPort):
@@ -301,28 +456,52 @@ def build_in_process_answer_runner(
     corpus: Sequence[PassageSummary],
     critical_fields: Sequence[CriticalFieldItem],
     llm_generator: LLMGeneratorPort,
+    cf_audiences: dict[str, tuple[str, ...]] | None = None,
 ) -> AnswerRunner:
     """Construct an offline AnswerRunner executing AnswerOrchestratorService in-process."""
+    ns_corpus, ns_cfs, raw_ver_by_namespaced = _namespace_offline_corpus_and_cfs(
+        corpus, critical_fields
+    )
     retrieval = RetrievalService()
-    retrieval_port = _OfflineCsvRetrievalPort(retrieval, corpus)
+    retrieval_port = _OfflineCsvRetrievalPort(
+        retrieval,
+        ns_corpus,
+        critical_fields=ns_cfs,
+        cf_audiences=cf_audiences,
+    )
     audit_meter = _OfflineInMemoryAuditMeter()
     orchestrator = AnswerOrchestratorService(
         retrieval_port=retrieval_port,
-        llm_generator=llm_generator,
+        llm_generator=_OfflineNamespacedLLMGenerator(llm_generator),
         audit_meter=audit_meter,
         query_embedder=_noop_query_embedder,
     )
-    candidates = _build_applicability_candidates(corpus)
-    cf_list = list(critical_fields)
 
     async def _answer(user: AuthenticatedUser, req: AnswerQueryRequest) -> AnswerPackage:
-        return await orchestrator.execute_pipeline(
+        user_corpus = [p for p in ns_corpus if check_policy_audience(user, p.audience)]
+        user_cfs = retrieval_port.visible_cfs(user)
+        user_candidates = _build_applicability_candidates(user_corpus)
+        pkg = await orchestrator.execute_pipeline(
             user,
             req,
             db=None,
-            candidates=candidates,
-            critical_fields=cf_list,
+            candidates=user_candidates,
+            critical_fields=user_cfs,
         )
+        if not pkg.citations:
+            return pkg
+        restored_citations = [
+            citation.model_copy(
+                update={
+                    "document_version_id": raw_ver_by_namespaced.get(
+                        citation.document_version_id,
+                        citation.document_version_id,
+                    )
+                }
+            )
+            for citation in pkg.citations
+        ]
+        return pkg.model_copy(update={"citations": restored_citations})
 
     return _answer
 
@@ -394,13 +573,45 @@ async def _run_cli(
     if settings.LOCAL_ONNX_RETRIEVAL_ENABLED and settings.LOCAL_EMBEDDING_PREWARM_ENABLED:
         await asyncio.to_thread(retrieval.prewarm_passages, corpus)
 
+    critical_fields: list[CriticalFieldItem] = []
+    cf_audiences: dict[str, tuple[str, ...]] = {}
+    retrieval_corpus: list[PassageSummary] = corpus
+    retrieval_cfs: list[CriticalFieldItem] = []
+    if mode == "end_to_end" and e2e_backend == "in_process":
+        cf_raw = getattr(args, "critical_fields", "data/g1/full/Critical_Fields_G1_Full.csv")
+        cf_path = _resolve_repo_path(cf_raw)
+        critical_fields = load_critical_fields_csv(cf_path) if cf_path.is_file() else []
+        cf_audiences = load_critical_field_audiences_csv(cf_path) if cf_path.is_file() else {}
+        retrieval_corpus, retrieval_cfs, _ = _namespace_offline_corpus_and_cfs(
+            corpus, critical_fields
+        )
+
     async def _retrieve(
         user: AuthenticatedUser,
         spec: HybridQuerySpec,
         *,
         trace_sink: dict[str, object] | None = None,
     ) -> list[PassageSummary]:
-        return retrieval.search_prefiltered_candidates(user, spec, corpus, trace_sink=trace_sink)
+        visible_cfs = (
+            [
+                cf
+                for cf in retrieval_cfs
+                if check_policy_audience(
+                    user, list(cf_audiences.get(cf.field_id, ("reader",)))
+                )
+            ]
+            or None
+            if retrieval_cfs
+            else None
+        )
+        return await asyncio.to_thread(
+            retrieval.search_prefiltered_candidates,
+            user,
+            spec,
+            retrieval_corpus,
+            trace_sink=trace_sink,
+            critical_fields=visible_cfs,
+        )
 
     harness = RagEvaluationHarness()
     if mode == "end_to_end":
@@ -437,15 +648,11 @@ async def _run_cli(
                     api_key=api_key,
                     model=model_name,
                 )
-            cf_raw = getattr(
-                args, "critical_fields", "data/g1/full/Critical_Fields_G1_Full.csv"
-            )
-            cf_path = _resolve_repo_path(cf_raw)
-            critical_fields = load_critical_fields_csv(cf_path) if cf_path.is_file() else []
             answer_runner = build_in_process_answer_runner(
                 corpus=corpus,
                 critical_fields=critical_fields,
                 llm_generator=llm_generator,
+                cf_audiences=cf_audiences,
             )
 
         report = await harness.run_end_to_end(

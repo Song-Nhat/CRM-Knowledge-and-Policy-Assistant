@@ -27,11 +27,18 @@ class _CeleryIndexingDispatcher:
 
     def _client(self) -> Celery:
         if self._celery is None:
-            self._celery = Celery(
+            client = Celery(
                 "ckpa_backend_dispatch",
                 broker=settings.CELERY_BROKER_URL,
                 backend=settings.CELERY_RESULT_BACKEND,
             )
+            client.conf.broker_connection_retry = False
+            client.conf.broker_transport_options = {
+                "socket_connect_timeout": 1.0,
+                "socket_timeout": 1.0,
+                "max_retries": 0,
+            }
+            self._celery = client
         return self._celery
 
     def enqueue_document_versions(self, document_version_ids: Sequence[str]) -> int:
@@ -41,10 +48,18 @@ class _CeleryIndexingDispatcher:
         client = self._client()
         for dv_id in dict.fromkeys(document_version_ids):
             try:
-                client.send_task("src.tasks.index_task.index_passages", args=[dv_id])
+                client.send_task(
+                    "src.tasks.index_task.index_passages",
+                    args=[dv_id],
+                    retry=False,
+                )
                 count += 1
             except Exception as exc:  # pragma: no cover - broker unavailable in offline env
-                logger.warning("celery_index_dispatch_failed dv_id=%s error=%s", dv_id, exc)
+                logger.warning(
+                    "celery_index_dispatch_failed dv_id=%s error_type=%s",
+                    dv_id,
+                    type(exc).__name__,
+                )
         return count
 
 

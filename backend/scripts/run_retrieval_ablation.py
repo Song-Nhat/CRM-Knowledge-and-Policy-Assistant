@@ -189,7 +189,14 @@ def main() -> None:
     if args.mem_arena != "keep":
         enable_arena = args.mem_arena == "true"
 
-        def _patched_make_ort_session(onnx_path: Path, ort_module: Any) -> Any:
+        def _patched_make_ort_session(
+            onnx_path: Path,
+            ort_module: Any,
+            np_module: Any,
+            *,
+            execution_provider: str = "cpu",
+            gpu_mem_limit_mb: int = 2560,
+        ) -> tuple[Any, str]:
             import os
 
             opts = ort_module.SessionOptions()
@@ -202,11 +209,12 @@ def main() -> None:
             opts.enable_mem_pattern = enable_arena
             opts.graph_optimization_level = ort_module.GraphOptimizationLevel.ORT_ENABLE_ALL
             opts.log_severity_level = 3
-            return ort_module.InferenceSession(
+            sess = ort_module.InferenceSession(
                 str(onnx_path),
                 sess_options=opts,
                 providers=["CPUExecutionProvider"],
             )
+            return sess, str(sess.get_providers()[0])
 
         local_onnx._make_ort_session = _patched_make_ort_session
         local_onnx.reset_local_onnx_engines()
@@ -252,6 +260,8 @@ def main() -> None:
             vector_ranks: dict[str, int],
             dense_sims: dict[str, float] | None = None,
             soft_scope_scores: dict[str, float] | None = None,
+            numeric_cf_scores: dict[str, float] | None = None,
+            numeric_contradictions: dict[str, float] | None = None,
             trgm_ranks_override: dict[str, int] | None = None,
             neural_query: str = "",
             raw_query: str = "",
@@ -260,7 +270,7 @@ def main() -> None:
             has_status_filter: bool = False,
             top_k: int | None = None,
             trace_sink: dict[str, Any] | None = None,
-        ) -> Any:
+        ) -> list[Any]:
             local_trace: dict[str, Any] = {}
             res = orig_fuse(
                 self,
@@ -270,6 +280,8 @@ def main() -> None:
                 vector_ranks=vector_ranks,
                 dense_sims=dense_sims,
                 soft_scope_scores=soft_scope_scores,
+                numeric_cf_scores=numeric_cf_scores,
+                numeric_contradictions=numeric_contradictions,
                 trgm_ranks_override=trgm_ranks_override,
                 neural_query=neural_query,
                 raw_query=raw_query,

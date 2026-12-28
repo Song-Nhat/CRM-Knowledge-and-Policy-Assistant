@@ -5,6 +5,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.modules.answer.models import AnswerCitationRecord, AnswerPackageRecord
 from src.shared.contracts import register_default_answer_stale_port
+from src.shared.enums import AnswerStatus
 
 
 class AnswerStaleService:
@@ -47,7 +48,7 @@ class AnswerStaleService:
         await db.execute(
             update(AnswerPackageRecord)
             .where(AnswerPackageRecord.id.in_(answer_ids))
-            .values(is_stale=True)
+            .values(is_stale=True, status=AnswerStatus.STALE.value)
         )
         return len(answer_ids)
 

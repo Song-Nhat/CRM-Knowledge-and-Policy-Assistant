@@ -10,13 +10,14 @@ from sqlalchemy import select
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from src.config import settings
 from src.db import get_db
 from src.modules.knowledge.models import Passage
 from src.modules.policy.models import PolicyVersion
 from src.modules.policy.schemas import ApplicabilityCandidate, CriticalFieldItem
 from src.modules.policy.selection.schemas import ScopeDimensions, SelectionResult
 from src.modules.policy.selection.service import SelectionService
-from src.shared.auth import AuthenticatedUser, get_current_user
+from src.shared.auth import AuthenticatedUser, check_policy_audience, get_current_user
 from src.shared.contracts import PolicyGateDecision
 from src.shared.enums import PolicyLifecycleStatus, UserRole
 from src.shared.exceptions import AccessDenied
@@ -103,7 +104,7 @@ async def get_scope_options(
     current_user: AuthenticatedUser = Depends(get_current_user),
 ) -> dict[str, object]:
     """Return 6-dim scope options collected from active Passages & PolicyVersions with VN labels."""
-    _ = current_user
+    is_privileged = bool(current_user.roles & _FUTURE_PREVIEW_ALLOWED_ROLES)
     collected: dict[str, set[str]] = {
         "company": set(),
         "branch": set(),
@@ -115,24 +116,38 @@ async def get_scope_options(
     source = "fallback"
 
     try:
-        p_scopes = (
+        p_status_filter = (
+            Passage.status != PolicyLifecycleStatus.WITHDRAWN.value
+            if is_privileged
+            else Passage.status == PolicyLifecycleStatus.EFFECTIVE.value
+        )
+        pv_status_filter = (
+            PolicyVersion.status != PolicyLifecycleStatus.WITHDRAWN.value
+            if is_privileged
+            else PolicyVersion.status == PolicyLifecycleStatus.EFFECTIVE.value
+        )
+        p_rows = (
             await db.execute(
-                select(Passage.scope).where(
+                select(Passage.scope, Passage.audience)
+                .where(
                     Passage.is_tombstoned.is_(False),
-                    Passage.status != PolicyLifecycleStatus.WITHDRAWN.value,
+                    p_status_filter,
                 )
+                .limit(settings.CORPUS_MAX_PASSAGES)
             )
-        ).scalars().all()
-        pv_scopes = (
+        ).all()
+        pv_rows = (
             await db.execute(
-                select(PolicyVersion.scope).where(
-                    PolicyVersion.status != PolicyLifecycleStatus.WITHDRAWN.value,
-                )
+                select(PolicyVersion.scope, PolicyVersion.audience)
+                .where(pv_status_filter)
+                .limit(settings.CORPUS_MAX_PASSAGES)
             )
-        ).scalars().all()
-        all_raw_scopes = [*p_scopes, *pv_scopes]
-        for raw_scope in all_raw_scopes:
+        ).all()
+        for raw_scope, raw_aud in (*p_rows, *pv_rows):
             if not raw_scope:
+                continue
+            aud_list = [a.strip() for a in (raw_aud or "").split(",") if a.strip()]
+            if not check_policy_audience(current_user, aud_list):
                 continue
             parsed = parse_scope_6dim(raw_scope)
             for key, vals in parsed.items():

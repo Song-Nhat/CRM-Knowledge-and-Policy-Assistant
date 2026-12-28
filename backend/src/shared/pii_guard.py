@@ -1,11 +1,22 @@
 """PII detection & data minimization helpers for Base Scope (SEC 02)."""
 
 import re
+import unicodedata
 from dataclasses import dataclass
 
-_PHONE_PATTERN = re.compile(r"(?<!\d)(?:\+?84|0)(?:\d[\s.-]?){8,10}(?!\d)")
+_BRANCH_MST_PATTERN = re.compile(r"\b\d{10}-\d{3}\b")
+_LABELED_MST_PATTERN = re.compile(
+    r"(\b(?:mst|mã\s+số\s+thuế)[\s:#-]+)(\d{10}(?:-\d{3})?\b)",
+    re.IGNORECASE,
+)
+_PHONE_PATTERN = re.compile(r"(?<![\d.,])(?:\+?84|0)[\s.-]?[1-9](?:[\s.-]?\d){7,9}(?!\d)")
 _EMAIL_PATTERN = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
-_ID_PATTERN = re.compile(r"\b\d{9}\b|\b\d{12}\b")
+_ID_PATTERN = re.compile(
+    r"\b\d{9}\b"
+    r"|\b\d{12}\b"
+    r"|\b(?!\d+000000\b)\d{10}\b(?!\s*(?:vnd|vnđ|đồng|đ\b|usd|eur|tỷ|tỉ|triệu))",
+    re.IGNORECASE,
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -19,9 +30,19 @@ class PIIScanResult:
 
 
 def scan_query_for_pii(text: str) -> PIIScanResult:
-    """Detect common VN phone numbers, emails, and national IDs before LLM transmission."""
+    """Detect common VN phone numbers, emails, and national/tax IDs before LLM transmission."""
+    text = unicodedata.normalize("NFC", text)
     categories: list[str] = []
     redacted = text
+    id_detected = False
+
+    if _LABELED_MST_PATTERN.search(redacted):
+        id_detected = True
+        redacted = _LABELED_MST_PATTERN.sub(r"\1[REDACTED_ID]", redacted)
+
+    if _BRANCH_MST_PATTERN.search(redacted):
+        id_detected = True
+        redacted = _BRANCH_MST_PATTERN.sub("[REDACTED_ID]", redacted)
 
     if _PHONE_PATTERN.search(redacted):
         categories.append("phone_number")
@@ -32,8 +53,11 @@ def scan_query_for_pii(text: str) -> PIIScanResult:
         redacted = _EMAIL_PATTERN.sub("[REDACTED_EMAIL]", redacted)
 
     if _ID_PATTERN.search(redacted):
-        categories.append("national_or_tax_id")
+        id_detected = True
         redacted = _ID_PATTERN.sub("[REDACTED_ID]", redacted)
+
+    if id_detected:
+        categories.append("national_or_tax_id")
 
     warning = (
         "Cảnh báo SEC 02: Không nhập thông tin định danh khách hàng (SĐT, email, CCCD/MST) "

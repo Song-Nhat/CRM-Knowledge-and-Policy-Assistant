@@ -55,6 +55,14 @@ _VN_SCALE_FACTORS: dict[str, Decimal] = {
     "nghìn": Decimal("1000"),
     "ngàn": Decimal("1000"),
 }
+_VN_UNIT_SCALE_FACTORS: dict[str, Decimal] = {
+    **_VN_SCALE_FACTORS,
+    "ty": Decimal("1000000000"),
+    "ti": Decimal("1000000000"),
+    "trieu": Decimal("1000000"),
+    "nghin": Decimal("1000"),
+    "ngan": Decimal("1000"),
+}
 _VN_SCALE_RE = re.compile(
     r"(?<![\d.,])(\d+(?:[.,]\d{1,2})?)\s*(tỷ|tỉ|triệu|nghìn|ngàn)(?!\w)",
     re.IGNORECASE | re.UNICODE,
@@ -92,8 +100,8 @@ def _format_scaled_decimal(value: Decimal) -> str:
 
 
 def _normalize_numeric_text(text: str) -> str:
-    """Normalize Vietnamese scale units, separators, and leading-zero integers."""
-    lowered = text.lower()
+    """Normalize Unicode NFC, Vietnamese scale units, separators, and leading-zero integers."""
+    lowered = unicodedata.normalize("NFC", text or "").lower()
     ungrouped = _THOUSANDS_GROUP_RE.sub(
         lambda m: re.sub(r"[.,_]", "", m.group(0)),
         lowered,
@@ -119,6 +127,33 @@ def _normalize_numeric_token(text: str) -> str:
     return _normalize_numeric_text(text).rstrip("%").strip()
 
 
+def _normalize_cf_numeric_token(raw_num: str, unit: str | None = None) -> str:
+    """Normalize a critical-field numeric value, scaling by leading VN scale unit when present."""
+    base = _normalize_numeric_token(raw_num)
+    if not base or not unit:
+        return base
+    raw_ungrouped = _THOUSANDS_GROUP_RE.sub(
+        lambda m: re.sub(r"[.,_]", "", m.group(0)),
+        unicodedata.normalize("NFC", raw_num or "").lower(),
+    )
+    if _VN_SCALE_RE.search(raw_ungrouped):
+        return base
+    unit_norm = unicodedata.normalize("NFC", unit).strip().lower()
+    if not unit_norm:
+        return base
+    leading_token = re.split(r"[\s/]+", unit_norm, maxsplit=1)[0]
+    factor = _VN_UNIT_SCALE_FACTORS.get(leading_token)
+    if factor is None:
+        return base
+    try:
+        parsed = Decimal(base)
+        if not parsed.is_finite():
+            return base
+        return _format_scaled_decimal(parsed * factor)
+    except InvalidOperation:
+        return base
+
+
 def _contains_numeric_token(normalized_text: str, norm_val: str) -> bool:
     """Match a normalized numeric token only on non-digit boundaries (prevents '5' in '15'/'50')."""
     return bool(re.search(rf"(?<!\d){re.escape(norm_val)}(?!\d)", normalized_text))
@@ -131,14 +166,14 @@ def _has_bounded_match(needle: str, haystack: str) -> bool:
 
 def _clause_ref_matches(cf_source_clause: str, cited_clause_refs: set[str]) -> bool:
     """Match a critical field's source_clause against cited passage clause_ref values."""
-    norm_src = cf_source_clause.strip().lower()
+    norm_src = unicodedata.normalize("NFC", cf_source_clause).strip().lower()
     if not norm_src or not cited_clause_refs:
         return False
     src_prefix = re.split(r"[,(]", norm_src, maxsplit=1)[0].strip()
-    src_codes = {m.upper() for m in _CLAUSE_CODE_RE.findall(cf_source_clause)}
+    src_codes = {m.upper() for m in _CLAUSE_CODE_RE.findall(norm_src)}
 
     for ref in cited_clause_refs:
-        norm_ref = ref.strip().lower()
+        norm_ref = unicodedata.normalize("NFC", ref).strip().lower()
         if not norm_ref:
             continue
         if (
@@ -152,7 +187,7 @@ def _clause_ref_matches(cf_source_clause: str, cited_clause_refs: set[str]) -> b
             return True
         if len(src_prefix) >= 3 and _has_bounded_match(src_prefix, norm_ref):
             return True
-        ref_codes = {m.upper() for m in _CLAUSE_CODE_RE.findall(ref)}
+        ref_codes = {m.upper() for m in _CLAUSE_CODE_RE.findall(norm_ref)}
         if src_codes and ref_codes and (src_codes & ref_codes):
             return True
     return False
@@ -251,8 +286,9 @@ class ValidationService:
             return ()
 
         errors: list[str] = []
-        normalized_guidance = _normalize_numeric_text(guidance_text)
-        lowered_guidance = guidance_text.lower()
+        nfc_guidance = unicodedata.normalize("NFC", guidance_text or "")
+        normalized_guidance = _normalize_numeric_text(nfc_guidance)
+        lowered_guidance = nfc_guidance.lower()
 
         for cf in critical_fields:
             if cf.status in (
@@ -275,7 +311,7 @@ class ValidationService:
                 clause_matches = version_matches and _clause_ref_matches(
                     cf.source_clause, cited_clause_refs
                 )
-                field_name_norm = cf.field_name.strip().lower()
+                field_name_norm = unicodedata.normalize("NFC", cf.field_name or "").strip().lower()
                 name_referenced = bool(field_name_norm) and field_name_norm in lowered_guidance
                 if not (clause_matches or name_referenced):
                     continue
@@ -304,8 +340,8 @@ class ValidationService:
                         )
                         continue
                     low_s, high_s = [part.strip() for part in raw_val.split(";", maxsplit=1)]
-                    low_norm = _normalize_numeric_token(low_s)
-                    high_norm = _normalize_numeric_token(high_s)
+                    low_norm = _normalize_cf_numeric_token(low_s, cf.unit)
+                    high_norm = _normalize_cf_numeric_token(high_s, cf.unit)
                     if (
                         not low_norm
                         or not high_norm
@@ -318,7 +354,7 @@ class ValidationService:
                         )
                 elif ";" in raw_val:
                     parts = [part.strip() for part in raw_val.split(";") if part.strip()]
-                    norm_parts = [_normalize_numeric_token(p) for p in parts]
+                    norm_parts = [_normalize_cf_numeric_token(p, cf.unit) for p in parts]
                     if not norm_parts or any(
                         not p or not _contains_numeric_token(normalized_guidance, p)
                         for p in norm_parts
@@ -328,7 +364,7 @@ class ValidationService:
                             "missing or altered in guidance."
                         )
                 else:
-                    normalized_val = _normalize_numeric_token(raw_val)
+                    normalized_val = _normalize_cf_numeric_token(raw_val, cf.unit)
                     if normalized_val and not _contains_numeric_token(
                         normalized_guidance, normalized_val
                     ):
@@ -503,7 +539,7 @@ class ValidationService:
             )
         if stored_package.user_id != current_user.user_id:
             raise AccessDenied("Answer package is not available to the current user.")
-        if stored_package.is_stale:
+        if stored_package.is_stale or stored_package.status == AnswerStatus.STALE.value:
             return FinalValidationResponse(
                 is_valid=False,
                 stale=True,

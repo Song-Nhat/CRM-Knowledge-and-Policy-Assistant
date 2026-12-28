@@ -58,7 +58,19 @@ from src.shared.exceptions import (
 from src.shared.text_utils import normalize_text_nfc
 
 logger = logging.getLogger(__name__)
-_NFC_NORMALIZED_COLUMNS: frozenset[str] = frozenset({"title", "content", "clause_ref"})
+_NFC_NORMALIZED_COLUMNS: frozenset[str] = frozenset(
+    {
+        "title",
+        "content",
+        "clause_ref",
+        "field_name",
+        "unit",
+        "time_limit",
+        "exception_condition",
+        "required_documents",
+        "source_clause",
+    }
+)
 
 PASSAGES_CSV_COLUMNS: tuple[str, ...] = (
     "passage_id",

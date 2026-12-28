@@ -31,8 +31,20 @@ _POLICY_CACHE_INDEX_PREFIX = "policy_cache_keys:"
 _SEARCH_INDEX_CACHE_PREFIX = "search_index_keys:"
 _WITHDRAWN_DV_TOMBSTONE_PREFIX = "ckpa:withdrawn:dv:"
 _WITHDRAWN_PV_TOMBSTONE_PREFIX = "ckpa:withdrawn:pv:"
+_WITHDRAWN_TOMBSTONE_TTL_SECONDS = 40 * 86400
 _REDIS_EPOCH_KEY = "ckpa:retrieval_cache:epoch"
 _REDIS_BACKOFF_SECONDS = 5.0
+
+
+def _set_redis_with_ttl(client: Any, key: str, value: str, ttl_seconds: int) -> None:
+    """Write a Redis key with TTL while staying compatible with minimal test fakes."""
+    try:
+        client.set(key, value, ex=ttl_seconds)
+    except TypeError:
+        client.set(key, value)
+        expire_fn = getattr(client, "expire", None)
+        if callable(expire_fn):
+            expire_fn(key, ttl_seconds)
 
 
 @dataclass(slots=True)
@@ -454,9 +466,19 @@ class PermissionScopedRetrievalCache:
         ]
         try:
             # Write shared tombstones BEFORE key deletion so sibling workers cannot re-cache.
-            client.set(f"{_WITHDRAWN_DV_TOMBSTONE_PREFIX}{document_version_id}", now_vn_iso)
+            _set_redis_with_ttl(
+                client,
+                f"{_WITHDRAWN_DV_TOMBSTONE_PREFIX}{document_version_id}",
+                now_vn_iso,
+                _WITHDRAWN_TOMBSTONE_TTL_SECONDS,
+            )
             if policy_version_id:
-                client.set(f"{_WITHDRAWN_PV_TOMBSTONE_PREFIX}{policy_version_id}", now_vn_iso)
+                _set_redis_with_ttl(
+                    client,
+                    f"{_WITHDRAWN_PV_TOMBSTONE_PREFIX}{policy_version_id}",
+                    now_vn_iso,
+                    _WITHDRAWN_TOMBSTONE_TTL_SECONDS,
+                )
             redis_keys: set[str] = set()
             for set_key in index_sets:
                 members = client.smembers(set_key) or ()

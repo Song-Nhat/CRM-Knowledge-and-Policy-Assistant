@@ -22,6 +22,10 @@ x-common-env: &common-env
   LOCAL_ONNX_STRICT_STARTUP: "${LOCAL_ONNX_STRICT_STARTUP:-true}"
   LOCAL_RERANKER_ENABLED: "${LOCAL_RERANKER_ENABLED:-false}"
   LOCAL_ONNX_EXECUTION_PROVIDER: "${LOCAL_ONNX_EXECUTION_PROVIDER:-cpu}"
+  LOCAL_MODELS_DIR: /opt/ckpa/models
+  LOCAL_MODEL_MANIFEST_PATH: /opt/ckpa/models/model_manifest.json
+  LOCAL_EMBEDDING_MODEL_DIR: /opt/ckpa/models/vietnamese-embedding
+  LOCAL_RERANKER_MODEL_DIR: /opt/ckpa/models/bge-reranker-v2-m3
   RETRIEVAL_RERANK_CANDIDATES: "${RETRIEVAL_RERANK_CANDIDATES:-25}"
 
 services:
@@ -106,6 +110,7 @@ services:
       interval: 10s
       timeout: 5s
       retries: 5
+      start_period: 45s
     volumes:
       - ./backend:/app
       - ./data:/app/data
