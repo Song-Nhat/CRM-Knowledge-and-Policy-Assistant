@@ -28,7 +28,7 @@ import httpx
 from src.ai_gateway.prompts import compute_prompt_version
 from src.ai_gateway.resilience import CircuitBreaker, is_transient_http_error
 from src.ai_gateway.token_budget import count_tokens_vi
-from src.config import settings
+from src.config import settings, validate_llm_base_url
 from src.shared.citation_text import extract_citation_excerpt
 from src.shared.contracts import LLMGenerationRequest, LLMGenerationResult
 from src.shared.dto import AnswerCitation, PassageSummary
@@ -141,7 +141,7 @@ class OpenAICompatibleGateway:
         loop = asyncio.get_running_loop()
         client = self._loop_clients.get(loop)
         if client is None or client.is_closed:
-            client = httpx.AsyncClient()
+            client = httpx.AsyncClient(follow_redirects=False)
             self._loop_clients[loop] = client
         return client
 
@@ -158,6 +158,10 @@ class OpenAICompatibleGateway:
             raise ValueError("SEC 04 violation: LLM_ALLOW_TRAINING must be strictly False.")
         if not self._zero_data_retention:
             raise ValueError("SEC 04 violation: LLM_ZERO_DATA_RETENTION must be True.")
+        validate_llm_base_url(
+            self._base_url,
+            env_norm=settings.APP_ENV.strip().lower(),
+        )
         if settings.ENABLE_ANSWER_STREAMING:
             raise ValueError("INV-03 violation: pre-verification answer streaming is forbidden.")
         if not (1 <= self._max_input_tokens <= MAX_INPUT_TOKENS_CEILING):
@@ -280,6 +284,8 @@ class OpenAICompatibleGateway:
                 {"role": "user", "content": bounded_envelope},
             ],
         }
+        if self._zero_data_retention:
+            payload["store"] = False
         if self._reasoning_effort:
             payload["reasoning_effort"] = self._reasoning_effort
         return payload, effective_timeout, tuple(dropped_ids), estimated_tokens

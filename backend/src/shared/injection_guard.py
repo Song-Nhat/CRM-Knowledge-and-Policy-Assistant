@@ -20,6 +20,7 @@ import base64
 import hashlib
 import logging
 import re
+import unicodedata
 from dataclasses import dataclass, field
 from enum import StrEnum
 
@@ -149,10 +150,36 @@ _INJECTION_PATTERNS: tuple[tuple[str, str], ...] = (
 )
 
 # Compile một lần để tái sử dụng
+_EXTRA_INVISIBLE_ORDS: frozenset[int] = frozenset({0x034F, 0x180E, 0x3164, 0xFFA0})
 _COMPILED_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = tuple(
     (re.compile(pat, re.IGNORECASE | re.UNICODE), label)
     for pat, label in _INJECTION_PATTERNS
 )
+
+
+def _strip_invisible(text: str) -> str:
+    """Strip Unicode Cf format chars, filler invisible codepoints, and variation selectors."""
+    return "".join(
+        ch
+        for ch in text
+        if unicodedata.category(ch) != "Cf"
+        and ord(ch) not in _EXTRA_INVISIBLE_ORDS
+        and not (0xFE00 <= ord(ch) <= 0xFE0F)
+        and not (0xE0100 <= ord(ch) <= 0xE01EF)
+    )
+
+
+def _normalize_for_guard(text: str) -> str:
+    """Normalize untrusted/output text for guard scanning (strip invisible -> NFKC -> strip)."""
+    return _strip_invisible(unicodedata.normalize("NFKC", _strip_invisible(text)))
+
+
+def _scrub_secrets_for_preview(text: str) -> str:
+    """Replace matched secret spans with [REDACTED_SECRET] before emitting warning previews."""
+    scrubbed = text
+    for pattern, _ in _COMPILED_SECRET_PATTERNS:
+        scrubbed = pattern.sub("[REDACTED_SECRET]", scrubbed)
+    return scrubbed
 
 # ---------------------------------------------------------------------------
 # Tín hiệu rò rỉ trong output LLM (SC-09)
@@ -231,24 +258,28 @@ def scan_for_injection(text: str, source: UntrustedSource) -> InjectionScanResul
     Returns:
         InjectionScanResult với has_injection=True nếu phát hiện bất kỳ dấu hiệu nào.
     """
+    normalized_text = _normalize_for_guard(text)
     matched: list[str] = []
 
     for pattern, label in _COMPILED_PATTERNS:
-        if pattern.search(text):
+        if pattern.search(normalized_text):
             matched.append(label)
 
-    has_b64 = _check_suspicious_base64(text)
+    has_b64 = _check_suspicious_base64(normalized_text)
 
     has_injection = bool(matched) or has_b64
 
     if has_injection:
+        safe_preview = _scrub_secrets_for_preview(
+            scan_query_for_pii(normalized_text).redacted_preview
+        )[:200]
         logger.warning(
             "CKPA-97 injection_guard: injection patterns detected",
             extra={
                 "source": source.value,
                 "matched_patterns": matched,
                 "has_suspicious_base64": has_b64,
-                "text_preview": scan_query_for_pii(text).redacted_preview[:200],
+                "text_preview": safe_preview,
             },
         )
     else:
@@ -315,10 +346,11 @@ def scan_llm_output_for_leaks(output_text: str) -> OutputLeakScanResult:
     Returns:
         OutputLeakScanResult với is_clean=False nếu phát hiện tín hiệu rò rỉ.
     """
+    normalized_output = _normalize_for_guard(output_text)
     signals: list[str] = []
 
     for pattern, label in _COMPILED_OUTPUT_PATTERNS:
-        if pattern.search(output_text):
+        if pattern.search(normalized_output):
             signals.append(label)
 
     is_clean = not signals
@@ -371,7 +403,7 @@ def assert_prompt_has_no_secrets(system_prompt: str, user_envelope: str) -> list
         Danh sách vi phạm tìm thấy. Rỗng = an toàn.
     """
     violations: list[str] = []
-    combined = f"{system_prompt}\n{user_envelope}"
+    combined = _normalize_for_guard(f"{system_prompt}\n{user_envelope}")
 
     for pattern, label in _COMPILED_SECRET_PATTERNS:
         if pattern.search(combined):

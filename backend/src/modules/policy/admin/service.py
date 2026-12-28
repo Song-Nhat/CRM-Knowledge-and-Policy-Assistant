@@ -52,6 +52,7 @@ from src.shared.exceptions import (
     PolicyNotFound,
     SourceConflict,
 )
+from src.shared.text_utils import normalize_text_nfc
 
 _ORIGINAL_REDIS_FROM_URL = redis.from_url
 _NON_INDEXABLE_PASSAGE_STATUSES: tuple[str, ...] = (
@@ -149,6 +150,21 @@ class AdminService:
         end = cls._parse_hhmm(settings.SUPPORT_HOURS_END)
         return start <= current.time().replace(tzinfo=None) <= end
 
+    @staticmethod
+    async def _lock_policy_version(
+        db: AsyncSession,
+        policy_version_id: str,
+    ) -> PolicyVersion | None:
+        if isinstance(db, AsyncSession):
+            result = await db.execute(
+                select(PolicyVersion)
+                .where(PolicyVersion.id == policy_version_id)
+                .with_for_update()
+                .execution_options(populate_existing=True)
+            )
+            return result.scalar_one_or_none()
+        return await db.get(PolicyVersion, policy_version_id)
+
     async def transition_policy_status(
         self,
         db: AsyncSession,
@@ -159,7 +175,7 @@ class AdminService:
         cache_purger: CachePurgePort | None = None,
     ) -> LifecycleTransitionResponse:
         """Advance a policy version strictly along allowed KNW 03 transitions."""
-        version = await db.get(PolicyVersion, policy_version_id)
+        version = await self._lock_policy_version(db, policy_version_id)
         if version is None:
             raise PolicyNotFound(f"Policy version {policy_version_id} was not found.")
 
@@ -189,6 +205,46 @@ class AdminService:
             raise AccessDenied(
                 f"Transition to {target_status.value} requires one of these roles: {permitted}."
             )
+
+        if target_status in {
+            PolicyLifecycleStatus.APPROVED,
+            PolicyLifecycleStatus.SCHEDULED,
+            PolicyLifecycleStatus.EFFECTIVE,
+        }:
+            actor_identities = {
+                normalize_text_nfc(user.user_id).strip().casefold(),
+                normalize_text_nfc(user.email).strip().casefold(),
+            }
+            owner_raw = getattr(version, "owner", None)
+            owner_norm = (
+                normalize_text_nfc(owner_raw).strip().casefold()
+                if isinstance(owner_raw, str)
+                else ""
+            )
+            if owner_norm and owner_norm in actor_identities:
+                raise AccessDenied(
+                    "KNW 03 SoD violation: policy owner cannot self-approve, "
+                    "self-schedule, or self-activate their own PolicyVersion."
+                )
+            if isinstance(db, AsyncSession) and hasattr(db, "execute"):
+                reviewer_result = await db.execute(
+                    select(PolicyLifecycleEvent.actor_id)
+                    .where(
+                        PolicyLifecycleEvent.policy_version_id == policy_version_id,
+                        PolicyLifecycleEvent.to_status
+                        == PolicyLifecycleStatus.OWNER_REVIEWED.value,
+                    )
+                    .order_by(PolicyLifecycleEvent.id.desc())
+                    .limit(1)
+                )
+                last_reviewer = reviewer_result.scalar_one_or_none()
+                if isinstance(last_reviewer, str):
+                    reviewer_norm = normalize_text_nfc(last_reviewer).strip().casefold()
+                    if reviewer_norm and reviewer_norm in actor_identities:
+                        raise AccessDenied(
+                            "KNW 03 SoD violation: actor who performed owner_reviewed "
+                            "cannot approve, schedule, or activate the same PolicyVersion."
+                        )
 
         if target_status == PolicyLifecycleStatus.EFFECTIVE:
             tz = ZoneInfo(settings.APP_TIMEZONE)
@@ -276,7 +332,7 @@ class AdminService:
     ) -> InstantWithdrawalResponse:
         """Update authoritative DB to withdrawn first, invalidate answers, and trigger purge."""
         e2e_start = time.perf_counter()
-        version = await db.get(PolicyVersion, policy_version_id)
+        version = await self._lock_policy_version(db, policy_version_id)
         if version is None:
             raise PolicyNotFound(f"Policy version {policy_version_id} was not found.")
 
@@ -446,22 +502,17 @@ class AdminService:
         if not previous_document_version_id:
             return
 
-        previous_versions = (
-            (
-                await db.execute(
-                    select(PolicyVersion).where(
-                        PolicyVersion.policy_id == version.policy_id,
-                        or_(
-                            PolicyVersion.document_version_id == previous_document_version_id,
-                            PolicyVersion.id == previous_document_version_id,
-                        ),
-                        PolicyVersion.status == PolicyLifecycleStatus.EFFECTIVE.value,
-                    )
-                )
-            )
-            .scalars()
-            .all()
+        previous_query = select(PolicyVersion).where(
+            PolicyVersion.policy_id == version.policy_id,
+            or_(
+                PolicyVersion.document_version_id == previous_document_version_id,
+                PolicyVersion.id == previous_document_version_id,
+            ),
+            PolicyVersion.status == PolicyLifecycleStatus.EFFECTIVE.value,
         )
+        if isinstance(db, AsyncSession):
+            previous_query = previous_query.with_for_update()
+        previous_versions = (await db.execute(previous_query)).scalars().all()
         for previous in previous_versions:
             previous.status = PolicyLifecycleStatus.SUPERSEDED.value
             await self._sync_authoritative_status(
