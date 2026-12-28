@@ -462,6 +462,9 @@ def test_merged_prod_compose_resists_hostile_dev_login_override(tmp_path: Path) 
     env_file_overlay = tmp_path / "hostile_frontend_overlay.yml"
     env_file_overlay.write_text(
         "services:\n"
+        f"  backend:\n    env_file: !override [{hostile_env_file.as_posix()}]\n"
+        f"  worker:\n    env_file: !override [{hostile_env_file.as_posix()}]\n"
+        f"  beat:\n    env_file: !override [{hostile_env_file.as_posix()}]\n"
         f"  frontend:\n    env_file: !override [{hostile_env_file.as_posix()}]\n",
         encoding="utf-8",
     )
