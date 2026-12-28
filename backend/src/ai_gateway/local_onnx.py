@@ -532,9 +532,14 @@ class LocalOnnxEmbedder:
             pooled = token_embeddings[:, 0, :]
         else:
             mask_expanded = attention_mask[:, :, None].astype(np.float32)
-            summed = (token_embeddings * mask_expanded).sum(axis=1)
+            masked_embeddings = np.where(mask_expanded > 0.0, token_embeddings, np.float32(0.0))
+            summed = masked_embeddings.sum(axis=1)
             counts = np.clip(mask_expanded.sum(axis=1), a_min=1e-9, a_max=None)
             pooled = summed / counts
+
+        if not np.isfinite(pooled).all():
+            logger.warning("local_embedder_non_finite_output_sanitized batch_size=%d", bsz)
+            pooled = np.nan_to_num(pooled, nan=0.0, posinf=0.0, neginf=0.0)
 
         if self._normalize:
             norms = np.clip(np.linalg.norm(pooled, axis=1, keepdims=True), a_min=1e-12, a_max=None)
@@ -790,6 +795,8 @@ class LocalOnnxReranker:
             feed["token_type_ids"] = type_ids
 
         logits = np.asarray(self._session.run(None, feed)[0], dtype=np.float32)
+        if not np.isfinite(logits).all():
+            raise RuntimeError("Non-finite NaN/Inf logits returned by ONNX cross-encoder.")
         if logits.ndim == 2 and logits.shape[1] >= 2:
             batch_scores = logits[:, 1]
         elif logits.ndim == 2:
@@ -843,18 +850,25 @@ class LocalOnnxReranker:
                         prev = best_scores[orig_idx]
                         if prev is None or val > prev:
                             best_scores[orig_idx] = val
+            except RuntimeError as exc:
+                logger.warning("reranker_inference_failed error=%s", exc)
+                return None
             finally:
                 fifo_guard.release_query_slot(ticket)
         else:
             fallback_lock = getattr(self, "_lock", None) or threading.Lock()
             with fallback_lock:
-                for off in range(0, len(window_tasks), _RERANK_BATCH_SIZE):
-                    batch = window_tasks[off : off + _RERANK_BATCH_SIZE]
-                    vals = self._run_batch(batch)
-                    for (orig_idx, _, _), val in zip(batch, vals, strict=True):
-                        prev = best_scores[orig_idx]
-                        if prev is None or val > prev:
-                            best_scores[orig_idx] = val
+                try:
+                    for off in range(0, len(window_tasks), _RERANK_BATCH_SIZE):
+                        batch = window_tasks[off : off + _RERANK_BATCH_SIZE]
+                        vals = self._run_batch(batch)
+                        for (orig_idx, _, _), val in zip(batch, vals, strict=True):
+                            prev = best_scores[orig_idx]
+                            if prev is None or val > prev:
+                                best_scores[orig_idx] = val
+                except RuntimeError as exc:
+                    logger.warning("reranker_inference_failed error=%s", exc)
+                    return None
 
         return [float(s if s is not None else 0.0) for s in best_scores]
 

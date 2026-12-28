@@ -284,23 +284,35 @@ export function formatCriticalFieldValue(
   return [operator, value, ...finalSuffixes].filter(Boolean).join(" ") || "—";
 }
 
-// Aligned with backend/src/shared/pii_guard.py (VN mobile, landlines 024/028, email, 9/12-digit IDs).
+// Aligned with backend/src/shared/pii_guard.py (labeled/branch MST, VN mobile/landlines 024/028, email, 9/10/12-digit IDs).
+const VN_BRANCH_OR_LABELED_MST_REGEX =
+  /\b\d{10}-\d{3}\b|\b(?:mst|mã\s+số\s+thuế)[\s:#-]+\d{10}(?:-\d{3})?\b/i;
+const VN_BRANCH_OR_LABELED_MST_REGEX_GLOBAL =
+  /\b\d{10}-\d{3}\b|\b(?:mst|mã\s+số\s+thuế)[\s:#-]+\d{10}(?:-\d{3})?\b/gi;
 const VN_PHONE_REGEX = /(?<![\d.,])(?:\+?84|0)[\s.-]?[1-9](?:[\s.-]?\d){7,9}(?!\d)/;
 const VN_PHONE_REGEX_GLOBAL = /(?<![\d.,])(?:\+?84|0)[\s.-]?[1-9](?:[\s.-]?\d){7,9}(?!\d)/g;
 const EMAIL_REGEX = /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/;
-const VN_ID_REGEX = /\b\d{9}\b|\b\d{12}\b/;
+// JS \b is ASCII-only, so match trailing Vietnamese currency "đ" with an explicit Latin/VN non-letter lookahead.
+const VN_ID_REGEX =
+  /\b\d{9}\b|\b\d{12}\b|\b(?!\d+000000\b)\d{10}\b(?!\s*(?:vnd|vnđ|đồng|đ(?![A-Za-z0-9_\u00C0-\u024F\u1E00-\u1EFF])|usd|eur|tỷ|tỉ|triệu))/i;
 
-/** Detect client-side Vietnamese phone (mobile + landline), email, or 9/12-digit CCCD/CMND strings (SEC 02). */
+/** Detect client-side Vietnamese phone (mobile + landline), email, or CCCD/CMND/MST strings (SEC 02). */
 export function detectSuspectedPii(text: string): string[] {
   const normalized = normalizeVi(text);
   const hits: string[] = [];
   let remaining = normalized;
+  let idDetected = false;
+  // Strip labeled/branch MST before phone matching so 0-prefixed MSTs stay CCCD/MST (mirrors pii_guard.py).
+  if (VN_BRANCH_OR_LABELED_MST_REGEX.test(remaining)) {
+    idDetected = true;
+    remaining = remaining.replace(VN_BRANCH_OR_LABELED_MST_REGEX_GLOBAL, " ");
+  }
   if (VN_PHONE_REGEX.test(remaining)) {
     hits.push("SĐT");
     remaining = remaining.replace(VN_PHONE_REGEX_GLOBAL, " ");
   }
   if (EMAIL_REGEX.test(remaining)) hits.push("Email");
-  if (VN_ID_REGEX.test(remaining)) hits.push("CCCD/MST");
+  if (idDetected || VN_ID_REGEX.test(remaining)) hits.push("CCCD/MST");
   return hits;
 }
 

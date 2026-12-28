@@ -16,6 +16,7 @@ import yaml
 REPO_ROOT = Path(__file__).resolve().parents[3]
 PROD_COMPOSE_PATH = REPO_ROOT / "docker-compose.prod.yml"
 BASE_COMPOSE_PATH = REPO_ROOT / "docker-compose.yml"
+NGINX_DEV_CONF_PATH = REPO_ROOT / "infra" / "nginx" / "nginx.conf"
 NGINX_PROD_CONF_PATH = REPO_ROOT / "infra" / "nginx" / "nginx.prod.conf"
 FRONTEND_MIDDLEWARE_PATH = REPO_ROOT / "frontend" / "src" / "middleware.ts"
 
@@ -510,3 +511,104 @@ def test_merged_prod_compose_resists_hostile_dev_login_override(tmp_path: Path) 
         "Merged prod config failed to keep frontend.build.args.NEXT_PUBLIC_ENABLE_DEV_LOGIN "
         f"pinned to 'false', got {frontend_build_args.get('NEXT_PUBLIC_ENABLE_DEV_LOGIN')!r}"
     )
+
+
+# ---------------------------------------------------------------------------
+# Spec 031 (T009 / FR-004, SC-002): Dev Nginx (infra/nginx/nginx.conf) CSP parity
+# ---------------------------------------------------------------------------
+
+
+def test_nginx_dev_conf_has_balanced_braces_and_forbids_unsafe_inline() -> None:
+    source = NGINX_DEV_CONF_PATH.read_text(encoding="utf-8")
+    cleaned = _strip_nginx_comments(source)
+
+    assert "unsafe-inline" not in source.lower(), (
+        "infra/nginx/nginx.conf must contain zero occurrences of 'unsafe-inline'"
+    )
+
+    depth = 0
+    open_count = 0
+    close_count = 0
+    for ch in cleaned:
+        if ch == "{":
+            depth += 1
+            open_count += 1
+        elif ch == "}":
+            depth -= 1
+            close_count += 1
+            assert depth >= 0, "nginx.conf has an unexpected closing brace '}'"
+
+    assert open_count > 0
+    assert open_count == close_count and depth == 0
+
+
+def test_nginx_dev_conf_root_location_passes_through_nextjs_nonce_csp() -> None:
+    """location / must emit neither static CSP nor proxy_hide_header CSP."""
+    source = NGINX_DEV_CONF_PATH.read_text(encoding="utf-8")
+    block = _extract_location_block(source, "/")
+
+    assert not re.search(r"\badd_header\s+Content-Security-Policy\b", block, re.IGNORECASE), (
+        "dev nginx location / must not set add_header Content-Security-Policy so Next.js "
+        "per-request nonce CSP passes through untouched"
+    )
+    assert not re.search(
+        r"\bproxy_hide_header\s+Content-Security-Policy\b", block, re.IGNORECASE
+    ), "dev nginx location / must not hide upstream Next.js Content-Security-Policy header"
+
+    for header_name, expected_fragment in (
+        ("X-Content-Type-Options", "nosniff"),
+        ("X-Frame-Options", "DENY"),
+        ("Referrer-Policy", "no-referrer"),
+        ("Cache-Control", "no-store"),
+    ):
+        header_pattern = re.compile(
+            rf'\badd_header\s+{re.escape(header_name)}\s+"[^"]*{re.escape(expected_fragment)}[^"]*"\s+always\s*;'
+        )
+        assert header_pattern.search(block), (
+            f"dev nginx location / must preserve add_header {header_name} ... always;"
+        )
+
+
+@pytest.mark.parametrize(
+    "location_header",
+    [
+        "= /api/v1/identity/token",
+        "/api/",
+    ],
+)
+def test_nginx_dev_conf_api_locations_enforce_strict_csp_and_hide_upstream_csp(
+    location_header: str,
+) -> None:
+    """API routes in dev Nginx must enforce exact API_STRICT_CSP and hide upstream CSP."""
+    source = NGINX_DEV_CONF_PATH.read_text(encoding="utf-8")
+    block = _extract_location_block(source, location_header)
+
+    exact_csp_pattern = re.compile(
+        rf'\badd_header\s+Content-Security-Policy\s+"{re.escape(API_STRICT_CSP)}"\s+always\s*;'
+    )
+    assert exact_csp_pattern.search(block), (
+        f"dev nginx location {location_header} must enforce exact API_STRICT_CSP"
+    )
+    assert re.search(r"\bproxy_hide_header\s+Content-Security-Policy\s*;", block), (
+        f"dev nginx location {location_header} must include "
+        "proxy_hide_header Content-Security-Policy;"
+    )
+
+
+def test_nginx_dev_conf_health_location_hides_upstream_csp_and_server_sets_strict_csp() -> None:
+    """location /health must hide upstream CSP so server-level strict API CSP governs it."""
+    source = NGINX_DEV_CONF_PATH.read_text(encoding="utf-8")
+    cleaned = _strip_nginx_comments(source)
+
+    health_block = _extract_location_block(source, "/health")
+    assert re.search(r"\bproxy_hide_header\s+Content-Security-Policy\s*;", health_block), (
+        "dev nginx location /health must include proxy_hide_header Content-Security-Policy;"
+    )
+
+    server_strict_csp = re.compile(
+        rf'\badd_header\s+Content-Security-Policy\s+"{re.escape(API_STRICT_CSP)}"\s+always\s*;'
+    )
+    assert server_strict_csp.search(cleaned), (
+        "dev nginx must define API_STRICT_CSP at server/API scope"
+    )
+

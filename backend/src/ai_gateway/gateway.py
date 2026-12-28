@@ -251,8 +251,8 @@ class OpenAICompatibleGateway:
                 input_tokens=env_toks,
                 instruction_tokens=inst_toks,
                 output_tokens=effective_max_output,
-                max_input_tokens=settings.LLM_MAX_INPUT_TOKENS,
-                max_output_tokens=settings.LLM_MAX_OUTPUT_TOKENS,
+                max_input_tokens=effective_max_input,
+                max_output_tokens=effective_max_output,
                 raise_on_exceed=False,
             )
             return check.allowed, total_toks

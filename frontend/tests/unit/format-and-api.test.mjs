@@ -30,7 +30,41 @@ test("detectSuspectedPii matches VN mobile, 024/028 landlines, email, and 9/12-d
 test("detectSuspectedPii does NOT false-flag 10-digit or 11-digit VND currency figures", () => {
   assert.deepEqual(detectSuspectedPii("Hạn mức công nợ 1000000000 VND cho B2B"), []);
   assert.deepEqual(detectSuspectedPii("Giá trị hợp đồng 15000000000 đồng"), []);
+  assert.deepEqual(detectSuspectedPii("Hạn mức doanh thu 5000000000"), []);
   assert.deepEqual(detectSuspectedPii("Chiết khấu 12% cho khách B2B theo Điều 4.2"), []);
+});
+
+test("detectSuspectedPii catches 10-digit, branch, and labeled MST while respecting Vietnamese đ boundary", () => {
+  // Standalone non-round 10-digit MST (does not start with VN phone prefix 0/84)
+  assert.deepEqual(detectSuspectedPii("Tra cứu hồ sơ 3123456789 giúp tôi"), ["CCCD/MST"]);
+
+  // 13-character branch MST (10-3) must be classified as CCCD/MST, not SĐT
+  assert.deepEqual(detectSuspectedPii("Chi nhánh có mã 0312345678-001"), ["CCCD/MST"]);
+
+  // Labeled MST variants including round 10-digit MST and NFC/NFD Vietnamese labels
+  assert.deepEqual(detectSuspectedPii("MST: 0312345678"), ["CCCD/MST"]);
+  assert.deepEqual(detectSuspectedPii("MST: 0100000000"), ["CCCD/MST"]);
+  assert.deepEqual(detectSuspectedPii("Mã số thuế: 0312345678-001"), ["CCCD/MST"]);
+  const nfdLabeledMst = "Mã số thuế: 0312345678-001".normalize("NFD");
+  assert.deepEqual(detectSuspectedPii(nfdLabeledMst), ["CCCD/MST"]);
+  assert.deepEqual(detectSuspectedPii("MÃ SỐ THUẾ: 0312345678"), ["CCCD/MST"]);
+
+  // Mixed phone + labeled MST returns both categories in deterministic order
+  assert.deepEqual(
+    detectSuspectedPii("Liên hệ 0912345678 và MST: 0312345678"),
+    ["SĐT", "CCCD/MST"]
+  );
+
+  // Vietnamese currency "đ" suffix must NOT false-flag, while word starting with "đ" MUST flag
+  assert.deepEqual(detectSuspectedPii("Tổng tiền 1234567890 đ"), []);
+  assert.deepEqual(detectSuspectedPii("Tổng tiền 1234567890đ."), []);
+  assert.deepEqual(detectSuspectedPii("Mã 1234567890 điều 4"), ["CCCD/MST"]);
+
+  // Non-round 10-digit figures followed by explicit currency/scale units stay allowed
+  assert.deepEqual(detectSuspectedPii("Doanh số 1234567890 VND"), []);
+  assert.deepEqual(detectSuspectedPii("Doanh số 1234567890 VNĐ"), []);
+  assert.deepEqual(detectSuspectedPii("Doanh số 1234567890 đồng"), []);
+  assert.deepEqual(detectSuspectedPii("Ngưỡng 1234567890 tỷ"), []);
 });
 
 test("buildInternalCopyText refuses stale packages and preserves both unit and currency", () => {

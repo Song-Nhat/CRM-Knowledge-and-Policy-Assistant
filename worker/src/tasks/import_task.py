@@ -2,7 +2,7 @@
 
 import asyncio
 import os
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from zoneinfo import ZoneInfo
 
 import structlog
@@ -17,6 +17,17 @@ from src.tasks.index_task import _bump_retrieval_cache_epoch
 VN_TZ = ZoneInfo("Asia/Ho_Chi_Minh")
 DEFAULT_DATABASE_URL = "postgresql+asyncpg://ckpa:ckpa_pass@localhost:5432/ckpa_db"
 logger = structlog.get_logger(__name__)
+
+
+def _env_int(name: str, default: int) -> int:
+    raw = (os.getenv(name) or "").strip()
+    if not raw:
+        return default
+    try:
+        return int(raw)
+    except ValueError:
+        logger.warning("invalid_int_env_var", env_var=name, default=default)
+        return default
 
 
 def _load_ingestion_service():
@@ -48,7 +59,7 @@ async def _run_batch_import_async(
     row_cap = (
         max_rows
         if max_rows is not None
-        else int(os.getenv("IMPORT_MAX_ROWS_PER_BATCH", "500"))
+        else _env_int("IMPORT_MAX_ROWS_PER_BATCH", 500)
     )
     executed_at = datetime.now(VN_TZ).isoformat()
     ingestion_service = _load_ingestion_service()()
@@ -101,7 +112,7 @@ async def _check_staleness_async(
         if isinstance(latest_ts, str):
             latest_ts = datetime.fromisoformat(latest_ts.replace("Z", "+00:00"))
         aware = (
-            latest_ts.replace(tzinfo=timezone.utc)
+            latest_ts.replace(tzinfo=UTC)
             if latest_ts.tzinfo is None
             else latest_ts
         )
@@ -153,7 +164,7 @@ def run_batch_import(
 )
 def check_staleness(self: Task) -> dict[str, object]:
     """Monitor corpus Snapshot Age against IMPORT_SNAPSHOT_STALENESS_HOURS (default 25h)."""
-    threshold_hours = int(os.getenv("IMPORT_SNAPSHOT_STALENESS_HOURS", "25"))
+    threshold_hours = _env_int("IMPORT_SNAPSHOT_STALENESS_HOURS", 25)
     database_url = os.getenv("DATABASE_URL", DEFAULT_DATABASE_URL)
     try:
         return asyncio.run(_check_staleness_async(database_url, threshold_hours))

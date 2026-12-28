@@ -55,6 +55,14 @@ _VN_SCALE_FACTORS: dict[str, Decimal] = {
     "nghìn": Decimal("1000"),
     "ngàn": Decimal("1000"),
 }
+_VN_UNIT_SCALE_FACTORS: dict[str, Decimal] = {
+    **_VN_SCALE_FACTORS,
+    "ty": Decimal("1000000000"),
+    "ti": Decimal("1000000000"),
+    "trieu": Decimal("1000000"),
+    "nghin": Decimal("1000"),
+    "ngan": Decimal("1000"),
+}
 _VN_SCALE_RE = re.compile(
     r"(?<![\d.,])(\d+(?:[.,]\d{1,2})?)\s*(tỷ|tỉ|triệu|nghìn|ngàn)(?!\w)",
     re.IGNORECASE | re.UNICODE,
@@ -117,6 +125,33 @@ def _normalize_numeric_text(text: str) -> str:
 
 def _normalize_numeric_token(text: str) -> str:
     return _normalize_numeric_text(text).rstrip("%").strip()
+
+
+def _normalize_cf_numeric_token(raw_num: str, unit: str | None = None) -> str:
+    """Normalize a critical-field numeric value, scaling by leading VN scale unit when present."""
+    base = _normalize_numeric_token(raw_num)
+    if not base or not unit:
+        return base
+    raw_ungrouped = _THOUSANDS_GROUP_RE.sub(
+        lambda m: re.sub(r"[.,_]", "", m.group(0)),
+        unicodedata.normalize("NFC", raw_num or "").lower(),
+    )
+    if _VN_SCALE_RE.search(raw_ungrouped):
+        return base
+    unit_norm = unicodedata.normalize("NFC", unit).strip().lower()
+    if not unit_norm:
+        return base
+    leading_token = re.split(r"[\s/]+", unit_norm, maxsplit=1)[0]
+    factor = _VN_UNIT_SCALE_FACTORS.get(leading_token)
+    if factor is None:
+        return base
+    try:
+        parsed = Decimal(base)
+        if not parsed.is_finite():
+            return base
+        return _format_scaled_decimal(parsed * factor)
+    except InvalidOperation:
+        return base
 
 
 def _contains_numeric_token(normalized_text: str, norm_val: str) -> bool:
@@ -305,8 +340,8 @@ class ValidationService:
                         )
                         continue
                     low_s, high_s = [part.strip() for part in raw_val.split(";", maxsplit=1)]
-                    low_norm = _normalize_numeric_token(low_s)
-                    high_norm = _normalize_numeric_token(high_s)
+                    low_norm = _normalize_cf_numeric_token(low_s, cf.unit)
+                    high_norm = _normalize_cf_numeric_token(high_s, cf.unit)
                     if (
                         not low_norm
                         or not high_norm
@@ -319,7 +354,7 @@ class ValidationService:
                         )
                 elif ";" in raw_val:
                     parts = [part.strip() for part in raw_val.split(";") if part.strip()]
-                    norm_parts = [_normalize_numeric_token(p) for p in parts]
+                    norm_parts = [_normalize_cf_numeric_token(p, cf.unit) for p in parts]
                     if not norm_parts or any(
                         not p or not _contains_numeric_token(normalized_guidance, p)
                         for p in norm_parts
@@ -329,7 +364,7 @@ class ValidationService:
                             "missing or altered in guidance."
                         )
                 else:
-                    normalized_val = _normalize_numeric_token(raw_val)
+                    normalized_val = _normalize_cf_numeric_token(raw_val, cf.unit)
                     if normalized_val and not _contains_numeric_token(
                         normalized_guidance, normalized_val
                     ):
@@ -504,7 +539,7 @@ class ValidationService:
             )
         if stored_package.user_id != current_user.user_id:
             raise AccessDenied("Answer package is not available to the current user.")
-        if stored_package.is_stale:
+        if stored_package.is_stale or stored_package.status == AnswerStatus.STALE.value:
             return FinalValidationResponse(
                 is_valid=False,
                 stale=True,

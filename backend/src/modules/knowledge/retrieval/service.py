@@ -1665,18 +1665,35 @@ class RetrievalService:
         )
 
         t_lex0 = time.perf_counter()
-        bm25_scores, trgm_scores, soft_scope_scores, query_terms = (
-            self._compute_bm25_and_header_trgm(
+
+        def _compute_stage1_lexical() -> tuple[
+            dict[str, float],
+            dict[str, float],
+            dict[str, float],
+            set[str],
+            dict[str, float],
+            dict[str, float],
+        ]:
+            bm25, trgm, soft_scope, q_terms = self._compute_bm25_and_header_trgm(
                 normalized_query=normalized,
                 expanded_terms=expanded,
                 prefiltered=prefiltered,
                 scope_filter=spec.scope_filter,
                 allow_unaccent_folding=_is_predominantly_unaccented_query(spec.query),
             )
-        )
-        numeric_cf_scores, numeric_contradictions = _compute_numeric_cf_profile_scores(
-            normalized, spec.query, prefiltered, cf_by_pid
-        )
+            num_scores, num_contradictions = _compute_numeric_cf_profile_scores(
+                normalized, spec.query, prefiltered, cf_by_pid
+            )
+            return bm25, trgm, soft_scope, q_terms, num_scores, num_contradictions
+
+        (
+            bm25_scores,
+            trgm_scores,
+            soft_scope_scores,
+            query_terms,
+            numeric_cf_scores,
+            numeric_contradictions,
+        ) = await asyncio.to_thread(_compute_stage1_lexical)
         lex_ms = (time.perf_counter() - t_lex0) * 1000.0
         neural_query = self._neural_query_text(spec.query, normalized, expanded)
         dense_sims: dict[str, float] = {}
