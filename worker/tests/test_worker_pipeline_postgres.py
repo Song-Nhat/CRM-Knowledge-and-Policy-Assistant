@@ -9,7 +9,12 @@ from uuid import uuid4
 
 import pytest
 from sqlalchemy import func, select, text
-from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
+from sqlalchemy.ext.asyncio import (
+    AsyncConnection,
+    AsyncSession,
+    async_sessionmaker,
+    create_async_engine,
+)
 
 from src.config import settings
 from src.modules.knowledge.ingestion.models import (
@@ -62,6 +67,30 @@ def _passage_payload(suffix: str, document_id: str) -> dict[str, str | None]:
         "has_essential_attachments": "true",
         "record_action": "upsert",
     }
+
+
+async def _delete_synthetic_policies_for_document(
+    connection: AsyncConnection,
+    document_id: str,
+) -> None:
+    """Remove Spec 032 M-07 synthesized policies/versions before deleting documents."""
+    policy_id = f"POL-DOC:{document_id}"
+    await connection.execute(
+        text(
+            """
+            DELETE FROM policy_versions
+            WHERE document_version_id IN (
+                SELECT id FROM document_versions WHERE document_id = :document_id
+            )
+               OR policy_id = :policy_id
+            """
+        ),
+        {"document_id": document_id, "policy_id": policy_id},
+    )
+    await connection.execute(
+        text("DELETE FROM policies WHERE id = :policy_id"),
+        {"policy_id": policy_id},
+    )
 
 
 async def _next_batch_timestamp(session: AsyncSession, source_type: str = "passages") -> datetime:
@@ -209,6 +238,7 @@ async def test_worker_import_processes_500_row_batch_with_quarantine_within_30_m
                 text("DELETE FROM import_batches WHERE id = :batch_id"),
                 {"batch_id": batch_id},
             )
+            await _delete_synthetic_policies_for_document(connection, document_id)
             await connection.execute(
                 text("DELETE FROM documents WHERE id = :document_id"),
                 {"document_id": document_id},
@@ -395,6 +425,7 @@ async def test_worker_indexes_96_vectors_and_removes_embeddings_for_withdrawn_so
                 text("DELETE FROM passages WHERE document_version_id = :version_id"),
                 {"version_id": version_id},
             )
+            await _delete_synthetic_policies_for_document(connection, document_id)
             await connection.execute(
                 text("DELETE FROM document_versions WHERE id = :version_id"),
                 {"version_id": version_id},

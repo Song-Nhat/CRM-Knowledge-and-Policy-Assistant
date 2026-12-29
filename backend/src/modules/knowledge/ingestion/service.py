@@ -1616,6 +1616,7 @@ class IngestionService:
                         resolved_document_version_id=resolved_version_id,
                         resolved_policy_version_id=resolved_policy_version_id,
                         existing_documents=existing_documents,
+                        existing_doc_versions=existing_doc_versions,
                         existing_policies=existing_policies,
                         existing_policy_versions=existing_policy_versions,
                         policy_authority_by_family=policy_authority_by_family,
@@ -1997,6 +1998,11 @@ class IngestionService:
 
         real_pv = existing_policy_versions.get(real_pv_id)
         for synth_pv in synths:
+            if (
+                synth_pv.status == PolicyLifecycleStatus.WITHDRAWN.value
+                and real_pv is not None
+            ):
+                real_pv.status = PolicyLifecycleStatus.WITHDRAWN.value
             synth_pv_id = synth_pv.id
             synth_policy_id = synth_pv.policy_id
             if (
@@ -2492,6 +2498,22 @@ class IngestionService:
                 existing_doc.source_ref = source_ref
                 if row.get("owner"):
                     existing_doc.owner = row.get("owner") or existing_doc.owner
+        existing_dv = (
+            existing_doc_versions.get(doc_ver_pk)
+            if existing_doc_versions is not None
+            else None
+        )
+        is_locked_withdrawn = (
+            existing_dv is not None
+            and existing_dv.status == PolicyLifecycleStatus.WITHDRAWN.value
+        ) or (
+            current is not None
+            and current.status == PolicyLifecycleStatus.WITHDRAWN.value
+        )
+        effective_status = (
+            PolicyLifecycleStatus.WITHDRAWN.value if is_locked_withdrawn else status
+        )
+
         if doc_ver_pk not in seen_doc_versions:
             doc_version = DocumentVersion(
                 id=doc_ver_pk,
@@ -2501,28 +2523,42 @@ class IngestionService:
                 published_at=published_at,
                 effective_from=effective_from,
                 effective_to=effective_to,
-                status=status,
+                status=effective_status,
                 supersedes_version_id=supersedes_version_id,
             )
             db.add(doc_version)
             if existing_doc_versions is not None:
                 existing_doc_versions[doc_ver_pk] = doc_version
             seen_doc_versions.add(doc_ver_pk)
-        elif existing_doc_versions is not None and doc_ver_pk in existing_doc_versions:
-            existing_dv = existing_doc_versions[doc_ver_pk]
-            if supersedes_version_id is not None and existing_dv.supersedes_version_id is None:
-                existing_dv.supersedes_version_id = supersedes_version_id
-            if published_at is not None and existing_dv.published_at is None:
-                existing_dv.published_at = published_at
-            if row.get("approver") and not existing_dv.approver:
-                existing_dv.approver = row.get("approver")
+        elif existing_dv is not None:
             if existing_dv.status != PolicyLifecycleStatus.WITHDRAWN.value:
+                if supersedes_version_id is not None and existing_dv.supersedes_version_id is None:
+                    existing_dv.supersedes_version_id = supersedes_version_id
+                if published_at is not None and existing_dv.published_at is None:
+                    existing_dv.published_at = published_at
+                if row.get("approver") and not existing_dv.approver:
+                    existing_dv.approver = row.get("approver")
                 existing_dv.status = status
                 existing_dv.effective_from = effective_from
                 existing_dv.effective_to = effective_to
                 existing_dv.recorded_at = recorded_at
 
-        if status == PolicyLifecycleStatus.WITHDRAWN.value:
+        if is_locked_withdrawn and current is not None:
+            current.status = PolicyLifecycleStatus.WITHDRAWN.value
+            if current.withdrawn_at is None:
+                current.withdrawn_at = effective_to or recorded_at or batch_timestamp
+            if not (current.withdrawn_by or "").strip():
+                raw_withdrawn_by = (
+                    row.get("approver") or row.get("owner") or submitted_by or "csv_import"
+                ).strip()
+                current.withdrawn_by = (raw_withdrawn_by or "csv_import")[:64]
+            if not (current.withdrawal_reason or "").strip():
+                current.withdrawal_reason = (
+                    f"Imported with withdrawn lifecycle status in batch {batch_id}."
+                )
+            return current
+
+        if effective_status == PolicyLifecycleStatus.WITHDRAWN.value:
             withdrawn_at: datetime | None = (
                 current.withdrawn_at
                 if current is not None and current.withdrawn_at is not None
@@ -2557,7 +2593,7 @@ class IngestionService:
             language=row.get("language") or "vi",
             scope=row.get("scope") or "",
             audience=row.get("audience") or "",
-            status=status,
+            status=effective_status,
             has_essential_attachments=(row.get("has_essential_attachments") or "").lower()
             == "true",
             is_tombstoned=False,
@@ -2595,6 +2631,7 @@ class IngestionService:
         resolved_document_version_id: str,
         resolved_policy_version_id: str | None = None,
         existing_documents: dict[str, Document] | None = None,
+        existing_doc_versions: dict[str, DocumentVersion] | None = None,
         existing_policies: dict[str, Policy] | None = None,
         existing_policy_versions: dict[str, PolicyVersion] | None = None,
         policy_authority_by_family: dict[str, str] | None = None,
@@ -2654,6 +2691,38 @@ class IngestionService:
             ):
                 existing_doc.policy_family = policy_family
 
+        existing_dv = (
+            existing_doc_versions.get(doc_ver_pk)
+            if existing_doc_versions is not None
+            else None
+        ) or (
+            known_document_versions.get(doc_ver_pk)
+            if known_document_versions is not None
+            else None
+        )
+        existing_pv_for_guard = (
+            existing_policy_versions.get(policy_version_id)
+            if existing_policy_versions is not None
+            else None
+        )
+        is_locked_withdrawn = (
+            (
+                existing_pv_for_guard is not None
+                and existing_pv_for_guard.status == PolicyLifecycleStatus.WITHDRAWN.value
+            )
+            or (
+                existing_dv is not None
+                and existing_dv.status == PolicyLifecycleStatus.WITHDRAWN.value
+            )
+            or (
+                current is not None
+                and current.status == PolicyLifecycleStatus.WITHDRAWN.value
+            )
+        )
+        effective_status = (
+            PolicyLifecycleStatus.WITHDRAWN.value if is_locked_withdrawn else status
+        )
+
         if doc_ver_pk not in seen_doc_versions:
             doc_version = DocumentVersion(
                 id=doc_ver_pk,
@@ -2663,12 +2732,14 @@ class IngestionService:
                 published_at=None,
                 effective_from=effective_from,
                 effective_to=effective_to,
-                status=status,
+                status=effective_status,
                 supersedes_version_id=None,
             )
             db.add(doc_version)
             if hasattr(db, "flush"):
                 await db.flush()
+            if existing_doc_versions is not None:
+                existing_doc_versions[doc_ver_pk] = doc_version
             if known_document_versions is not None:
                 known_document_versions[doc_ver_pk] = doc_version
             seen_doc_versions.add(doc_ver_pk)
@@ -2705,7 +2776,7 @@ class IngestionService:
                 document_version_id=doc_ver_pk,
                 scope=_merge_passage_scopes_bounded([scope], max_length=500),
                 audience=audience,
-                status=status,
+                status=effective_status,
                 effective_from=effective_from,
                 effective_to=effective_to,
                 recorded_at=recorded_at,
@@ -2723,23 +2794,25 @@ class IngestionService:
             and policy_version_id in existing_policy_versions
         ):
             existing_pv = existing_policy_versions[policy_version_id]
-            existing_pv.scope = _merge_passage_scopes_bounded(
-                [existing_pv.scope, scope], max_length=500
-            )
-            existing_roles = [
-                r.strip() for r in (existing_pv.audience or "").split(",") if r.strip()
-            ]
-            for role in (audience or "").split(","):
-                cleaned_role = role.strip()
-                if cleaned_role and cleaned_role not in existing_roles:
-                    existing_roles.append(cleaned_role)
-            if existing_roles:
-                existing_pv.audience = ",".join(existing_roles)[:255]
-            existing_pv.status = status
-            existing_pv.effective_from = effective_from
-            existing_pv.effective_to = effective_to
-            existing_pv.owner = owner
-            existing_pv.approver = approver
+            if existing_pv.status != PolicyLifecycleStatus.WITHDRAWN.value:
+                existing_pv.scope = _merge_passage_scopes_bounded(
+                    [existing_pv.scope, scope], max_length=500
+                )
+                existing_roles = [
+                    r.strip() for r in (existing_pv.audience or "").split(",") if r.strip()
+                ]
+                for role in (audience or "").split(","):
+                    cleaned_role = role.strip()
+                    if cleaned_role and cleaned_role not in existing_roles:
+                        existing_roles.append(cleaned_role)
+                if existing_roles:
+                    existing_pv.audience = ",".join(existing_roles)[:255]
+                if not is_locked_withdrawn:
+                    existing_pv.status = status
+                    existing_pv.effective_from = effective_from
+                    existing_pv.effective_to = effective_to
+                existing_pv.owner = owner
+                existing_pv.approver = approver
 
         if existing_policy_versions is not None and not policy_version_id.startswith("PV-DOC:"):
             await self._deduplicate_synthetic_policy_versions(
@@ -2753,7 +2826,20 @@ class IngestionService:
                 seen_policies=seen_policies,
             )
 
-        if status == PolicyLifecycleStatus.WITHDRAWN.value:
+        if is_locked_withdrawn and current is not None:
+            current.status = PolicyLifecycleStatus.WITHDRAWN.value
+            if current.withdrawn_at is None:
+                current.withdrawn_at = effective_to or recorded_at or batch_timestamp
+            if not (current.withdrawn_by or "").strip():
+                raw_withdrawn_by = (approver or owner or submitted_by or "csv_import").strip()
+                current.withdrawn_by = (raw_withdrawn_by or "csv_import")[:64]
+            if not (current.withdrawal_reason or "").strip():
+                current.withdrawal_reason = (
+                    f"Imported with withdrawn lifecycle status in batch {batch_id}."
+                )
+            return current
+
+        if effective_status == PolicyLifecycleStatus.WITHDRAWN.value:
             withdrawn_at: datetime | None = (
                 current.withdrawn_at
                 if current is not None and current.withdrawn_at is not None
@@ -2792,7 +2878,7 @@ class IngestionService:
             source_clause=source_clause,
             scope=scope,
             audience=audience,
-            status=status,
+            status=effective_status,
             is_tombstoned=False,
             tombstoned_at=None,
             tombstone_batch_id=None,

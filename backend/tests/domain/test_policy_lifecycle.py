@@ -1,10 +1,13 @@
 """KNW 03 lifecycle transition and VN scheduled-activation boundary tests."""
 
+import csv
+import hashlib
+import io
 import threading
 from collections import OrderedDict
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from typing import Any
 from zoneinfo import ZoneInfo
@@ -22,12 +25,30 @@ from src.ai_gateway.local_onnx import LocalOnnxEmbedder
 from src.db import Base, get_db
 from src.main import app
 from src.modules.answer.models import AnswerCitationRecord, AnswerPackageRecord
+from src.modules.knowledge.ingestion.models import (
+    ImportBatch,
+    ImportManifest,
+    ImportRecord,
+    QuarantineRow,
+)
+from src.modules.knowledge.ingestion.service import (
+    CRITICAL_FIELDS_CSV_COLUMNS,
+    MANIFEST_CSV_COLUMNS,
+    PASSAGES_CSV_COLUMNS,
+    IngestionService,
+)
 from src.modules.knowledge.models import ChangeImpactReport, Document, DocumentVersion, Passage
 from src.modules.policy.admin.models import ALLOWED_LIFECYCLE_TRANSITIONS, KNW03_LIFECYCLE_STATUSES
 from src.modules.policy.admin.service import AdminService
 from src.modules.policy.models import CriticalField, Policy, PolicyLifecycleEvent, PolicyVersion
 from src.shared.auth import DEV_ROLE_USERS_DIRECTORY, AuthenticatedUser, create_access_token
-from src.shared.enums import AuthorityTier, PolicyFamily, PolicyLifecycleStatus, UserRole
+from src.shared.enums import (
+    AuthorityTier,
+    BatchType,
+    PolicyFamily,
+    PolicyLifecycleStatus,
+    UserRole,
+)
 from src.shared.exceptions import AccessDenied, SourceConflict
 
 VN_TZ = ZoneInfo("Asia/Ho_Chi_Minh")
@@ -568,17 +589,24 @@ class _SQLiteLifecycleAsyncSession(AsyncSession):
         with self._sync_session.begin_nested():
             yield self
 
-    async def execute(self, statement: Any, *args: Any, **kwargs: Any) -> Any:  # type: ignore[override]
+    async def execute(  # type: ignore[override]
+        self, statement: Any, *args: Any, **kwargs: Any
+    ) -> Any:
         _ = args, kwargs
         return self._sync_session.execute(statement)
 
-    async def get(self, entity: Any, ident: Any, *args: Any, **kwargs: Any) -> Any:  # type: ignore[override]
+    async def get(  # type: ignore[override]
+        self, entity: Any, ident: Any, *args: Any, **kwargs: Any
+    ) -> Any:
         _ = args, kwargs
         return self._sync_session.get(entity, ident)
 
     def add(self, instance: object, _warn: bool = True) -> None:  # type: ignore[override]
         _ = _warn
         self._sync_session.add(instance)
+
+    def add_all(self, instances: Any) -> None:  # type: ignore[override]
+        self._sync_session.add_all(instances)
 
     async def flush(self, objects: Any | None = None) -> None:  # type: ignore[override]
         _ = objects
@@ -1316,4 +1344,268 @@ async def test_m06_admin_withdraw_and_transition_withdrawn_evict_onnx_and_report
         )
         assert len(telemetry_log) == 2
         assert {pid for pid, _ in embedder._passage_cache} == {"PAS-KEEP-1"}
+    engine.dispose()
+
+
+def _serialize_csv_bytes(headers: tuple[str, ...], rows: list[dict[str, str]]) -> bytes:
+    buf = io.StringIO(newline="")
+    writer = csv.DictWriter(buf, fieldnames=headers, lineterminator="\n")
+    writer.writeheader()
+    writer.writerows(rows)
+    return buf.getvalue().encode("utf-8")
+
+
+def _build_manifest_bytes(rows: list[dict[str, str]], source_type: str) -> bytes:
+    record_type = "passage" if source_type == "passages" else "critical_field"
+    fields = (
+        (
+            "passage_id",
+            "document_id",
+            "document_version_id",
+            "clause_ref",
+            "content",
+            "scope",
+            "status",
+        )
+        if source_type == "passages"
+        else (
+            "field_id",
+            "policy_id",
+            "policy_version_id",
+            "field_type",
+            "operator",
+            "value",
+            "unit",
+            "currency",
+            "approval_role",
+            "status",
+        )
+    )
+    manifest_rows = []
+    for row in rows:
+        canonical = "|".join(row.get(k, "") for k in fields)
+        manifest_rows.append(
+            {
+                "record_type": record_type,
+                "record_id": row[fields[0]],
+                "sha256_checksum": hashlib.sha256(canonical.encode("utf-8")).hexdigest(),
+                **{
+                    col: ""
+                    for col in MANIFEST_CSV_COLUMNS
+                    if col not in {"record_type", "record_id", "sha256_checksum"}
+                },
+            }
+        )
+    return _serialize_csv_bytes(MANIFEST_CSV_COLUMNS, manifest_rows)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reimport_mode", [BatchType.FULL_SNAPSHOT, BatchType.DELTA])
+async def test_m03_csv_reimport_does_not_resurrect_live_withdrawn_policy(
+    reimport_mode: BatchType,
+) -> None:
+    """M-03: CSV re-import with status=effective must not resurrect live-WITHDRAWN records."""
+    engine = create_engine(
+        "sqlite+pysqlite:///:memory:",
+        connect_args={"check_same_thread": False},
+        poolclass=StaticPool,
+    )
+    tables = [
+        ImportBatch.__table__,
+        ImportManifest.__table__,
+        ImportRecord.__table__,
+        QuarantineRow.__table__,
+        Document.__table__,
+        DocumentVersion.__table__,
+        Policy.__table__,
+        PolicyVersion.__table__,
+        Passage.__table__,
+        CriticalField.__table__,
+        PolicyLifecycleEvent.__table__,
+        ChangeImpactReport.__table__,
+        AnswerPackageRecord.__table__,
+        AnswerCitationRecord.__table__,
+    ]
+    Base.metadata.create_all(engine, tables=tables)
+
+    passage_row = {
+        "passage_id": "PAS-M03-01",
+        "document_id": "DOC-M03",
+        "document_version_id": "VER-001",
+        "title": "Chính sách chiết khấu M03",
+        "content": "Mức chiết khấu tối đa 5% cho đơn hàng tiêu chuẩn.",
+        "source_ref": "docs/pol_m03.md",
+        "page_number": "1",
+        "clause_ref": "Điều 1",
+        "language": "vi",
+        "owner": "owner-01",
+        "approver": "approver-01",
+        "recorded_at": "2026-11-01T00:00:00+07:00",
+        "published_at": "2026-11-01T00:00:00+07:00",
+        "effective_from": "2026-11-01T00:00:00+07:00",
+        "effective_to": "",
+        "scope": (
+            "company:SN;branch:all;role:sales;"
+            "customer_group:b2b;product:all;transaction_scope:standard"
+        ),
+        "audience": "reader,steward",
+        "status": "effective",
+        "supersedes": "",
+        "has_essential_attachments": "true",
+        "record_action": "upsert",
+    }
+    cf_row = {
+        "field_id": "CF-M03-01",
+        "policy_id": "POL-M03",
+        "policy_version_id": "PV-M03-01",
+        "document_version_id": "DOC-M03:VER-001",
+        "field_name": "Chiết khấu tối đa",
+        "field_type": "number",
+        "operator": "<=",
+        "value": "5",
+        "unit": "%",
+        "currency": "",
+        "approval_role": "policy_owner",
+        "time_limit": "",
+        "exception_condition": "",
+        "required_documents": "",
+        "effective_from": "2026-11-01T00:00:00+07:00",
+        "effective_to": "",
+        "scope": (
+            "company:SN;branch:all;role:sales;"
+            "customer_group:b2b;product:all;transaction_scope:standard"
+        ),
+        "audience": "reader,steward",
+        "source_clause": "Điều 1",
+        "owner": "owner-01",
+        "approver": "approver-01",
+        "status": "effective",
+        "record_action": "upsert",
+    }
+
+    ingestion = IngestionService()
+    admin_svc = AdminService()
+    t0 = datetime(2026, 11, 20, 9, 0, tzinfo=UTC)
+    t1 = datetime(2026, 11, 25, 9, 0, tzinfo=UTC)
+
+    with Session(engine) as session:
+        db = _SQLiteLifecycleAsyncSession(session)
+
+        init_pass_res = await ingestion.import_csv_bytes(
+            db,
+            _serialize_csv_bytes(PASSAGES_CSV_COLUMNS, [passage_row]),
+            source_type="passages",
+            batch_type=BatchType.FULL_SNAPSHOT,
+            expected_rows=1,
+            manifest_bytes=_build_manifest_bytes([passage_row], "passages"),
+            idempotency_key=f"m03-init-pass-{reimport_mode.value}",
+            submitted_by="steward-01",
+            batch_timestamp=t0,
+        )
+        assert init_pass_res.accepted_rows == 1 and init_pass_res.quarantined_rows == 0
+        init_cf_res = await ingestion.import_csv_bytes(
+            db,
+            _serialize_csv_bytes(CRITICAL_FIELDS_CSV_COLUMNS, [cf_row]),
+            source_type="critical_fields",
+            batch_type=BatchType.FULL_SNAPSHOT,
+            expected_rows=1,
+            manifest_bytes=_build_manifest_bytes([cf_row], "critical_fields"),
+            idempotency_key=f"m03-init-cf-{reimport_mode.value}",
+            submitted_by="steward-01",
+            batch_timestamp=t0,
+        )
+        assert init_cf_res.accepted_rows == 1 and init_cf_res.quarantined_rows == 0
+
+        # Live emergency withdrawal sets WITHDRAWN + withdrawal metadata on all 4 entities.
+        withdraw_reason = "Emergency live withdrawal M-03"
+        await admin_svc.withdraw_policy_immediately(
+            db,
+            _policy_owner(),
+            "PV-M03-01",
+            withdraw_reason,
+            cache_purger=_FakeCachePurger(),
+        )
+
+        session.expire_all()
+        pv_before = session.get(PolicyVersion, "PV-M03-01")
+        pas_before = session.get(Passage, "PAS-M03-01")
+        cf_before = session.get(CriticalField, "CF-M03-01")
+        assert pv_before is not None and pas_before is not None and cf_before is not None
+        orig_pv_eff_from = pv_before.effective_from
+        orig_pv_eff_to = pv_before.effective_to
+        orig_pas_withdrawn_at = pas_before.withdrawn_at
+        orig_cf_withdrawn_at = cf_before.withdrawn_at
+        assert orig_pas_withdrawn_at is not None and orig_cf_withdrawn_at is not None
+
+        # Re-import CSV claiming status=effective with newer batch_timestamp & mutated fields.
+        resurrect_passage = {
+            **passage_row,
+            "title": "Tampered title",
+            "content": "Tampered content 99%",
+            "audience": "reader,steward,administrator",
+            "effective_from": "2026-11-24T00:00:00+07:00",
+            "status": "effective",
+        }
+        resurrect_cf = {
+            **cf_row,
+            "value": "99",
+            "owner": "tampered-owner",
+            "audience": "reader,steward,administrator",
+            "effective_from": "2026-11-24T00:00:00+07:00",
+            "effective_to": "2027-12-31T23:59:59+07:00",
+            "status": "effective",
+        }
+        reimport_pass_res = await ingestion.import_csv_bytes(
+            db,
+            _serialize_csv_bytes(PASSAGES_CSV_COLUMNS, [resurrect_passage]),
+            source_type="passages",
+            batch_type=reimport_mode,
+            expected_rows=1,
+            manifest_bytes=_build_manifest_bytes([resurrect_passage], "passages"),
+            idempotency_key=f"m03-reimport-pass-{reimport_mode.value}",
+            submitted_by="steward-02",
+            batch_timestamp=t1,
+        )
+        assert reimport_pass_res.accepted_rows == 1 and reimport_pass_res.quarantined_rows == 0
+        reimport_cf_res = await ingestion.import_csv_bytes(
+            db,
+            _serialize_csv_bytes(CRITICAL_FIELDS_CSV_COLUMNS, [resurrect_cf]),
+            source_type="critical_fields",
+            batch_type=reimport_mode,
+            expected_rows=1,
+            manifest_bytes=_build_manifest_bytes([resurrect_cf], "critical_fields"),
+            idempotency_key=f"m03-reimport-cf-{reimport_mode.value}",
+            submitted_by="steward-02",
+            batch_timestamp=t1,
+        )
+        assert reimport_cf_res.accepted_rows == 1 and reimport_cf_res.quarantined_rows == 0
+
+        session.expire_all()
+        dv_after = session.get(DocumentVersion, "DOC-M03:VER-001")
+        pv_after = session.get(PolicyVersion, "PV-M03-01")
+        pas_after = session.get(Passage, "PAS-M03-01")
+        cf_after = session.get(CriticalField, "CF-M03-01")
+        assert dv_after is not None and dv_after.status == PolicyLifecycleStatus.WITHDRAWN.value
+        assert pv_after is not None and pv_after.status == PolicyLifecycleStatus.WITHDRAWN.value
+        assert pv_after.effective_from == orig_pv_eff_from
+        assert pv_after.effective_to == orig_pv_eff_to
+        assert pv_after.owner == "owner-01"
+        assert pv_after.audience == "reader,steward"
+
+        assert pas_after is not None
+        assert pas_after.status == PolicyLifecycleStatus.WITHDRAWN.value
+        assert pas_after.title == passage_row["title"]
+        assert pas_after.content == passage_row["content"]
+        assert pas_after.audience == passage_row["audience"]
+        assert pas_after.withdrawn_at == orig_pas_withdrawn_at
+        assert pas_after.withdrawn_by == _policy_owner().user_id
+        assert pas_after.withdrawal_reason == withdraw_reason
+
+        assert cf_after is not None
+        assert cf_after.status == PolicyLifecycleStatus.WITHDRAWN.value
+        assert cf_after.value == cf_row["value"]
+        assert cf_after.audience == cf_row["audience"]
+        assert cf_after.withdrawn_at == orig_cf_withdrawn_at
+        assert cf_after.withdrawn_by == _policy_owner().user_id
+        assert cf_after.withdrawal_reason == withdraw_reason
     engine.dispose()

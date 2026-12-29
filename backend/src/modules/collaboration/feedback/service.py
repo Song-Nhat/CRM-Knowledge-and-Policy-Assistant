@@ -17,11 +17,15 @@ from src.modules.collaboration.feedback.schemas import (
     UnansweredTopicCount,
 )
 from src.shared.auth import AuthenticatedUser
-from src.shared.enums import FeedbackReason, PolicyLifecycleStatus
+from src.shared.enums import FeedbackReason, PolicyLifecycleStatus, UserRole
 from src.shared.pii_guard import scan_query_for_pii
 from src.shared.text_utils import normalize_text_nfc
 
 _ANONYMOUS_TOPIC_MIN_COUNT = 5
+_PRIVILEGED_REPORTER_VIEW_ROLES = frozenset(
+    {UserRole.ADMINISTRATOR, UserRole.PRIVACY_SECURITY_OWNER}
+)
+_REDACTED_IDENTIFIER = "[REDACTED]"
 
 
 class FeedbackService:
@@ -60,16 +64,24 @@ class FeedbackService:
         await db.refresh(item)
         return self._to_schema(item)
 
+    @staticmethod
+    def _can_view_reporter_identity(viewer: AuthenticatedUser | None) -> bool:
+        return viewer is not None and bool(viewer.roles & _PRIVILEGED_REPORTER_VIEW_ROLES)
+
     async def list_candidates(
-        self, db: AsyncSession, reason_filter: FeedbackReason | None = None
+        self,
+        db: AsyncSession,
+        reason_filter: FeedbackReason | None = None,
+        viewer: AuthenticatedUser | None = None,
     ) -> list[FeedbackCandidateResponse]:
-        """List governed feedback candidates for steward & policy owner triage."""
+        """List governed feedback candidates; redact reporter/task IDs for non-privileged roles."""
         stmt = select(FeedbackCandidate)
         if reason_filter is not None:
             stmt = stmt.where(FeedbackCandidate.reason == reason_filter.value)
         stmt = stmt.order_by(FeedbackCandidate.created_at.desc())
         rows = (await db.execute(stmt)).scalars().all()
-        return [self._to_schema(r) for r in rows]
+        redact_identity = not self._can_view_reporter_identity(viewer)
+        return [self._to_schema(r, redact_identity=redact_identity) for r in rows]
 
     async def unanswered_topic_counts(
         self, db: AsyncSession
@@ -106,9 +118,12 @@ class FeedbackService:
         self,
         db: AsyncSession,
         reason_filter: FeedbackReason | None = None,
+        viewer: AuthenticatedUser | None = None,
     ) -> CurationExportResponse:
         """Build a PII-redacted manual Steward curation export (KNW 06: auto_applied=False)."""
-        candidates = await self.list_candidates(db, reason_filter=reason_filter)
+        candidates = await self.list_candidates(
+            db, reason_filter=reason_filter, viewer=viewer
+        )
         sanitized_candidates = [
             item.model_copy(
                 update={
@@ -137,12 +152,18 @@ class FeedbackService:
             unanswered_topics=topics,
         )
 
-    def _to_schema(self, row: FeedbackCandidate) -> FeedbackCandidateResponse:
+    def _to_schema(
+        self, row: FeedbackCandidate, *, redact_identity: bool = False
+    ) -> FeedbackCandidateResponse:
         return FeedbackCandidateResponse(
             id=row.id,
-            task_id=row.task_id,
-            answer_package_id=row.answer_package_id,
-            reporter_id=row.reporter_id,
+            task_id=_REDACTED_IDENTIFIER if redact_identity else row.task_id,
+            answer_package_id=(
+                _REDACTED_IDENTIFIER
+                if redact_identity and row.answer_package_id is not None
+                else row.answer_package_id
+            ),
+            reporter_id=_REDACTED_IDENTIFIER if redact_identity else row.reporter_id,
             reason=FeedbackReason(row.reason),
             unanswered_topic=row.unanswered_topic,
             comment=row.comment,

@@ -33,12 +33,16 @@ async def list_feedback_candidates(
     reason: FeedbackReason | None = Query(default=None),
     db: AsyncSession = Depends(get_db),
     current_user: AuthenticatedUser = Depends(
-        require_roles(UserRole.STEWARD, UserRole.POLICY_OWNER, UserRole.ADMINISTRATOR)
+        require_roles(
+            UserRole.STEWARD,
+            UserRole.POLICY_OWNER,
+            UserRole.ADMINISTRATOR,
+            UserRole.PRIVACY_SECURITY_OWNER,
+        )
     ),
 ) -> list[FeedbackCandidateResponse]:
     """List feedback candidates awaiting steward curation."""
-    _ = current_user
-    return await service.list_candidates(db, reason_filter=reason)
+    return await service.list_candidates(db, reason_filter=reason, viewer=current_user)
 
 
 @router.get("/unanswered-topics", response_model=list[UnansweredTopicCount])
@@ -58,9 +62,13 @@ async def export_curation_review_queue(
     reason: FeedbackReason | None = Query(default=None),
     db: AsyncSession = Depends(get_db),
     current_user: AuthenticatedUser = Depends(
-        require_roles(UserRole.STEWARD, UserRole.POLICY_OWNER, UserRole.ADMINISTRATOR)
+        require_roles(
+            UserRole.STEWARD,
+            UserRole.POLICY_OWNER,
+            UserRole.ADMINISTRATOR,
+            UserRole.PRIVACY_SECURITY_OWNER,
+        )
     ),
 ) -> CurationExportResponse:
     """Export PII-redacted feedback candidates & k>=5 unanswered topics for manual curation."""
-    _ = current_user
-    return await service.build_curation_export(db, reason_filter=reason)
+    return await service.build_curation_export(db, reason_filter=reason, viewer=current_user)

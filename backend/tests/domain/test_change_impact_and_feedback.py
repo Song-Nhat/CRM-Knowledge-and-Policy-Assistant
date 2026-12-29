@@ -3,15 +3,19 @@
 import threading
 import unicodedata
 from collections import OrderedDict
+from collections.abc import AsyncIterator
 from datetime import UTC, date, datetime, timedelta
 
 import pytest
+from httpx import ASGITransport, AsyncClient
 from sqlalchemy import create_engine, select
 from sqlalchemy.orm import Session
+from sqlalchemy.pool import StaticPool
 
 import src.ai_gateway.local_onnx as local_onnx_module
 from src.ai_gateway.local_onnx import LocalOnnxEmbedder
-from src.db import Base
+from src.db import Base, get_db
+from src.main import app
 from src.modules.answer.models import AnswerCitationRecord, AnswerPackageRecord
 from src.modules.answer.schemas import AnswerCitation, AnswerPackage
 from src.modules.answer.service import AnswerOrchestratorService
@@ -22,7 +26,7 @@ from src.modules.knowledge.change_impact import ChangeImpactService
 from src.modules.knowledge.models import ChangeImpactReport, Document, DocumentVersion, Passage
 from src.modules.policy.admin.service import AdminService
 from src.modules.policy.models import CriticalField, Policy, PolicyLifecycleEvent, PolicyVersion
-from src.shared.auth import AuthenticatedUser
+from src.shared.auth import DEV_ROLE_USERS_DIRECTORY, AuthenticatedUser, create_access_token
 from src.shared.enums import AnswerStatus, FeedbackReason, PolicyLifecycleStatus, UserRole
 from src.shared.exceptions import AccessDenied
 
@@ -647,5 +651,109 @@ async def test_m06_withdrawal_marks_stale_records_impact_and_evicts_loaded_onnx_
         assert {pid for pid, _ in loaded_embedder._passage_cache} == {"PAS-M06-KEEP"}
         assert loaded_embedder._cache_epoch == 1
     finally:
+        session.close()
+        engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_m02_feedback_endpoints_redact_reporter_and_task_id_by_role() -> None:
+    """M-02: /candidates & /curation-export redact reporter_id/task_id for STEWARD/POLICY_OWNER."""
+    engine = create_engine(
+        "sqlite+pysqlite:///:memory:",
+        connect_args={"check_same_thread": False},
+        poolclass=StaticPool,
+    )
+    Base.metadata.create_all(engine, tables=[FeedbackCandidate.__table__])
+    session = Session(engine)
+    adapter = _SessionAdapter(session)
+
+    async def _override_get_db() -> AsyncIterator[_SessionAdapter]:
+        yield adapter
+
+    def _auth_headers(role: UserRole) -> dict[str, str]:
+        token = create_access_token(DEV_ROLE_USERS_DIRECTORY[role.value])
+        return {"Authorization": f"Bearer {token}"}
+
+    previous_override = app.dependency_overrides.get(get_db)
+    app.dependency_overrides[get_db] = _override_get_db
+    try:
+        transport = ASGITransport(app=app)
+        async with AsyncClient(transport=transport, base_url="http://test") as client:
+            reader_user = DEV_ROLE_USERS_DIRECTORY[UserRole.READER.value]
+            post_resp = await client.post(
+                "/api/v1/feedback",
+                headers=_auth_headers(UserRole.READER),
+                json={
+                    "task_id": "TASK-M02-SECRET",
+                    "answer_package_id": "ANS-M02-01",
+                    "reason": FeedbackReason.MISSING_SOURCE.value,
+                    "unanswered_topic": "Chính sách hoàn cọc đặc biệt",
+                    "comment": "Cần bổ sung hướng dẫn hoàn cọc.",
+                },
+            )
+            assert post_resp.status_code == 201
+            created = post_resp.json()
+            assert created["reporter_id"] == reader_user.user_id
+            assert created["task_id"] == "TASK-M02-SECRET"
+            assert created["answer_package_id"] == "ANS-M02-01"
+
+            for redacted_role in (UserRole.STEWARD, UserRole.POLICY_OWNER):
+                cand_resp = await client.get(
+                    "/api/v1/feedback/candidates",
+                    headers=_auth_headers(redacted_role),
+                )
+                assert cand_resp.status_code == 200
+                candidates = cand_resp.json()
+                assert len(candidates) == 1
+                assert candidates[0]["reporter_id"] == "[REDACTED]"
+                assert candidates[0]["task_id"] == "[REDACTED]"
+                assert candidates[0]["answer_package_id"] == "[REDACTED]"
+
+                export_resp = await client.get(
+                    "/api/v1/feedback/curation-export",
+                    headers=_auth_headers(redacted_role),
+                )
+                assert export_resp.status_code == 200
+                export_body = export_resp.json()
+                assert len(export_body["candidates"]) == 1
+                assert export_body["candidates"][0]["reporter_id"] == "[REDACTED]"
+                assert export_body["candidates"][0]["task_id"] == "[REDACTED]"
+                assert export_body["candidates"][0]["answer_package_id"] == "[REDACTED]"
+
+            for privileged_role in (UserRole.ADMINISTRATOR, UserRole.PRIVACY_SECURITY_OWNER):
+                cand_resp = await client.get(
+                    "/api/v1/feedback/candidates",
+                    headers=_auth_headers(privileged_role),
+                )
+                assert cand_resp.status_code == 200
+                candidates = cand_resp.json()
+                assert len(candidates) == 1
+                assert candidates[0]["reporter_id"] == reader_user.user_id
+                assert candidates[0]["task_id"] == "TASK-M02-SECRET"
+                assert candidates[0]["answer_package_id"] == "ANS-M02-01"
+
+                export_resp = await client.get(
+                    "/api/v1/feedback/curation-export",
+                    headers=_auth_headers(privileged_role),
+                )
+                assert export_resp.status_code == 200
+                export_body = export_resp.json()
+                assert len(export_body["candidates"]) == 1
+                assert export_body["candidates"][0]["reporter_id"] == reader_user.user_id
+                assert export_body["candidates"][0]["task_id"] == "TASK-M02-SECRET"
+                assert export_body["candidates"][0]["answer_package_id"] == "ANS-M02-01"
+
+        # Fail-closed default when service is invoked without an explicit viewer.
+        service = FeedbackService()
+        direct_candidates = await service.list_candidates(adapter)  # type: ignore[arg-type]
+        assert len(direct_candidates) == 1
+        assert direct_candidates[0].reporter_id == "[REDACTED]"
+        assert direct_candidates[0].task_id == "[REDACTED]"
+        assert direct_candidates[0].answer_package_id == "[REDACTED]"
+    finally:
+        if previous_override is None:
+            app.dependency_overrides.pop(get_db, None)
+        else:
+            app.dependency_overrides[get_db] = previous_override
         session.close()
         engine.dispose()

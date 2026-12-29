@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import ast
 import json
 import os
 import re
 import shutil
 import subprocess
+import textwrap
 from pathlib import Path
 from typing import Any
 
@@ -19,6 +21,8 @@ BASE_COMPOSE_PATH = REPO_ROOT / "docker-compose.yml"
 NGINX_DEV_CONF_PATH = REPO_ROOT / "infra" / "nginx" / "nginx.conf"
 NGINX_PROD_CONF_PATH = REPO_ROOT / "infra" / "nginx" / "nginx.prod.conf"
 FRONTEND_MIDDLEWARE_PATH = REPO_ROOT / "frontend" / "src" / "middleware.ts"
+CI_WORKFLOW_PATH = REPO_ROOT / ".github" / "workflows" / "ci.yml"
+SOD_WORKFLOW_PATH = REPO_ROOT / ".github" / "workflows" / "sod-s4-review-guard.yml"
 
 API_STRICT_CSP = (
     "default-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'none';"
@@ -208,19 +212,73 @@ def test_nginx_prod_conf_has_balanced_braces() -> None:
 
 
 def test_nginx_prod_conf_defines_rate_limit_status_and_zones() -> None:
-    cleaned = _strip_nginx_comments(NGINX_PROD_CONF_PATH.read_text(encoding="utf-8"))
+    source = NGINX_PROD_CONF_PATH.read_text(encoding="utf-8")
+    cleaned = _strip_nginx_comments(source)
 
     assert re.search(r"\blimit_req_status\s+429\s*;", cleaned), (
         "nginx.prod.conf must set limit_req_status 429;"
     )
     assert re.search(
-        r"\blimit_req_zone\s+\$binary_remote_addr\s+zone=answer_limit:[^\s;]+\s+rate=10r/m\s*;",
+        r"\blimit_req_zone\s+\$binary_remote_addr\s+zone=answer_limit:[^\s;]+\s+rate=30r/m\s*;",
         cleaned,
-    ), "nginx.prod.conf must define answer_limit zone at 10r/m"
+    ), "nginx.prod.conf must define answer_limit zone at 30r/m (M-04 shared-office NAT fix)"
     assert re.search(
         r"\blimit_req_zone\s+\$binary_remote_addr\s+zone=api_limit:[^\s;]+\s+rate=60r/m\s*;",
         cleaned,
     ), "nginx.prod.conf must define api_limit zone at 60r/m"
+
+    answer_block = _extract_location_block(source, "/api/v1/answer")
+    assert re.search(
+        r"\blimit_req\s+zone=answer_limit\b[^;]*\bburst=10\b[^;]*;",
+        answer_block,
+    ), "location /api/v1/answer must apply limit_req zone=answer_limit with burst=10"
+
+
+def test_nginx_prod_conf_blocks_dev_users_and_openapi_docs() -> None:
+    """C-05 edge defense: dev-users and OpenAPI doc routes fail closed with 404 + headers."""
+    source = NGINX_PROD_CONF_PATH.read_text(encoding="utf-8")
+
+    deny_locations: tuple[tuple[str, tuple[str, ...]], ...] = (
+        (
+            r"~ ^/api/v1/identity/dev-users/?$",
+            ("/api/v1/identity/dev-users", "/api/v1/identity/dev-users/"),
+        ),
+        (
+            r"~ ^/(docs|redoc|openapi\.json)(/|$)",
+            (
+                "/docs",
+                "/docs/",
+                "/docs/oauth2-redirect",
+                "/redoc",
+                "/redoc/",
+                "/openapi.json",
+                "/openapi.json/",
+            ),
+        ),
+    )
+
+    for location_header, blocked_paths in deny_locations:
+        block = _extract_location_block(source, location_header)
+        assert re.search(r"\breturn\s+404\s*;", block), (
+            f"location {location_header} must fail closed with return 404;"
+        )
+        assert not re.search(r"\bproxy_pass\b", block), (
+            f"location {location_header} must not proxy_pass requests upstream"
+        )
+        for header_name, expected_fragment in REQUIRED_SECURITY_HEADERS:
+            header_pattern = re.compile(
+                rf'\badd_header\s+{re.escape(header_name)}\s+'
+                rf'"[^"]*{re.escape(expected_fragment)}[^"]*"\s+always\s*;'
+            )
+            assert header_pattern.search(block), (
+                f"location {location_header} must preserve "
+                f"add_header {header_name} ... always;"
+            )
+        location_regex = re.compile(location_header.removeprefix("~ ").strip())
+        for path in blocked_paths:
+            assert location_regex.search(path), (
+                f"location {location_header} regex must match {path!r}"
+            )
 
 
 def test_nginx_prod_conf_answer_location_enforces_rate_limit_and_security_headers() -> None:
@@ -613,5 +671,145 @@ def test_nginx_dev_conf_health_location_hides_upstream_csp_and_server_sets_stric
     )
     assert server_strict_csp.search(cleaned), (
         "dev nginx must define API_STRICT_CSP at server/API scope"
+    )
+
+
+def test_ci_workflow_enforces_sod_s4_review_guard() -> None:
+    """C-01 (RULE-11-05): dedicated workflow enforces S4 SoD boundary on PRs and reviews."""
+    assert SOD_WORKFLOW_PATH.is_file(), f"Missing SoD workflow: {SOD_WORKFLOW_PATH}"
+    workflow = yaml.safe_load(SOD_WORKFLOW_PATH.read_text(encoding="utf-8"))
+    assert isinstance(workflow, dict), "sod-s4-review-guard.yml must parse as a YAML mapping"
+
+    # Keep the dedicated review-triggered guard out of ci.yml so pull_request_review
+    # never causes required CI checks to skip.
+    ci_workflow = yaml.safe_load(CI_WORKFLOW_PATH.read_text(encoding="utf-8"))
+    assert isinstance(ci_workflow, dict)
+    assert "sod-s4-review-guard" not in (ci_workflow.get("jobs") or {}), (
+        "sod-s4-review-guard must live in its dedicated workflow, not ci.yml"
+    )
+
+    # PyYAML 1.1 parses bare `on:` keys as boolean True.
+    triggers = workflow.get("on") if "on" in workflow else workflow.get(True)
+    assert isinstance(triggers, dict), "sod-s4-review-guard.yml must declare trigger mapping"
+
+    pr_trigger = triggers.get("pull_request")
+    assert isinstance(pr_trigger, dict), (
+        "sod-s4-review-guard.yml must trigger on pull_request"
+    )
+    assert pr_trigger.get("branches") == ["main", "develop"], (
+        "pull_request trigger must target ['main', 'develop'], "
+        f"got {pr_trigger.get('branches')!r}"
+    )
+
+    review_trigger = triggers.get("pull_request_review")
+    assert isinstance(review_trigger, dict), (
+        "sod-s4-review-guard.yml must trigger on pull_request_review"
+    )
+    review_types = set(review_trigger.get("types") or [])
+    assert {"submitted", "edited", "dismissed"}.issubset(review_types), (
+        "pull_request_review trigger must include submitted, edited, dismissed; "
+        f"got {sorted(review_types)!r}"
+    )
+
+    concurrency = workflow.get("concurrency")
+    assert isinstance(concurrency, dict), "sod-s4-review-guard.yml must define concurrency"
+    assert concurrency.get("cancel-in-progress") is False, (
+        "sod-s4-review-guard.yml must set concurrency.cancel-in-progress: false"
+    )
+
+    top_permissions = workflow.get("permissions", {})
+    assert isinstance(top_permissions, dict), (
+        "sod-s4-review-guard.yml must declare workflow permissions"
+    )
+    assert top_permissions.get("contents") == "read"
+    assert top_permissions.get("pull-requests") == "read"
+    assert all(level == "read" for level in top_permissions.values()), (
+        f"workflow permissions must be read-only, got {top_permissions!r}"
+    )
+
+    jobs = workflow.get("jobs", {})
+    assert isinstance(jobs, dict) and "sod-s4-review-guard" in jobs, (
+        "sod-s4-review-guard.yml must define the sod-s4-review-guard job"
+    )
+    job = jobs["sod-s4-review-guard"]
+    job_if = str(job.get("if", ""))
+    assert "github.event.pull_request.base.ref == 'main'" in job_if, (
+        "sod-s4-review-guard job must gate on base.ref == 'main'"
+    )
+    assert "github.event.pull_request.base.ref == 'develop'" in job_if, (
+        "sod-s4-review-guard job must gate on base.ref == 'develop'"
+    )
+
+    job_permissions = job.get("permissions", {})
+    assert isinstance(job_permissions, dict), "sod-s4-review-guard job must declare permissions"
+    assert job_permissions.get("contents") == "read"
+    assert job_permissions.get("pull-requests") == "read"
+    assert all(level == "read" for level in job_permissions.values()), (
+        f"sod-s4-review-guard job must use read-only permissions, got {job_permissions!r}"
+    )
+
+    steps = job.get("steps", [])
+    guard_steps = [
+        step
+        for step in steps
+        if isinstance(step, dict) and "python3 - <<'PY'" in step.get("run", "")
+    ]
+    assert len(guard_steps) == 1, (
+        "sod-s4-review-guard must define one inline Python guard step"
+    )
+    step = guard_steps[0]
+    env = step.get("env", {})
+    assert isinstance(env, dict)
+    for required_env in ("GH_TOKEN", "REPO_FULL_NAME", "PR_NUMBER", "PR_AUTHOR"):
+        assert required_env in env, f"sod-s4-review-guard step must pass {required_env}"
+
+    run_script = str(step["run"])
+    heredoc = re.search(r"python3\s+-\s+<<'PY'\n(.*?)\nPY\s*$", run_script, re.DOTALL)
+    assert heredoc is not None, "Could not extract inline Python script from sod-s4-review-guard"
+    py_source = textwrap.dedent(heredoc.group(1))
+    tree = ast.parse(py_source)
+
+    constants: dict[str, Any] = {}
+    for node in tree.body:
+        if isinstance(node, ast.Assign) and len(node.targets) == 1:
+            target = node.targets[0]
+            if isinstance(target, ast.Name) and target.id in {
+                "S4_LOGIN",
+                "ALLOWED_PREFIXES",
+                "DISALLOWED_REVIEW_STATES",
+            }:
+                constants[target.id] = ast.literal_eval(node.value)
+
+    assert constants.get("S4_LOGIN") == "quyhai-icloud", (
+        "sod-s4-review-guard must inspect S4_LOGIN='quyhai-icloud', "
+        f"got {constants.get('S4_LOGIN')!r}"
+    )
+    assert constants.get("ALLOWED_PREFIXES") == ("data/eval/", "backend/tests/eval/"), (
+        "sod-s4-review-guard must restrict S4 strictly to ('data/eval/', 'backend/tests/eval/'), "
+        f"got {constants.get('ALLOWED_PREFIXES')!r}"
+    )
+    assert constants.get("DISALLOWED_REVIEW_STATES") == {
+        "APPROVED",
+        "CHANGES_REQUESTED",
+        "COMMENTED",
+    }, (
+        "sod-s4-review-guard must block APPROVED, CHANGES_REQUESTED, and COMMENTED reviews, "
+        f"got {constants.get('DISALLOWED_REVIEW_STATES')!r}"
+    )
+
+    assert "pulls/{pr_number}/files" in py_source, (
+        "sod-s4-review-guard must inspect PR changed files"
+    )
+    assert "previous_filename" in py_source, (
+        "sod-s4-review-guard must inspect previous_filename to prevent rename bypass"
+    )
+    assert "pulls/{pr_number}/commits" in py_source, (
+        "sod-s4-review-guard must inspect PR commits for S4 author/committer attribution"
+    )
+    assert "pulls/{pr_number}/reviews" in py_source, (
+        "sod-s4-review-guard must inspect PR reviews"
+    )
+    assert "sys.exit(1)" in py_source, (
+        "sod-s4-review-guard must fail closed with sys.exit(1) on SoD violations"
     )
 
