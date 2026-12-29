@@ -42,8 +42,20 @@ import type {
   VectorReindexResponse,
 } from "../types/answer";
 
-const API_BASE =
-  process.env.NEXT_PUBLIC_API_URL?.replace(/\/$/, "") ?? "http://127.0.0.1:8000";
+export function resolveApiBase(
+  rawApiUrl: string | undefined,
+  isProduction: boolean,
+): string {
+  if (typeof rawApiUrl === "string") {
+    return rawApiUrl.replace(/\/$/, "");
+  }
+  return isProduction ? "" : "http://127.0.0.1:8000";
+}
+
+const API_BASE = resolveApiBase(
+  process.env.NEXT_PUBLIC_API_URL,
+  process.env.NODE_ENV === "production",
+);
 
 const AUTH_TOKEN_KEY = "ckpa_access_token";
 const AUTH_PROFILE_KEY = "ckpa_user_profile";

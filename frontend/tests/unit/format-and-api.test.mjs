@@ -14,7 +14,7 @@ const apiMod = require(path.join(distRoot, "lib", "api.js"));
 const { createLatestDebouncedLoader } = require(path.join(distRoot, "lib", "latestLoader.js"));
 
 const { detectSuspectedPii, buildInternalCopyText } = formatMod;
-const { ApiError, fetchWithTimeout, formatApiError, getSnapshotAge } = apiMod;
+const { ApiError, fetchWithTimeout, formatApiError, getSnapshotAge, resolveApiBase } = apiMod;
 
 test("detectSuspectedPii matches VN mobile, 024/028 landlines, email, and 9/12-digit IDs", () => {
   assert.deepEqual(detectSuspectedPii("Liên hệ 0912345678"), ["SĐT"]);
@@ -1466,4 +1466,11 @@ test("T007-03 revokeTokenBestEffort passes bounded fetchWithTimeout AbortSignal 
     globalThis.setTimeout = originalSetTimeout;
     globalThis.fetch = originalFetch;
   }
+});
+
+test("resolveApiBase defaults to same-origin in production when unset and trims trailing slashes", () => {
+  assert.equal(resolveApiBase(undefined, true), "");
+  assert.equal(resolveApiBase(undefined, false), "http://127.0.0.1:8000");
+  assert.equal(resolveApiBase("", true), "");
+  assert.equal(resolveApiBase("https://api.songnhat.vn/", true), "https://api.songnhat.vn");
 });
