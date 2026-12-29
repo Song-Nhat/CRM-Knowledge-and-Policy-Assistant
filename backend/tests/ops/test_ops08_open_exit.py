@@ -10,6 +10,7 @@ import json
 import stat
 import subprocess
 import sys
+import unicodedata
 import zipfile
 from collections.abc import AsyncIterator
 from datetime import UTC, datetime, timedelta
@@ -288,9 +289,19 @@ async def test_ops08_rbac_for_export_open_and_bundle() -> None:
                 r_manifest = await client.get("/api/v1/audit/export-open", headers=headers)
                 assert r_manifest.status_code == 200, role
                 expected_counts = (
-                    {"passages": 2, "critical_fields": 2, "referrals": 1}
+                    {
+                        "passages": 2,
+                        "critical_fields": 2,
+                        "referrals": 1,
+                        "policy_lifecycle_events": 2,
+                    }
                     if role in (UserRole.ADMINISTRATOR, UserRole.PRIVACY_SECURITY_OWNER)
-                    else {"passages": 1, "critical_fields": 1, "referrals": 1}
+                    else {
+                        "passages": 1,
+                        "critical_fields": 1,
+                        "referrals": 0,
+                        "policy_lifecycle_events": 1,
+                    }
                 )
                 assert r_manifest.json()["record_counts"] == expected_counts
 
@@ -858,3 +869,204 @@ def test_verify_open_export_neutral_rejects_zip_bomb_entry_and_total_caps(
     total_errors = report_total["errors"]
     assert isinstance(total_errors, list) and total_errors
     assert any("Cumulative uncompressed ZIP size" in str(err) for err in total_errors)
+
+
+@pytest.mark.asyncio
+async def test_ops08_k_anonymity_distinct_actors_manifest_and_bundle_parity() -> None:
+    """M-08: OPS 08 manifest & bundle enforce k>=5 distinct actors for non-full-exit roles."""
+    session = _create_seeded_session()
+    # Clear baseline REF-01 / FB-01 so we control exact cohort counts cleanly.
+    session.query(LocalReferral).delete()
+    session.query(FeedbackCandidate).delete()
+    session.commit()
+
+    async def _override_get_db() -> AsyncIterator[_AsyncSessionAdapter]:
+        yield _AsyncSessionAdapter(session)
+
+    def _read_jsonl_lines(zip_bytes: bytes, filename: str) -> list[dict[str, object]]:
+        with zipfile.ZipFile(io.BytesIO(zip_bytes), "r") as zf:
+            raw = zf.read(filename).decode("utf-8").strip()
+            return [json.loads(line) for line in raw.splitlines() if line.strip()]
+
+    app.dependency_overrides[get_db] = _override_get_db
+    try:
+        async with AsyncClient(
+            transport=ASGITransport(app=app), base_url="http://test"
+        ) as client:
+            # Phase 1: 1 user submits 6 referrals + 6 feedbacks (variants) + 2 blank actors.
+            same_actor_variants = [
+                "User-Solo",
+                "user-solo",
+                "  USER-SOLO  ",
+                "user-solo\t",
+                "User-Solo",
+                "user-solo",
+            ]
+            for idx, actor in enumerate(same_actor_variants):
+                session.add(
+                    LocalReferral(
+                        id=f"REF-SOLO-{idx}",
+                        task_id=f"TASK-SOLO-{idx}",
+                        requester_id=actor,
+                        owner_role="policy_owner",
+                        target_owner="policy_owner@songnhat.vn",
+                        policy_family="commercial_quoting_approval",
+                        question_summary=f"Solo referral {idx}",
+                        minimal_context={},
+                        status="referred",
+                    )
+                )
+                session.add(
+                    FeedbackCandidate(
+                        id=f"FB-SOLO-{idx}",
+                        task_id=f"TASK-FB-SOLO-{idx}",
+                        reporter_id=actor,
+                        reason="missing_source",
+                        unanswered_topic="Ngoại lệ chiết khấu B2B",
+                        comment="Góp ý lặp của 1 người.",
+                    )
+                )
+            for blank_idx, blank_actor in enumerate(("", "   ")):
+                session.add(
+                    LocalReferral(
+                        id=f"REF-BLANK-{blank_idx}",
+                        task_id=f"TASK-BLANK-{blank_idx}",
+                        requester_id=blank_actor,
+                        owner_role="policy_owner",
+                        target_owner="policy_owner@songnhat.vn",
+                        policy_family="commercial_quoting_approval",
+                        question_summary="Blank requester",
+                        minimal_context={},
+                        status="referred",
+                    )
+                )
+                session.add(
+                    FeedbackCandidate(
+                        id=f"FB-BLANK-{blank_idx}",
+                        task_id=f"TASK-FB-BLANK-{blank_idx}",
+                        reporter_id=blank_actor,
+                        reason="missing_source",
+                        unanswered_topic="Ngoại lệ chiết khấu B2B",
+                        comment="Blank reporter.",
+                    )
+                )
+            session.commit()
+
+            for role in (UserRole.POLICY_OWNER, UserRole.STEWARD):
+                headers = _bearer_headers(role)
+                m = (await client.get("/api/v1/audit/export-open", headers=headers)).json()
+                b = await client.get("/api/v1/audit/export-open/bundle", headers=headers)
+                assert m["record_counts"]["referrals"] == 0
+                assert m["record_counts"]["policy_lifecycle_events"] == 1
+                assert _read_jsonl_lines(b.content, "referrals.jsonl") == []
+                assert _read_jsonl_lines(b.content, "feedback_candidates.jsonl") == []
+                assert len(_read_jsonl_lines(b.content, "policy_lifecycle_events.jsonl")) == 1
+
+            for role in (UserRole.ADMINISTRATOR, UserRole.PRIVACY_SECURITY_OWNER):
+                headers = _bearer_headers(role)
+                m = (await client.get("/api/v1/audit/export-open", headers=headers)).json()
+                b = await client.get("/api/v1/audit/export-open/bundle", headers=headers)
+                assert m["record_counts"]["referrals"] == 8
+                assert m["record_counts"]["policy_lifecycle_events"] == 2
+                assert len(_read_jsonl_lines(b.content, "referrals.jsonl")) == 8
+                assert len(_read_jsonl_lines(b.content, "feedback_candidates.jsonl")) == 8
+                assert len(_read_jsonl_lines(b.content, "policy_lifecycle_events.jsonl")) == 2
+
+            # Phase 2: Add 3 more distinct users (4 distinct users x >10 rows) -> suppressed.
+            for u_idx in range(2, 5):
+                for dup in range(2):
+                    session.add(
+                        LocalReferral(
+                            id=f"REF-U{u_idx}-{dup}",
+                            task_id=f"TASK-U{u_idx}-{dup}",
+                            requester_id=f"distinct-user-{u_idx}",
+                            owner_role="policy_owner",
+                            target_owner="policy_owner@songnhat.vn",
+                            policy_family="commercial_quoting_approval",
+                            question_summary=f"User {u_idx} ref {dup}",
+                            minimal_context={},
+                            status="referred",
+                        )
+                    )
+                    session.add(
+                        FeedbackCandidate(
+                            id=f"FB-U{u_idx}-{dup}",
+                            task_id=f"TASK-FB-U{u_idx}-{dup}",
+                            reporter_id=f"distinct-user-{u_idx}",
+                            reason="missing_source",
+                            unanswered_topic=unicodedata.normalize(
+                                "NFD", "Ngoại lệ chiết khấu B2B"
+                            ),
+                            comment="Góp ý chưa đủ k=5 người.",
+                        )
+                    )
+            session.commit()
+
+            po_headers = _bearer_headers(UserRole.POLICY_OWNER)
+            m4 = (await client.get("/api/v1/audit/export-open", headers=po_headers)).json()
+            b4 = await client.get("/api/v1/audit/export-open/bundle", headers=po_headers)
+            assert m4["record_counts"]["referrals"] == 0
+            assert _read_jsonl_lines(b4.content, "referrals.jsonl") == []
+            assert _read_jsonl_lines(b4.content, "feedback_candidates.jsonl") == []
+
+            # Phase 3: Add 5th distinct user (plus an isolated 1-user cohort that must stay hidden).
+            session.add_all(
+                [
+                    LocalReferral(
+                        id="REF-U5",
+                        task_id="TASK-U5",
+                        requester_id="distinct-user-5",
+                        owner_role="policy_owner",
+                        target_owner="policy_owner@songnhat.vn",
+                        policy_family="commercial_quoting_approval",
+                        question_summary="5th distinct requester clears k=5",
+                        minimal_context={},
+                        status="referred",
+                    ),
+                    LocalReferral(
+                        id="REF-TINY-COHORT",
+                        task_id="TASK-TINY-COHORT",
+                        requester_id="distinct-user-5",
+                        owner_role="policy_owner",
+                        target_owner="policy_owner@songnhat.vn",
+                        policy_family="service_warranty_routing",
+                        question_summary="Single-user cohort must stay hidden",
+                        minimal_context={},
+                        status="referred",
+                    ),
+                    FeedbackCandidate(
+                        id="FB-U5",
+                        task_id="TASK-FB-U5",
+                        reporter_id="distinct-user-5",
+                        reason="missing_source",
+                        unanswered_topic="  ngoại  lệ   chiết khấu B2B  ",
+                        comment="5th distinct reporter clears k=5.",
+                    ),
+                    FeedbackCandidate(
+                        id="FB-TINY-COHORT",
+                        task_id="TASK-FB-TINY",
+                        reporter_id="distinct-user-5",
+                        reason="wrong_scope",
+                        unanswered_topic="Chủ đề 1 người báo",
+                        comment="Must remain suppressed.",
+                    ),
+                ]
+            )
+            session.commit()
+
+            # commercial_quoting_approval now has 5 distinct requesters across 15 rows (6+2+6+1).
+            # service_warranty_routing has 1 requester -> excluded for non-full-exit.
+            for role in (UserRole.POLICY_OWNER, UserRole.STEWARD):
+                headers = _bearer_headers(role)
+                m5 = (await client.get("/api/v1/audit/export-open", headers=headers)).json()
+                b5 = await client.get("/api/v1/audit/export-open/bundle", headers=headers)
+                exported_refs = _read_jsonl_lines(b5.content, "referrals.jsonl")
+                exported_fbs = _read_jsonl_lines(b5.content, "feedback_candidates.jsonl")
+                assert m5["record_counts"]["referrals"] == 15
+                assert len(exported_refs) == 15
+                assert all(r["id"] != "REF-TINY-COHORT" for r in exported_refs)
+                assert len(exported_fbs) == 15
+                assert all(fb["id"] != "FB-TINY-COHORT" for fb in exported_fbs)
+    finally:
+        app.dependency_overrides.clear()
+        session.close()

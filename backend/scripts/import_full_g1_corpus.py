@@ -9,13 +9,14 @@ from datetime import datetime
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
-from sqlalchemy import delete, select
+from sqlalchemy import delete, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.db import AsyncSessionLocal
 from src.modules.knowledge.ingestion.models import QuarantineRow
 from src.modules.knowledge.ingestion.service import IngestionService
 from src.modules.knowledge.models import Document, DocumentVersion, Passage
+from src.modules.policy.admin.models import KNW03_LIFECYCLE_STATUSES
 from src.modules.policy.baseline_authority import seed_baseline_authority_matrix_async
 from src.modules.policy.models import AuthorityEntry, CriticalField, Policy, PolicyVersion
 from src.shared.enums import AuthorityTier, BatchType, PolicyFamily, PolicyLifecycleStatus
@@ -62,11 +63,38 @@ async def _clean_known_test_residue(db: AsyncSession) -> dict[str, int]:
     """Delete only known synthetic test residue (DOC-CC8531206E-* / POL-CC8531206E-*)."""
     doc_like = f"{_TEST_DOC_PREFIX}%"
     pol_like = f"{_TEST_POLICY_PREFIX}%"
+    synth_pol_like = f"POL-DOC:{_TEST_DOC_PREFIX}%"
     counts: dict[str, int] = {}
     for label, stmt in (
-        ("critical_fields", delete(CriticalField).where(CriticalField.policy_id.like(pol_like))),
-        ("policy_versions", delete(PolicyVersion).where(PolicyVersion.policy_id.like(pol_like))),
-        ("policies", delete(Policy).where(Policy.id.like(pol_like))),
+        (
+            "critical_fields",
+            delete(CriticalField).where(
+                or_(
+                    CriticalField.policy_id.like(pol_like),
+                    CriticalField.policy_id.like(synth_pol_like),
+                    CriticalField.document_version_id.like(doc_like),
+                )
+            ),
+        ),
+        (
+            "policy_versions",
+            delete(PolicyVersion).where(
+                or_(
+                    PolicyVersion.policy_id.like(pol_like),
+                    PolicyVersion.policy_id.like(synth_pol_like),
+                    PolicyVersion.document_version_id.like(doc_like),
+                )
+            ),
+        ),
+        (
+            "policies",
+            delete(Policy).where(
+                or_(
+                    Policy.id.like(pol_like),
+                    Policy.id.like(synth_pol_like),
+                )
+            ),
+        ),
         ("passages", delete(Passage).where(Passage.document_id.like(doc_like))),
         (
             "document_versions",
@@ -157,6 +185,30 @@ async def _verify_db_integrity(db: AsyncSession) -> dict[str, object]:
         raise RuntimeError(f"DocumentVersion supersedes lineage failed: {dv_lineage_errors}")
 
     all_pvs = list(policy_versions.values())
+    pvs_by_dv_id: dict[str, list[str]] = {}
+    for pv in all_pvs:
+        pvs_by_dv_id.setdefault(pv.document_version_id, []).append(pv.id)
+    uncovered_dvs = sorted(dv_id for dv_id in doc_versions if dv_id not in pvs_by_dv_id)
+    duplicate_pv_dvs = sorted(
+        (dv_id, sorted(pv_ids))
+        for dv_id, pv_ids in pvs_by_dv_id.items()
+        if len(pv_ids) != 1
+    )
+    if uncovered_dvs or duplicate_pv_dvs:
+        raise RuntimeError(
+            "DocumentVersion/PolicyVersion 1:1 coverage check failed: "
+            f"uncovered_dvs={uncovered_dvs}, duplicate_pv_dvs={duplicate_pv_dvs}"
+        )
+
+    represented_statuses = {pv.status for pv in all_pvs}
+    expected_knw03_statuses = {st.value for st in KNW03_LIFECYCLE_STATUSES}
+    missing_knw03_statuses = sorted(expected_knw03_statuses - represented_statuses)
+    if missing_knw03_statuses:
+        raise RuntimeError(
+            "PolicyVersion 7-state KNW 03 coverage check failed: "
+            f"missing_statuses={missing_knw03_statuses}"
+        )
+
     pv_lineage_errors = []
     for policy_id, doc_id in (
         ("POL-001", "DOC-001"),
@@ -242,6 +294,9 @@ async def _verify_db_integrity(db: AsyncSession) -> dict[str, object]:
     return {
         "critical_fields_checked": len(critical_fields),
         "policy_version_mismatches": 0,
+        "policy_versions_total": len(all_pvs),
+        "document_versions_covered": len(doc_versions),
+        "knw03_statuses_represented": sorted(represented_statuses & expected_knw03_statuses),
         "documents_verified": len(_EXPECTED_DOC_POLICY_FAMILIES),
         "policies_linked": len(_EXPECTED_POLICY_FAMILIES),
         "authority_entries_total": len(auth_entries),

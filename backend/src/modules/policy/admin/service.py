@@ -2,11 +2,13 @@
 
 import asyncio
 import csv
+import inspect
 import io
 import json
 import logging
 import threading
 import time
+from collections.abc import Sequence
 from datetime import UTC, datetime
 from datetime import time as dt_time
 from pathlib import Path
@@ -19,15 +21,17 @@ from celery.exceptions import CeleryError
 from kombu.exceptions import KombuError
 from sqlalchemy import delete, func, or_, select, text, update
 from sqlalchemy.engine import CursorResult
-from sqlalchemy.exc import OperationalError, SQLAlchemyError
+from sqlalchemy.exc import OperationalError, ProgrammingError, SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from src.ai_gateway.local_onnx import evict_loaded_embedder_passages
 from src.config import settings
 from src.modules.audit.models import AuditLog
 from src.modules.knowledge.change_impact import ChangeImpactService
 from src.modules.knowledge.change_impact_schemas import ChangeImpactReportResponse
 from src.modules.knowledge.models import (
     ChangeImpactReport,
+    Document,
     DocumentVersion,
     Passage,
     PassageEmbedding,
@@ -36,16 +40,17 @@ from src.modules.knowledge.retrieval.cache import get_shared_retrieval_cache
 from src.modules.policy.admin.models import ALLOWED_LIFECYCLE_TRANSITIONS, KNW03_LIFECYCLE_STATUSES
 from src.modules.policy.admin.schemas import (
     AdminOpsSummaryResponse,
+    AdminPolicyVersionItem,
     InstantWithdrawalResponse,
     LifecycleTransitionResponse,
     UptimeProbeResponse,
     VectorReindexResponse,
 )
-from src.modules.policy.models import CriticalField, PolicyLifecycleEvent, PolicyVersion
+from src.modules.policy.models import CriticalField, Policy, PolicyLifecycleEvent, PolicyVersion
 from src.shared.auth import AuthenticatedUser
 from src.shared.contracts import CachePurgePort
 from src.shared.embedding_config import resolve_embedding_config
-from src.shared.enums import PolicyLifecycleStatus, UserRole
+from src.shared.enums import AuthorityTier, PolicyFamily, PolicyLifecycleStatus, UserRole
 from src.shared.exceptions import (
     AccessDenied,
     AuthorityUnavailable,
@@ -60,6 +65,15 @@ _NON_INDEXABLE_PASSAGE_STATUSES: tuple[str, ...] = (
     PolicyLifecycleStatus.QUARANTINED.value,
 )
 _REDIS_RETENTION_TTL_SECONDS = 40 * 86400
+_KNW03_STATUS_ORDER: dict[PolicyLifecycleStatus, int] = {
+    PolicyLifecycleStatus.DRAFT: 0,
+    PolicyLifecycleStatus.OWNER_REVIEWED: 1,
+    PolicyLifecycleStatus.APPROVED: 2,
+    PolicyLifecycleStatus.SCHEDULED: 3,
+    PolicyLifecycleStatus.EFFECTIVE: 4,
+    PolicyLifecycleStatus.SUPERSEDED: 5,
+    PolicyLifecycleStatus.WITHDRAWN: 6,
+}
 
 
 def _set_redis_with_ttl(client: Any, key: str, value: str, ttl_seconds: int) -> None:
@@ -260,7 +274,7 @@ class AdminService:
                 )
 
         version.status = target_status.value
-        await self._sync_authoritative_status(
+        withdrawn_passage_ids = await self._sync_authoritative_status(
             db,
             policy_version_id=policy_version_id,
             document_version_id=version.document_version_id,
@@ -306,7 +320,10 @@ class AdminService:
         await db.commit()
         if target_status == PolicyLifecycleStatus.WITHDRAWN:
             await self._trigger_cache_purge(
-                policy_version_id, version.document_version_id, cache_purger
+                policy_version_id,
+                version.document_version_id,
+                cache_purger,
+                withdrawn_passage_ids=withdrawn_passage_ids,
             )
         elif target_status in {
             PolicyLifecycleStatus.EFFECTIVE,
@@ -338,7 +355,7 @@ class AdminService:
 
         prev_status = version.status
         version.status = PolicyLifecycleStatus.WITHDRAWN.value
-        await self._sync_authoritative_status(
+        withdrawn_passage_ids = await self._sync_authoritative_status(
             db,
             policy_version_id=policy_version_id,
             document_version_id=version.document_version_id,
@@ -369,7 +386,10 @@ class AdminService:
         )
         await db.commit()
         purge_telemetry = await self._trigger_cache_purge(
-            policy_version_id, version.document_version_id, cache_purger
+            policy_version_id,
+            version.document_version_id,
+            cache_purger,
+            withdrawn_passage_ids=withdrawn_passage_ids,
         )
         e2e_duration = round(time.perf_counter() - e2e_start, 6)
         raw_worker_dur = purge_telemetry.get("worker_duration_seconds")
@@ -394,6 +414,154 @@ class AdminService:
             end_to_end_duration_seconds=e2e_duration,
             cache_purge_source=source,
         )
+
+    @staticmethod
+    async def _execute_optional_query(db: AsyncSession, stmt: Any) -> Any | None:
+        """Execute an optional table query safely inside a PG SAVEPOINT when supported."""
+        if not hasattr(db, "execute"):
+            return None
+        begin_nested = getattr(db, "begin_nested", None)
+        try:
+            if callable(begin_nested) and not inspect.iscoroutinefunction(begin_nested):
+                async with begin_nested():
+                    return await db.execute(stmt)
+            return await db.execute(stmt)
+        except (OperationalError, ProgrammingError) as exc:
+            message = str(exc).lower()
+            if "no such table" in message or "does not exist" in message:
+                return None
+            raise
+
+    @staticmethod
+    async def _collect_document_version_passage_ids(
+        db: AsyncSession, document_version_id: str
+    ) -> list[str] | None:
+        """Collect Passage IDs for a DocumentVersion; return None if table/session unavailable."""
+        if not hasattr(db, "execute"):
+            return None
+        res = await AdminService._execute_optional_query(
+            db,
+            select(Passage.id).where(Passage.document_version_id == document_version_id),
+        )
+        if res is None or not hasattr(res, "scalars"):
+            return None
+        return [str(pid) for pid in res.scalars().all() if pid is not None]
+
+    async def list_policy_versions(
+        self,
+        db: AsyncSession,
+        *,
+        status: PolicyLifecycleStatus | None = None,
+        policy_family: PolicyFamily | None = None,
+        include_withdrawn: bool = True,
+        limit: int = 100,
+    ) -> list[AdminPolicyVersionItem]:
+        """List lifecycle-governed PolicyVersions with KNW 03 transitions and artifact counts."""
+        stmt = (
+            select(PolicyVersion, Policy, DocumentVersion, Document)
+            .outerjoin(Policy, PolicyVersion.policy_id == Policy.id)
+            .outerjoin(DocumentVersion, PolicyVersion.document_version_id == DocumentVersion.id)
+            .outerjoin(Document, DocumentVersion.document_id == Document.id)
+        )
+        if status is not None:
+            stmt = stmt.where(PolicyVersion.status == status.value)
+        if not include_withdrawn:
+            stmt = stmt.where(PolicyVersion.status != PolicyLifecycleStatus.WITHDRAWN.value)
+        if policy_family is not None:
+            stmt = stmt.where(
+                func.coalesce(Policy.policy_family, Document.policy_family) == policy_family.value
+            )
+        stmt = stmt.order_by(
+            PolicyVersion.policy_id.asc(),
+            PolicyVersion.effective_from.desc(),
+            PolicyVersion.id.asc(),
+        ).limit(limit)
+        rows = (await db.execute(stmt)).all()
+        if not rows:
+            return []
+
+        dv_ids = sorted({row[0].document_version_id for row in rows if row[0].document_version_id})
+        pv_ids = sorted({row[0].id for row in rows})
+
+        passage_counts: dict[str, int] = {}
+        if dv_ids:
+            passage_res = await self._execute_optional_query(
+                db,
+                select(Passage.document_version_id, func.count(Passage.id))
+                .where(
+                    Passage.document_version_id.in_(dv_ids),
+                    Passage.is_tombstoned.is_(False),
+                )
+                .group_by(Passage.document_version_id),
+            )
+            if passage_res is not None:
+                for dv_id, count in passage_res.all():
+                    passage_counts[str(dv_id)] = int(count)
+
+        cf_counts: dict[str, int] = {}
+        if pv_ids:
+            cf_res = await self._execute_optional_query(
+                db,
+                select(CriticalField.policy_version_id, func.count(CriticalField.id))
+                .where(
+                    CriticalField.policy_version_id.in_(pv_ids),
+                    CriticalField.is_tombstoned.is_(False),
+                )
+                .group_by(CriticalField.policy_version_id),
+            )
+            if cf_res is not None:
+                for pv_id, count in cf_res.all():
+                    cf_counts[str(pv_id)] = int(count)
+
+        items: list[AdminPolicyVersionItem] = []
+        for pv, policy, doc_ver, doc in rows:
+            status_enum = PolicyLifecycleStatus(pv.status)
+            allowed_next = sorted(
+                ALLOWED_LIFECYCLE_TRANSITIONS.get(status_enum, frozenset()),
+                key=lambda st: _KNW03_STATUS_ORDER.get(st, 99),
+            )
+            document_id = (
+                doc.id
+                if doc is not None
+                else (doc_ver.document_id if doc_ver is not None else None)
+            )
+            title = (
+                (doc.title if doc is not None and doc.title else None)
+                or (policy.title if policy is not None and policy.title else None)
+                or pv.policy_id
+            )
+            family_val = (
+                (policy.policy_family if policy is not None and policy.policy_family else None)
+                or (doc.policy_family if doc is not None and doc.policy_family else None)
+                or PolicyFamily.COMMERCIAL_QUOTING_APPROVAL.value
+            )
+            tier_val = (
+                (doc.authority_tier if doc is not None and doc.authority_tier else None)
+                or AuthorityTier.POLICY.value
+            )
+            audiences = [a.strip() for a in (pv.audience or "").split(",") if a.strip()]
+            items.append(
+                AdminPolicyVersionItem(
+                    policy_version_id=pv.id,
+                    policy_id=pv.policy_id,
+                    document_id=document_id,
+                    document_version_id=pv.document_version_id,
+                    title=title,
+                    policy_family=family_val,
+                    authority_tier=tier_val,
+                    status=status_enum,
+                    effective_from=pv.effective_from,
+                    effective_to=pv.effective_to,
+                    owner=pv.owner,
+                    approver=pv.approver,
+                    scope=pv.scope,
+                    audience=audiences,
+                    allowed_next_statuses=allowed_next,
+                    passage_count=passage_counts.get(pv.document_version_id, 0),
+                    critical_field_count=cf_counts.get(pv.id, 0),
+                )
+            )
+        return items
 
     async def list_change_impacts(
         self,
@@ -432,7 +600,7 @@ class AdminService:
         target_status: PolicyLifecycleStatus,
         actor_id: str,
         reason: str,
-    ) -> None:
+    ) -> list[str] | None:
         """Synchronize DocumentVersion, Passage, and CriticalField rows on lifecycle transitions."""
         await db.execute(
             update(DocumentVersion)
@@ -462,6 +630,8 @@ class AdminService:
         )
         if target_status == PolicyLifecycleStatus.WITHDRAWN:
             await self._purge_search_index_embeddings(db, document_version_id)
+            return await self._collect_document_version_passage_ids(db, document_version_id)
+        return None
 
     @staticmethod
     async def _purge_search_index_embeddings(
@@ -594,11 +764,14 @@ class AdminService:
         policy_version_id: str,
         document_version_id: str,
         cache_purger: CachePurgePort | None,
+        *,
+        withdrawn_passage_ids: Sequence[str] | None = None,
     ) -> dict[str, object]:
         # Always purge the process-local shared retrieval cache immediately (KNW 04).
         await get_shared_retrieval_cache().purge_policy_caches(
             policy_version_id, document_version_id
         )
+        onnx_evicted = evict_loaded_embedder_passages(withdrawn_passage_ids)
         if cache_purger is not None:
             started = time.perf_counter()
             purged = await cache_purger.purge_policy_caches(
@@ -606,6 +779,7 @@ class AdminService:
             )
             return {
                 "purged_keys": purged,
+                "onnx_embeddings_evicted": onnx_evicted,
                 "worker_duration_seconds": round(time.perf_counter() - started, 6),
                 "completed_at": datetime.now(ZoneInfo(settings.APP_TIMEZONE)).isoformat(),
                 "source": "custom_purger",
@@ -641,6 +815,7 @@ class AdminService:
                     raw_elapsed = task_payload.get("elapsed_seconds")
                     return {
                         "purged_keys": task_payload.get("purged_keys", 0),
+                        "onnx_embeddings_evicted": onnx_evicted,
                         "worker_duration_seconds": (
                             float(raw_elapsed)
                             if isinstance(raw_elapsed, int | float)
@@ -649,7 +824,10 @@ class AdminService:
                         "completed_at": task_payload.get("completed_at_vn"),
                         "source": "celery_worker",
                     }
-                return {"source": "celery_queued_no_worker_reply"}
+                return {
+                    "source": "celery_queued_no_worker_reply",
+                    "onnx_embeddings_evicted": onnx_evicted,
+                }
             finally:
                 close_fn = getattr(purge_app, "close", None)
                 if callable(close_fn):
@@ -662,11 +840,13 @@ class AdminService:
                 type(exc).__name__,
             )
             try:
-                return await asyncio.to_thread(
+                fallback = await asyncio.to_thread(
                     self._direct_redis_purge_fallback,
                     policy_version_id,
                     document_version_id,
                 )
+                fallback["onnx_embeddings_evicted"] = onnx_evicted
+                return fallback
             except (redis.RedisError, OSError, TimeoutError) as redis_exc:
                 self._emergency_disabled = True
                 self._emergency_disable_reason = (

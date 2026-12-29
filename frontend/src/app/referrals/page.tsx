@@ -969,9 +969,15 @@ function ReferralsTrackerContent() {
               </VStack>
 
               <VStack as="section" gap={3}>
-                <Heading level={2} style={{ fontVariantNumeric: "tabular-nums" }}>
-                  Chủ đề chưa trả lời (từ 5 lượt trở lên)
-                </Heading>
+                <VStack gap={1}>
+                  <Heading level={2} style={{ fontVariantNumeric: "tabular-nums" }}>
+                    Chủ đề chưa trả lời (từ 5 người dùng khác nhau trở lên)
+                  </Heading>
+                  <Text size="sm" color="secondary" textWrap="pretty">
+                    Hệ thống chỉ tổng hợp và hiển thị các chủ đề chưa có hướng dẫn khi có ít nhất 5
+                    người dùng khác nhau phản hồi.
+                  </Text>
+                </VStack>
                 {loading && unansweredTopics.length === 0 ? (
                   <SkeletonCard lines={2} label="Đang tải chủ đề chưa trả lời" />
                 ) : unansweredTopics.length === 0 ? (
@@ -979,7 +985,7 @@ function ReferralsTrackerContent() {
                     <EmptyState
                       icon="clock"
                       title="Chưa có chủ đề đạt ngưỡng hiển thị ẩn danh"
-                      description="Hệ thống chỉ tổng hợp và hiển thị các chủ đề chưa có hướng dẫn khi ghi nhận từ 5 lượt phản hồi trở lên."
+                      description="Các chủ đề chưa đủ ngưỡng ẩn danh (k ≥ 5) sẽ tiếp tục được ẩn cho tới khi có thêm người dùng khác nhau phản hồi."
                     />
                   </Card>
                 ) : (
@@ -990,11 +996,13 @@ function ReferralsTrackerContent() {
                           key={topic.topic}
                           label={normalizeVi(topic.topic)}
                           endContent={
-                            <StatusBadge
-                              tone="warn"
-                              dot={false}
-                              label={`${topic.count} lượt`}
-                            />
+                            <HStack style={{ fontVariantNumeric: "tabular-nums" }}>
+                              <StatusBadge
+                                tone="warn"
+                                dot={false}
+                                label={`${topic.count} người dùng`}
+                              />
+                            </HStack>
                           }
                         />
                       ))}

@@ -6,6 +6,7 @@ import { useSyncExternalStore } from "react";
 
 import type {
   AdminOpsSummary,
+  AdminPolicyVersionItem,
   AnswerPackage,
   ChangeImpactReportItem,
   CostMeterSummary,
@@ -842,6 +843,38 @@ export async function updateLocalReferral(
 
 export async function getAdminOpsSummary(): Promise<AdminOpsSummary> {
   return requestJson<AdminOpsSummary>("/admin/ops-summary");
+}
+
+export interface ListAdminPoliciesParams {
+  status?: PolicyLifecycleStatus;
+  policy_family?: string;
+  include_withdrawn?: boolean;
+  limit?: number;
+}
+
+/** List lifecycle-governed PolicyVersions with allowed KNW 03 transitions and counts. */
+export async function listAdminPolicies(
+  params?: ListAdminPoliciesParams,
+  signal?: AbortSignal
+): Promise<AdminPolicyVersionItem[]> {
+  const qs = new URLSearchParams();
+  if (params?.status) {
+    qs.set("status", params.status);
+  }
+  if (params?.policy_family?.trim()) {
+    qs.set("policy_family", params.policy_family.trim());
+  }
+  if (params?.include_withdrawn !== undefined) {
+    qs.set("include_withdrawn", String(params.include_withdrawn));
+  }
+  if (params?.limit !== undefined) {
+    qs.set("limit", String(params.limit));
+  }
+  const suffix = qs.toString() ? `?${qs.toString()}` : "";
+  return requestJson<AdminPolicyVersionItem[]>(
+    `/admin/policies${suffix}`,
+    signal ? { signal } : undefined
+  );
 }
 
 /** Execute an auditable KNW 03 policy lifecycle state transition. */

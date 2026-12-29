@@ -1,11 +1,16 @@
 """Focused CKPA-94 regression tests for stale invalidation and anonymous feedback topics."""
 
-from datetime import date
+import threading
+import unicodedata
+from collections import OrderedDict
+from datetime import UTC, date, datetime, timedelta
 
 import pytest
 from sqlalchemy import create_engine, select
 from sqlalchemy.orm import Session
 
+import src.ai_gateway.local_onnx as local_onnx_module
+from src.ai_gateway.local_onnx import LocalOnnxEmbedder
 from src.db import Base
 from src.modules.answer.models import AnswerCitationRecord, AnswerPackageRecord
 from src.modules.answer.schemas import AnswerCitation, AnswerPackage
@@ -14,10 +19,11 @@ from src.modules.collaboration.feedback.models import FeedbackCandidate
 from src.modules.collaboration.feedback.schemas import FeedbackCreateRequest
 from src.modules.collaboration.feedback.service import FeedbackService
 from src.modules.knowledge.change_impact import ChangeImpactService
-from src.modules.knowledge.models import ChangeImpactReport
-from src.modules.policy.models import PolicyVersion
+from src.modules.knowledge.models import ChangeImpactReport, Document, DocumentVersion, Passage
+from src.modules.policy.admin.service import AdminService
+from src.modules.policy.models import CriticalField, Policy, PolicyLifecycleEvent, PolicyVersion
 from src.shared.auth import AuthenticatedUser
-from src.shared.enums import AnswerStatus, FeedbackReason, UserRole
+from src.shared.enums import AnswerStatus, FeedbackReason, PolicyLifecycleStatus, UserRole
 from src.shared.exceptions import AccessDenied
 
 
@@ -406,6 +412,240 @@ async def test_validation_does_not_disclose_another_users_answer_state() -> None
                 _SessionAdapter(session),
                 user,
             )
+    finally:
+        session.close()
+        engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_m08_unanswered_topics_requires_five_distinct_reporters_and_normalizes_variants() -> (
+    None
+):
+    """M-08: k>=5 counts distinct normalized non-empty reporters, never raw submission rows."""
+    engine, session = _create_session([FeedbackCandidate.__table__])
+    try:
+        db = _SessionAdapter(session)
+        service = FeedbackService()
+        topic_base = "Ngoại lệ chiết khấu dự án 0912\u200b345678"
+        topic_nfd = unicodedata.normalize("NFD", topic_base)
+
+        # 1) Single user submitting 6 times -> MUST stay suppressed ([]).
+        for idx in range(6):
+            session.add(
+                FeedbackCandidate(
+                    id=f"FB-U1-{idx}",
+                    task_id=f"T-U1-{idx}",
+                    reporter_id="User-Alpha" if idx % 2 == 0 else "  user-alpha  ",
+                    reason=FeedbackReason.MISSING_SOURCE.value,
+                    unanswered_topic=topic_nfd if idx % 2 == 0 else topic_base,
+                    comment="Repeat submission from single user.",
+                    auto_applied=False,
+                )
+            )
+        session.flush()
+        assert await service.unanswered_topic_counts(db) == []  # type: ignore[arg-type]
+
+        # 2) Blank / whitespace reporter_ids are ignored even across 10 rows.
+        for idx in range(10):
+            session.add(
+                FeedbackCandidate(
+                    id=f"FB-BLANK-{idx}",
+                    task_id=f"T-BLANK-{idx}",
+                    reporter_id="" if idx % 2 == 0 else "   \t  ",
+                    reason=FeedbackReason.MISSING_SOURCE.value,
+                    unanswered_topic=topic_base,
+                    comment="Blank reporter must not count toward k=5.",
+                    auto_applied=False,
+                )
+            )
+        session.flush()
+        assert await service.unanswered_topic_counts(db) == []  # type: ignore[arg-type]
+
+        # 3) 4 distinct users across 10+ total rows -> STILL suppressed ([]).
+        for user_num, rep_variants in (
+            (2, ["user-beta", "USER-BETA", " user-beta "]),
+            (3, ["Nhân-Viên-3", unicodedata.normalize("NFD", "nhân-viên-3")]),
+            (4, ["user-delta", "user-delta"]),
+        ):
+            for dup_idx, rep_id in enumerate(rep_variants):
+                session.add(
+                    FeedbackCandidate(
+                        id=f"FB-U{user_num}-{dup_idx}",
+                        task_id=f"T-U{user_num}-{dup_idx}",
+                        reporter_id=rep_id,
+                        reason=FeedbackReason.MISSING_EXCEPTION.value,
+                        unanswered_topic=f"  {topic_nfd.upper()}  ",
+                        comment="Sub-threshold distinct reporters.",
+                        auto_applied=False,
+                    )
+                )
+        session.flush()
+        assert await service.unanswered_topic_counts(db) == []  # type: ignore[arg-type]
+
+        # 4) 5th distinct user submits (plus a duplicate) -> exposed with count == 5 (not raw rows).
+        for dup_idx in range(2):
+            session.add(
+                FeedbackCandidate(
+                    id=f"FB-U5-{dup_idx}",
+                    task_id=f"T-U5-{dup_idx}",
+                    reporter_id="user-epsilon" if dup_idx == 0 else " USER-EPSILON ",
+                    reason=FeedbackReason.OUTDATED_RULE.value,
+                    unanswered_topic=topic_base.replace(" ", "   "),
+                    comment="5th distinct reporter clears k=5.",
+                    auto_applied=False,
+                )
+            )
+        session.flush()
+
+        topics = await service.unanswered_topic_counts(db)  # type: ignore[arg-type]
+        assert len(topics) == 1
+        assert topics[0].count == 5
+        assert unicodedata.is_normalized("NFC", topics[0].topic)
+        assert "\u200b" not in topics[0].topic
+        assert "0912345678" not in topics[0].topic
+        assert "[redacted_phone]" in topics[0].topic
+
+        # Curation export shares the exact same distinct-reporter k=5 contract.
+        export = await service.build_curation_export(db)  # type: ignore[arg-type]
+        assert export.auto_applied is False
+        assert export.k_anonymity_threshold == 5
+        assert len(export.unanswered_topics) == 1
+        assert export.unanswered_topics[0].count == 5
+    finally:
+        session.close()
+        engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_m06_withdrawal_marks_stale_records_impact_and_evicts_loaded_onnx_embedder(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """M-06: immediate withdrawal marks stale answers, records audit/impact, and evicts ONNX."""
+    tables = [
+        Document.__table__,
+        DocumentVersion.__table__,
+        Policy.__table__,
+        PolicyVersion.__table__,
+        Passage.__table__,
+        CriticalField.__table__,
+        PolicyLifecycleEvent.__table__,
+        ChangeImpactReport.__table__,
+        AnswerPackageRecord.__table__,
+        AnswerCitationRecord.__table__,
+    ]
+    engine, session = _create_session(tables)
+    now = datetime(2026, 12, 28, 10, 0, tzinfo=UTC)
+
+    loaded_embedder = LocalOnnxEmbedder.__new__(LocalOnnxEmbedder)
+    loaded_embedder._passage_cache = OrderedDict(
+        [
+            (("PAS-M06-CI-1", "digest-1"), "vec-1"),
+            (("PAS-M06-KEEP", "digest-keep"), "vec-keep"),
+        ]
+    )
+    loaded_embedder._cache_epoch = 0
+    loaded_embedder._lock = threading.Lock()
+    monkeypatch.setattr(local_onnx_module, "_EMBEDDER_INSTANCE", loaded_embedder)
+
+    class _NoOpPurger:
+        async def purge_policy_caches(self, policy_version_id: str, document_version_id: str):
+            _ = policy_version_id, document_version_id
+            return 1
+
+    try:
+        session.add_all(
+            [
+                Document(
+                    id="DOC-M06-CI",
+                    title="Policy M06",
+                    policy_family="commercial_quoting_approval",
+                    owner="owner-01",
+                    source_ref="POL-M06-CI",
+                ),
+                DocumentVersion(
+                    id="DVER-M06-CI",
+                    document_id="DOC-M06-CI",
+                    recorded_at=now - timedelta(days=2),
+                    effective_from=now - timedelta(days=1),
+                    status=PolicyLifecycleStatus.EFFECTIVE.value,
+                ),
+                Policy(
+                    id="POL-M06-CI",
+                    title="Policy M06",
+                    policy_family="commercial_quoting_approval",
+                ),
+                PolicyVersion(
+                    id="PVER-M06-CI",
+                    policy_id="POL-M06-CI",
+                    document_version_id="DVER-M06-CI",
+                    scope="company:SN",
+                    audience="reader",
+                    status=PolicyLifecycleStatus.EFFECTIVE.value,
+                    effective_from=now - timedelta(days=1),
+                    recorded_at=now - timedelta(days=2),
+                    owner="owner-01",
+                ),
+                Passage(
+                    id="PAS-M06-CI-1",
+                    document_id="DOC-M06-CI",
+                    document_version_id="DVER-M06-CI",
+                    title="Policy M06",
+                    content="Nội dung sắp thu hồi.",
+                    source_ref="POL-M06-CI",
+                    page_number=1,
+                    clause_ref="Điều 1",
+                    scope="company:SN",
+                    audience="reader",
+                    status=PolicyLifecycleStatus.EFFECTIVE.value,
+                ),
+                AnswerPackageRecord(
+                    id="ANS-M06-CI",
+                    task_id="TASK-M06-CI",
+                    user_id="reader-01",
+                    original_question="Hỏi chính sách M06?",
+                    governing_date=date(2026, 12, 28),
+                    scope="company:SN",
+                    status=AnswerStatus.ANSWERED.value,
+                    guidance_text="Theo Điều 1.",
+                    is_stale=False,
+                ),
+            ]
+        )
+        session.flush()
+        session.add(
+            AnswerCitationRecord(
+                answer_package_id="ANS-M06-CI",
+                passage_id="PAS-M06-CI-1",
+                document_version_id="DVER-M06-CI",
+                policy_version_id="PVER-M06-CI",
+                page_number=1,
+                clause_ref="Điều 1",
+            )
+        )
+        session.commit()
+
+        owner = AuthenticatedUser(
+            user_id="owner-02",
+            email="owner-02@songnhat.vn",
+            roles=frozenset({UserRole.POLICY_OWNER}),
+        )
+        resp = await AdminService().withdraw_policy_immediately(
+            _SessionAdapter(session),  # type: ignore[arg-type]
+            owner,
+            "PVER-M06-CI",
+            "Thu hồi khẩn cấp để kiểm tra M-06.",
+            cache_purger=_NoOpPurger(),
+        )
+
+        assert resp.status == PolicyLifecycleStatus.WITHDRAWN
+        assert resp.stale_answers_marked == 1
+        assert session.get(AnswerPackageRecord, "ANS-M06-CI").is_stale is True
+        assert session.get(ChangeImpactReport, resp.change_impact_report_id) is not None
+        events = session.scalars(select(PolicyLifecycleEvent)).all()
+        assert len(events) == 1
+        assert (events[0].from_status, events[0].to_status) == ("effective", "withdrawn")
+        assert {pid for pid, _ in loaded_embedder._passage_cache} == {"PAS-M06-KEEP"}
+        assert loaded_embedder._cache_epoch == 1
     finally:
         session.close()
         engine.dispose()

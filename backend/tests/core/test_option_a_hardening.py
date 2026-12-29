@@ -1512,9 +1512,14 @@ async def test_f16_feedback_and_referral_services_persist_nfc_vietnamese_strings
 
         for idx in range(2, 5):
             raw_topic = topic_nfd if idx <= 3 else topic_nfc
+            distinct_staff = AuthenticatedUser(
+                user_id=f"staff-0{idx}",
+                email=f"staff-0{idx}@songnhat.vn",
+                roles=frozenset({UserRole.READER}),
+            )
             await feedback_svc.submit_feedback(
                 db,  # type: ignore[arg-type]
-                staff_user,
+                distinct_staff,
                 FeedbackCreateRequest(
                     task_id=f"TASK-FB-{idx}",
                     reason=FeedbackReason.MISSING_SOURCE,
@@ -1523,12 +1528,13 @@ async def test_f16_feedback_and_referral_services_persist_nfc_vietnamese_strings
                 ),
             )
 
-        # Insert 1 raw legacy NFD row directly to verify read-path aggregation merges NFD + NFC.
+        # Insert 1 raw legacy NFD row directly (5th distinct reporter) to verify read-path
+        # aggregation merges NFD + NFC under k>=5 distinct reporters.
         sync_session.add(
             FeedbackCandidate(
                 id="FBK-LEGACY-NFD",
                 task_id="TASK-FB-5",
-                reporter_id=staff_user.user_id,
+                reporter_id="staff-05",
                 reason=FeedbackReason.MISSING_SOURCE.value,
                 unanswered_topic=topic_nfd,
                 comment=comment_nfc,
@@ -1665,14 +1671,14 @@ async def test_f16_zero_width_split_pii_redacted_across_feedback_and_referral() 
         assert "[REDACTED_EMAIL]" in submitted.comment
         assert "[REDACTED_ID]" in submitted.comment
 
-        # 2. Seed 5 legacy DB rows containing unredacted zero-width PII to verify read paths
-        #    (unanswered_topic_counts k>=5 and build_curation_export).
+        # 2. Seed 5 legacy DB rows from 5 distinct reporters containing unredacted zero-width PII
+        #    to verify read paths (unanswered_topic_counts k>=5 distinct users and curation export).
         for idx in range(5):
             sync_session.add(
                 FeedbackCandidate(
                     id=f"FBK-ZW-LEG-{idx}",
                     task_id=f"TASK-ZW-LEG-{idx}",
-                    reporter_id=staff_user.user_id,
+                    reporter_id=f"staff-pii-leg-{idx}",
                     reason=FeedbackReason.OUTDATED_RULE.value,
                     unanswered_topic=zw_email,
                     comment=f"{zw_phone} | {zw_cccd}",
@@ -1850,3 +1856,49 @@ def test_f15_ci_workflow_checkout_steps_disable_persist_credentials() -> None:
     assert missing_flag == [], (
         f"Checkout steps missing with.persist-credentials: false -> {missing_flag}"
     )
+
+
+@pytest.mark.asyncio
+async def test_m08_single_user_five_plus_submissions_suppressed_with_nfc_and_zw_pii() -> None:
+    """M-08: 1 reporter submitting 5+ times (NFC/NFD/case/whitespace/ZW-PII) stays suppressed."""
+    engine = create_engine("sqlite:///:memory:")
+    Base.metadata.create_all(engine, tables=[FeedbackCandidate.__table__])
+    topic_nfc = "Chiết khấu thanh toán sớm 0912\u200b345678"
+    topic_nfd = unicodedata.normalize("NFD", topic_nfc)
+    reporter_nfc = "Nhân-Viên-01"
+    reporter_nfd = unicodedata.normalize("NFD", reporter_nfc)
+
+    with Session(engine) as sync_session:
+        db = _SQLiteAsyncAdapter(sync_session)
+        feedback_svc = FeedbackService()
+
+        # Same person submits 6 times with mixed case, whitespace, and NFD/NFC reporter/topic forms.
+        variants = [
+            (reporter_nfc, topic_nfc),
+            (reporter_nfd, topic_nfd),
+            (f"  {reporter_nfc.lower()}  ", f"  {topic_nfc.upper()}  "),
+            (reporter_nfc.upper(), topic_nfd.replace(" ", "   ")),
+            (f"\t{reporter_nfd}\n", topic_nfc),
+            (reporter_nfc.casefold(), topic_nfd),
+        ]
+        for idx, (rep_id, raw_topic) in enumerate(variants):
+            sync_session.add(
+                FeedbackCandidate(
+                    id=f"FBK-SOLO-{idx}",
+                    task_id=f"TASK-SOLO-{idx}",
+                    reporter_id=rep_id,
+                    reason=FeedbackReason.MISSING_SOURCE.value,
+                    unanswered_topic=raw_topic,
+                    comment="Góp ý lặp từ cùng một nhân viên.",
+                    candidate_status=PolicyLifecycleStatus.FEEDBACK_CANDIDATE.value,
+                    auto_applied=False,
+                )
+            )
+        sync_session.commit()
+
+        assert await feedback_svc.unanswered_topic_counts(db) == []  # type: ignore[arg-type]
+        curation = await feedback_svc.build_curation_export(db)  # type: ignore[arg-type]
+        assert curation.total_candidates == 6
+        assert curation.unanswered_topics == []
+
+    engine.dispose()

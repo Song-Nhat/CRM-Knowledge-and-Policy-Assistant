@@ -2,7 +2,6 @@
 
 import re
 import uuid
-from collections import Counter
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
@@ -75,27 +74,32 @@ class FeedbackService:
     async def unanswered_topic_counts(
         self, db: AsyncSession
     ) -> list[UnansweredTopicCount]:
-        """Return topic-only aggregates with reporter/task identifiers excluded and k>=5."""
-        topics = (
+        """Return topic-only aggregates with reporter/task IDs excluded and k>=5 distinct users."""
+        rows = (
             await db.execute(
-                select(FeedbackCandidate.unanswered_topic).where(
-                    FeedbackCandidate.unanswered_topic.is_not(None)
-                )
+                select(FeedbackCandidate.unanswered_topic, FeedbackCandidate.reporter_id)
+                .where(FeedbackCandidate.unanswered_topic.is_not(None))
+                .distinct()
             )
-        ).scalars().all()
-        normalized = []
-        for topic in topics:
+        ).all()
+        topic_reporters: dict[str, set[str]] = {}
+        for topic, reporter_id in rows:
             if not topic or not topic.strip():
                 continue
             safe_topic = scan_query_for_pii(normalize_text_nfc(topic)).redacted_preview
             normalized_topic = re.sub(r"\s+", " ", safe_topic.strip()).casefold()
-            if normalized_topic:
-                normalized.append(normalized_topic)
-        counts = Counter(normalized)
+            if not normalized_topic:
+                continue
+            normalized_reporter = normalize_text_nfc(str(reporter_id or "")).strip().casefold()
+            if not normalized_reporter:
+                continue
+            topic_reporters.setdefault(normalized_topic, set()).add(normalized_reporter)
         return [
-            UnansweredTopicCount(topic=topic, count=count)
-            for topic, count in sorted(counts.items(), key=lambda item: (-item[1], item[0]))
-            if count >= _ANONYMOUS_TOPIC_MIN_COUNT
+            UnansweredTopicCount(topic=topic, count=len(reporters))
+            for topic, reporters in sorted(
+                topic_reporters.items(), key=lambda item: (-len(item[1]), item[0])
+            )
+            if len(reporters) >= _ANONYMOUS_TOPIC_MIN_COUNT
         ]
 
     async def build_curation_export(

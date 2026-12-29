@@ -7,6 +7,7 @@ from src.db import get_db
 from src.modules.knowledge.change_impact_schemas import ChangeImpactReportResponse
 from src.modules.policy.admin.schemas import (
     AdminOpsSummaryResponse,
+    AdminPolicyVersionItem,
     EmergencyDisableRequest,
     InstantWithdrawalRequest,
     InstantWithdrawalResponse,
@@ -17,10 +18,32 @@ from src.modules.policy.admin.schemas import (
 )
 from src.modules.policy.admin.service import AdminService
 from src.shared.auth import AuthenticatedUser, get_current_user, require_roles
-from src.shared.enums import UserRole
+from src.shared.enums import PolicyFamily, PolicyLifecycleStatus, UserRole
 
 router = APIRouter()
 service = AdminService()
+
+
+@router.get("/policies", response_model=list[AdminPolicyVersionItem])
+async def list_admin_policy_versions(
+    status: PolicyLifecycleStatus | None = Query(default=None),
+    policy_family: PolicyFamily | None = Query(default=None),
+    include_withdrawn: bool = Query(default=True),
+    limit: int = Query(default=100, ge=1, le=200),
+    db: AsyncSession = Depends(get_db),
+    current_user: AuthenticatedUser = Depends(
+        require_roles(UserRole.STEWARD, UserRole.POLICY_OWNER, UserRole.ADMINISTRATOR)
+    ),
+) -> list[AdminPolicyVersionItem]:
+    """List lifecycle-governed PolicyVersions with allowed KNW 03 transitions and counts."""
+    _ = current_user
+    return await service.list_policy_versions(
+        db,
+        status=status,
+        policy_family=policy_family,
+        include_withdrawn=include_withdrawn,
+        limit=limit,
+    )
 
 
 @router.post("/policies/{policy_version_id}/transition", response_model=LifecycleTransitionResponse)
