@@ -16,6 +16,10 @@ x-common-env: &common-env
   LLM_ALLOW_TRAINING: "false"
   LLM_ZERO_DATA_RETENTION: "true"
   LLM_TELEMETRY_ENABLED: "false"
+  LOCAL_ONNX_RETRIEVAL_ENABLED: "true"
+  LOCAL_ONNX_STRICT_STARTUP: "true"
+  EMBEDDING_RUNTIME_ENABLED: "false"
+  INGESTION_AUTO_INDEX_ENABLED: "${INGESTION_AUTO_INDEX_ENABLED:-false}"
 
 services:
   db:
@@ -76,10 +80,10 @@ services:
       - ALL
     build:
       args:
-        NEXT_PUBLIC_API_URL: "${NEXT_PUBLIC_API_URL:-}"
+        NEXT_PUBLIC_API_URL: ""
         NEXT_PUBLIC_ENABLE_DEV_LOGIN: "false"
     environment:
-      NEXT_PUBLIC_API_URL: "${NEXT_PUBLIC_API_URL:-}"
+      NEXT_PUBLIC_API_URL: ""
     ports: !reset []
 
   nginx:

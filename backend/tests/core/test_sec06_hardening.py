@@ -286,7 +286,7 @@ def test_docker_compose_loopback_and_prod_overlay_contracts() -> None:
     assert "REDIS_PASSWORD:?" in prod_compose
     assert "APP_SECRET_KEY:?" in prod_compose
     assert "CORS_ORIGINS:?" in prod_compose
-    assert prod_compose.count('NEXT_PUBLIC_API_URL: "${NEXT_PUBLIC_API_URL:-}"') == 2
+    assert prod_compose.count('NEXT_PUBLIC_API_URL: ""') == 2
     assert "--requirepass" in prod_compose
     assert "nginx.prod.conf:" in prod_compose
     assert ":/etc/nginx/certs:ro" in prod_compose

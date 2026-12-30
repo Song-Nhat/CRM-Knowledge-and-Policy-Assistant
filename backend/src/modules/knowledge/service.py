@@ -85,17 +85,31 @@ class KnowledgeService:
             raise PolicyWithdrawn(f"Passage {passage.id} is withdrawn and cannot be viewed.")
 
         is_reader_only = not bool(user.roles & _PRIVILEGED_KNOWLEDGE_ROLES)
+        effective_status = (
+            PolicyLifecycleStatus.QUARANTINED
+            if version_status == PolicyLifecycleStatus.QUARANTINED.value
+            else PolicyLifecycleStatus(passage.status)
+        )
         if is_reader_only and (
             passage.status in _READER_BLOCKED_PASSAGE_STATUSES
             or version_status in _READER_BLOCKED_PASSAGE_STATUSES
         ):
+            blocked_state = (
+                version_status
+                if version_status in _READER_BLOCKED_PASSAGE_STATUSES
+                else passage.status
+            )
             raise AccessDenied(
-                f"Reader cannot access passage in '{passage.status}' lifecycle state."
+                f"Reader cannot access passage in '{blocked_state}' lifecycle state."
             )
         if is_reader_only and _to_vn_date(version.effective_from) > _today_vn():
             raise AccessDenied(
                 "Reader cannot access passage before its effective_from date (Asia/Ho_Chi_Minh)."
             )
+        if is_reader_only and not passage.has_essential_attachments:
+            raise AccessDenied("Passage is missing essential attachments required by DAT 08.")
+        if is_reader_only and len(passage.content or "") > settings.PASSAGE_MAX_CHARS:
+            raise AccessDenied("Passage exceeds maximum 6,000-character excerpt bound.")
         if not allow_historical and (
             passage.status == PolicyLifecycleStatus.SUPERSEDED.value
             or version_status == PolicyLifecycleStatus.SUPERSEDED.value
@@ -113,7 +127,7 @@ class KnowledgeService:
             language=passage.language,
             scope=passage.scope,
             audience=audiences,
-            status=PolicyLifecycleStatus(passage.status),
+            status=effective_status,
             has_essential_attachments=passage.has_essential_attachments,
             effective_from=version.effective_from,
             effective_to=version.effective_to,

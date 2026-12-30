@@ -476,10 +476,13 @@ def scope_matches_filter(
     ):
         return False
 
+    normalized_soft = frozenset(
+        _SCOPE_KEY_ALIASES.get(d.strip().lower(), d.strip().lower()) for d in soft_dimensions
+    )
     cand_dims = _parse_scope_6dim_cached(candidate_scope)
     if not cand_dims:
         if ":" not in clean_candidate and "=" not in clean_candidate:
-            hard_req = {k: vals for k, vals in req_dims.items() if k not in soft_dimensions}
+            hard_req = {k: vals for k, vals in req_dims.items() if k not in normalized_soft}
             if not hard_req:
                 return True
             return all(any(v in clean_candidate for v in vals) for vals in hard_req.values())
@@ -494,7 +497,7 @@ def scope_matches_filter(
             if cand_fams and req_fams and not (cand_fams & req_fams):
                 # Never cross b2b <-> b2c boundary even in soft retrieval mode.
                 return False
-            if key in soft_dimensions:
+            if key in normalized_soft:
                 continue
             if cand_vals & req_vals:
                 continue
@@ -506,7 +509,7 @@ def scope_matches_filter(
             ):
                 continue
             return False
-        if key in soft_dimensions:
+        if key in normalized_soft:
             continue
         if cand_vals & req_vals:
             continue
@@ -586,7 +589,10 @@ def compute_soft_scope_overlap(
     if not clean_cand or not clean_req:
         return 0.0
     req_dims = _parse_scope_6dim_cached(scope_filter)
-    active_req_dims = [dim for dim in dimensions if req_dims.get(dim)]
+    normalized_dims = frozenset(
+        _SCOPE_KEY_ALIASES.get(d.strip().lower(), d.strip().lower()) for d in dimensions
+    )
+    active_req_dims = [dim for dim in normalized_dims if req_dims.get(dim)]
     if not active_req_dims:
         return 0.0
     cand_dims = _parse_scope_6dim_cached(candidate_scope)

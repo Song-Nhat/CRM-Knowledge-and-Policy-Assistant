@@ -59,7 +59,7 @@ const MOCK_PASSAGE: PassageSummary = {
   scope: "company:SN;branch:all;role:sales;customer_category:B2B;product:all;transaction_scope:all",
   audience: ["sales", "steward"],
   status: "effective",
-  has_essential_attachments: false,
+  has_essential_attachments: true,
   effective_from: "2026-01-01",
   effective_to: null,
   supersedes: null,
@@ -3810,4 +3810,44 @@ test("Spec 032 (CKPA-154): /admin quick-select policy dropdowns, allowed_next_st
     page.getByRole("heading", { name: "Chưa có chủ đề đạt ngưỡng hiển thị ẩn danh" })
   ).toBeVisible();
   await expect(page.getByText(/k ≥ 5.*người dùng khác nhau/).first()).toBeVisible();
+});
+
+test("CKPA-239: EvidenceDrawer fail-closed blocks passages missing DAT 08 attachments or quarantined", async ({
+  page,
+}) => {
+  await seedAuthSession(page);
+
+  let mockedPassage: PassageSummary = {
+    ...MOCK_PASSAGE,
+    has_essential_attachments: false,
+  };
+  await page.route("**/api/v1/knowledge/passages/PSG-001*", async (route) => {
+    return route.fulfill({ json: mockedPassage });
+  });
+
+  await page.goto("/chat");
+  await page.getByRole("button", { name: "Chiết khấu 12% B2B" }).click();
+  await page.getByRole("button", { name: "Tra cứu chính sách" }).click();
+
+  // 1. Missing essential attachments (DAT 08) must block verbatim content and show error alert banner.
+  await page.getByTestId("open-evidence-drawer").click();
+  const drawer = page.getByTestId("evidence-drawer");
+  await expect(drawer).toBeVisible();
+  await expect(drawer).not.toContainText(MOCK_PASSAGE.content);
+  await expect(drawer.getByRole("alert")).toBeVisible();
+  await expect(drawer.getByRole("alert")).toContainText(/DAT 08|phụ lục bắt buộc/i);
+  await page.keyboard.press("Escape");
+  await expect(drawer).toBeHidden();
+
+  // 2. Quarantined passage must also block verbatim content and show quarantine fail-closed alert.
+  mockedPassage = {
+    ...MOCK_PASSAGE,
+    status: "quarantined",
+    has_essential_attachments: true,
+  };
+  await page.getByTestId("open-evidence-drawer").click();
+  await expect(drawer).toBeVisible();
+  await expect(drawer).not.toContainText(MOCK_PASSAGE.content);
+  await expect(drawer.getByRole("alert")).toBeVisible();
+  await expect(drawer.getByRole("alert")).toContainText(/quarantined|cách ly/i);
 });

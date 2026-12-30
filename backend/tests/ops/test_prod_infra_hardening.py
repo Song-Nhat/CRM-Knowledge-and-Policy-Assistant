@@ -37,6 +37,9 @@ IMMUTABLE_PROD_ENV: dict[str, str] = {
     "LLM_ALLOW_TRAINING": "false",
     "LLM_ZERO_DATA_RETENTION": "true",
     "LLM_TELEMETRY_ENABLED": "false",
+    "LOCAL_ONNX_RETRIEVAL_ENABLED": "true",
+    "LOCAL_ONNX_STRICT_STARTUP": "true",
+    "EMBEDDING_RUNTIME_ENABLED": "false",
 }
 
 HOSTILE_ENV_OVERRIDES: dict[str, str] = {
@@ -48,6 +51,9 @@ HOSTILE_ENV_OVERRIDES: dict[str, str] = {
     "LLM_ALLOW_TRAINING": "true",
     "LLM_ZERO_DATA_RETENTION": "false",
     "LLM_TELEMETRY_ENABLED": "true",
+    "LOCAL_ONNX_RETRIEVAL_ENABLED": "false",
+    "LOCAL_ONNX_STRICT_STARTUP": "false",
+    "EMBEDDING_RUNTIME_ENABLED": "true",
 }
 
 PYTHON_SERVICES = ("backend", "worker", "beat")
@@ -157,6 +163,11 @@ def test_prod_compose_pins_all_eight_immutable_env_vars_on_python_services() -> 
             assert "${" not in str(actual), (
                 f"{service_name}.{key} must be a literal constant, not interpolated"
             )
+        auto_index = env.get("INGESTION_AUTO_INDEX_ENABLED")
+        assert auto_index == "${INGESTION_AUTO_INDEX_ENABLED:-false}", (
+            f"{service_name} must default INGESTION_AUTO_INDEX_ENABLED to 'false', "
+            f"got {auto_index!r}"
+        )
 
 
 def test_prod_compose_drops_all_capabilities_on_app_services() -> None:
@@ -223,15 +234,21 @@ def test_nginx_prod_conf_defines_rate_limit_status_and_zones() -> None:
         cleaned,
     ), "nginx.prod.conf must define answer_limit zone at 30r/m (M-04 shared-office NAT fix)"
     assert re.search(
-        r"\blimit_req_zone\s+\$binary_remote_addr\s+zone=api_limit:[^\s;]+\s+rate=60r/m\s*;",
+        r"\blimit_req_zone\s+\$binary_remote_addr\s+zone=api_limit:[^\s;]+\s+rate=300r/m\s*;",
         cleaned,
-    ), "nginx.prod.conf must define api_limit zone at 60r/m"
+    ), "nginx.prod.conf must define api_limit zone at 300r/m"
 
     answer_block = _extract_location_block(source, "/api/v1/answer")
     assert re.search(
         r"\blimit_req\s+zone=answer_limit\b[^;]*\bburst=10\b[^;]*;",
         answer_block,
     ), "location /api/v1/answer must apply limit_req zone=answer_limit with burst=10"
+
+    api_block = _extract_location_block(source, "/api/")
+    assert re.search(
+        r"\blimit_req\s+zone=api_limit\b[^;]*\bburst=80\b[^;]*;",
+        api_block,
+    ), "location /api/ must apply limit_req zone=api_limit with burst=80"
 
 
 def test_nginx_prod_conf_blocks_dev_users_and_openapi_docs() -> None:
@@ -440,6 +457,7 @@ def test_merged_prod_compose_resists_hostile_env_overrides(tmp_path: Path) -> No
     )
 
     proc_env = os.environ.copy()
+    proc_env.pop("INGESTION_AUTO_INDEX_ENABLED", None)
     proc_env.update(
         {
             "APP_SECRET_KEY": "test-secret-key-for-compose-config-only",
@@ -454,6 +472,8 @@ def test_merged_prod_compose_resists_hostile_env_overrides(tmp_path: Path) -> No
         [
             "docker",
             "compose",
+            "--env-file",
+            str(hostile_env_file),
             "-f",
             str(BASE_COMPOSE_PATH),
             "-f",
@@ -488,6 +508,10 @@ def test_merged_prod_compose_resists_hostile_env_overrides(tmp_path: Path) -> No
                 f"Merged prod config for {service_name} failed to pin {key}={expected_value!r}, "
                 f"got {env.get(key)!r}"
             )
+        assert env.get("INGESTION_AUTO_INDEX_ENABLED") == "false", (
+            f"Merged prod config for {service_name} must default "
+            f"INGESTION_AUTO_INDEX_ENABLED='false', got {env.get('INGESTION_AUTO_INDEX_ENABLED')!r}"
+        )
 
     for service_name in CAP_DROP_SERVICES:
         assert services[service_name].get("cap_drop") == ["ALL"], service_name
@@ -512,11 +536,27 @@ def test_prod_compose_pins_frontend_dev_login_build_arg_false() -> None:
         "frontend.build.args.NEXT_PUBLIC_ENABLE_DEV_LOGIN must be a literal constant"
     )
 
+    api_url_build_arg = build_args.get("NEXT_PUBLIC_API_URL")
+    assert api_url_build_arg == "", (
+        "frontend.build.args.NEXT_PUBLIC_API_URL must be pinned to '', "
+        f"got {api_url_build_arg!r}"
+    )
+    frontend_env = frontend.get("environment", {})
+    assert isinstance(frontend_env, dict), "frontend.environment must be a mapping"
+    api_url_env = frontend_env.get("NEXT_PUBLIC_API_URL")
+    assert api_url_env == "", (
+        "frontend.environment.NEXT_PUBLIC_API_URL must be pinned to '', "
+        f"got {api_url_env!r}"
+    )
+
 
 @pytest.mark.skipif(shutil.which("docker") is None, reason="Docker CLI is not installed")
 def test_merged_prod_compose_resists_hostile_dev_login_override(tmp_path: Path) -> None:
     hostile_env_file = tmp_path / "hostile_frontend.env"
-    hostile_env_file.write_text("NEXT_PUBLIC_ENABLE_DEV_LOGIN=true\n", encoding="utf-8")
+    hostile_env_file.write_text(
+        "NEXT_PUBLIC_ENABLE_DEV_LOGIN=true\nNEXT_PUBLIC_API_URL=http://localhost:8000\n",
+        encoding="utf-8",
+    )
     env_file_overlay = tmp_path / "hostile_frontend_overlay.yml"
     env_file_overlay.write_text(
         "services:\n"
@@ -535,6 +575,7 @@ def test_merged_prod_compose_resists_hostile_dev_login_override(tmp_path: Path) 
             "REDIS_PASSWORD": "test-redis-password-only",
             "CORS_ORIGINS": "https://ckpa.songnhat.local",
             "NEXT_PUBLIC_ENABLE_DEV_LOGIN": "true",
+            "NEXT_PUBLIC_API_URL": "http://localhost:8000",
         }
     )
 
@@ -542,6 +583,8 @@ def test_merged_prod_compose_resists_hostile_dev_login_override(tmp_path: Path) 
         [
             "docker",
             "compose",
+            "--env-file",
+            str(hostile_env_file),
             "-f",
             str(BASE_COMPOSE_PATH),
             "-f",
@@ -567,10 +610,20 @@ def test_merged_prod_compose_resists_hostile_dev_login_override(tmp_path: Path) 
         )
 
     config = json.loads(result.stdout)
-    frontend_build_args = config["services"]["frontend"]["build"]["args"]
+    frontend_service = config["services"]["frontend"]
+    frontend_build_args = frontend_service["build"]["args"]
     assert frontend_build_args.get("NEXT_PUBLIC_ENABLE_DEV_LOGIN") == "false", (
         "Merged prod config failed to keep frontend.build.args.NEXT_PUBLIC_ENABLE_DEV_LOGIN "
         f"pinned to 'false', got {frontend_build_args.get('NEXT_PUBLIC_ENABLE_DEV_LOGIN')!r}"
+    )
+    assert frontend_build_args.get("NEXT_PUBLIC_API_URL") == "", (
+        "Merged prod config failed to keep frontend.build.args.NEXT_PUBLIC_API_URL "
+        f"pinned to '', got {frontend_build_args.get('NEXT_PUBLIC_API_URL')!r}"
+    )
+    frontend_env = frontend_service["environment"]
+    assert frontend_env.get("NEXT_PUBLIC_API_URL") == "", (
+        "Merged prod config failed to keep frontend.environment.NEXT_PUBLIC_API_URL "
+        f"pinned to '', got {frontend_env.get('NEXT_PUBLIC_API_URL')!r}"
     )
 
 

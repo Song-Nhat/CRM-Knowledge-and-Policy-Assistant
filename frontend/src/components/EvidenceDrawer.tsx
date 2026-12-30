@@ -62,6 +62,21 @@ function formatEffectiveDate(iso?: string | null): string {
   return iso.includes("T") ? formatVnDateTime(iso) : formatVnDate(iso);
 }
 
+function getBlockedPassageReason(data: PassageSummary, isRevalidate: boolean): string | null {
+  if (data.status === "withdrawn" || data.is_tombstoned) {
+    return isRevalidate
+      ? "Đoạn chính sách này vừa bị thu hồi trong lúc đang mở. Nội dung đã bị gỡ bỏ theo chế độ fail-closed."
+      : "Đoạn chính sách này đã bị thu hồi hoặc vô hiệu hóa. Không sử dụng nội dung cũ; hãy tra cứu lại phiên bản mới nhất.";
+  }
+  if (data.status === "quarantined") {
+    return "Đoạn chính sách này đang ở trạng thái cách ly (quarantined) và chưa đủ điều kiện áp dụng. Không hiển thị nguyên văn theo chế độ fail-closed.";
+  }
+  if (!data.has_essential_attachments) {
+    return "Đoạn chính sách này thiếu phụ lục bắt buộc theo quy chuẩn DAT 08. Không hiển thị nguyên văn điều khoản để tránh trích dẫn thiếu bối cảnh.";
+  }
+  return null;
+}
+
 /**
  * Safely split NFC-normalized passage content into React nodes, wrapping matching
  * quote spans in `<mark>` without raw HTML injection.
@@ -186,12 +201,11 @@ export default function EvidenceDrawer({
     getPassageById(passageId, allowHistorical, controller.signal)
       .then((data) => {
         if (controller.signal.aborted) return;
-        if (data.status === "withdrawn" || data.is_tombstoned) {
+        const blockedReason = getBlockedPassageReason(data, false);
+        if (blockedReason) {
           setPassage(null);
           setTerminalFailure(true);
-          setError(
-            "Đoạn chính sách này đã bị thu hồi hoặc vô hiệu hóa. Không sử dụng nội dung cũ; hãy tra cứu lại phiên bản mới nhất."
-          );
+          setError(blockedReason);
           return;
         }
         setPassage(data);
@@ -242,12 +256,11 @@ export default function EvidenceDrawer({
       try {
         const latest = await getPassageById(passageId, allowHistorical);
         if (isCancelled()) return;
-        if (latest.status === "withdrawn" || latest.is_tombstoned) {
+        const blockedReason = getBlockedPassageReason(latest, true);
+        if (blockedReason) {
           setPassage(null);
           setTerminalFailure(true);
-          setError(
-            "Đoạn chính sách này vừa bị thu hồi trong lúc đang mở. Nội dung đã bị gỡ bỏ theo chế độ fail-closed."
-          );
+          setError(blockedReason);
           return;
         }
         setPassage(latest);
@@ -352,7 +365,11 @@ export default function EvidenceDrawer({
                 />
               )}
 
-              {passage && passage.status !== "withdrawn" && !passage.is_tombstoned && (
+              {passage &&
+                passage.status !== "withdrawn" &&
+                passage.status !== "quarantined" &&
+                !passage.is_tombstoned &&
+                passage.has_essential_attachments && (
                 <VStack gap={4}>
                   <HStack justify="between" align="start" wrap="wrap" gap={2}>
                     <Heading level={3}>{normalizeVi(passage.title)}</Heading>
