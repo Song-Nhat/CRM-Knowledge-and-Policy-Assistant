@@ -1,5 +1,6 @@
 """Policy applicability, authority matrix, and deterministic threshold logic (DAT 03-06)."""
 
+from collections.abc import Sequence
 from datetime import date, datetime
 from decimal import Decimal, InvalidOperation
 from functools import lru_cache
@@ -42,6 +43,38 @@ _PRIVILEGED_POLICY_ROLES: frozenset[UserRole] = frozenset(
 @lru_cache(maxsize=4)
 def _get_tz(tz_name: str) -> ZoneInfo:
     return ZoneInfo(tz_name)
+
+
+def has_authoritative_scope_conflict(
+    candidates: Sequence[ApplicabilityCandidate],
+) -> bool:
+    """Return True on overlapping same-(policy_id, tier) versions or any contract overlap."""
+    non_note = [c for c in candidates if c.authority_tier != AuthorityTier.STAFF_NOTE]
+
+    by_policy_tier: dict[tuple[str, AuthorityTier], list[ApplicabilityCandidate]] = {}
+    for c in non_note:
+        by_policy_tier.setdefault(
+            (c.policy_id or "__default__", c.authority_tier), []
+        ).append(c)
+    for group in by_policy_tier.values():
+        if len(group) > 1 and any(
+            scopes_overlap_6dim(group[i].scope, group[j].scope)
+            for i in range(len(group))
+            for j in range(i + 1, len(group))
+        ):
+            return True
+
+    for i, cand in enumerate(non_note):
+        if cand.authority_tier != AuthorityTier.CUSTOMER_CONTRACT:
+            continue
+        if any(
+            scopes_overlap_6dim(cand.scope, other.scope)
+            for j, other in enumerate(non_note)
+            if j != i
+        ):
+            return True
+
+    return False
 
 
 class PolicyService:
@@ -107,28 +140,7 @@ class PolicyService:
                     eligible.append(c)
 
         non_note = [c for c in eligible if c.authority_tier != AuthorityTier.STAFF_NOTE]
-        by_policy_tier: dict[tuple[str, AuthorityTier], list[ApplicabilityCandidate]] = {}
-        for c in non_note:
-            by_policy_tier.setdefault(
-                (c.policy_id or "__default__", c.authority_tier), []
-            ).append(c)
-        multiple_same_scope = any(
-            len(group) > 1
-            and any(
-                scopes_overlap_6dim(group[i].scope, group[j].scope)
-                for i in range(len(group))
-                for j in range(i + 1, len(group))
-            )
-            for group in by_policy_tier.values()
-        )
-        contracts = [c for c in non_note if c.authority_tier == AuthorityTier.CUSTOMER_CONTRACT]
-        policies = [c for c in non_note if c.authority_tier == AuthorityTier.POLICY]
-        contract_vs_policy = any(
-            scopes_overlap_6dim(ct.scope, pol.scope)
-            for ct in contracts
-            for pol in policies
-        )
-        has_conflict = contract_vs_policy or multiple_same_scope
+        has_conflict = has_authoritative_scope_conflict(non_note)
         hold_reason = (
             "DAT 05 Hold: Phát hiện hiệu lực chồng lấn hoặc tương tác hợp đồng-chính sách "
             "chưa có quy tắc ưu tiên được phê duyệt; cần chuyển chủ sở hữu chính sách."

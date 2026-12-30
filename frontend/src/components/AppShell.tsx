@@ -1,28 +1,32 @@
 "use client";
 
 import { usePathname, useRouter } from "next/navigation";
-import { useEffect, useRef, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 
 import { AppShell as AstryxAppShell } from "@astryxdesign/core/AppShell";
 import { Banner } from "@astryxdesign/core/Banner";
 import { Button } from "@astryxdesign/core/Button";
 import { Center } from "@astryxdesign/core/Center";
+import { CommandPalette, CommandPaletteInput } from "@astryxdesign/core/CommandPalette";
 import { HStack } from "@astryxdesign/core/HStack";
+import { Icon } from "@astryxdesign/core/Icon";
+import { IconButton } from "@astryxdesign/core/IconButton";
 import { Link } from "@astryxdesign/core/Link";
 import { SideNav, SideNavHeading, SideNavItem, SideNavSection } from "@astryxdesign/core/SideNav";
 import { Spinner } from "@astryxdesign/core/Spinner";
 import { Text } from "@astryxdesign/core/Text";
 import { Token } from "@astryxdesign/core/Token";
 import { TopNav } from "@astryxdesign/core/TopNav";
+import { createStaticSource, type SearchableItem } from "@astryxdesign/core/Typeahead";
 import { VStack } from "@astryxdesign/core/VStack";
 import {
+  canAccessAdminConsole,
+  canGovernUsers,
   consumeSessionExpiredFlag,
   getEmergencyDisableState,
   getStoredAccessToken,
-  getStoredUserProfile,
   logoutSession,
-  subscribeAuthChange,
-  type UserProfile,
+  useAuthSession,
 } from "../lib/api";
 import { formatVnDateTime } from "../lib/format";
 import type { EmergencyDisableState } from "../types/answer";
@@ -33,18 +37,8 @@ const NAV_ITEMS = [
   { href: "/evidence", label: "Kho nguồn", key: "evidence", icon: "info" as const },
   { href: "/referrals", label: "Chuyển xử lý", key: "referrals", icon: "clock" as const },
   { href: "/admin", label: "Quản trị", key: "admin", icon: "wrench" as const },
-  { href: "/admin/users", label: "Tài khoản & Quyền", key: "users", icon: "settings" as const },
+  { href: "/admin/users", label: "Tài khoản & Quyền", key: "users", icon: "checkDouble" as const },
 ];
-
-const ADMIN_NAV_ROLES = new Set([
-  "administrator",
-  "steward",
-  "policy_owner",
-  "privacy_security_owner",
-  "independent_evaluator",
-]);
-
-const USER_GOV_NAV_ROLES = new Set(["administrator", "privacy_security_owner"]);
 
 const ROUTE_TITLES: Record<string, string> = {
   "/": "Tổng quan",
@@ -56,15 +50,103 @@ const ROUTE_TITLES: Record<string, string> = {
   "/admin/users": "Tài khoản & Phân quyền RBAC",
 };
 
+type CommandPaletteAction =
+  | { kind: "route"; href: string }
+  | { kind: "fallback" }
+  | { kind: "sample"; query: string };
+
+interface CommandPaletteAuxData {
+  group: string;
+  keywords: string[];
+  action: CommandPaletteAction;
+}
+
+type CommandPaletteEntry = SearchableItem<CommandPaletteAuxData>;
+
+const COMMAND_PALETTE_SAMPLES: readonly {
+  id: string;
+  label: string;
+  query: string;
+  keywords: string[];
+}[] = [
+  {
+    id: "sample-b2b-discount",
+    label: "Chiết khấu 12% B2B",
+    query: "Báo giá chiết khấu 12% cho khách B2B cần ai duyệt?",
+    keywords: ["chiet khau", "b2b", "bao gia", "duyet", "12%"],
+  },
+  {
+    id: "sample-warranty-7d",
+    label: "Đổi mới lỗi 7 ngày",
+    query:
+      "Quy trình bảo hành đổi trả sản phẩm lỗi trong 7 ngày đầu cần chứng từ và thẩm quyền nào?",
+    keywords: ["bao hanh", "doi moi", "doi tra", "7 ngay", "loi"],
+  },
+  {
+    id: "sample-crm-export",
+    label: "Xuất dữ liệu KH",
+    query:
+      "Nhân viên kinh doanh cần điều kiện và phê duyệt gì khi xuất dữ liệu khách hàng từ CRM?",
+    keywords: ["xuat du lieu", "crm", "khach hang", "export"],
+  },
+  {
+    id: "sample-vip-exception",
+    label: "Ngoại lệ báo giá VIP",
+    query:
+      "Trường hợp xin ngoại lệ thời hạn thanh toán cho khách hàng VIP cần chuyển đầu mối nào xử lý?",
+    keywords: ["ngoai le", "vip", "thanh toan", "bao gia"],
+  },
+];
+
 const EMERGENCY_POLL_INTERVAL_MS = 15_000;
+const COMPACT_VIEWPORT_MEDIA_QUERY = "(max-width: 767px)";
+
+function useIsCompactViewport(): boolean {
+  const [isCompact, setIsCompact] = useState(false);
+
+  useEffect(() => {
+    if (typeof window === "undefined" || typeof window.matchMedia !== "function") {
+      return;
+    }
+    const mq = window.matchMedia(COMPACT_VIEWPORT_MEDIA_QUERY);
+    setIsCompact(mq.matches);
+    const handleChange = (event: MediaQueryListEvent) => {
+      setIsCompact(event.matches);
+    };
+    mq.addEventListener("change", handleChange);
+    return () => mq.removeEventListener("change", handleChange);
+  }, []);
+
+  return isCompact;
+}
+
+function hasOpenOverlayOrDialog(): boolean {
+  if (
+    document.querySelector(
+      '[role="dialog"][aria-modal="true"], dialog[open], [role="combobox"][aria-expanded="true"]'
+    )
+  ) {
+    return true;
+  }
+  try {
+    return Boolean(
+      document.querySelector(
+        'dialog:popover-open, [role="dialog"]:popover-open, :popover-open [role="listbox"]'
+      )
+    );
+  } catch {
+    return false;
+  }
+}
 
 export default function AppShell({ children }: { children: ReactNode }) {
   const pathname = usePathname() || "/";
   const router = useRouter();
+  const { authReady, hasToken, profile } = useAuthSession();
+  const isCompactViewport = useIsCompactViewport();
   const [fallbackOpen, setFallbackOpen] = useState(false);
-  const [authReady, setAuthReady] = useState(false);
-  const [profile, setProfile] = useState<UserProfile | null>(null);
-  const [hasToken, setHasToken] = useState(false);
+  const [commandPaletteOpen, setCommandPaletteOpen] = useState(false);
+  const [mobileNavOpen, setMobileNavOpen] = useState(false);
   const [loggingOut, setLoggingOut] = useState(false);
   const [emergencyStatus, setEmergencyStatus] = useState<EmergencyDisableState | null>(null);
   const [emergencyCheckFailed, setEmergencyCheckFailed] = useState(false);
@@ -72,34 +154,189 @@ export default function AppShell({ children }: { children: ReactNode }) {
   const emergencyInFlightRef = useRef<Promise<void> | null>(null);
   const emergencyInFlightIsForcedRef = useRef(false);
 
+  const isLoginRoute = pathname === "/login";
   const title = ROUTE_TITLES[pathname] ?? "SongNhat CKPA";
-  const canAccessAdmin = Boolean(profile?.roles?.some((role) => ADMIN_NAV_ROLES.has(role)));
-  const canAccessUsers = Boolean(profile?.roles?.some((role) => USER_GOV_NAV_ROLES.has(role)));
+  const canAccessAdmin = canAccessAdminConsole(profile?.roles);
+  const canAccessUsers = canGovernUsers(profile?.roles);
   const visibleNavItems = NAV_ITEMS.filter((item) => {
     if (item.key === "admin") return canAccessAdmin;
     if (item.key === "users") return canAccessUsers;
     return true;
   });
 
+  const { commandSource, commandActions } = useMemo(() => {
+    const entries: CommandPaletteEntry[] = [
+      {
+        id: "nav-home",
+        label: "Tổng quan",
+        auxiliaryData: {
+          group: "Điều hướng",
+          keywords: ["tong quan", "trang chu", "home"],
+          action: { kind: "route", href: "/" },
+        },
+      },
+      {
+        id: "nav-chat",
+        label: "Tra cứu chính sách",
+        auxiliaryData: {
+          group: "Điều hướng",
+          keywords: ["tra cuu", "chat", "hoi dap", "chinh sach"],
+          action: { kind: "route", href: "/chat" },
+        },
+      },
+      {
+        id: "nav-evidence",
+        label: "Kho nguồn & Phiên bản",
+        auxiliaryData: {
+          group: "Điều hướng",
+          keywords: ["kho nguon", "phien ban", "evidence", "dieu khoan"],
+          action: { kind: "route", href: "/evidence" },
+        },
+      },
+      {
+        id: "nav-referrals",
+        label: "Chuyển xử lý & Phản hồi",
+        auxiliaryData: {
+          group: "Điều hướng",
+          keywords: ["chuyen xu ly", "phan hoi", "referral", "feedback"],
+          action: { kind: "route", href: "/referrals" },
+        },
+      },
+    ];
+
+    if (canAccessAdmin) {
+      entries.push({
+        id: "nav-admin",
+        label: "Quản trị & Thu hồi",
+        auxiliaryData: {
+          group: "Điều hướng",
+          keywords: ["quan tri", "thu hoi", "admin", "csv", "effort"],
+          action: { kind: "route", href: "/admin" },
+        },
+      });
+    }
+
+    if (canAccessUsers) {
+      entries.push({
+        id: "nav-users",
+        label: "Tài khoản & Quyền",
+        auxiliaryData: {
+          group: "Điều hướng",
+          keywords: ["tai khoan", "phan quyen", "rbac", "users", "iam"],
+          action: { kind: "route", href: "/admin/users" },
+        },
+      });
+    }
+
+    entries.push({
+      id: "action-fallback",
+      label: "Tài liệu dự phòng",
+      auxiliaryData: {
+        group: "Thao tác nhanh",
+        keywords: ["du phong", "csv", "thu cong", "fallback", "tam khoa"],
+        action: { kind: "fallback" },
+      },
+    });
+
+    for (const sample of COMMAND_PALETTE_SAMPLES) {
+      entries.push({
+        id: sample.id,
+        label: sample.label,
+        auxiliaryData: {
+          group: "Tình huống mẫu",
+          keywords: sample.keywords,
+          action: { kind: "sample", query: sample.query },
+        },
+      });
+    }
+
+    const actions = new Map<string, CommandPaletteAction>();
+    for (const entry of entries) {
+      if (entry.auxiliaryData?.action) {
+        actions.set(entry.id, entry.auxiliaryData.action);
+      }
+    }
+
+    const source = createStaticSource(entries, {
+      keywords: (item) => [
+        ...(item.auxiliaryData?.keywords ?? []),
+        item.auxiliaryData?.group ?? "",
+      ],
+    });
+
+    return { commandSource: source, commandActions: actions };
+  }, [canAccessAdmin, canAccessUsers]);
+
+  const handleCommandSelect = useCallback(
+    (selectedId: string) => {
+      const action = commandActions.get(selectedId);
+      if (!action) return;
+      setCommandPaletteOpen(false);
+      if (action.kind === "route") {
+        router.push(action.href);
+        return;
+      }
+      if (action.kind === "fallback") {
+        setFallbackOpen((open) => !open);
+        return;
+      }
+      if (pathname === "/chat") {
+        window.dispatchEvent(new CustomEvent<string>("ckpa-chat-prefill", { detail: action.query }));
+      } else {
+        router.push(`/chat?q=${encodeURIComponent(action.query)}`);
+      }
+    },
+    [commandActions, pathname, router]
+  );
+
   useEffect(() => {
-    const syncAuth = () => {
-      setHasToken(Boolean(getStoredAccessToken()));
-      setProfile(getStoredUserProfile());
-      setAuthReady(true);
+    setMobileNavOpen(false);
+    setCommandPaletteOpen(false);
+  }, [pathname]);
+
+  useEffect(() => {
+    if (!authReady || !hasToken || isLoginRoute) {
+      setCommandPaletteOpen(false);
+      return;
+    }
+    const handleShortcut = (event: KeyboardEvent) => {
+      if (event.defaultPrevented || event.isComposing || event.altKey || event.shiftKey) return;
+      if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "k") {
+        event.preventDefault();
+        setCommandPaletteOpen((open) => !open);
+      }
     };
-    syncAuth();
-    return subscribeAuthChange(syncAuth);
-  }, []);
+    window.addEventListener("keydown", handleShortcut);
+    return () => window.removeEventListener("keydown", handleShortcut);
+  }, [authReady, hasToken, isLoginRoute]);
 
   useEffect(() => {
     if (!fallbackOpen) return;
-    const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape") {
-        setFallbackOpen(false);
-      }
+    let overlayOpenOnEscape = false;
+    const handleKeyDownCapture = (event: KeyboardEvent) => {
+      if (event.key !== "Escape") return;
+      overlayOpenOnEscape = hasOpenOverlayOrDialog();
     };
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== "Escape") return;
+      const hadOpenOverlay = overlayOpenOnEscape;
+      overlayOpenOnEscape = false;
+      if (
+        event.defaultPrevented ||
+        event.isComposing ||
+        hadOpenOverlay ||
+        hasOpenOverlayOrDialog()
+      ) {
+        return;
+      }
+      setFallbackOpen(false);
+    };
+    window.addEventListener("keydown", handleKeyDownCapture, true);
     window.addEventListener("keydown", handleKeyDown);
-    return () => window.removeEventListener("keydown", handleKeyDown);
+    return () => {
+      window.removeEventListener("keydown", handleKeyDownCapture, true);
+      window.removeEventListener("keydown", handleKeyDown);
+    };
   }, [fallbackOpen]);
 
   useEffect(() => {
@@ -187,8 +424,6 @@ export default function AppShell({ children }: { children: ReactNode }) {
       document.removeEventListener("visibilitychange", onVisibilityChange);
     };
   }, [authReady, hasToken]);
-
-  const isLoginRoute = pathname === "/login";
 
   useEffect(() => {
     if (isLoginRoute) {
@@ -291,7 +526,14 @@ export default function AppShell({ children }: { children: ReactNode }) {
         />
       }
       footer={
-        <VStack gap={1}>
+        <VStack gap={1.5}>
+          {isCompactViewport && authReady && hasToken && (
+            <Token
+              label={profile?.email ?? "Đã đăng nhập"}
+              size="sm"
+              description={profile?.roles?.join(", ") ?? undefined}
+            />
+          )}
           <Token label="Phạm vi chuẩn" size="sm" />
           <Text type="supporting" color="secondary">
             Giờ Việt Nam (UTC+7)
@@ -301,7 +543,10 @@ export default function AppShell({ children }: { children: ReactNode }) {
     >
       <SideNavSection title="Khu vực làm việc" isHeaderHidden>
         {visibleNavItems.map((item) => {
-          const active = pathname === item.href || pathname.startsWith(`${item.href}/`);
+          const active =
+            item.href === "/admin"
+              ? pathname === "/admin"
+              : pathname === item.href || pathname.startsWith(`${item.href}/`);
           return (
             <SideNavItem
               key={item.href}
@@ -325,7 +570,7 @@ export default function AppShell({ children }: { children: ReactNode }) {
         </Text>
       }
       endContent={
-        <HStack gap={2} align="center" wrap="wrap">
+        <HStack gap={2} align="center" wrap="wrap" style={{ minWidth: 0 }}>
           {emergencyStatus?.disabled ? (
             <StatusBadge
               tone="err"
@@ -345,6 +590,28 @@ export default function AppShell({ children }: { children: ReactNode }) {
               data-testid="topbar-system-status"
             />
           )}
+          {authReady && hasToken && !isLoginRoute &&
+            (isCompactViewport ? (
+              <IconButton
+                label="Tìm nhanh"
+                variant="ghost"
+                size="sm"
+                icon={<Icon icon="search" size="sm" color="inherit" />}
+                tooltip="Mở hộp lệnh nhanh (Ctrl+K)"
+                data-testid="command-palette-trigger"
+                onClick={() => setCommandPaletteOpen(true)}
+              />
+            ) : (
+              <Button
+                label="Tìm nhanh"
+                variant="ghost"
+                size="sm"
+                icon={<Icon icon="search" size="sm" color="inherit" />}
+                tooltip="Mở hộp lệnh nhanh (Ctrl+K)"
+                data-testid="command-palette-trigger"
+                onClick={() => setCommandPaletteOpen(true)}
+              />
+            ))}
           <Button
             label="Tài liệu dự phòng"
             variant="secondary"
@@ -354,11 +621,13 @@ export default function AppShell({ children }: { children: ReactNode }) {
           />
           {authReady && hasToken && (
             <>
-              <Token
-                label={profile?.email ?? "Đã đăng nhập"}
-                size="sm"
-                description={profile?.roles?.join(", ") ?? undefined}
-              />
+              {!isCompactViewport && (
+                <Token
+                  label={profile?.email ?? "Đã đăng nhập"}
+                  size="sm"
+                  description={profile?.roles?.join(", ") ?? undefined}
+                />
+              )}
               <Button
                 label={loggingOut ? "Đang thoát..." : "Đăng xuất"}
                 variant="ghost"
@@ -380,6 +649,7 @@ export default function AppShell({ children }: { children: ReactNode }) {
       banner={emergencyBanner}
       sideNav={sideNav}
       topNav={topNav}
+      mobileNav={{ isOpen: mobileNavOpen, onOpenChange: setMobileNavOpen }}
     >
       <VStack gap={4}>
         {fallbackOpen && (
@@ -396,6 +666,24 @@ export default function AppShell({ children }: { children: ReactNode }) {
         )}
         {children}
       </VStack>
+
+      {authReady && hasToken && !isLoginRoute && (
+        <CommandPalette
+          isOpen={commandPaletteOpen}
+          onOpenChange={setCommandPaletteOpen}
+          searchSource={commandSource}
+          onValueChange={handleCommandSelect}
+          label="Hộp lệnh nhanh"
+          emptySearchText="Không tìm thấy lệnh phù hợp"
+          data-testid="command-palette"
+          input={
+            <CommandPaletteInput
+              placeholder="Tìm trang, tài liệu dự phòng hoặc tình huống mẫu..."
+              label="Tìm kiếm lệnh nhanh"
+            />
+          }
+        />
+      )}
     </AstryxAppShell>
   );
 }

@@ -28,7 +28,7 @@ import httpx
 from src.ai_gateway.prompts import compute_prompt_version
 from src.ai_gateway.resilience import CircuitBreaker, is_transient_http_error
 from src.ai_gateway.token_budget import count_tokens_vi
-from src.config import settings
+from src.config import settings, validate_llm_base_url
 from src.shared.citation_text import extract_citation_excerpt
 from src.shared.contracts import LLMGenerationRequest, LLMGenerationResult
 from src.shared.dto import AnswerCitation, PassageSummary
@@ -141,7 +141,7 @@ class OpenAICompatibleGateway:
         loop = asyncio.get_running_loop()
         client = self._loop_clients.get(loop)
         if client is None or client.is_closed:
-            client = httpx.AsyncClient()
+            client = httpx.AsyncClient(follow_redirects=False)
             self._loop_clients[loop] = client
         return client
 
@@ -158,6 +158,10 @@ class OpenAICompatibleGateway:
             raise ValueError("SEC 04 violation: LLM_ALLOW_TRAINING must be strictly False.")
         if not self._zero_data_retention:
             raise ValueError("SEC 04 violation: LLM_ZERO_DATA_RETENTION must be True.")
+        validate_llm_base_url(
+            self._base_url,
+            env_norm=settings.APP_ENV.strip().lower(),
+        )
         if settings.ENABLE_ANSWER_STREAMING:
             raise ValueError("INV-03 violation: pre-verification answer streaming is forbidden.")
         if not (1 <= self._max_input_tokens <= MAX_INPUT_TOKENS_CEILING):
@@ -251,8 +255,8 @@ class OpenAICompatibleGateway:
                 input_tokens=env_toks,
                 instruction_tokens=inst_toks,
                 output_tokens=effective_max_output,
-                max_input_tokens=settings.LLM_MAX_INPUT_TOKENS,
-                max_output_tokens=settings.LLM_MAX_OUTPUT_TOKENS,
+                max_input_tokens=effective_max_input,
+                max_output_tokens=effective_max_output,
                 raise_on_exceed=False,
             )
             return check.allowed, total_toks
@@ -280,6 +284,8 @@ class OpenAICompatibleGateway:
                 {"role": "user", "content": bounded_envelope},
             ],
         }
+        if self._zero_data_retention:
+            payload["store"] = False
         if self._reasoning_effort:
             payload["reasoning_effort"] = self._reasoning_effort
         return payload, effective_timeout, tuple(dropped_ids), estimated_tokens
@@ -389,16 +395,22 @@ class OpenAICompatibleGateway:
         output_tokens = self._safe_nonneg_int(usage.get("completion_tokens"))
         model_name = str(data.get("model") or self._model)
 
-        choices = data.get("choices")
-        if not isinstance(choices, list) or not choices:
+        def _invalid(reason: str) -> LLMGenerationResult:
             return LLMGenerationResult(
                 guidance_text="",
-                hold_reason="LLM_INVALID_OUTPUT: empty choices from provider.",
+                hold_reason=reason,
                 input_tokens=input_tokens,
                 output_tokens=output_tokens,
-                llm_calls_used=1,
+                llm_calls_used=llm_calls_used,
                 model_name=model_name,
+                dropped_passage_ids=dropped_passage_ids,
+                prompt_version=prompt_version,
+                estimated_input_tokens=estimated_input_tokens,
             )
+
+        choices = data.get("choices")
+        if not isinstance(choices, list) or not choices:
+            return _invalid("LLM_INVALID_OUTPUT: empty choices from provider.")
 
         first = choices[0] if isinstance(choices[0], dict) else {}
         finish_reason = str(first.get("finish_reason") or "").strip().lower()
@@ -424,82 +436,37 @@ class OpenAICompatibleGateway:
                     f"LLM_INVALID_OUTPUT: empty message content from provider "
                     f"(finish_reason={finish_reason or 'unknown'}, model={model_name})."
                 )
-            return LLMGenerationResult(
-                guidance_text="",
-                hold_reason=hold_detail,
-                input_tokens=input_tokens,
-                output_tokens=output_tokens,
-                llm_calls_used=llm_calls_used,
-                model_name=model_name,
-            )
+            return _invalid(hold_detail)
 
         try:
             parsed = json.loads(raw_content)
         except json.JSONDecodeError:
-            return LLMGenerationResult(
-                guidance_text="",
-                hold_reason="LLM_INVALID_OUTPUT: provider returned non-JSON response.",
-                input_tokens=input_tokens,
-                output_tokens=output_tokens,
-                llm_calls_used=1,
-                model_name=model_name,
-            )
+            return _invalid("LLM_INVALID_OUTPUT: provider returned non-JSON response.")
 
         if not isinstance(parsed, dict):
-            return LLMGenerationResult(
-                guidance_text="",
-                hold_reason="LLM_INVALID_OUTPUT: provider JSON root must be an object.",
-                input_tokens=input_tokens,
-                output_tokens=output_tokens,
-                llm_calls_used=1,
-                model_name=model_name,
-            )
+            return _invalid("LLM_INVALID_OUTPUT: provider JSON root must be an object.")
 
         raw_quotes = parsed.get("verbatim_quotes")
         if raw_quotes is not None and not isinstance(raw_quotes, list):
-            return LLMGenerationResult(
-                guidance_text="",
-                hold_reason="LLM_INVALID_OUTPUT: verbatim_quotes must be a list.",
-                input_tokens=input_tokens,
-                output_tokens=output_tokens,
-                llm_calls_used=1,
-                model_name=model_name,
-            )
+            return _invalid("LLM_INVALID_OUTPUT: verbatim_quotes must be a list.")
 
         raw_missing = parsed.get("missing_facts")
         if raw_missing is not None and not isinstance(raw_missing, list):
-            return LLMGenerationResult(
-                guidance_text="",
-                hold_reason="LLM_INVALID_OUTPUT: missing_facts must be a list.",
-                input_tokens=input_tokens,
-                output_tokens=output_tokens,
-                llm_calls_used=1,
-                model_name=model_name,
-            )
+            return _invalid("LLM_INVALID_OUTPUT: missing_facts must be a list.")
 
         raw_citations = parsed.get("citations")
         if raw_citations is not None and not isinstance(raw_citations, list):
-            return LLMGenerationResult(
-                guidance_text="",
-                hold_reason="LLM_INVALID_OUTPUT: citations must be a list.",
-                input_tokens=input_tokens,
-                output_tokens=output_tokens,
-                llm_calls_used=1,
-                model_name=model_name,
-            )
+            return _invalid("LLM_INVALID_OUTPUT: citations must be a list.")
 
         raw_cited_ids = parsed.get("cited_passage_ids")
         if raw_cited_ids is not None and not isinstance(raw_cited_ids, list):
-            return LLMGenerationResult(
-                guidance_text="",
-                hold_reason="LLM_INVALID_OUTPUT: cited_passage_ids must be a list.",
-                input_tokens=input_tokens,
-                output_tokens=output_tokens,
-                llm_calls_used=1,
-                model_name=model_name,
-            )
+            return _invalid("LLM_INVALID_OUTPUT: cited_passage_ids must be a list.")
 
-        guidance_text = str(parsed.get("guidance_text") or "").strip()
+        raw_guidance = parsed.get("guidance_text")
+        if raw_guidance is not None and not isinstance(raw_guidance, str):
+            return _invalid("LLM_INVALID_OUTPUT: guidance_text must be a string.")
+
+        guidance_text = (raw_guidance or "").strip()
         verbatim_quotes = tuple(
             str(q).strip() for q in (raw_quotes or []) if str(q).strip()
         )
@@ -507,7 +474,7 @@ class OpenAICompatibleGateway:
             str(f).strip() for f in (raw_missing or []) if str(f).strip()
         )
         raw_hold = parsed.get("hold_reason")
-        hold_reason = str(raw_hold).strip() if raw_hold else None
+        hold_reason = (str(raw_hold).strip() or None) if raw_hold is not None else None
         raw_uncertainty = parsed.get("uncertainty_note")
         uncertainty_note = str(raw_uncertainty).strip() if raw_uncertainty else None
 

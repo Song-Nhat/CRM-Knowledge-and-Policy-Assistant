@@ -6,6 +6,7 @@
  * Invariants: non-streaming (INV-03), no client persistence (INV-06), 60s STALE verification.
  */
 
+import dynamic from "next/dynamic";
 import {
   useCallback,
   useEffect,
@@ -19,6 +20,7 @@ import { Banner } from "@astryxdesign/core/Banner";
 import { Button } from "@astryxdesign/core/Button";
 import { Card } from "@astryxdesign/core/Card";
 import { CheckboxInput } from "@astryxdesign/core/CheckboxInput";
+import { Collapsible } from "@astryxdesign/core/Collapsible";
 import { DateInput } from "@astryxdesign/core/DateInput";
 import { Divider } from "@astryxdesign/core/Divider";
 import { Grid } from "@astryxdesign/core/Grid";
@@ -32,35 +34,46 @@ import { TextArea } from "@astryxdesign/core/TextArea";
 import { TextInput } from "@astryxdesign/core/TextInput";
 import { Token } from "@astryxdesign/core/Token";
 import { VStack } from "@astryxdesign/core/VStack";
-import AnswerPackageRenderer from "../../components/AnswerPackageRenderer";
-import EffortBar from "../../components/EffortBar";
-import EvidenceDrawer from "../../components/EvidenceDrawer";
 import { EmptyState } from "../../components/ui/EmptyState";
 import { SkeletonCard } from "../../components/ui/Skeleton";
 import { StatusBadge } from "../../components/ui/StatusBadge";
 import { useToast } from "../../components/ui/ToastProvider";
+import { useActiveViewGuard, type ActiveViewGuardContext } from "../../hooks/useActiveViewGuard";
 import { useEffortTimer } from "../../hooks/useEffortTimer";
 import {
   ApiError,
   askFollowUpQuestion,
   askPolicyQuestion,
+  canManageKnowledgeOps,
   createLocalReferral,
   formatApiError,
   getSelectionScopeOptions,
-  getStoredUserProfile,
   regenerateAnswerPackage,
   submitKNW01Flag,
-  subscribeAuthChange,
+  useAuthSession,
   verifyAnswerCurrentState,
-  type UserProfile,
 } from "../../lib/api";
-import { detectSuspectedPii, formatScopeValueVi, normalizeVi, toIsoDateString } from "../../lib/format";
+import {
+  detectSuspectedPii,
+  formatScopeValueVi,
+  normalizeVi,
+  parseScopePairs,
+  toIsoDateString,
+} from "../../lib/format";
 import type { AnswerPackage, FeedbackReason, PolicyFamily } from "../../types/answer";
+import styles from "./chat.module.css";
 
-/** Lightweight authoritative status check (0 LLM tokens / 0 AnswerPackage quota). */
-const STALE_POLL_INTERVAL_MS = 60_000;
-
-const FUTURE_PREVIEW_ROLES = new Set(["administrator", "steward", "policy_owner"]);
+const AnswerPackageRenderer = dynamic(
+  () => import("../../components/AnswerPackageRenderer"),
+  { ssr: false }
+);
+const EffortBar = dynamic(() => import("../../components/EffortBar"), {
+  ssr: false,
+});
+const EvidenceDrawer = dynamic(
+  () => import("../../components/EvidenceDrawer"),
+  { ssr: false }
+);
 
 const STALE_GUIDANCE_MESSAGE =
   "Nội dung hướng dẫn trước đó đã bị vô hiệu hóa vì nguồn chính sách vừa thay đổi hoặc bị thu hồi. Vui lòng tạo lại câu trả lời để kiểm tra nguồn hiệu lực hiện tại.";
@@ -149,15 +162,9 @@ function parseScope(scopeStr: string): Record<ScopeDimKey, string> {
     SCOPE_DIMENSIONS.map((d) => [d.key, d.defaultValue])
   ) as Record<ScopeDimKey, string>;
 
-  for (const part of scopeStr.split(";")) {
-    const trimmed = part.trim();
-    if (!trimmed) continue;
-    const sepIdx = trimmed.indexOf(":");
-    if (sepIdx <= 0) continue;
-    const key = trimmed.slice(0, sepIdx).trim() as ScopeDimKey;
-    const val = trimmed.slice(sepIdx + 1).trim();
-    if (key in result && val) {
-      result[key] = val;
+  for (const pair of parseScopePairs(scopeStr)) {
+    if (pair.key in result && pair.value) {
+      result[pair.key as ScopeDimKey] = pair.value;
     }
   }
   return result;
@@ -165,6 +172,41 @@ function parseScope(scopeStr: string): Record<ScopeDimKey, string> {
 
 function buildScope(dims: Record<ScopeDimKey, string>): string {
   return SCOPE_DIMENSIONS.map((d) => `${d.key}:${dims[d.key]}`).join(";");
+}
+
+function markAnswerStale(prev: AnswerPackage, reason: string): AnswerPackage {
+  return {
+    ...prev,
+    status: "stale",
+    guidance_text: STALE_GUIDANCE_MESSAGE,
+    citations: [],
+    verbatim_quotes: [],
+    critical_fields: [],
+    critical_field_cap_warning: null,
+    missing_facts: [],
+    uncertainty_note: null,
+    o1_record: null,
+    hold_reason: reason,
+  };
+}
+
+function hasOpenOverlayOrListbox(): boolean {
+  if (
+    document.querySelector(
+      '[role="dialog"][aria-modal="true"], dialog[open], [role="combobox"][aria-expanded="true"]'
+    )
+  ) {
+    return true;
+  }
+  try {
+    return Boolean(
+      document.querySelector(
+        'dialog:popover-open, [role="dialog"]:popover-open, :popover-open [role="listbox"]'
+      )
+    );
+  } catch {
+    return false;
+  }
 }
 
 function detectPolicyFamily(pkg: AnswerPackage): PolicyFamily {
@@ -181,20 +223,19 @@ function detectPolicyFamily(pkg: AnswerPackage): PolicyFamily {
 export default function ChatWorkspacePage() {
   const { showToast } = useToast();
   const {
+    store: effortStore,
     taskId: effortTaskId,
     phase: effortPhase,
-    lookupSeconds,
-    verifySeconds,
     startLookup,
     markAnswerArrived,
     markLogged,
     flushAndReadSeconds,
     resetCase,
   } = useEffortTimer();
+  const { profile } = useAuthSession();
   const effortPhaseRef = useRef(effortPhase);
   const effortTaskIdRef = useRef(effortTaskId);
-  effortPhaseRef.current = effortPhase;
-  effortTaskIdRef.current = effortTaskId;
+  const preLookupEffortPhaseRef = useRef(effortPhase);
 
   const [question, setQuestion] = useState("");
   const [taskId, setTaskId] = useState<string | undefined>(undefined);
@@ -210,11 +251,13 @@ export default function ChatWorkspacePage() {
       defaultValue: d.defaultValue,
     }))
   );
+  const [scopeExpanded, setScopeExpanded] = useState(true);
   const [showRawScope, setShowRawScope] = useState(false);
   const [allowFuture, setAllowFuture] = useState(false);
 
   const [drawerPassageId, setDrawerPassageId] = useState<string | null>(null);
   const [drawerHighlightText, setDrawerHighlightText] = useState<string | null>(null);
+  const [drawerHasOpened, setDrawerHasOpened] = useState(false);
 
   const [answer, setAnswer] = useState<AnswerPackage | null>(null);
   const [loading, setLoading] = useState(false);
@@ -222,22 +265,53 @@ export default function ChatWorkspacePage() {
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [lastLatencyMs, setLastLatencyMs] = useState<number | null>(null);
   const [referralSubmitting, setReferralSubmitting] = useState(false);
-  const [profile, setProfile] = useState<UserProfile | null>(null);
 
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
-  const pollRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const answerRef = useRef<AnswerPackage | null>(null);
   const reqSeqRef = useRef(0);
   const caseResetSeqRef = useRef(0);
   const queryBusyRef = useRef(false);
   const referralBusyRef = useRef(false);
   const activeAbortRef = useRef<AbortController | null>(null);
-  answerRef.current = answer;
 
   useEffect(() => {
-    const syncAuth = () => setProfile(getStoredUserProfile());
-    syncAuth();
-    return subscribeAuthChange(syncAuth);
+    effortPhaseRef.current = effortPhase;
+    effortTaskIdRef.current = effortTaskId;
+  }, [effortPhase, effortTaskId]);
+
+  useEffect(() => {
+    answerRef.current = answer;
+  }, [answer]);
+
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const url = new URL(window.location.href);
+    const initialQuery = url.searchParams.get("q")?.trim();
+    if (initialQuery) {
+      setQuestion(initialQuery.slice(0, 2000));
+      setErrorMessage(null);
+      url.searchParams.delete("q");
+      window.history.replaceState(
+        window.history.state,
+        "",
+        `${url.pathname}${url.search}${url.hash}`
+      );
+      window.requestAnimationFrame(() => {
+        textareaRef.current?.focus();
+      });
+    }
+
+    const handlePrefillEvent = (event: Event) => {
+      const detail = (event as CustomEvent<unknown>).detail;
+      if (typeof detail !== "string" || !detail.trim()) return;
+      setQuestion(detail.trim().slice(0, 2000));
+      setErrorMessage(null);
+      window.requestAnimationFrame(() => {
+        textareaRef.current?.focus();
+      });
+    };
+    window.addEventListener("ckpa-chat-prefill", handlePrefillEvent);
+    return () => window.removeEventListener("ckpa-chat-prefill", handlePrefillEvent);
   }, []);
 
   useEffect(() => {
@@ -271,9 +345,7 @@ export default function ChatWorkspacePage() {
     };
   }, []);
 
-  const canPreviewFuture = Boolean(
-    profile?.roles.some((role) => FUTURE_PREVIEW_ROLES.has(role))
-  );
+  const canPreviewFuture = canManageKnowledgeOps(profile?.roles);
 
   useEffect(() => {
     if (!canPreviewFuture && allowFuture) {
@@ -303,102 +375,60 @@ export default function ChatWorkspacePage() {
     };
   }, [loading]);
 
-  const checkCitedPassagesStillValid = useCallback(async () => {
-    const current = answerRef.current;
-    if (!current || current.status === "stale" || current.citations.length === 0) {
-      return;
-    }
-    try {
-      const verification = await verifyAnswerCurrentState(current);
-      if (answerRef.current?.answer_id !== current.answer_id) return;
-      if (!verification.is_valid || verification.stale) {
-        const reason =
-          verification.errors.join(" ") ||
-          "Nguồn chính sách đã thay đổi trong lúc trang đang mở.";
+  const checkCitedPassagesStillValid = useCallback(
+    async ({ isCancelled }: ActiveViewGuardContext) => {
+      const current = answerRef.current;
+      if (!current || current.status === "stale" || current.citations.length === 0) {
+        return;
+      }
+      try {
+        const verification = await verifyAnswerCurrentState(current);
+        if (isCancelled() || answerRef.current?.answer_id !== current.answer_id) return;
+        if (!verification.is_valid || verification.stale) {
+          const reason =
+            verification.errors.join(" ") ||
+            "Nguồn chính sách đã thay đổi trong lúc trang đang mở.";
+          setDrawerPassageId(null);
+          setDrawerHighlightText(null);
+          setAnswer((prev) =>
+            prev && prev.answer_id === current.answer_id ? markAnswerStale(prev, reason) : prev
+          );
+          setErrorMessage(
+            "Nguồn chính sách hoặc quyền truy cập vừa thay đổi. Không sử dụng hướng dẫn cũ; vui lòng tra cứu lại."
+          );
+          showToast({
+            tone: "warning",
+            message: "Nguồn chính sách liên quan đã thay đổi — kết quả được đánh dấu hết hiệu lực.",
+          });
+        }
+      } catch (err) {
+        if (isCancelled() || answerRef.current?.answer_id !== current.answer_id) return;
+        const message =
+          err instanceof ApiError && err.status === 409
+            ? "Nguồn chính sách vừa bị thu hồi (HTTP 409)."
+            : "Không thể xác minh trạng thái nguồn hiện tại.";
         setDrawerPassageId(null);
         setDrawerHighlightText(null);
         setAnswer((prev) =>
-          prev && prev.answer_id === current.answer_id
-            ? {
-                ...prev,
-                status: "stale",
-                guidance_text: STALE_GUIDANCE_MESSAGE,
-                citations: [],
-                verbatim_quotes: [],
-                critical_fields: [],
-                critical_field_cap_warning: null,
-                missing_facts: [],
-                uncertainty_note: null,
-                o1_record: null,
-                hold_reason: reason,
-              }
-            : prev
+          prev && prev.answer_id === current.answer_id ? markAnswerStale(prev, message) : prev
         );
-        setErrorMessage(
-          "Nguồn chính sách hoặc quyền truy cập vừa thay đổi. Không sử dụng hướng dẫn cũ; vui lòng tra cứu lại."
-        );
-        showToast({
-          tone: "warning",
-          message: "Nguồn chính sách liên quan đã thay đổi — kết quả được đánh dấu hết hiệu lực.",
-        });
+        setErrorMessage(`${message} Tạm ngưng sử dụng hướng dẫn cũ và tra cứu lại.`);
       }
-    } catch (err) {
-      if (answerRef.current?.answer_id !== current.answer_id) return;
-      const message =
-        err instanceof ApiError && err.status === 409
-          ? "Nguồn chính sách vừa bị thu hồi (HTTP 409)."
-          : "Không thể xác minh trạng thái nguồn hiện tại.";
-      setDrawerPassageId(null);
-      setDrawerHighlightText(null);
-      setAnswer((prev) =>
-        prev && prev.answer_id === current.answer_id
-          ? {
-              ...prev,
-              status: "stale",
-              guidance_text: STALE_GUIDANCE_MESSAGE,
-              citations: [],
-              verbatim_quotes: [],
-              critical_fields: [],
-              critical_field_cap_warning: null,
-              missing_facts: [],
-              uncertainty_note: null,
-              o1_record: null,
-              hold_reason: message,
-            }
-          : prev
-      );
-      setErrorMessage(`${message} Tạm ngưng sử dụng hướng dẫn cũ và tra cứu lại.`);
-    }
-  }, [showToast]);
+    },
+    [showToast]
+  );
 
-  useEffect(() => {
-    if (pollRef.current) clearInterval(pollRef.current);
-    if (answer && answer.status !== "stale" && answer.citations.length > 0) {
-      pollRef.current = setInterval(() => {
-        void checkCitedPassagesStillValid();
-      }, STALE_POLL_INTERVAL_MS);
-    }
-    const onFocus = () => {
-      void checkCitedPassagesStillValid();
-    };
-    const onVisibilityChange = () => {
-      if (document.visibilityState === "visible") {
-        void checkCitedPassagesStillValid();
-      }
-    };
-    window.addEventListener("focus", onFocus);
-    document.addEventListener("visibilitychange", onVisibilityChange);
-    return () => {
-      if (pollRef.current) clearInterval(pollRef.current);
-      window.removeEventListener("focus", onFocus);
-      document.removeEventListener("visibilitychange", onVisibilityChange);
-    };
-  }, [answer, checkCitedPassagesStillValid]);
+  useActiveViewGuard({
+    enabled: Boolean(answer && answer.status !== "stale" && answer.citations.length > 0),
+    onRevalidate: checkCitedPassagesStillValid,
+    resetKey: answer?.answer_id ?? null,
+  });
 
   const runQuery = useCallback(
     async (mode: "ask" | "follow_up" | "regenerate") => {
       const trimmedQuestion = question.trim();
       if (trimmedQuestion.length < 2 || queryBusyRef.current) return;
+      if (detectSuspectedPii(trimmedQuestion).length > 0) return;
       queryBusyRef.current = true;
 
       const reqId = ++reqSeqRef.current;
@@ -407,6 +437,7 @@ export default function ChatWorkspacePage() {
           ? undefined
           : taskId ?? answerRef.current?.task_id ?? effortTaskIdRef.current ?? undefined;
 
+      preLookupEffortPhaseRef.current = effortPhaseRef.current;
       if (mode === "ask" && effortPhaseRef.current === "verify") {
         resetCase();
       }
@@ -438,11 +469,17 @@ export default function ChatWorkspacePage() {
 
         if (reqId !== reqSeqRef.current) return;
         setLastLatencyMs(Math.round(performance.now() - startedAt));
+        answerRef.current = pkg;
         setAnswer(pkg);
         setTaskId(pkg.task_id);
+        setScopeExpanded(false);
         markAnswerArrived(pkg.task_id);
       } catch (err) {
-        if ((err instanceof Error && err.name === "AbortError") || controller.signal.aborted) {
+        if (
+          (err instanceof Error && err.name === "AbortError") ||
+          (err instanceof ApiError && err.isAborted) ||
+          controller.signal.aborted
+        ) {
           return;
         }
         if (reqId !== reqSeqRef.current) return;
@@ -452,6 +489,7 @@ export default function ChatWorkspacePage() {
           "Không thể kết nối máy chủ kiểm định chính sách. Vui lòng thử lại."
         );
         // INV-02 fail-closed: clear prior answer and open drawer whenever a query fails.
+        answerRef.current = null;
         setAnswer(null);
         setDrawerPassageId(null);
         setDrawerHighlightText(null);
@@ -480,15 +518,66 @@ export default function ChatWorkspacePage() {
     ]
   );
 
+  const handleCancelLookup = useCallback(() => {
+    if (!activeAbortRef.current && !queryBusyRef.current) return;
+    activeAbortRef.current?.abort();
+    activeAbortRef.current = null;
+    reqSeqRef.current += 1;
+    queryBusyRef.current = false;
+    setLoading(false);
+    setLoadingStep(0);
+    const existingAnswer = answerRef.current;
+    if (existingAnswer) {
+      markAnswerArrived(existingAnswer.task_id);
+      if (preLookupEffortPhaseRef.current === "logged") {
+        markLogged();
+      }
+    } else {
+      resetCase();
+    }
+    textareaRef.current?.focus();
+  }, [markAnswerArrived, markLogged, resetCase]);
+
+  useEffect(() => {
+    if (!loading) return;
+    let overlayOpenOnEscape = false;
+    const handleEscapeCapture = (event: globalThis.KeyboardEvent) => {
+      if (event.key !== "Escape") return;
+      overlayOpenOnEscape = hasOpenOverlayOrListbox();
+    };
+    const handleEscapeCancel = (event: globalThis.KeyboardEvent) => {
+      if (event.key !== "Escape") return;
+      const hadOpenOverlay = overlayOpenOnEscape;
+      overlayOpenOnEscape = false;
+      if (
+        event.defaultPrevented ||
+        event.isComposing ||
+        hadOpenOverlay ||
+        hasOpenOverlayOrListbox()
+      ) {
+        return;
+      }
+      event.preventDefault();
+      handleCancelLookup();
+    };
+    window.addEventListener("keydown", handleEscapeCapture, true);
+    window.addEventListener("keydown", handleEscapeCancel);
+    return () => {
+      window.removeEventListener("keydown", handleEscapeCapture, true);
+      window.removeEventListener("keydown", handleEscapeCancel);
+    };
+  }, [loading, handleCancelLookup]);
+
   function handleAsk(event: FormEvent) {
     event.preventDefault();
     void runQuery("ask");
   }
 
   function handleFormKeyDown(event: KeyboardEvent<HTMLElement>) {
+    if (event.nativeEvent.isComposing) return;
     if ((event.ctrlKey || event.metaKey) && event.key === "Enter") {
       event.preventDefault();
-      if (!loading && question.trim().length >= 2) {
+      if (!loading && question.trim().length >= 2 && !hasPii) {
         void runQuery("ask");
       }
     }
@@ -501,6 +590,7 @@ export default function ChatWorkspacePage() {
   }
 
   const handleOpenEvidence = useCallback((passageId: string, quotedText?: string) => {
+    setDrawerHasOpened(true);
     setDrawerPassageId(passageId);
     setDrawerHighlightText(quotedText ?? null);
   }, []);
@@ -588,10 +678,6 @@ export default function ChatWorkspacePage() {
     queryBusyRef.current = false;
     referralBusyRef.current = false;
     setReferralSubmitting(false);
-    if (pollRef.current) {
-      clearInterval(pollRef.current);
-      pollRef.current = null;
-    }
     setLoading(false);
     setLoadingStep(0);
     answerRef.current = null;
@@ -601,6 +687,7 @@ export default function ChatWorkspacePage() {
     setGoverningDate("");
     setAllowFuture(false);
     setScope(DEFAULT_SCOPE);
+    setScopeExpanded(true);
     setShowRawScope(false);
     setErrorMessage(null);
     setLastLatencyMs(null);
@@ -608,12 +695,22 @@ export default function ChatWorkspacePage() {
     setDrawerHighlightText(null);
     effortPhaseRef.current = "idle";
     effortTaskIdRef.current = null;
+    preLookupEffortPhaseRef.current = "idle";
     resetCase();
     textareaRef.current?.focus();
   }, [resetCase]);
 
   const piiMatches = detectSuspectedPii(question);
+  const hasPii = piiMatches.length > 0;
   const scopeDims = parseScope(scope);
+  const activeScopeSummary = scopeDimensions
+    .map((dim) => {
+      const val = scopeDims[dim.key];
+      if (!val || val === "all") return null;
+      const matchedOption = dim.options.find((opt) => opt.value === val);
+      return `${dim.label}: ${matchedOption?.label ?? formatScopeValueVi(val)}`;
+    })
+    .filter((item): item is string => Boolean(item));
   const activeTaskId = answer?.task_id ?? taskId ?? effortTaskId ?? undefined;
   const hasActiveCase = Boolean(answer || activeTaskId || errorMessage);
   const isIndependentEvaluator = Boolean(profile?.roles.includes("independent_evaluator"));
@@ -626,7 +723,12 @@ export default function ChatWorkspacePage() {
           {activeTaskId && <Token label={`Mã ca: ${activeTaskId}`} size="sm" />}
         </HStack>
 
-        <HStack align="center" wrap="wrap" gap={2}>
+        <HStack
+          align="center"
+          wrap="wrap"
+          gap={2}
+          style={{ fontVariantNumeric: "tabular-nums" }}
+        >
           {lastLatencyMs !== null && (
             <StatusBadge
               tone={lastLatencyMs <= 25_000 ? "ok" : "err"}
@@ -641,8 +743,12 @@ export default function ChatWorkspacePage() {
         </HStack>
       </HStack>
 
-      <Grid columns={{ minWidth: 320, max: 2 }} gap={4} align="start">
-        <Card padding={4} aria-label="Khung đặt câu hỏi tra cứu">
+      <div className={styles.workspaceGrid}>
+        <Card
+          padding={4}
+          aria-label="Khung đặt câu hỏi tra cứu"
+          className={styles.queryRail}
+        >
           <VStack gap={4}>
             <Banner
               status="warning"
@@ -681,7 +787,6 @@ export default function ChatWorkspacePage() {
                   onChange={(val) => setQuestion(val)}
                   isRequired
                   maxLength={2000}
-                  description={`${question.length}/2000 ký tự`}
                 />
                 <HStack align="center" gap={1} wrap="wrap">
                   <Text type="supporting" color="secondary">
@@ -694,7 +799,7 @@ export default function ChatWorkspacePage() {
                 </HStack>
               </VStack>
 
-              {piiMatches.length > 0 && (
+              {hasPii && (
                 <Banner
                   status="error"
                   collapsible={false}
@@ -705,7 +810,7 @@ export default function ChatWorkspacePage() {
                 />
               )}
 
-              <Grid columns={{ minWidth: 180 }} gap={3} align="end">
+              <Grid columns={{ minWidth: 160 }} gap={3} align="end">
                 <DateInput
                   label="Ngày hiệu lực"
                   value={toIsoDateString(governingDate)}
@@ -723,53 +828,81 @@ export default function ChatWorkspacePage() {
                 )}
               </Grid>
 
-              <VStack gap={2}>
-                <HStack justify="between" align="center" gap={2}>
-                  <Text type="label" weight="semibold" color="secondary">
-                    Phạm vi tra cứu (6 chiều)
-                  </Text>
-                  <Button
-                    label={showRawScope ? "Bộ chọn" : "Nhập mã"}
-                    variant="ghost"
-                    size="sm"
-                    onClick={() => setShowRawScope((prev) => !prev)}
-                  />
-                </HStack>
+              <Collapsible
+                isOpen={scopeExpanded}
+                onOpenChange={setScopeExpanded}
+                data-testid="scope-collapsible"
+                trigger={
+                  <span
+                    style={{
+                      display: "flex",
+                      flexDirection: "column",
+                      alignItems: "flex-start",
+                      gap: "2px",
+                      textAlign: "start",
+                    }}
+                  >
+                    <Text as="span" type="label" weight="semibold" color="secondary">
+                      Phạm vi tra cứu (6 chiều)
+                    </Text>
+                    {!scopeExpanded && (
+                      <Text as="span" type="supporting" color="secondary">
+                        {activeScopeSummary.length > 0
+                          ? activeScopeSummary.join(" · ")
+                          : "Mặc định (Tất cả chi nhánh & nhóm KH)"}
+                      </Text>
+                    )}
+                  </span>
+                }
+              >
+                <VStack gap={2} style={{ paddingTop: "var(--spacing-2)" }}>
+                  <HStack justify="end">
+                    <Button
+                      label={showRawScope ? "Bộ chọn" : "Nhập mã"}
+                      variant="ghost"
+                      size="sm"
+                      onClick={() => setShowRawScope((prev) => !prev)}
+                    />
+                  </HStack>
 
-                {showRawScope ? (
-                  <TextInput
-                    label="Phạm vi tra cứu (6 chiều)"
-                    isLabelHidden
-                    value={scope}
-                    onChange={(val) => setScope(val)}
-                    placeholder={DEFAULT_SCOPE}
-                  />
-                ) : (
-                  <Grid columns={{ minWidth: 150 }} gap={2} data-testid="scope-grid">
-                    {scopeDimensions.map((dim) => {
-                      const currentVal = scopeDims[dim.key];
-                      const hasCurrent = dim.options.some((opt) => opt.value === currentVal);
-                      const options = hasCurrent
-                        ? dim.options
-                        : [...dim.options, { value: currentVal, label: formatScopeValueVi(currentVal) }];
-                      return (
-                        <Selector
-                          key={dim.key}
-                          label={dim.label}
-                          size="sm"
-                          options={options}
-                          value={currentVal}
-                          onChange={(nextVal) => {
-                            if (nextVal) {
-                              setScope(buildScope({ ...scopeDims, [dim.key]: nextVal }));
-                            }
-                          }}
-                        />
-                      );
-                    })}
-                  </Grid>
-                )}
-              </VStack>
+                  {showRawScope ? (
+                    <TextInput
+                      label="Phạm vi tra cứu (6 chiều)"
+                      isLabelHidden
+                      value={scope}
+                      onChange={(val) => setScope(val)}
+                      placeholder={DEFAULT_SCOPE}
+                    />
+                  ) : (
+                    <Grid columns={{ minWidth: 140 }} gap={2} data-testid="scope-grid">
+                      {scopeDimensions.map((dim) => {
+                        const currentVal = scopeDims[dim.key];
+                        const hasCurrent = dim.options.some((opt) => opt.value === currentVal);
+                        const options = hasCurrent
+                          ? dim.options
+                          : [
+                              ...dim.options,
+                              { value: currentVal, label: formatScopeValueVi(currentVal) },
+                            ];
+                        return (
+                          <Selector
+                            key={dim.key}
+                            label={dim.label}
+                            size="sm"
+                            options={options}
+                            value={currentVal}
+                            onChange={(nextVal) => {
+                              if (nextVal) {
+                                setScope(buildScope({ ...scopeDims, [dim.key]: nextVal }));
+                              }
+                            }}
+                          />
+                        );
+                      })}
+                    </Grid>
+                  )}
+                </VStack>
+              </Collapsible>
 
               <VStack gap={2}>
                 <Button
@@ -778,7 +911,7 @@ export default function ChatWorkspacePage() {
                   variant="primary"
                   width="100%"
                   isLoading={loading}
-                  isDisabled={loading || question.trim().length < 2}
+                  isDisabled={loading || question.trim().length < 2 || hasPii}
                 />
 
                 {answer && activeTaskId && (
@@ -787,14 +920,14 @@ export default function ChatWorkspacePage() {
                       label="Hỏi tiếp"
                       variant="secondary"
                       width="100%"
-                      isDisabled={loading || question.trim().length < 2}
+                      isDisabled={loading || question.trim().length < 2 || hasPii}
                       onClick={() => void runQuery("follow_up")}
                     />
                     <Button
                       label="Tạo lại"
                       variant="secondary"
                       width="100%"
-                      isDisabled={loading || question.trim().length < 2}
+                      isDisabled={loading || question.trim().length < 2 || hasPii}
                       onClick={() => void runQuery("regenerate")}
                     />
                   </Grid>
@@ -824,7 +957,12 @@ export default function ChatWorkspacePage() {
           </VStack>
         </Card>
 
-        <VStack gap={4} as="section" aria-label="Kết quả tra cứu chính sách">
+        <VStack
+          gap={4}
+          as="section"
+          aria-label="Kết quả tra cứu chính sách"
+          className={styles.answerPane}
+        >
           {loading ? (
             <VStack gap={4}>
               <Card
@@ -838,10 +976,20 @@ export default function ChatWorkspacePage() {
                     <Text weight="semibold">
                       Đang kiểm định câu trả lời từ kho chính sách hiệu lực...
                     </Text>
-                    <Token
-                      label={`Bước ${loadingStep + 1}/${VERIFICATION_STEPS.length}`}
-                      size="sm"
-                    />
+                    <HStack align="center" gap={2}>
+                      <Token
+                        label={`Bước ${loadingStep + 1}/${VERIFICATION_STEPS.length}`}
+                        size="sm"
+                        style={{ fontVariantNumeric: "tabular-nums" }}
+                      />
+                      <Button
+                        label="Hủy tra cứu"
+                        variant="secondary"
+                        size="sm"
+                        data-testid="cancel-lookup-button"
+                        onClick={handleCancelLookup}
+                      />
+                    </HStack>
                   </HStack>
                   <Stepper
                     activeStep={loadingStep}
@@ -931,8 +1079,7 @@ export default function ChatWorkspacePage() {
                 <EffortBar
                   taskId={answer.task_id || effortTaskId || ""}
                   answerPackageId={answer.answer_id}
-                  lookupSeconds={lookupSeconds}
-                  verifySeconds={verifySeconds}
+                  timerStore={effortStore}
                   logged={effortPhase === "logged"}
                   isStale={answer.status === "stale"}
                   onBeforeSubmit={flushAndReadSeconds}
@@ -943,14 +1090,16 @@ export default function ChatWorkspacePage() {
             </VStack>
           )}
         </VStack>
-      </Grid>
+      </div>
 
-      <EvidenceDrawer
-        passageId={drawerPassageId}
-        highlightText={drawerHighlightText}
-        allowHistorical={answer?.is_historical}
-        onClose={handleCloseEvidence}
-      />
+      {drawerHasOpened ? (
+        <EvidenceDrawer
+          passageId={drawerPassageId}
+          highlightText={drawerHighlightText}
+          allowHistorical={answer?.is_historical}
+          onClose={handleCloseEvidence}
+        />
+      ) : null}
     </VStack>
   );
 }

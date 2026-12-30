@@ -13,6 +13,10 @@
 #   - `worker` and `beat` remain strictly CPU-only (LOCAL_RERANKER_ENABLED=false, no GPU devices).
 #   - Whole-query strict FIFO queue (`GpuRerankerFifoGuard`) prevents multi-batch thread starvation.
 
+x-common-env: &common-env
+  LOCAL_RERANKER_ENABLED: "false"
+  LOCAL_ONNX_EXECUTION_PROVIDER: "cpu"
+
 services:
   backend:
     image: ckpa-backend:gpu
@@ -50,10 +54,8 @@ services:
 
   worker:
     environment:
-      LOCAL_RERANKER_ENABLED: "false"
-      LOCAL_ONNX_EXECUTION_PROVIDER: "cpu"
+      <<: *common-env
 
   beat:
     environment:
-      LOCAL_RERANKER_ENABLED: "false"
-      LOCAL_ONNX_EXECUTION_PROVIDER: "cpu"
+      <<: *common-env

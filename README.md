@@ -33,7 +33,7 @@ flowchart LR
     NGX --> API["FastAPI (:8000 /api/v1/*)"]
     FE --> API
     API --> GATE["Deterministic Policy Gate<br/>RBAC · Scope · Effective Date · Authority"]
-    GATE --> RET["Hybrid Retrieval<br/>Offline ONNX E5 · BM25+ · char-4gram · pgvector"]
+    GATE --> RET["Hybrid Retrieval<br/>Offline ONNX Vietnamese_Embedding · BM25+ · char-4gram · pgvector"]
     RET --> LLM["Constrained RAG<br/>(<= 8 chunks · 6k/900 tokens)"]
     LLM --> VAL["Citation & Final State Validator<br/>(Fail-Closed · No Pre-Verify Stream)"]
     VAL -->|Đạt| PKG["AnswerPackage (7 phần)"]
@@ -55,8 +55,8 @@ flowchart LR
 ├── .github/workflows/ci.yml      # CI pipeline (ruff, mypy, pytest, worker compileall, CSV contract check)
 ├── backend/                      # Active G0/G1/G2 runtime — FastAPI Modular Monolith (6 Bounded Contexts + ai_gateway, Alembic)
 │   ├── migrations/               # 10 Alembic database migrations (tới 20261211_01)
-│   ├── models/                   # model_manifest.json & đường dẫn cache trọng số ONNX offline (tệp .onnx không commit vào Git)
-│   ├── scripts/                  # download_onnx_models.py — tải & kiểm tra checksum/runtime ONNX zero-egress
+│   ├── models/                   # model_manifest.json (Schema v2.0) & đường dẫn cache trọng số ONNX offline (tệp .onnx không commit vào Git)
+│   ├── scripts/                  # export_onnx_models.py — xuất & kiểm tra checksum SHA-256/runtime ONNX zero-egress (Vietnamese_Embedding)
 │   ├── src/
 │   │   ├── modules/              # 6 Bounded Contexts ánh xạ 5 tầng (bảo toàn 13 route groups / 56 endpoints /api/v1/*)
 │   │   │   ├── identity/         # Layer 1 — Identity (DB IAM + 20 user seed), RBAC & audience
@@ -65,7 +65,7 @@ flowchart LR
 │   │   │   ├── answer/           # Layer 4 & 5 — answer (7-part AnswerPackage orchestrator) + validation (ValidationGate)
 │   │   │   ├── collaboration/    # Layer 5 — referral (Owner Referral) + feedback (5 nhãn, k >= 5)
 │   │   │   └── audit/            # Layer 1 & 5 — audit (AuditLog, UsageCostMeter, Open Export, Effort) + evaluation (Rubric V2.2)
-│   │   ├── ai_gateway/           # Layer 4 — OpenAICompatibleGateway, local_onnx.py (offline E5 + opt-in reranker), embeddings.py, token_budget.py, resilience.py, prompts.py
+│   │   ├── ai_gateway/           # Layer 4 — OpenAICompatibleGateway, local_onnx.py (offline Vietnamese_Embedding + opt-in bge-reranker-v2-m3), embeddings.py, token_budget.py, resilience.py, prompts.py
 │   │   └── shared/               # 8 Port contracts (contracts.py), scope.py (6D + soft role), vn_glossary.py, text_utils.py, callbacks.py, constants.py, auth, PII/injection guards, enums
 │   └── tests/                    # Consolidated feature suites: core/, answer/, domain/, eval/, ops/
 ├── worker/                       # Active G0/G1/G2 runtime — Celery Worker + Beat (import_task, index_task, eval_task)
@@ -127,9 +127,9 @@ if (-not (Test-Path .env)) { Copy-Item .env.example .env }
 .\dev.ps1 migrate       # hoặc: make migrate
 .\dev.ps1 dev
 
-# Chuẩn bị trọng số ONNX offline (từ máy có mạng khi phát triển local; Docker đã pre-bake vào /opt/ckpa/models)
-python backend/scripts/download_onnx_models.py --output-dir backend/models --manifest backend/models/model_manifest.json
-python backend/scripts/download_onnx_models.py --verify-only --output-dir backend/models --manifest backend/models/model_manifest.json
+# Chuẩn bị trọng số ONNX offline (từ máy có mạng khi phát triển local; Docker mount từ ./models_cache vào /opt/ckpa/models:ro)
+python backend/scripts/export_onnx_models.py --output-dir models_cache --manifest backend/models/model_manifest.json --models vietnamese-embedding
+python backend/scripts/export_onnx_models.py --verify-only --provider cpu --output-dir models_cache --manifest backend/models/model_manifest.json
 
 # Hoặc chạy toàn bộ stack ứng dụng (db, redis, backend, worker, beat, frontend, nginx)
 .\dev.ps1 up            # hoặc: make up / docker compose --profile app up --build -d

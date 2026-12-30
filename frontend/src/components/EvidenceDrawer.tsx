@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useRef, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 
 import { Banner } from "@astryxdesign/core/Banner";
 import { Button } from "@astryxdesign/core/Button";
@@ -14,6 +14,7 @@ import { MetadataList, MetadataListItem } from "@astryxdesign/core/MetadataList"
 import { Text } from "@astryxdesign/core/Text";
 import { Token } from "@astryxdesign/core/Token";
 import { VStack } from "@astryxdesign/core/VStack";
+import { useActiveViewGuard, type ActiveViewGuardContext } from "../hooks/useActiveViewGuard";
 import { ApiError, formatApiError, getPassageById } from "../lib/api";
 import {
   formatScopeValueVi,
@@ -26,8 +27,6 @@ import type { PassageSummary } from "../types/answer";
 import { SkeletonCard } from "./ui/Skeleton";
 import { StatusBadge } from "./ui/StatusBadge";
 
-const ACTIVE_VIEW_REFRESH_INTERVAL_MS = 60_000;
-
 export interface EvidenceDrawerProps {
   passageId: string | null;
   highlightText?: string | null;
@@ -35,9 +34,47 @@ export interface EvidenceDrawerProps {
   onClose: () => void;
 }
 
+const DESKTOP_MEDIA_QUERY = "(min-width: 1024px)";
+
+function useIsDesktopViewport(): boolean {
+  const [isDesktop, setIsDesktop] = useState(false);
+
+  useEffect(() => {
+    if (typeof window === "undefined" || typeof window.matchMedia !== "function") {
+      return;
+    }
+    const mq = window.matchMedia(DESKTOP_MEDIA_QUERY);
+    setIsDesktop(mq.matches);
+    const handleChange = (event: MediaQueryListEvent) => {
+      setIsDesktop(event.matches);
+    };
+    mq.addEventListener("change", handleChange);
+    return () => {
+      mq.removeEventListener("change", handleChange);
+    };
+  }, []);
+
+  return isDesktop;
+}
+
 function formatEffectiveDate(iso?: string | null): string {
   if (!iso) return "-";
   return iso.includes("T") ? formatVnDateTime(iso) : formatVnDate(iso);
+}
+
+function getBlockedPassageReason(data: PassageSummary, isRevalidate: boolean): string | null {
+  if (data.status === "withdrawn" || data.is_tombstoned) {
+    return isRevalidate
+      ? "Đoạn chính sách này vừa bị thu hồi trong lúc đang mở. Nội dung đã bị gỡ bỏ theo chế độ fail-closed."
+      : "Đoạn chính sách này đã bị thu hồi hoặc vô hiệu hóa. Không sử dụng nội dung cũ; hãy tra cứu lại phiên bản mới nhất.";
+  }
+  if (data.status === "quarantined") {
+    return "Đoạn chính sách này đang ở trạng thái cách ly (quarantined) và chưa đủ điều kiện áp dụng. Không hiển thị nguyên văn theo chế độ fail-closed.";
+  }
+  if (!data.has_essential_attachments) {
+    return "Đoạn chính sách này thiếu phụ lục bắt buộc theo quy chuẩn DAT 08. Không hiển thị nguyên văn điều khoản để tránh trích dẫn thiếu bối cảnh.";
+  }
+  return null;
 }
 
 /**
@@ -108,9 +145,13 @@ function renderHighlightedContent(
         key={`hl-${idx}-${markCount}`}
         ref={isFirst ? firstMarkRef : undefined}
         style={{
-          backgroundColor: "var(--color-accent-muted)",
-          color: "var(--color-text-primary)",
-          borderRadius: "var(--radius-element)",
+          backgroundColor: "var(--color-warning-muted)",
+          color: "var(--color-on-warning-muted)",
+          paddingInline: "2px",
+          borderRadius: "3px",
+          border: "1px solid var(--color-border-yellow)",
+          boxDecorationBreak: "clone",
+          WebkitBoxDecorationBreak: "clone",
         }}
       >
         {normalizedContent.slice(idx, matchEnd)}
@@ -138,6 +179,7 @@ export default function EvidenceDrawer({
   const [error, setError] = useState<string | null>(null);
   const [terminalFailure, setTerminalFailure] = useState(false);
   const firstMarkRef = useRef<HTMLElement | null>(null);
+  const isDesktop = useIsDesktopViewport();
 
   const isOpen = Boolean(passageId);
 
@@ -150,27 +192,32 @@ export default function EvidenceDrawer({
       return;
     }
 
-    let cancelled = false;
+    const controller = new AbortController();
     setLoading(true);
     setError(null);
     setPassage(null);
     setTerminalFailure(false);
 
-    getPassageById(passageId, allowHistorical)
+    getPassageById(passageId, allowHistorical, controller.signal)
       .then((data) => {
-        if (cancelled) return;
-        if (data.status === "withdrawn" || data.is_tombstoned) {
+        if (controller.signal.aborted) return;
+        const blockedReason = getBlockedPassageReason(data, false);
+        if (blockedReason) {
           setPassage(null);
           setTerminalFailure(true);
-          setError(
-            "Đoạn chính sách này đã bị thu hồi hoặc vô hiệu hóa. Không sử dụng nội dung cũ; hãy tra cứu lại phiên bản mới nhất."
-          );
+          setError(blockedReason);
           return;
         }
         setPassage(data);
       })
       .catch((err: unknown) => {
-        if (cancelled) return;
+        if (
+          controller.signal.aborted ||
+          (err instanceof Error && err.name === "AbortError") ||
+          (err instanceof ApiError && err.isAborted)
+        ) {
+          return;
+        }
         setPassage(null);
         if (err instanceof ApiError) {
           if (err.status === 403) {
@@ -192,37 +239,34 @@ export default function EvidenceDrawer({
         }
       })
       .finally(() => {
-        if (!cancelled) {
+        if (!controller.signal.aborted) {
           setLoading(false);
         }
       });
 
     return () => {
-      cancelled = true;
+      controller.abort();
     };
   }, [passageId, allowHistorical]);
 
   // INV-06 active-view revalidation while drawer stays open (60s + focus + visibilitychange).
-  useEffect(() => {
-    if (!isOpen || !passageId || terminalFailure) return;
-    let cancelled = false;
-
-    const revalidate = async () => {
+  const revalidate = useCallback(
+    async ({ isCancelled }: ActiveViewGuardContext) => {
+      if (!passageId) return;
       try {
         const latest = await getPassageById(passageId, allowHistorical);
-        if (cancelled) return;
-        if (latest.status === "withdrawn" || latest.is_tombstoned) {
+        if (isCancelled()) return;
+        const blockedReason = getBlockedPassageReason(latest, true);
+        if (blockedReason) {
           setPassage(null);
           setTerminalFailure(true);
-          setError(
-            "Đoạn chính sách này vừa bị thu hồi trong lúc đang mở. Nội dung đã bị gỡ bỏ theo chế độ fail-closed."
-          );
+          setError(blockedReason);
           return;
         }
         setPassage(latest);
         setError(null);
       } catch (err: unknown) {
-        if (cancelled) return;
+        if (isCancelled()) return;
         setPassage(null);
         if (err instanceof ApiError) {
           if (err.status === 409) {
@@ -249,25 +293,15 @@ export default function EvidenceDrawer({
           )
         );
       }
-    };
+    },
+    [passageId, allowHistorical]
+  );
 
-    const onFocus = () => void revalidate();
-    const onVisibilityChange = () => {
-      if (document.visibilityState === "visible") {
-        void revalidate();
-      }
-    };
-    const intervalId = window.setInterval(() => void revalidate(), ACTIVE_VIEW_REFRESH_INTERVAL_MS);
-    window.addEventListener("focus", onFocus);
-    document.addEventListener("visibilitychange", onVisibilityChange);
-
-    return () => {
-      cancelled = true;
-      window.clearInterval(intervalId);
-      window.removeEventListener("focus", onFocus);
-      document.removeEventListener("visibilitychange", onVisibilityChange);
-    };
-  }, [isOpen, passageId, allowHistorical, terminalFailure]);
+  useActiveViewGuard({
+    enabled: Boolean(isOpen && passageId && !terminalFailure),
+    onRevalidate: revalidate,
+    resetKey: `${passageId ?? ""}:${String(allowHistorical)}`,
+  });
 
   // Auto-scroll the first highlighted quote span into center view.
   useEffect(() => {
@@ -296,8 +330,9 @@ export default function EvidenceDrawer({
       onOpenChange={(nextOpen) => {
         if (!nextOpen) onClose();
       }}
+      hasScrim={!isDesktop}
       label="Xem nhanh chứng cứ gốc"
-      width={560}
+      width={480}
       data-testid="evidence-drawer"
     >
       <Layout
@@ -330,7 +365,11 @@ export default function EvidenceDrawer({
                 />
               )}
 
-              {passage && passage.status !== "withdrawn" && !passage.is_tombstoned && (
+              {passage &&
+                passage.status !== "withdrawn" &&
+                passage.status !== "quarantined" &&
+                !passage.is_tombstoned &&
+                passage.has_essential_attachments && (
                 <VStack gap={4}>
                   <HStack justify="between" align="start" wrap="wrap" gap={2}>
                     <Heading level={3}>{normalizeVi(passage.title)}</Heading>

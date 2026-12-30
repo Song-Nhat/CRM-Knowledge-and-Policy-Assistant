@@ -2,8 +2,11 @@
  * CKPA-91 · G2-AC01 — API client synced with FastAPI /api/v1 endpoints.
  * Assignee: [S3] Phạm Lương Yến Nhi
  */
+import { useSyncExternalStore } from "react";
+
 import type {
   AdminOpsSummary,
+  AdminPolicyVersionItem,
   AnswerPackage,
   ChangeImpactReportItem,
   CostMeterSummary,
@@ -21,7 +24,6 @@ import type {
   IdentityUserUpdateRequest,
   KNW01FlagRequest,
   LifecycleTransitionResponse,
-  OpenExportBundle,
   PassageSummary,
   PilotArm,
   PilotEffortCreateRequest,
@@ -40,8 +42,20 @@ import type {
   VectorReindexResponse,
 } from "../types/answer";
 
-const API_BASE =
-  process.env.NEXT_PUBLIC_API_URL?.replace(/\/$/, "") ?? "http://127.0.0.1:8000";
+export function resolveApiBase(
+  rawApiUrl: string | undefined,
+  isProduction: boolean,
+): string {
+  if (typeof rawApiUrl === "string") {
+    return rawApiUrl.replace(/\/$/, "");
+  }
+  return isProduction ? "" : "http://127.0.0.1:8000";
+}
+
+const API_BASE = resolveApiBase(
+  process.env.NEXT_PUBLIC_API_URL,
+  process.env.NODE_ENV === "production",
+);
 
 const AUTH_TOKEN_KEY = "ckpa_access_token";
 const AUTH_PROFILE_KEY = "ckpa_user_profile";
@@ -121,6 +135,107 @@ export function subscribeAuthChange(listener: () => void): () => void {
   if (typeof window === "undefined") return () => {};
   window.addEventListener(AUTH_EVENT_NAME, listener);
   return () => window.removeEventListener(AUTH_EVENT_NAME, listener);
+}
+
+export interface AuthSessionState {
+  authReady: boolean;
+  hasToken: boolean;
+  profile: UserProfile | null;
+}
+
+const SERVER_AUTH_SESSION_SNAPSHOT: AuthSessionState = {
+  authReady: false,
+  hasToken: false,
+  profile: null,
+};
+
+let cachedRawToken: string | null | undefined;
+let cachedRawProfile: string | null | undefined;
+let cachedClientAuthSnapshot: AuthSessionState | null = null;
+
+function getClientAuthSessionSnapshot(): AuthSessionState {
+  if (typeof window === "undefined") {
+    return SERVER_AUTH_SESSION_SNAPSHOT;
+  }
+  let rawToken: string | null = null;
+  let rawProfile: string | null = null;
+  try {
+    rawToken = window.sessionStorage.getItem(AUTH_TOKEN_KEY);
+    rawProfile = window.sessionStorage.getItem(AUTH_PROFILE_KEY);
+  } catch {
+    rawToken = null;
+    rawProfile = null;
+  }
+  if (
+    cachedClientAuthSnapshot !== null &&
+    rawToken === cachedRawToken &&
+    rawProfile === cachedRawProfile
+  ) {
+    return cachedClientAuthSnapshot;
+  }
+  let parsedProfile: UserProfile | null = null;
+  if (rawProfile) {
+    try {
+      parsedProfile = JSON.parse(rawProfile) as UserProfile;
+    } catch {
+      parsedProfile = null;
+    }
+  }
+  cachedRawToken = rawToken;
+  cachedRawProfile = rawProfile;
+  cachedClientAuthSnapshot = {
+    authReady: true,
+    hasToken: Boolean(rawToken),
+    profile: parsedProfile,
+  };
+  return cachedClientAuthSnapshot;
+}
+
+function getServerAuthSessionSnapshot(): AuthSessionState {
+  return SERVER_AUTH_SESSION_SNAPSHOT;
+}
+
+/** Subscribe to sessionStorage auth state with SSR-safe hydration and stable client snapshots. */
+export function useAuthSession(): AuthSessionState {
+  return useSyncExternalStore(
+    subscribeAuthChange,
+    getClientAuthSessionSnapshot,
+    getServerAuthSessionSnapshot
+  );
+}
+
+const ADMIN_CONSOLE_ROLES = new Set<string>([
+  "administrator",
+  "steward",
+  "policy_owner",
+  "privacy_security_owner",
+  "independent_evaluator",
+]);
+
+const KNOWLEDGE_OPS_ROLES = new Set<string>([
+  "administrator",
+  "steward",
+  "policy_owner",
+]);
+
+const USER_GOVERNANCE_ROLES = new Set<string>([
+  "administrator",
+  "privacy_security_owner",
+]);
+
+/** Whether the user can enter the `/admin` governance console. */
+export function canAccessAdminConsole(roles?: readonly string[] | null): boolean {
+  return Boolean(roles?.some((role) => ADMIN_CONSOLE_ROLES.has(role)));
+}
+
+/** Whether the user can manage knowledge ingestion, lifecycle, or future previews. */
+export function canManageKnowledgeOps(roles?: readonly string[] | null): boolean {
+  return Boolean(roles?.some((role) => KNOWLEDGE_OPS_ROLES.has(role)));
+}
+
+/** Whether the user can access the `/admin/users` IAM directory. */
+export function canGovernUsers(roles?: readonly string[] | null): boolean {
+  return Boolean(roles?.some((role) => USER_GOVERNANCE_ROLES.has(role)));
 }
 
 export const DEFAULT_REQUEST_TIMEOUT_MS = 45_000;
@@ -347,6 +462,9 @@ export function formatApiError(
         requestId
       );
     }
+    if (codeUpper === "STORAGE_UNAVAILABLE" && err.message) {
+      return err.message;
+    }
 
     if (err.status === 401) {
       if (parsedDetail) {
@@ -385,9 +503,18 @@ export function formatApiError(
           ? `Đã vượt hạn mức ngân sách/sử dụng tháng: ${parsedDetail}`
           : "Hệ thống đã đạt hạn mức gói trả lời hoặc ngân sách LLM trong tháng. Vui lòng liên hệ Quản trị viên.";
       }
+      const isConcurrentSession =
+        codeUpper === "PILOT_SESSION_LIMIT" ||
+        codeUpper === "CONCURRENT_SESSION_LIMIT" ||
+        /concurrent|phiên đồng thời|active session/i.test(parsedDetail ?? "");
+      if (isConcurrentSession) {
+        return parsedDetail
+          ? `Đã đạt giới hạn phiên đồng thời: ${parsedDetail}`
+          : "Hệ thống đang đạt giới hạn phiên đồng thời. Vui lòng đăng xuất bớt phiên khác hoặc thử lại sau.";
+      }
       return parsedDetail
-        ? `Đã đạt giới hạn phiên đồng thời: ${parsedDetail}`
-        : "Hệ thống đang đạt giới hạn phiên đồng thời. Vui lòng đăng xuất bớt phiên khác hoặc thử lại sau.";
+        ? `Tốc độ gửi yêu cầu vượt giới hạn tạm thời (HTTP 429): ${parsedDetail}`
+        : "Tốc độ gửi yêu cầu quá nhanh (HTTP 429). Vui lòng chờ vài giây rồi thử lại.";
     }
     if (err.status === 409) {
       if (codeUpper === "STALE_ANSWER_BLOCKED") {
@@ -422,7 +549,7 @@ export function formatApiError(
       if (codeUpper === "CORPUS_CEILING_EXCEEDED") {
         return parsedDetail
           ? `Vượt giới hạn kho tri thức Phạm vi chuẩn: ${parsedDetail}`
-          : "Vượt giới hạn kho tri thức Phạm vi chuẩn (tối đa 500 đoạn / 50 tài liệu).";
+          : "Vượt giới hạn kho tri thức Phạm vi chuẩn (tối đa 300 đoạn / 30 tài liệu / 50 trường trọng yếu).";
       }
       if (codeUpper === "INSUFFICIENT_EVIDENCE") {
         return "Không đủ nguồn chính sách đã duyệt để trả lời chắc chắn. Vui lòng tra cứu tại Kho nguồn hoặc tạo phiếu Chuyển xử lý.";
@@ -478,26 +605,47 @@ export function formatApiError(
   return fallback;
 }
 
-async function requestJson<T>(
+async function requestAuthorizedResponse(
   path: string,
   init?: RequestInit,
-  timeoutMs = DEFAULT_REQUEST_TIMEOUT_MS
-): Promise<T> {
-  const token = path === "/identity/token" ? null : getStoredAccessToken();
+  options?: { timeoutMs?: number; skipAuth?: boolean; isJson?: boolean }
+): Promise<Response> {
+  const timeoutMs = options?.timeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS;
+  const skipAuth = options?.skipAuth ?? false;
+  const isJson = options?.isJson ?? false;
+  const token = skipAuth ? null : getStoredAccessToken();
+
+  const headers: Record<string, string> = {};
+  if (isJson) {
+    headers["Content-Type"] = "application/json";
+  }
+  if (token) {
+    headers.Authorization = `Bearer ${token}`;
+  }
+  if (init?.headers) {
+    if (init.headers instanceof Headers) {
+      init.headers.forEach((value, key) => {
+        headers[key] = value;
+      });
+    } else if (Array.isArray(init.headers)) {
+      for (const [key, value] of init.headers) {
+        headers[key] = value;
+      }
+    } else {
+      Object.assign(headers, init.headers);
+    }
+  }
+
   const response = await fetchWithTimeout(
     `${API_BASE}/api/v1${path}`,
     {
       ...init,
-      headers: {
-        "Content-Type": "application/json",
-        ...(token ? { Authorization: `Bearer ${token}` } : {}),
-        ...(init?.headers ?? {}),
-      },
+      headers: Object.keys(headers).length > 0 ? headers : undefined,
     },
     timeoutMs
   );
 
-  if (response.status === 401 && path !== "/identity/token" && path !== "/identity/logout") {
+  if (response.status === 401 && !skipAuth && path !== "/identity/logout") {
     if (!token || token === getStoredAccessToken()) {
       clearStoredAuth("expired");
     }
@@ -507,21 +655,41 @@ async function requestJson<T>(
     const meta = extractErrorMeta(text, response);
     throw new ApiError(response.status, `API ${response.status}: ${text}`, meta);
   }
+  return response;
+}
+
+async function requestJson<T>(
+  path: string,
+  init?: RequestInit,
+  timeoutMs = DEFAULT_REQUEST_TIMEOUT_MS
+): Promise<T> {
+  const response = await requestAuthorizedResponse(path, init, {
+    timeoutMs,
+    skipAuth: path === "/identity/token",
+    isJson: true,
+  });
   return await parseJsonResponse<T>(response);
 }
+
+const SESSION_STORAGE_ERROR_MESSAGE =
+  "Trình duyệt không cho phép lưu phiên đăng nhập (sessionStorage bị chặn hoặc đầy).";
 
 /** Best-effort backend revocation without mutating local storage (avoids clearing a newer token on 401). */
 async function revokeTokenBestEffort(token: string): Promise<void> {
   try {
-    await fetch(`${API_BASE}/api/v1/identity/logout`, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        Authorization: `Bearer ${token}`,
+    await fetchWithTimeout(
+      `${API_BASE}/api/v1/identity/logout`,
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${token}`,
+        },
       },
-    });
+      5_000
+    );
   } catch {
-    // Ignore network/expiry errors on best-effort revocation
+    // Ignore network/timeout/expiry errors on best-effort revocation
   }
 }
 
@@ -555,8 +723,15 @@ export async function exchangeToken(idToken: string): Promise<UserProfile> {
   }
 
   if (typeof window !== "undefined") {
-    window.sessionStorage.setItem(AUTH_TOKEN_KEY, tokenRes.access_token);
-    window.sessionStorage.removeItem(AUTH_EXPIRED_KEY);
+    try {
+      window.sessionStorage.setItem(AUTH_TOKEN_KEY, tokenRes.access_token);
+      window.sessionStorage.removeItem(AUTH_EXPIRED_KEY);
+    } catch {
+      await revokeTokenBestEffort(tokenRes.access_token);
+      throw new ApiError(0, SESSION_STORAGE_ERROR_MESSAGE, {
+        errorCode: "STORAGE_UNAVAILABLE",
+      });
+    }
   }
   if (previousToken && !previousRevoked && previousToken !== tokenRes.access_token) {
     await revokeTokenBestEffort(previousToken);
@@ -564,7 +739,13 @@ export async function exchangeToken(idToken: string): Promise<UserProfile> {
   try {
     const profile = await requestJson<UserProfile>("/identity/me");
     if (typeof window !== "undefined") {
-      window.sessionStorage.setItem(AUTH_PROFILE_KEY, JSON.stringify(profile));
+      try {
+        window.sessionStorage.setItem(AUTH_PROFILE_KEY, JSON.stringify(profile));
+      } catch {
+        throw new ApiError(0, SESSION_STORAGE_ERROR_MESSAGE, {
+          errorCode: "STORAGE_UNAVAILABLE",
+        });
+      }
     }
     notifyAuthChange();
     return profile;
@@ -572,11 +753,6 @@ export async function exchangeToken(idToken: string): Promise<UserProfile> {
     await logoutSession();
     throw err;
   }
-}
-
-/** Fetch current authenticated profile from backend. */
-export async function getMyProfile(): Promise<UserProfile> {
-  return requestJson<UserProfile>("/identity/me");
 }
 
 /** Revoke active JWT and release session slot on backend, then clear local storage. */
@@ -648,7 +824,7 @@ export async function submitKNW01Flag(payload: KNW01FlagRequest): Promise<Feedba
   });
 }
 
-/** Alias kept for backward compatibility. */
+/** @deprecated Use submitKNW01Flag; removed in Slice 5. */
 export const submitFeedback = submitKNW01Flag;
 
 export async function createLocalReferral(payload: {
@@ -688,6 +864,38 @@ export async function updateLocalReferral(
 
 export async function getAdminOpsSummary(): Promise<AdminOpsSummary> {
   return requestJson<AdminOpsSummary>("/admin/ops-summary");
+}
+
+export interface ListAdminPoliciesParams {
+  status?: PolicyLifecycleStatus;
+  policy_family?: string;
+  include_withdrawn?: boolean;
+  limit?: number;
+}
+
+/** List lifecycle-governed PolicyVersions with allowed KNW 03 transitions and counts. */
+export async function listAdminPolicies(
+  params?: ListAdminPoliciesParams,
+  signal?: AbortSignal
+): Promise<AdminPolicyVersionItem[]> {
+  const qs = new URLSearchParams();
+  if (params?.status) {
+    qs.set("status", params.status);
+  }
+  if (params?.policy_family?.trim()) {
+    qs.set("policy_family", params.policy_family.trim());
+  }
+  if (params?.include_withdrawn !== undefined) {
+    qs.set("include_withdrawn", String(params.include_withdrawn));
+  }
+  if (params?.limit !== undefined) {
+    qs.set("limit", String(params.limit));
+  }
+  const suffix = qs.toString() ? `?${qs.toString()}` : "";
+  return requestJson<AdminPolicyVersionItem[]>(
+    `/admin/policies${suffix}`,
+    signal ? { signal } : undefined
+  );
 }
 
 /** Execute an auditable KNW 03 policy lifecycle state transition. */
@@ -747,10 +955,14 @@ export async function withdrawPolicyImmediately(
  */
 export async function getPassageById(
   passageId: string,
-  allowHistorical = false
+  allowHistorical = false,
+  signal?: AbortSignal
 ): Promise<PassageSummary> {
   const qs = allowHistorical ? "?allow_historical=true" : "";
-  return requestJson<PassageSummary>(`/knowledge/passages/${encodeURIComponent(passageId)}${qs}`);
+  return requestJson<PassageSummary>(
+    `/knowledge/passages/${encodeURIComponent(passageId)}${qs}`,
+    signal ? { signal } : undefined
+  );
 }
 
 export interface SearchPassagesOptions {
@@ -760,19 +972,16 @@ export interface SearchPassagesOptions {
   scopeFilter?: string;
   allowHistorical?: boolean;
   allowFuturePreview?: boolean;
+  signal?: AbortSignal;
 }
 
 /** Search curated knowledge passages for direct lookup in the Evidence Viewer (supports 7-state filtering). */
 export async function searchPassages(
   query: string,
-  topKOrOptions: number | SearchPassagesOptions = 8,
-  statuses?: PolicyLifecycleStatus[]
+  options?: SearchPassagesOptions,
+  signal?: AbortSignal
 ): Promise<{ passages: PassageSummary[]; total_candidates_filtered: number }> {
-  const opts: SearchPassagesOptions =
-    typeof topKOrOptions === "number"
-      ? { topK: topKOrOptions, statuses }
-      : { ...topKOrOptions, statuses: topKOrOptions.statuses ?? statuses };
-
+  const opts = options ?? {};
   const body: RetrievalSearchRequest = {
     query,
     top_k: opts.topK ?? 8,
@@ -790,6 +999,7 @@ export async function searchPassages(
     {
       method: "POST",
       body: JSON.stringify(body),
+      signal: signal ?? opts.signal,
     }
   );
 }
@@ -826,9 +1036,13 @@ export async function verifyAnswerCurrentState(answer: AnswerPackage): Promise<{
 /**
  * Document version lineage guarded by audience & unpublished status filtering.
  */
-export async function getDocumentLineage(documentId: string): Promise<DocumentLineageResponse> {
+export async function getDocumentLineage(
+  documentId: string,
+  signal?: AbortSignal
+): Promise<DocumentLineageResponse> {
   return requestJson<DocumentLineageResponse>(
-    `/knowledge/documents/${encodeURIComponent(documentId)}/lineage`
+    `/knowledge/documents/${encodeURIComponent(documentId)}/lineage`,
+    signal ? { signal } : undefined
   );
 }
 
@@ -856,24 +1070,7 @@ async function requestBlobResponse(
   path: string,
   timeoutMs = UPLOAD_REQUEST_TIMEOUT_MS
 ): Promise<Response> {
-  const token = getStoredAccessToken();
-  const response = await fetchWithTimeout(
-    `${API_BASE}/api/v1${path}`,
-    {
-      method: "GET",
-      headers: token ? { Authorization: `Bearer ${token}` } : undefined,
-    },
-    timeoutMs
-  );
-  if (response.status === 401 && (!token || token === getStoredAccessToken())) {
-    clearStoredAuth("expired");
-  }
-  if (!response.ok) {
-    const text = await response.text();
-    const meta = extractErrorMeta(text, response);
-    throw new ApiError(response.status, `API ${response.status}: ${text}`, meta);
-  }
-  return response;
+  return requestAuthorizedResponse(path, { method: "GET" }, { timeoutMs, isJson: false });
 }
 
 function parseContentDispositionFilename(
@@ -919,11 +1116,6 @@ export interface OpenExportBundleDownload {
   sizeBytes: number;
 }
 
-/** Open non-proprietary exit/handover bundle metadata (OPS 08). */
-export async function exportOpenHandover(): Promise<OpenExportBundle> {
-  return requestJson<OpenExportBundle>("/audit/export-open");
-}
-
 /** Download OPS 08 open-format ZIP v2.0 handover bundle with SHA-256 verification metadata. */
 export async function downloadOpenExportBundle(): Promise<OpenExportBundleDownload> {
   const response = await requestBlobResponse("/audit/export-open/bundle");
@@ -965,24 +1157,14 @@ export async function importCsvBatch(params: {
   form.append("file", params.file);
   form.append("manifest_file", params.manifestFile);
 
-  const token = getStoredAccessToken();
-  const response = await fetchWithTimeout(
-    `${API_BASE}/api/v1/ingestion/csv/import?${qs.toString()}`,
+  const response = await requestAuthorizedResponse(
+    `/ingestion/csv/import?${qs.toString()}`,
     {
       method: "POST",
-      headers: token ? { Authorization: `Bearer ${token}` } : undefined,
       body: form,
     },
-    UPLOAD_REQUEST_TIMEOUT_MS
+    { timeoutMs: UPLOAD_REQUEST_TIMEOUT_MS, isJson: false }
   );
-  if (response.status === 401 && (!token || token === getStoredAccessToken())) {
-    clearStoredAuth("expired");
-  }
-  if (!response.ok) {
-    const text = await response.text();
-    const meta = extractErrorMeta(text, response);
-    throw new ApiError(response.status, `API ${response.status}: ${text}`, meta);
-  }
   return await parseJsonResponse<CsvValidationReport>(response);
 }
 
@@ -1046,7 +1228,8 @@ export interface ListIdentityUsersParams {
 
 /** List DB-backed named users and RBAC grants (administrator / privacy_security_owner). */
 export async function listIdentityUsers(
-  params?: ListIdentityUsersParams
+  params?: ListIdentityUsersParams,
+  signal?: AbortSignal
 ): Promise<IdentityUserListResponse> {
   const qs = new URLSearchParams();
   if (typeof params?.include_inactive === "boolean") {
@@ -1059,7 +1242,10 @@ export async function listIdentityUsers(
     qs.set("role", params.role);
   }
   const suffix = qs.toString();
-  return requestJson<IdentityUserListResponse>(`/identity/users${suffix ? `?${suffix}` : ""}`);
+  return requestJson<IdentityUserListResponse>(
+    `/identity/users${suffix ? `?${suffix}` : ""}`,
+    signal ? { signal } : undefined
+  );
 }
 
 /** Create a new named user + RBAC roles in PostgreSQL (administrator only). */

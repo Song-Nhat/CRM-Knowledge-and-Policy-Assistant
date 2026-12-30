@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import unicodedata
 from datetime import datetime
 from typing import Any
 from zoneinfo import ZoneInfo
@@ -35,6 +36,47 @@ from src.shared.enums import (
 )
 
 VN_TZ = ZoneInfo("Asia/Ho_Chi_Minh")
+
+
+def test_validation_gate_accepts_nfc_whitespace_and_typographic_quotes() -> None:
+    """Whitespace, Unicode normalization, and curly quote differences verify cleanly."""
+    gate = ValidationService()
+    authoritative_content = 'Chiết khấu   tối đa "5%"\náp dụng cho đơn hàng B2B.'
+    passage = _passage(authoritative_content)
+    llm_quote = unicodedata.normalize("NFD", "Chiết khấu tối đa “5%” áp dụng cho đơn hàng B2B.")
+    package = _package(
+        guidance_text="Vui lòng kiểm tra điều kiện áp dụng trước khi xử lý.",
+        quoted_text=llm_quote,
+    )
+
+    verified = gate.verify_final_delivery(
+        _user(),
+        package,
+        {"PAS-012": passage},
+    )
+
+    assert verified.status == AnswerStatus.ANSWERED
+    assert verified.hold_reason is None
+
+
+def test_validation_gate_rejects_altered_verbatim_quote() -> None:
+    """Changing the quoted value must still fail closed with HOLD."""
+    gate = ValidationService()
+    passage = _passage('Chiết khấu tối đa "5%" áp dụng cho đơn hàng B2B.')
+    fabricated_quote = 'Chiết khấu tối đa "10%" áp dụng cho đơn hàng B2B.'
+    package = _package(
+        guidance_text="Vui lòng kiểm tra điều kiện áp dụng trước khi xử lý.",
+        quoted_text=fabricated_quote,
+    )
+
+    verified = gate.verify_final_delivery(
+        _user(),
+        package,
+        {"PAS-012": passage},
+    )
+
+    assert verified.status == AnswerStatus.HOLD
+    assert verified.hold_reason and "verbatim quote" in verified.hold_reason.lower()
 
 
 def _user() -> AuthenticatedUser:

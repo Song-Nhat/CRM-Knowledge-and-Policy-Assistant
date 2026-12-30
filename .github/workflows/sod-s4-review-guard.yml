@@ -1,0 +1,147 @@
+name: SoD Guard (RULE-11-05 S4 Boundary)
+
+on:
+  pull_request:
+    branches: ["main", "develop"]
+    types: [opened, synchronize, reopened, ready_for_review, edited]
+  pull_request_review:
+    types: [submitted, edited, dismissed]
+
+permissions:
+  contents: read
+  pull-requests: read
+
+concurrency:
+  group: sod-s4-review-guard-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  sod-s4-review-guard:
+    name: SoD Guard (RULE-11-05 S4 Boundary)
+    if: >-
+      github.event.pull_request.base.ref == 'main' ||
+      github.event.pull_request.base.ref == 'develop'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read
+    steps:
+      - name: Enforce RULE-11-05 S4 SoD boundary on PR author, commits, and reviews
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO_FULL_NAME: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_AUTHOR: ${{ github.event.pull_request.user.login }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import subprocess
+          import sys
+
+          S4_LOGIN = "quyhai-icloud"
+          ALLOWED_PREFIXES = ("data/eval/", "backend/tests/eval/")
+          DISALLOWED_REVIEW_STATES = {"APPROVED", "CHANGES_REQUESTED", "COMMENTED"}
+
+          repo = os.environ["REPO_FULL_NAME"]
+          pr_number = os.environ["PR_NUMBER"]
+          pr_author = os.environ.get("PR_AUTHOR", "").strip().lower()
+
+          def gh_api_paginated(endpoint: str) -> list[dict]:
+              raw = subprocess.check_output(
+                  ["gh", "api", "--paginate", "--slurp", endpoint],
+                  text=True,
+              )
+              pages = json.loads(raw) if raw.strip() else []
+              items: list[dict] = []
+              for page in pages:
+                  if isinstance(page, list):
+                      items.extend(page)
+                  elif isinstance(page, dict):
+                      items.append(page)
+              return items
+
+          files_payload = gh_api_paginated(f"repos/{repo}/pulls/{pr_number}/files?per_page=100")
+          changed_files = [
+              str(entry.get("filename", "")).lstrip("/")
+              for entry in files_payload
+              if isinstance(entry, dict) and entry.get("filename")
+          ]
+          previous_files = [
+              str(entry.get("previous_filename", "")).lstrip("/")
+              for entry in files_payload
+              if isinstance(entry, dict) and entry.get("previous_filename")
+          ]
+          non_eval_files = sorted(
+              {
+                  path
+                  for path in (changed_files + previous_files)
+                  if not path.startswith(ALLOWED_PREFIXES)
+              }
+          )
+          is_eval_only_pr = bool(changed_files) and not non_eval_files
+
+          commits_payload = gh_api_paginated(
+              f"repos/{repo}/pulls/{pr_number}/commits?per_page=100"
+          )
+          s4_commits: list[str] = []
+          for entry in commits_payload:
+              if not isinstance(entry, dict):
+                  continue
+              author_login = str((entry.get("author") or {}).get("login", "")).strip().lower()
+              committer_login = str((entry.get("committer") or {}).get("login", "")).strip().lower()
+              if S4_LOGIN in (author_login, committer_login):
+                  sha = str(entry.get("sha", ""))[:12]
+                  s4_commits.append(sha or "unknown")
+
+          reviews_payload = gh_api_paginated(
+              f"repos/{repo}/pulls/{pr_number}/reviews?per_page=100"
+          )
+          s4_reviews = [
+              {
+                  "id": rev.get("id"),
+                  "state": str(rev.get("state", "")).upper(),
+                  "submitted_at": rev.get("submitted_at"),
+              }
+              for rev in reviews_payload
+              if isinstance(rev, dict)
+              and str((rev.get("user") or {}).get("login", "")).strip().lower() == S4_LOGIN
+              and str(rev.get("state", "")).upper() in DISALLOWED_REVIEW_STATES
+          ]
+
+          violations: list[str] = []
+          if not is_eval_only_pr:
+              if pr_author == S4_LOGIN:
+                  violations.append(
+                      f"PR #{pr_number} is authored by @{S4_LOGIN} (S4 Independent QA) "
+                      "but modifies files outside data/eval/ and backend/tests/eval/."
+                  )
+              if s4_commits:
+                  violations.append(
+                      f"PR #{pr_number} contains {len(s4_commits)} commit(s) "
+                      f"({', '.join(s4_commits[:10])}) authored or committed by @{S4_LOGIN} "
+                      "(S4 Independent QA) on non-eval paths."
+                  )
+              if s4_reviews:
+                  states = ", ".join(sorted({r["state"] for r in s4_reviews}))
+                  violations.append(
+                      f"PR #{pr_number} has {len(s4_reviews)} review(s) ({states}) "
+                      f"submitted by @{S4_LOGIN} (S4 Independent QA) on non-eval paths."
+                  )
+
+          if violations:
+              print("FAIL: RULE-11-05 SoD violation detected:")
+              for violation in violations:
+                  print(f"  - {violation}")
+              print(f"  Allowed S4-only prefixes: {', '.join(ALLOWED_PREFIXES)}")
+              print(f"  Non-eval paths ({len(non_eval_files)} total): {non_eval_files[:15]}")
+              sys.exit(1)
+
+          scope_label = "eval-only" if is_eval_only_pr else "non-eval"
+          print(
+              f"PASS: RULE-11-05 SoD guard passed for PR #{pr_number} "
+              f"({len(changed_files)} file(s), scope={scope_label}, "
+              f"author=@{pr_author}, s4_commits={len(s4_commits)}, "
+              f"s4_reviews={len(s4_reviews)})."
+          )
+          PY

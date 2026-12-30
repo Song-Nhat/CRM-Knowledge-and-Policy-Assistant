@@ -53,6 +53,7 @@ async def _run_evaluation_async(
     from src.modules.audit.evaluation.cli import (
         _ensure_local_or_private_endpoint,
         build_in_process_answer_runner,
+        load_critical_field_audiences_csv,
     )
     from src.modules.audit.evaluation.harness import (
         RagEvaluationHarness,
@@ -63,7 +64,7 @@ async def _run_evaluation_async(
     )
     from src.modules.audit.evaluation.service import EvaluationService
     from src.modules.knowledge.retrieval.service import RetrievalService
-    from src.shared.auth import AuthenticatedUser
+    from src.shared.auth import AuthenticatedUser, check_policy_audience
     from src.shared.contracts import LLMGeneratorPort
     from src.shared.enums import EvalPartition, ReleaseGate, UserRole
 
@@ -102,18 +103,48 @@ async def _run_evaluation_async(
     if settings.LOCAL_ONNX_RETRIEVAL_ENABLED and settings.LOCAL_EMBEDDING_PREWARM_ENABLED:
         await asyncio.to_thread(retrieval.prewarm_passages, corpus)
 
+    if typed_mode == "end_to_end":
+        resolved_cf = _resolve_repo_path(critical_fields_path or _DEFAULT_G1_CRITICAL_FIELDS)
+        critical_fields = load_critical_fields_csv(resolved_cf) if resolved_cf.is_file() else []
+        cf_audiences: dict[str, tuple[str, ...]] = (
+            load_critical_field_audiences_csv(resolved_cf) if resolved_cf.is_file() else {}
+        )
+    else:
+        critical_fields = []
+        cf_audiences = {}
+
     async def _retrieve(
         user: AuthenticatedUser,
         spec,
         *,
         trace_sink: dict[str, object] | None = None,
     ):  # type: ignore[no-untyped-def]
-        return retrieval.search_prefiltered_candidates(user, spec, corpus, trace_sink=trace_sink)
+        if typed_mode == "end_to_end":
+            vis_cfs = [
+                cf
+                for cf in critical_fields
+                if check_policy_audience(
+                    user, list(cf_audiences.get(cf.field_id, ("reader",)))
+                )
+            ]
+            return await asyncio.to_thread(
+                retrieval.search_prefiltered_candidates,
+                user,
+                spec,
+                corpus,
+                critical_fields=vis_cfs or None,
+                trace_sink=trace_sink,
+            )
+        return await asyncio.to_thread(
+            retrieval.search_prefiltered_candidates,
+            user,
+            spec,
+            corpus,
+            trace_sink=trace_sink,
+        )
 
     harness = RagEvaluationHarness()
     if typed_mode == "end_to_end":
-        resolved_cf = _resolve_repo_path(critical_fields_path or _DEFAULT_G1_CRITICAL_FIELDS)
-        critical_fields = load_critical_fields_csv(resolved_cf) if resolved_cf.is_file() else []
         generator: LLMGeneratorPort
         if llm_generator is not None:
             generator = llm_generator  # type: ignore[assignment]
@@ -136,6 +167,7 @@ async def _run_evaluation_async(
             corpus=corpus,
             critical_fields=critical_fields,
             llm_generator=generator,
+            cf_audiences=cf_audiences,
         )
         report = await harness.run_end_to_end(
             evaluator=evaluator,
@@ -166,6 +198,10 @@ async def _run_evaluation_async(
     else:
         eval_req = report.to_run_request(release_gate=ReleaseGate.G2)
         failures = EvaluationService().check_section8_thresholds(eval_req)
+        if report.usable_cases == 0:
+            failures.insert(
+                0, "ZERO_USABLE_CASES: 0 usable evaluation cases were processed."
+            )
 
     def _opt_round(val: float | None) -> float | None:
         return round(val, 4) if val is not None else None

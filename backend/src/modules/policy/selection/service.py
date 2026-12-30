@@ -24,7 +24,7 @@ import math
 import re
 import uuid
 from datetime import date, datetime
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from functools import lru_cache
 from zoneinfo import ZoneInfo
 
@@ -40,6 +40,7 @@ from src.modules.policy.selection.schemas import (
     SelectionHoldDecision,
     SelectionResult,
 )
+from src.modules.policy.service import has_authoritative_scope_conflict
 from src.shared.contracts import PolicyGateDecision
 from src.shared.enums import (
     AuthorityTier,
@@ -51,7 +52,6 @@ from src.shared.scope import (
     SCOPE_WILDCARDS,
     normalize_scope_value,
     scope_dim_value_matches,
-    scopes_overlap_6dim,
 )
 from src.shared.vn_glossary import (
     VIETNAMESE_CRM_SYNONYMS,
@@ -459,7 +459,13 @@ class SelectionService:
             ):
                 num_str = num_str.replace(".", "")
 
-        return Decimal(num_str)
+        try:
+            parsed = Decimal(num_str)
+        except InvalidOperation as exc:
+            raise ValueError(f"Invalid numeric value: {raw}") from exc
+        if not parsed.is_finite():
+            raise ValueError(f"Non-finite numeric value: {raw}")
+        return parsed
 
     def evaluate_numeric_threshold(
         self,
@@ -580,37 +586,11 @@ class SelectionService:
             )
 
         # --- DAT 05: Source conflict ---
-        has_conflict = False
-        if matched_candidates is not None:
-            # Evaluate conflict specifically among candidates that matched 6 dimensions
-            non_note = [
-                c for c in matched_candidates
-                if c.authority_tier != AuthorityTier.STAFF_NOTE
-            ]
-            contracts = [c for c in non_note if c.authority_tier == AuthorityTier.CUSTOMER_CONTRACT]
-            policies = [c for c in non_note if c.authority_tier == AuthorityTier.POLICY]
-            contract_vs_policy = any(
-                scopes_overlap_6dim(ct.scope, pol.scope)
-                for ct in contracts
-                for pol in policies
-            )
-            by_policy_tier: dict[tuple[str, AuthorityTier], list[ApplicabilityCandidate]] = {}
-            for c in non_note:
-                by_policy_tier.setdefault(
-                    (c.policy_id or "__default__", c.authority_tier), []
-                ).append(c)
-            multiple_versions = any(
-                len(group) > 1
-                and any(
-                    scopes_overlap_6dim(group[i].scope, group[j].scope)
-                    for i in range(len(group))
-                    for j in range(i + 1, len(group))
-                )
-                for group in by_policy_tier.values()
-            )
-            has_conflict = contract_vs_policy or multiple_versions
-        else:
-            has_conflict = gate_decision.has_conflict
+        has_conflict = (
+            has_authoritative_scope_conflict(matched_candidates)
+            if matched_candidates is not None
+            else gate_decision.has_conflict
+        )
 
         if has_conflict:
             triggers.append(

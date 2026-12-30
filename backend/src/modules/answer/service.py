@@ -751,6 +751,10 @@ class AnswerOrchestratorService:
                     prior_q = (prior_record.original_question or "").strip()
                     if prior_q:
                         prior_question_for_followup = scan_query_for_pii(prior_q).redacted_preview
+                        if scan_for_injection(
+                            prior_question_for_followup, UntrustedSource.USER_QUESTION
+                        ).has_injection:
+                            prior_question_for_followup = None
                     updates: dict[str, object] = {}
                     if request.scope == _DEFAULT_ALL_SCOPE and prior_record.scope:
                         updates["scope"] = prior_record.scope
@@ -1549,99 +1553,127 @@ class AnswerOrchestratorService:
                             q_check.llm_calls_used + total_calls_used < q_check.llm_call_quota
                         )
                     if repair_quota_ok:
-                        repair_attempted = True
-                        repair_req = LLMGenerationRequest(
-                            task_id=task_id,
-                            question=llm_question,
-                            system_prompt=system_prompt,
-                            user_prompt_envelope=repair_envelope,
-                            governing_date=gate.governing_date,
-                            passages=tuple(passages),
-                            critical_fields=tuple(prompt_critical_fields),
-                            max_input_tokens=remaining_input_tokens,
-                            max_output_tokens=remaining_output_tokens,
-                            timeout_seconds=min(
-                                settings.LLM_REQUEST_TIMEOUT_SECONDS,
-                                max(
-                                    1,
-                                    int(
-                                        (
-                                            settings.OPS_LATENCY_P95_SECONDS * 1000
-                                            - elapsed_so_far_ms
-                                        )
-                                        / 1000
-                                    ),
-                                ),
-                            ),
+                        repair_secret_violations = assert_prompt_has_no_secrets(
+                            system_prompt, repair_envelope
                         )
-                        t4r_s = time.perf_counter()
-                        repair_res = await self._llm_generator.generate(repair_req)
-                        t_l4_llm += (time.perf_counter() - t4r_s) * 1000.0
-                        in_tokens += repair_res.input_tokens
-                        out_tokens += repair_res.output_tokens
-                        total_calls_used = min(
-                            settings.LLM_MAX_CALLS_PER_PACKAGE,
-                            total_calls_used + max(1, repair_res.llm_calls_used),
-                        )
-                        if repair_res.dropped_passage_ids:
-                            dropped_passage_ids = tuple(
-                                dict.fromkeys(
-                                    (*dropped_passage_ids, *repair_res.dropped_passage_ids)
-                                )
+                        if repair_secret_violations:
+                            hold_guidance = (
+                                "Hệ thống phát hiện nội dung nhạy cảm trong prompt sửa lỗi; "
+                                "yêu cầu bị chặn để bảo vệ bí mật nội bộ (ANS 08)."
                             )
-                        estimated_cost_vnd = compute_estimated_cost_vnd(in_tokens, out_tokens)
-
-                        repair_leaks = _check_output_leak(repair_res)
-                        if repair_leaks:
-                            verified = self._build_answer_package(
-                                answer_id=answer_id,
-                                task_id=task_id,
-                                status=AnswerStatus.HOLD,
-                                request=request,
-                                effective_scope=effective_scope,
-                                o1_enabled=o1_enabled,
-                                o1_record=o1_record,
-                                governing_date=gate.governing_date,
-                                is_historical=gate.is_historical,
-                                is_future_preview=gate.is_future_preview,
-                                guidance_text=(
-                                    "Cổng kiểm tra máy chủ cuối cùng phát hiện tín hiệu rò rỉ "
-                                    "trong lượt sửa lỗi AI; nội dung bị chặn an toàn (SC-09)."
-                                ),
-                                critical_fields=list(effective_critical_fields),
-                                hold_reason=(
-                                    "Final gate blocked on repair: leak signals (SC-09): "
-                                    f"{repair_leaks}."
-                                ),
-                                pii_warning=pii_warning,
-                                snapshot_age_hours=gate.snapshot_age_hours,
-                                llm_calls_used=total_calls_used,
+                            verified = verified.model_copy(
+                                update={
+                                    "status": AnswerStatus.HOLD,
+                                    "citations": [],
+                                    "verbatim_quotes": [],
+                                    "critical_fields": [],
+                                    "guidance_text": hold_guidance,
+                                    "guidance_word_count": count_vietnamese_words(hold_guidance),
+                                    "hold_reason": (
+                                        "Secret/credential detected in repair prompt (ANS 08): "
+                                        f"{repair_secret_violations}."
+                                    ),
+                                    "referral_target": verified.referral_target or "policy_owner",
+                                }
                             )
                         else:
-                            repaired_candidate = _assemble_candidate(repair_res, total_calls_used)
-                            t5r_s = time.perf_counter()
-                            repair_pids = list(
-                                dict.fromkeys(
-                                    [c.passage_id for c in repaired_candidate.citations]
-                                    + [p.passage_id for p in passages]
+                            repair_attempted = True
+                            repair_req = LLMGenerationRequest(
+                                task_id=task_id,
+                                question=llm_question,
+                                system_prompt=system_prompt,
+                                user_prompt_envelope=repair_envelope,
+                                governing_date=gate.governing_date,
+                                passages=tuple(passages),
+                                critical_fields=tuple(prompt_critical_fields),
+                                max_input_tokens=remaining_input_tokens,
+                                max_output_tokens=remaining_output_tokens,
+                                timeout_seconds=min(
+                                    settings.LLM_REQUEST_TIMEOUT_SECONDS,
+                                    max(
+                                        1,
+                                        int(
+                                            (
+                                                settings.OPS_LATENCY_P95_SECONDS * 1000
+                                                - elapsed_so_far_ms
+                                            )
+                                            / 1000
+                                        ),
+                                    ),
+                                ),
+                            )
+                            t4r_s = time.perf_counter()
+                            repair_res = await self._llm_generator.generate(repair_req)
+                            t_l4_llm += (time.perf_counter() - t4r_s) * 1000.0
+                            in_tokens += repair_res.input_tokens
+                            out_tokens += repair_res.output_tokens
+                            total_calls_used = min(
+                                settings.LLM_MAX_CALLS_PER_PACKAGE,
+                                total_calls_used + max(1, repair_res.llm_calls_used),
+                            )
+                            if repair_res.dropped_passage_ids:
+                                dropped_passage_ids = tuple(
+                                    dict.fromkeys(
+                                        (*dropped_passage_ids, *repair_res.dropped_passage_ids)
+                                    )
                                 )
-                            )
-                            fresh_auth = await self._retrieval_port.fetch_authoritative_passages(
-                                user, repair_pids, db
-                            )
-                            if not emergency_disabled and emergency_disable_checker is not None:
-                                emergency_disabled = bool(await emergency_disable_checker())
-                            verified = self._validation_gate.verify_final_delivery(
-                                user,
-                                repaired_candidate,
-                                fresh_auth,
-                                emergency_disabled=emergency_disabled,
-                            )
-                            t_l5_val += (time.perf_counter() - t5r_s) * 1000.0
-                            repair_succeeded = verified.status in {
-                                AnswerStatus.ANSWERED,
-                                AnswerStatus.ANSWERED_WITH_CONDITIONS,
-                            }
+                            estimated_cost_vnd = compute_estimated_cost_vnd(in_tokens, out_tokens)
+
+                            repair_leaks = _check_output_leak(repair_res)
+                            if repair_leaks:
+                                verified = self._build_answer_package(
+                                    answer_id=answer_id,
+                                    task_id=task_id,
+                                    status=AnswerStatus.HOLD,
+                                    request=request,
+                                    effective_scope=effective_scope,
+                                    o1_enabled=o1_enabled,
+                                    o1_record=o1_record,
+                                    governing_date=gate.governing_date,
+                                    is_historical=gate.is_historical,
+                                    is_future_preview=gate.is_future_preview,
+                                    guidance_text=(
+                                        "Cổng kiểm tra máy chủ cuối cùng phát hiện tín hiệu rò rỉ "
+                                        "trong lượt sửa lỗi AI; nội dung bị chặn an toàn (SC-09)."
+                                    ),
+                                    critical_fields=list(effective_critical_fields),
+                                    hold_reason=(
+                                        "Final gate blocked on repair: leak signals (SC-09): "
+                                        f"{repair_leaks}."
+                                    ),
+                                    pii_warning=pii_warning,
+                                    snapshot_age_hours=gate.snapshot_age_hours,
+                                    llm_calls_used=total_calls_used,
+                                )
+                            else:
+                                repaired_candidate = _assemble_candidate(
+                                    repair_res, total_calls_used
+                                )
+                                t5r_s = time.perf_counter()
+                                repair_pids = list(
+                                    dict.fromkeys(
+                                        [c.passage_id for c in repaired_candidate.citations]
+                                        + [p.passage_id for p in passages]
+                                    )
+                                )
+                                fresh_auth = (
+                                    await self._retrieval_port.fetch_authoritative_passages(
+                                        user, repair_pids, db
+                                    )
+                                )
+                                if not emergency_disabled and emergency_disable_checker is not None:
+                                    emergency_disabled = bool(await emergency_disable_checker())
+                                verified = self._validation_gate.verify_final_delivery(
+                                    user,
+                                    repaired_candidate,
+                                    fresh_auth,
+                                    emergency_disabled=emergency_disabled,
+                                )
+                                t_l5_val += (time.perf_counter() - t5r_s) * 1000.0
+                                repair_succeeded = verified.status in {
+                                    AnswerStatus.ANSWERED,
+                                    AnswerStatus.ANSWERED_WITH_CONDITIONS,
+                                }
 
         if (
             in_tokens > max_input_budget
@@ -1836,6 +1868,7 @@ class AnswerOrchestratorService:
                         ),
                         "citations": [],
                         "verbatim_quotes": [],
+                        "critical_fields": [],
                         "guidance_text": hold_guidance,
                         "guidance_word_count": count_vietnamese_words(hold_guidance),
                         "referral_target": package.referral_target or "policy_owner",

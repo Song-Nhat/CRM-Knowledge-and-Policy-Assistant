@@ -1,0 +1,25 @@
+.workspaceGrid {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: var(--spacing-4);
+  align-items: start;
+}
+
+.queryRail {
+  min-width: 0;
+}
+
+.answerPane {
+  min-width: 0;
+}
+
+@media (min-width: 1024px) {
+  .workspaceGrid {
+    grid-template-columns: 360px minmax(0, 1fr);
+  }
+
+  .queryRail {
+    position: sticky;
+    top: var(--spacing-4);
+  }
+}

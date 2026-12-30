@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import argparse
 import asyncio
 import json
 import sys
@@ -544,31 +543,28 @@ async def test_orchestrator_last_stage_timings_isolated_across_concurrent_tasks(
     assert fast_ret == fast_ctx and fast_ret < slow_ret
 
 
-async def test_benchmark_ops02_live_http_token_exchange_and_fail_closed() -> None:
-    """Verify --mode live-http uses /identity/token + /logout and fails closed on 401/500."""
+async def test_benchmark_ops02_live_http_token_exchange_and_fail_closed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify the maintained OPS 02 HTTP runner exchanges/revokes tokens and records failures."""
     backend_dir = REPO_ROOT / "backend"
     if str(backend_dir) not in sys.path:
         sys.path.insert(0, str(backend_dir))
 
-    from scripts.benchmark_ops02 import (  # noqa: E402
+    from scripts.benchmark_ops02_p95_5users import (  # noqa: E402
         P4_CONCURRENT_USER_IDS,
-        _run_live_http_round,
-        main_async,
+        _run_http_benchmark,
+        _summarize_results,
+        build_100_representative_cases,
+        main,
     )
 
-    dev_tasks = [
-        {
-            "Question_VN": "Quy định chiết khấu B2B tối đa?",
-            "Governing_Date_VN": "2026-12-01",
-            "Scope": "company:SN;branch:all",
-        }
-    ]
-
-    # Case 1: 200 OK flow exchanges tokens for P4 accounts and revokes via /logout
     issued_logins: list[str] = []
     logged_out_tokens: list[str] = []
+    answer_calls = 0
 
     def _ok_handler(request: httpx.Request) -> httpx.Response:
+        nonlocal answer_calls
         if request.url.path == "/api/v1/identity/token":
             body = json.loads(request.content.decode("utf-8"))
             id_tok = str(body["id_token"])
@@ -579,66 +575,77 @@ async def test_benchmark_ops02_live_http_token_exchange_and_fail_closed() -> Non
             logged_out_tokens.append(auth.removeprefix("Bearer "))
             return httpx.Response(200, json={"revoked": True})
         if request.url.path == "/api/v1/answer":
+            answer_calls += 1
             auth = request.headers.get("Authorization", "")
             assert auth.startswith("Bearer tok-")
-            return httpx.Response(200, json={"status": "answered"})
+            return httpx.Response(
+                200,
+                json={"status": "answered", "llm_calls_used": 1, "citations": []},
+                headers={"X-CKPA-Input-Tokens": "10", "X-CKPA-Output-Tokens": "5"},
+            )
         return httpx.Response(404)
 
-    ok_summary = await _run_live_http_round(
-        1,
+    ok_records, _ = await _run_http_benchmark(
+        build_100_representative_cases(),
         base_url="http://mock.local",
-        dev_tasks=dev_tasks,
-        concurrency=5,
-        requests_per_user=2,
         transport=httpx.MockTransport(_ok_handler),
     )
-    assert ok_summary.total_requests == 10
-    assert ok_summary.error_count == 0
+    assert len(ok_records) == 100
+    assert answer_calls == 100
+    assert all(not record.failed for record in ok_records)
     assert issued_logins == [f"sso:songnhat:{uid}" for uid in P4_CONCURRENT_USER_IDS]
     assert set(logged_out_tokens) == {f"tok-{i}" for i in range(1, 6)}
 
-    ok_args = argparse.Namespace(
-        mode="live-http",
-        base_url="http://mock.local",
-        access_token=None,
-        rounds=1,
-        concurrency=5,
-        requests_per_user=1,
-        simulated_llm_ms=0.0,
-    )
-    await main_async(ok_args, transport=httpx.MockTransport(_ok_handler))
-
-    # Case 2: 401/500 fail-closed excludes error latencies and exits non-zero
+    # Non-2xx answers remain explicitly marked as failed telemetry.
     err_logouts: list[str] = []
-    answer_calls = 0
+    error_answer_calls = 0
 
     def _fail_handler(request: httpx.Request) -> httpx.Response:
-        nonlocal answer_calls
+        nonlocal error_answer_calls
         if request.url.path == "/api/v1/identity/token":
-            return httpx.Response(200, json={"access_token": "tok-err"})
+            body = json.loads(request.content.decode("utf-8"))
+            return httpx.Response(
+                200,
+                json={"access_token": f"err-{body['id_token'].rsplit(':', 1)[-1]}"},
+            )
         if request.url.path == "/api/v1/identity/logout":
             err_logouts.append(request.headers.get("Authorization", ""))
             return httpx.Response(200, json={"revoked": True})
         if request.url.path == "/api/v1/answer":
-            answer_calls += 1
-            status = 401 if answer_calls % 2 == 1 else 500
+            error_answer_calls += 1
+            status = 401 if error_answer_calls % 2 == 1 else 500
             return httpx.Response(status, json={"detail": "error"})
         return httpx.Response(404)
 
-    fail_summary = await _run_live_http_round(
-        1,
+    failed_records, _ = await _run_http_benchmark(
+        build_100_representative_cases(),
         base_url="http://mock.local",
-        dev_tasks=dev_tasks,
-        concurrency=5,
-        requests_per_user=2,
         transport=httpx.MockTransport(_fail_handler),
     )
-    assert fail_summary.error_count == 10
-    assert fail_summary.total_requests == 0
-    assert fail_summary.p50_ms == 0.0
-    assert fail_summary.p95_ms == 0.0
+    assert error_answer_calls == 100
+    assert len(failed_records) == 100
+    assert all(record.failed for record in failed_records)
     assert len(err_logouts) == 5
+    failed_summary = _summarize_results(failed_records, 1.0, mode="http")
+    assert failed_summary["latency_s"]["p95"] == 0.0
+    assert failed_summary["stage_times_ms"]["http_end_to_end"]["p95_ms"] == 0.0
+    assert failed_summary["ops02_passed"] is False
 
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "benchmark_ops02_p95_5users.py",
+            "--json-out",
+            "failed.json",
+            "--md-out",
+            "failed.md",
+        ],
+    )
+    monkeypatch.setattr(
+        "scripts.benchmark_ops02_p95_5users.run_benchmark",
+        lambda **_kwargs: {"ops02_passed": False},
+    )
     with pytest.raises(SystemExit) as exc_info:
-        await main_async(ok_args, transport=httpx.MockTransport(_fail_handler))
+        raise SystemExit(main())
     assert exc_info.value.code == 1

@@ -330,13 +330,14 @@ async def test_sec05_snapshot_age_fresh_stale_and_rejected_boundaries() -> None:
         assert empty_age.last_successful_import_at is None
 
         # 2. Only rejected batch -> still stale=True
-        now_vn = datetime.now(VN_TZ)
+        # Store UTC timestamps explicitly so SQLite naive-datetime storage matches PostgreSQL UTC.
+        now_utc = datetime.now(UTC)
         session.add(
             ImportBatch(
                 id="batch-rejected-1",
                 source_type="passages",
                 batch_type="full_snapshot",
-                batch_timestamp=now_vn,
+                batch_timestamp=now_utc,
                 idempotency_key="k-rej",
                 submitted_by="S5",
                 status="rejected",
@@ -352,7 +353,7 @@ async def test_sec05_snapshot_age_fresh_stale_and_rejected_boundaries() -> None:
                 id="batch-stale-1",
                 source_type="passages",
                 batch_type="full_snapshot",
-                batch_timestamp=now_vn - timedelta(hours=26),
+                batch_timestamp=now_utc - timedelta(hours=26),
                 idempotency_key="k-stale",
                 submitted_by="S5",
                 status="completed",
@@ -370,7 +371,7 @@ async def test_sec05_snapshot_age_fresh_stale_and_rejected_boundaries() -> None:
                 id="batch-fresh-1",
                 source_type="passages",
                 batch_type="full_snapshot",
-                batch_timestamp=now_vn - timedelta(hours=1),
+                batch_timestamp=now_utc - timedelta(hours=1),
                 idempotency_key="k-fresh",
                 submitted_by="S5",
                 status="completed",

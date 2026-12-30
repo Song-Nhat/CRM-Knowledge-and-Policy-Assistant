@@ -11,7 +11,7 @@
 
 export type StatusTone = "ok" | "warn" | "err" | "crit" | "neutral";
 
-export type AnswerStatus =
+type AnswerStatus =
   | "answered"
   | "answered_with_conditions"
   | "hold_and_refer"
@@ -28,8 +28,6 @@ export type FeedbackReason =
   | "wrong_scope"
   | "missing_exception"
   | "rejected";
-
-export type KNW01FlagReason = FeedbackReason;
 
 export type ReferralStatus = "referred" | "owner_responded" | "closed";
 
@@ -77,7 +75,7 @@ export interface AnswerCitation {
 // Critical Field (Part 5) — Deterministic, 0% LLM
 // ---------------------------------------------------------------------------
 
-export type CriticalFieldType =
+type CriticalFieldType =
   | "number"
   | "currency"
   | "duration"
@@ -86,7 +84,7 @@ export type CriticalFieldType =
   | "boolean"
   | "text_rule";
 
-export type ComparisonOperator =
+type ComparisonOperator =
   | "<="
   | "<"
   | ">="
@@ -260,6 +258,26 @@ export interface AdminOpsSummary {
   embedding_provider_configured?: boolean;
 }
 
+export interface AdminPolicyVersionItem {
+  policy_version_id: string;
+  policy_id: string;
+  document_id?: string | null;
+  document_version_id: string;
+  title: string;
+  policy_family: string;
+  authority_tier: string;
+  status: PolicyLifecycleStatus;
+  effective_from: string;
+  effective_to?: string | null;
+  owner: string;
+  approver?: string | null;
+  scope: string;
+  audience: string[];
+  allowed_next_statuses: PolicyLifecycleStatus[];
+  passage_count: number;
+  critical_field_count: number;
+}
+
 export interface ReferralItem {
   id: string;
   task_id: string;
@@ -309,14 +327,7 @@ export interface CostMeterSummary {
   total_output_tokens: number;
   hold_count: number;
   error_count: number;
-}
-
-export interface OpenExportBundle {
-  format: string;
-  schema_version: string;
-  timezone: string;
-  included_datasets: string[];
-  record_counts: Record<string, number>;
+  total_estimated_cost_vnd?: number;
 }
 
 export interface QuarantineItem {
@@ -361,8 +372,6 @@ export interface EmergencyDisableState {
   referral_endpoint?: string;
   source?: string;
 }
-
-export type EmergencyDisableStatus = EmergencyDisableState;
 
 export interface ChangeImpactReportItem {
   id: string;
@@ -431,7 +440,7 @@ export interface PilotEffortLogItem {
   created_at: string;
 }
 
-export interface PilotEffortSummary {
+interface PilotEffortSummary {
   distinct_tasks: number;
   total_logs: number;
   avg_total_seconds: number;
@@ -521,12 +530,12 @@ export interface DevUserItem {
   roles: SystemUserRole[];
 }
 
-export interface ScopeOptionItem {
+interface ScopeOptionItem {
   value: string;
   label_vi: string;
 }
 
-export interface ScopeDimensionOptions {
+interface ScopeDimensionOptions {
   key: "company" | "branch" | "role" | "customer_category" | "product" | "transaction_scope";
   label_vi: string;
   options: ScopeOptionItem[];

@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useState } from "react";
 
 import { Banner } from "@astryxdesign/core/Banner";
 import { Button } from "@astryxdesign/core/Button";
@@ -24,7 +24,6 @@ export interface ConfirmDialogProps {
   reasonLabel?: string;
   reasonPlaceholder?: string;
   reasonMinLength?: number;
-  initialReason?: string;
   busy?: boolean;
   errorMessage?: string | null;
   onCancel: () => void;
@@ -42,23 +41,19 @@ export function ConfirmDialog({
   requireCheckLabel,
   requireReason = false,
   reasonLabel = "Lý do thực hiện",
-  reasonPlaceholder = "Nhập lý do cụ thể...",
+  reasonPlaceholder = "Nhập lý do cụ thể…",
   reasonMinLength = 5,
-  initialReason = "",
   busy = false,
   errorMessage = null,
   onCancel,
   onConfirm,
 }: ConfirmDialogProps) {
-  const initialReasonRef = useRef(initialReason);
-  initialReasonRef.current = initialReason;
   const [checked, setChecked] = useState(false);
-  const [reason, setReason] = useState(initialReason);
+  const [reason, setReason] = useState("");
 
   useEffect(() => {
-    if (!open) return;
     setChecked(false);
-    setReason(initialReasonRef.current);
+    setReason("");
   }, [open]);
 
   const trimmedReason = reason.trim();
@@ -76,7 +71,7 @@ export function ConfirmDialog({
     <Dialog
       isOpen={open}
       onOpenChange={handleOpenChange}
-      width={500}
+      width="min(500px, calc(100vw - 24px))"
       purpose="form"
       aria-label={title}
     >
@@ -150,10 +145,11 @@ export function ConfirmDialog({
                 label={cancelLabel}
                 variant="secondary"
                 isDisabled={busy}
+                data-autofocus={busy ? undefined : ""}
                 onClick={onCancel}
               />
               <Button
-                label={busy ? "Đang thực hiện..." : confirmLabel}
+                label={busy ? "Đang thực hiện…" : confirmLabel}
                 variant={tone === "danger" ? "destructive" : "primary"}
                 isLoading={busy}
                 isDisabled={!canSubmit}
@@ -166,5 +162,3 @@ export function ConfirmDialog({
     </Dialog>
   );
 }
-
-export default ConfirmDialog;

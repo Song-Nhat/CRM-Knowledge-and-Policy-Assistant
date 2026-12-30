@@ -1,6 +1,6 @@
 """Knowledge repository services enforcing corpus bounds and audience isolation."""
 
-from datetime import date, datetime
+from datetime import UTC, date, datetime
 from zoneinfo import ZoneInfo
 
 from sqlalchemy import func, select
@@ -49,6 +49,12 @@ _READER_BLOCKED_PASSAGE_STATUSES: frozenset[str] = frozenset(
     }
 )
 
+_NON_EFFECTIVE_VERSION_STATUSES: frozenset[str] = frozenset(
+    status.value
+    for status in PolicyLifecycleStatus
+    if status != PolicyLifecycleStatus.EFFECTIVE
+)
+
 
 def _today_vn() -> date:
     return datetime.now(ZoneInfo(settings.APP_TIMEZONE)).date()
@@ -57,7 +63,7 @@ def _today_vn() -> date:
 def _to_vn_date(dt: datetime) -> date:
     tz = ZoneInfo(settings.APP_TIMEZONE)
     if dt.tzinfo is None:
-        return dt.replace(tzinfo=tz).date()
+        return dt.replace(tzinfo=UTC).astimezone(tz).date()
     return dt.astimezone(tz).date()
 
 
@@ -85,17 +91,32 @@ class KnowledgeService:
             raise PolicyWithdrawn(f"Passage {passage.id} is withdrawn and cannot be viewed.")
 
         is_reader_only = not bool(user.roles & _PRIVILEGED_KNOWLEDGE_ROLES)
+        effective_status = (
+            PolicyLifecycleStatus(version_status)
+            if isinstance(version_status, str)
+            and version_status in _NON_EFFECTIVE_VERSION_STATUSES
+            else PolicyLifecycleStatus(passage.status)
+        )
         if is_reader_only and (
             passage.status in _READER_BLOCKED_PASSAGE_STATUSES
             or version_status in _READER_BLOCKED_PASSAGE_STATUSES
         ):
+            blocked_state = (
+                version_status
+                if version_status in _READER_BLOCKED_PASSAGE_STATUSES
+                else passage.status
+            )
             raise AccessDenied(
-                f"Reader cannot access passage in '{passage.status}' lifecycle state."
+                f"Reader cannot access passage in '{blocked_state}' lifecycle state."
             )
         if is_reader_only and _to_vn_date(version.effective_from) > _today_vn():
             raise AccessDenied(
                 "Reader cannot access passage before its effective_from date (Asia/Ho_Chi_Minh)."
             )
+        if is_reader_only and not passage.has_essential_attachments:
+            raise AccessDenied("Passage is missing essential attachments required by DAT 08.")
+        if is_reader_only and len(passage.content or "") > settings.PASSAGE_MAX_CHARS:
+            raise AccessDenied("Passage exceeds maximum 6,000-character excerpt bound.")
         if not allow_historical and (
             passage.status == PolicyLifecycleStatus.SUPERSEDED.value
             or version_status == PolicyLifecycleStatus.SUPERSEDED.value
@@ -113,7 +134,7 @@ class KnowledgeService:
             language=passage.language,
             scope=passage.scope,
             audience=audiences,
-            status=PolicyLifecycleStatus(passage.status),
+            status=effective_status,
             has_essential_attachments=passage.has_essential_attachments,
             effective_from=version.effective_from,
             effective_to=version.effective_to,
@@ -259,7 +280,7 @@ class KnowledgeService:
         last_vn = (
             last_import_at.astimezone(tz)
             if last_import_at.tzinfo is not None
-            else last_import_at.replace(tzinfo=tz)
+            else last_import_at.replace(tzinfo=UTC).astimezone(tz)
         )
         age_hours = round((now_vn - last_vn).total_seconds() / 3600.0, 2)
         return SnapshotAgeResponse(
@@ -293,7 +314,7 @@ class KnowledgeService:
         last_vn = (
             latest_timestamp.astimezone(tz)
             if latest_timestamp.tzinfo is not None
-            else latest_timestamp.replace(tzinfo=tz)
+            else latest_timestamp.replace(tzinfo=UTC).astimezone(tz)
         )
         age_seconds = max(
             0,

@@ -1,21 +1,52 @@
 "use client";
 
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useState, useSyncExternalStore } from "react";
 
 export type EffortTimerPhase = "idle" | "lookup" | "verify" | "logged";
 
+export interface EffortTimerStateSnapshot {
+  taskId: string | null;
+  phase: EffortTimerPhase;
+}
+
+export interface EffortTimerTickSnapshot {
+  lookupSeconds: number;
+  verifySeconds: number;
+}
+
+export interface EffortTimerStore {
+  subscribeState: (listener: () => void) => () => void;
+  getStateSnapshot: () => EffortTimerStateSnapshot;
+  subscribeTicks: (listener: () => void) => () => void;
+  getTickSnapshot: () => EffortTimerTickSnapshot;
+  startLookup: (nextTaskId?: string) => string;
+  markAnswerArrived: (serverTaskId?: string) => void;
+  markLogged: () => void;
+  flushAndReadSeconds: () => EffortTimerTickSnapshot;
+  resetCase: () => void;
+  tick: () => void;
+  setVisible: (visible: boolean) => void;
+}
+
 export interface UseEffortTimerReturn {
+  store: EffortTimerStore;
   taskId: string | null;
   phase: EffortTimerPhase;
   lookupSeconds: number;
   verifySeconds: number;
-  totalSeconds: number;
-  isRunning: boolean;
   startLookup: (nextTaskId?: string) => string;
   markAnswerArrived: (serverTaskId?: string) => void;
   markLogged: () => void;
-  flushAndReadSeconds: () => { lookupSeconds: number; verifySeconds: number };
+  flushAndReadSeconds: () => EffortTimerTickSnapshot;
   resetCase: () => void;
+}
+
+const MAX_EFFORT_SECONDS = 7200;
+const MAX_EFFORT_MS = MAX_EFFORT_SECONDS * 1000;
+
+function clampSeconds(ms: number): number {
+  if (!Number.isFinite(ms) || ms <= 0) return 0;
+  return Math.min(MAX_EFFORT_SECONDS, Math.floor(ms / 1000));
 }
 
 function generateLocalTaskId(): string {
@@ -25,172 +56,216 @@ function generateLocalTaskId(): string {
 }
 
 /**
- * Tracks lookup & verify seconds for a single policy lookup case (`task_id`).
- * Preserves taskId and accumulated time across follow-ups/regenerations; resets on "Ca mới".
+ * External subscribable effort timer store isolating coarse phase/taskId transitions
+ * from 1Hz integer second ticks (clamped to 0..7200s, ticking only while visible and running).
  */
-export function useEffortTimer(initialTaskId?: string): UseEffortTimerReturn {
-  const [taskId, setTaskId] = useState<string | null>(initialTaskId ?? null);
-  const [phase, setPhase] = useState<EffortTimerPhase>("idle");
-  const [lookupSeconds, setLookupSeconds] = useState(0);
-  const [verifySeconds, setVerifySeconds] = useState(0);
+export function createEffortTimerStore(clock?: { now?: () => number }): EffortTimerStore {
+  const getNow = clock?.now ?? (() => Date.now());
+  const stateListeners = new Set<() => void>();
+  const tickListeners = new Set<() => void>();
 
-  const taskIdRef = useRef<string | null>(initialTaskId ?? null);
-  const phaseRef = useRef<EffortTimerPhase>("idle");
-  const lookupMsRef = useRef(0);
-  const verifyMsRef = useRef(0);
-  const segmentStartRef = useRef<number | null>(null);
+  let taskId: string | null = null;
+  let phase: EffortTimerPhase = "idle";
+  let lookupMs = 0;
+  let verifyMs = 0;
+  let segmentStart: number | null = null;
+  let visible = typeof document === "undefined" ? true : !document.hidden;
 
-  const flushActiveSegment = useCallback((now: number) => {
-    if (segmentStartRef.current === null) return;
-    const delta = Math.max(0, now - segmentStartRef.current);
-    if (phaseRef.current === "lookup") {
-      lookupMsRef.current += delta;
-      const nextLookup = Math.floor(lookupMsRef.current / 1000);
-      setLookupSeconds((prev) => (prev === nextLookup ? prev : nextLookup));
-    } else if (phaseRef.current === "verify") {
-      verifyMsRef.current += delta;
-      const nextVerify = Math.floor(verifyMsRef.current / 1000);
-      setVerifySeconds((prev) => (prev === nextVerify ? prev : nextVerify));
+  let stateSnapshot: EffortTimerStateSnapshot = { taskId: null, phase: "idle" };
+  let tickSnapshot: EffortTimerTickSnapshot = { lookupSeconds: 0, verifySeconds: 0 };
+
+  const emitStateIfChanged = () => {
+    if (stateSnapshot.taskId === taskId && stateSnapshot.phase === phase) {
+      return;
     }
-    segmentStartRef.current = now;
-  }, []);
+    stateSnapshot = { taskId, phase };
+    stateListeners.forEach((listener) => listener());
+  };
 
-  useEffect(() => {
-    if (phase !== "lookup" && phase !== "verify") return;
-    const interval = window.setInterval(() => {
-      flushActiveSegment(Date.now());
-    }, 1000);
-    return () => window.clearInterval(interval);
-  }, [phase, flushActiveSegment]);
+  const emitTicksIfChanged = () => {
+    const nextLookup = clampSeconds(lookupMs);
+    const nextVerify = clampSeconds(verifyMs);
+    if (
+      tickSnapshot.lookupSeconds === nextLookup &&
+      tickSnapshot.verifySeconds === nextVerify
+    ) {
+      return;
+    }
+    tickSnapshot = { lookupSeconds: nextLookup, verifySeconds: nextVerify };
+    tickListeners.forEach((listener) => listener());
+  };
 
-  useEffect(() => {
-    if (typeof document === "undefined") return;
-    const handleVisibilityChange = () => {
-      if (document.hidden) {
-        flushActiveSegment(Date.now());
-        segmentStartRef.current = null;
-      } else if (phaseRef.current === "lookup" || phaseRef.current === "verify") {
-        segmentStartRef.current = Date.now();
-      }
-    };
-    document.addEventListener("visibilitychange", handleVisibilityChange);
-    return () => document.removeEventListener("visibilitychange", handleVisibilityChange);
-  }, [flushActiveSegment]);
+  const flushActiveSegment = (now: number) => {
+    if (!visible || segmentStart === null) return;
+    const delta = Math.max(0, now - segmentStart);
+    if (phase === "lookup") {
+      lookupMs = Math.min(MAX_EFFORT_MS, lookupMs + delta);
+      emitTicksIfChanged();
+    } else if (phase === "verify") {
+      verifyMs = Math.min(MAX_EFFORT_MS, verifyMs + delta);
+      emitTicksIfChanged();
+    }
+    segmentStart = now;
+  };
 
-  const startLookup = useCallback(
-    (nextTaskId?: string): string => {
-      const now = Date.now();
+  return {
+    subscribeState(listener: () => void): () => void {
+      stateListeners.add(listener);
+      return () => {
+        stateListeners.delete(listener);
+      };
+    },
+    getStateSnapshot(): EffortTimerStateSnapshot {
+      return stateSnapshot;
+    },
+    subscribeTicks(listener: () => void): () => void {
+      tickListeners.add(listener);
+      return () => {
+        tickListeners.delete(listener);
+      };
+    },
+    getTickSnapshot(): EffortTimerTickSnapshot {
+      return tickSnapshot;
+    },
+    startLookup(nextTaskId?: string): string {
+      const now = getNow();
       const trimmed = nextTaskId?.trim();
 
-      if (phaseRef.current === "idle" || phaseRef.current === "logged") {
+      if (phase === "idle" || phase === "logged") {
         // Starting a fresh case after idle or after a previously logged case.
-        const wasLogged = phaseRef.current === "logged";
-        lookupMsRef.current = 0;
-        verifyMsRef.current = 0;
-        setLookupSeconds(0);
-        setVerifySeconds(0);
+        const wasLogged = phase === "logged";
+        lookupMs = 0;
+        verifyMs = 0;
         const resolvedId =
-          trimmed || (wasLogged ? generateLocalTaskId() : taskIdRef.current) || generateLocalTaskId();
-        taskIdRef.current = resolvedId;
-        setTaskId(resolvedId);
-        phaseRef.current = "lookup";
-        segmentStartRef.current = now;
-        setPhase("lookup");
+          trimmed || (wasLogged ? generateLocalTaskId() : taskId) || generateLocalTaskId();
+        taskId = resolvedId;
+        phase = "lookup";
+        segmentStart = visible ? now : null;
+        emitTicksIfChanged();
+        emitStateIfChanged();
         return resolvedId;
       }
 
       // Follow-up or regenerate on an active case: keep taskId and accumulated time.
       flushActiveSegment(now);
-      const resolvedId = trimmed || taskIdRef.current || generateLocalTaskId();
-      if (resolvedId !== taskIdRef.current) {
-        taskIdRef.current = resolvedId;
-        setTaskId(resolvedId);
-      }
-      phaseRef.current = "lookup";
-      segmentStartRef.current = now;
-      setPhase("lookup");
+      const resolvedId = trimmed || taskId || generateLocalTaskId();
+      taskId = resolvedId;
+      phase = "lookup";
+      segmentStart = visible ? now : null;
+      emitStateIfChanged();
       return resolvedId;
     },
-    [flushActiveSegment]
-  );
-
-  const markAnswerArrived = useCallback(
-    (serverTaskId?: string) => {
-      const now = Date.now();
+    markAnswerArrived(serverTaskId?: string): void {
+      const now = getNow();
       flushActiveSegment(now);
 
       const trimmed = serverTaskId?.trim();
       if (trimmed) {
-        taskIdRef.current = trimmed;
-        setTaskId(trimmed);
-      } else if (!taskIdRef.current) {
-        const fallbackId = generateLocalTaskId();
-        taskIdRef.current = fallbackId;
-        setTaskId(fallbackId);
+        taskId = trimmed;
+      } else if (!taskId) {
+        taskId = generateLocalTaskId();
       }
 
-      phaseRef.current = "verify";
-      segmentStartRef.current = now;
-      setPhase("verify");
+      phase = "verify";
+      segmentStart = visible ? now : null;
+      emitStateIfChanged();
     },
-    [flushActiveSegment]
-  );
+    markLogged(): void {
+      flushActiveSegment(getNow());
+      phase = "logged";
+      segmentStart = null;
+      emitStateIfChanged();
+    },
+    flushAndReadSeconds(): EffortTimerTickSnapshot {
+      flushActiveSegment(getNow());
+      return {
+        lookupSeconds: tickSnapshot.lookupSeconds,
+        verifySeconds: tickSnapshot.verifySeconds,
+      };
+    },
+    resetCase(): void {
+      lookupMs = 0;
+      verifyMs = 0;
+      segmentStart = null;
+      taskId = null;
+      phase = "idle";
+      emitTicksIfChanged();
+      emitStateIfChanged();
+    },
+    tick(): void {
+      if (!visible || (phase !== "lookup" && phase !== "verify")) return;
+      flushActiveSegment(getNow());
+    },
+    setVisible(nextVisible: boolean): void {
+      if (visible === nextVisible) return;
+      if (!nextVisible) {
+        flushActiveSegment(getNow());
+        visible = false;
+        segmentStart = null;
+      } else {
+        visible = true;
+        if (phase === "lookup" || phase === "verify") {
+          segmentStart = getNow();
+        }
+      }
+    },
+  };
+}
 
-  const markLogged = useCallback(() => {
-    const now = Date.now();
-    flushActiveSegment(now);
-    phaseRef.current = "logged";
-    segmentStartRef.current = null;
-    setPhase("logged");
-  }, [flushActiveSegment]);
-
-  /** Flush the active elapsed segment immediately and return exact integer seconds. */
-  const flushAndReadSeconds = useCallback(() => {
-    flushActiveSegment(Date.now());
-    return {
-      lookupSeconds: Math.floor(lookupMsRef.current / 1000),
-      verifySeconds: Math.floor(verifyMsRef.current / 1000),
-    };
-  }, [flushActiveSegment]);
-
-  const resetCase = useCallback(() => {
-    lookupMsRef.current = 0;
-    verifyMsRef.current = 0;
-    segmentStartRef.current = null;
-    taskIdRef.current = null;
-    phaseRef.current = "idle";
-    setTaskId(null);
-    setLookupSeconds(0);
-    setVerifySeconds(0);
-    setPhase("idle");
-  }, []);
-
-  return useMemo(
-    () => ({
-      taskId,
-      phase,
-      lookupSeconds,
-      verifySeconds,
-      totalSeconds: lookupSeconds + verifySeconds,
-      isRunning: phase === "lookup" || phase === "verify",
-      startLookup,
-      markAnswerArrived,
-      markLogged,
-      flushAndReadSeconds,
-      resetCase,
-    }),
-    [
-      taskId,
-      phase,
-      lookupSeconds,
-      verifySeconds,
-      startLookup,
-      markAnswerArrived,
-      markLogged,
-      flushAndReadSeconds,
-      resetCase,
-    ]
+/** Subscribe a leaf clock component to 1Hz effort timer ticks without re-rendering parent routes. */
+export function useEffortTimerSeconds(store: EffortTimerStore): EffortTimerTickSnapshot {
+  return useSyncExternalStore(
+    store.subscribeTicks,
+    store.getTickSnapshot,
+    store.getTickSnapshot
   );
 }
 
-export default useEffortTimer;
+/**
+ * Tracks lookup & verify seconds for a single policy lookup case (`task_id`).
+ * Subscribes only to coarse phase/taskId transitions so 1Hz ticks cause 0 parent re-renders.
+ */
+export function useEffortTimer(): UseEffortTimerReturn {
+  const [store] = useState<EffortTimerStore>(() => createEffortTimerStore());
+  const { taskId, phase } = useSyncExternalStore(
+    store.subscribeState,
+    store.getStateSnapshot,
+    store.getStateSnapshot
+  );
+
+  useEffect(() => {
+    if (phase !== "lookup" && phase !== "verify") return;
+    const interval = window.setInterval(() => {
+      store.tick();
+    }, 1000);
+    return () => window.clearInterval(interval);
+  }, [phase, store]);
+
+  useEffect(() => {
+    if (typeof document === "undefined") return;
+    store.setVisible(!document.hidden);
+    const handleVisibilityChange = () => {
+      store.setVisible(!document.hidden);
+    };
+    document.addEventListener("visibilitychange", handleVisibilityChange);
+    return () => document.removeEventListener("visibilitychange", handleVisibilityChange);
+  }, [store]);
+
+  const { lookupSeconds, verifySeconds } = store.getTickSnapshot();
+
+  return useMemo(
+    () => ({
+      store,
+      taskId,
+      phase,
+      lookupSeconds,
+      verifySeconds,
+      startLookup: store.startLookup,
+      markAnswerArrived: store.markAnswerArrived,
+      markLogged: store.markLogged,
+      flushAndReadSeconds: store.flushAndReadSeconds,
+      resetCase: store.resetCase,
+    }),
+    [store, taskId, phase, lookupSeconds, verifySeconds]
+  );
+}

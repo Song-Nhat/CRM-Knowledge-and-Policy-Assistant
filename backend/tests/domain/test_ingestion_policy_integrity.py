@@ -3,9 +3,11 @@
 import csv
 import hashlib
 import io
+import threading
+from collections import OrderedDict
 from collections.abc import Iterator
 from contextlib import contextmanager
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 
 import pytest
@@ -13,6 +15,8 @@ from sqlalchemy import create_engine, func, select
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session
 
+import src.ai_gateway.local_onnx as local_onnx_module
+from src.ai_gateway.local_onnx import LocalOnnxEmbedder
 from src.db import Base
 from src.modules.answer.models import AnswerCitationRecord, AnswerPackageRecord
 from src.modules.knowledge.ingestion.models import (
@@ -23,11 +27,14 @@ from src.modules.knowledge.ingestion.models import (
 )
 from src.modules.knowledge.ingestion.schemas import CsvValidationReport
 from src.modules.knowledge.ingestion.service import (
+    CRITICAL_FIELDS_CSV_COLUMNS,
     MANIFEST_CSV_COLUMNS,
     PASSAGES_CSV_COLUMNS,
     IngestionService,
+    _merge_passage_scopes_bounded,
 )
 from src.modules.knowledge.models import ChangeImpactReport, Document, DocumentVersion, Passage
+from src.modules.policy.admin.models import KNW03_LIFECYCLE_STATUSES
 from src.modules.policy.admin.service import AdminService
 from src.modules.policy.baseline_authority import (
     get_baseline_authority_entries_seed,
@@ -44,12 +51,14 @@ from src.modules.policy.schemas import AuthorityEntryResponse
 from src.modules.policy.service import PolicyService
 from src.shared.auth import AuthenticatedUser
 from src.shared.enums import (
+    AnswerStatus,
     AuthorityTier,
     BatchType,
     PolicyFamily,
     PolicyLifecycleStatus,
     UserRole,
 )
+from src.shared.scope import parse_scope_6dim, scopes_overlap_6dim
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 FAMILY1_DIR = REPO_ROOT / "data" / "g1" / "family1"
@@ -1420,3 +1429,594 @@ async def test_import_full_script_integrity_ignores_tombstoned_cf_and_optional_q
     assert await IngestionService._execute_optional_query(missing_pg_db, select(1)) is None
     with pytest.raises(OperationalError, match="deadlock detected"):
         await IngestionService._execute_optional_query(deadlock_db, select(1))
+
+
+def _cf_manifest_for(rows: list[dict[str, str]]) -> bytes:
+    checksum_fields = (
+        "field_id",
+        "policy_id",
+        "policy_version_id",
+        "field_type",
+        "operator",
+        "value",
+        "unit",
+        "currency",
+        "approval_role",
+        "status",
+    )
+    manifest_rows = []
+    for row in rows:
+        canonical = "|".join(row.get(key, "") for key in checksum_fields)
+        manifest_rows.append(
+            {
+                "record_type": "critical_field",
+                "record_id": row["field_id"],
+                "sha256_checksum": hashlib.sha256(canonical.encode("utf-8")).hexdigest(),
+                **{
+                    column: ""
+                    for column in MANIFEST_CSV_COLUMNS
+                    if column not in {"record_type", "record_id", "sha256_checksum"}
+                },
+            }
+        )
+    return _serialize_csv_rows(MANIFEST_CSV_COLUMNS, manifest_rows)
+
+
+def _assert_m07_1to1_and_7_states(session: Session) -> dict[str, tuple[str, str, str]]:
+    """Verify exact 1:1 DocumentVersion <-> PolicyVersion coverage and all 7/7 KNW 03 states."""
+    dvs = {dv.id: dv for dv in session.scalars(select(DocumentVersion)).all()}
+    pvs = session.scalars(select(PolicyVersion)).all()
+    pvs_by_dv: dict[str, list[PolicyVersion]] = {}
+    for pv in pvs:
+        pvs_by_dv.setdefault(pv.document_version_id, []).append(pv)
+        assert len(pv.scope) <= 500, f"PolicyVersion {pv.id} scope exceeded 500 chars"
+
+    assert set(pvs_by_dv.keys()) == set(dvs.keys()), (
+        f"Uncovered DVs: {sorted(set(dvs) - set(pvs_by_dv))}"
+    )
+    duplicates = {
+        dv_id: [p.id for p in items]
+        for dv_id, items in pvs_by_dv.items()
+        if len(items) != 1
+    }
+    assert duplicates == {}, f"Duplicate PolicyVersions per DocumentVersion: {duplicates}"
+    assert len(pvs) == len(dvs)
+
+    expected_states = {st.value for st in KNW03_LIFECYCLE_STATUSES}
+    represented_states = {pv.status for pv in pvs}
+    assert expected_states.issubset(represented_states), (
+        f"Missing KNW 03 states: {sorted(expected_states - represented_states)}"
+    )
+
+    expected_passage_states = {
+        "PAS-046": PolicyLifecycleStatus.DRAFT.value,
+        "PAS-047": PolicyLifecycleStatus.OWNER_REVIEWED.value,
+        "PAS-048": PolicyLifecycleStatus.APPROVED.value,
+        "PAS-070": PolicyLifecycleStatus.DRAFT.value,
+        "PAS-078": PolicyLifecycleStatus.APPROVED.value,
+        "PAS-087": PolicyLifecycleStatus.WITHDRAWN.value,
+        "PAS-088": PolicyLifecycleStatus.OWNER_REVIEWED.value,
+    }
+    for pas_id, expected_status in expected_passage_states.items():
+        passage = session.get(Passage, pas_id)
+        assert passage is not None, f"Missing expected passage {pas_id}"
+        linked_pv = pvs_by_dv[passage.document_version_id][0]
+        assert linked_pv.status == expected_status, (
+            f"{pas_id} -> {linked_pv.id} expected {expected_status}, got {linked_pv.status}"
+        )
+
+    # CF-backed authoritative PV IDs must remain intact without PV-DOC:* duplicates.
+    pv_ids = {pv.id for pv in pvs}
+    for authoritative_id in ("PV-001", "PV-003", "POL-002:PV-002", "POL-001:PV-002"):
+        assert authoritative_id in pv_ids
+
+    return {
+        dv_id: (items[0].id, items[0].policy_id, items[0].status)
+        for dv_id, items in pvs_by_dv.items()
+    }
+
+
+@pytest.mark.asyncio
+async def test_m07_full_g1_dual_order_and_idempotent_rerun_ensure_1to1_and_7_knw03_states() -> (
+    None
+):
+    """M-07: Order A, Order B, and re-run yield identical 1:1 coverage and 7/7 KNW 03 states."""
+    manifest_bytes = (FULL_DIR / "Source_URI_And_Checksum_Manifest_G1_Full.csv").read_bytes()
+    passages_bytes = (FULL_DIR / "Policy_Corpus_G1_Full.csv").read_bytes()
+    cf_bytes = (FULL_DIR / "Critical_Fields_G1_Full.csv").read_bytes()
+    t1 = datetime(2026, 11, 24, 10, 0, tzinfo=UTC)
+    t2 = t1 + timedelta(hours=1)
+
+    # Order A: passages then critical_fields, followed by idempotent re-run.
+    with _isolated_sqlite_db() as (session_a, db_a):
+        await seed_baseline_authority_matrix_async(db_a)
+        await _import_full(db_a, batch_timestamp=t1, key_prefix="m07-order-a")
+        snapshot_a = _assert_m07_1to1_and_7_states(session_a)
+        _assert_critical_fields_aligned_with_policy_versions(session_a, expected_count=40)
+
+        # Idempotent re-run at t2 must keep exact 1:1 mapping with zero duplicates.
+        await _import_full(db_a, batch_timestamp=t2, key_prefix="m07-order-a-rerun")
+        snapshot_rerun = _assert_m07_1to1_and_7_states(session_a)
+        assert snapshot_rerun == snapshot_a
+
+    # Order B: critical_fields first, then passages.
+    with _isolated_sqlite_db() as (session_b, db_b):
+        await seed_baseline_authority_matrix_async(db_b)
+        cf_report = await INGESTION_SERVICE.import_csv_bytes(
+            db_b,
+            cf_bytes,
+            source_type="critical_fields",
+            batch_type=BatchType.FULL_SNAPSHOT,
+            expected_rows=40,
+            manifest_bytes=manifest_bytes,
+            idempotency_key="m07-order-b-cf",
+            submitted_by="steward-m07",
+            batch_timestamp=t1,
+        )
+        assert (cf_report.accepted_rows, cf_report.quarantined_rows) == (40, 0)
+
+        passage_report = await INGESTION_SERVICE.import_csv_bytes(
+            db_b,
+            passages_bytes,
+            source_type="passages",
+            batch_type=BatchType.FULL_SNAPSHOT,
+            expected_rows=96,
+            manifest_bytes=manifest_bytes,
+            idempotency_key="m07-order-b-passages",
+            submitted_by="steward-m07",
+            batch_timestamp=t1,
+        )
+        assert (passage_report.accepted_rows, passage_report.quarantined_rows) == (93, 3)
+
+        snapshot_b = _assert_m07_1to1_and_7_states(session_b)
+        _assert_critical_fields_aligned_with_policy_versions(session_b, expected_count=40)
+        assert snapshot_b == snapshot_a
+
+
+def test_m07_merge_passage_scopes_bounded_collapses_overflow_under_500_chars() -> None:
+    """M-07: scope merging collapses dimensions deterministically to stay <= 500 chars."""
+    # Empty input defaults to "all".
+    assert _merge_passage_scopes_bounded([]) == "all"
+    assert _merge_passage_scopes_bounded(["   "]) == "all"
+
+    # Long transaction_scope union overflows 500 chars -> transaction_scope collapses to "all",
+    # keeping company, branch, role, customer_group, and product intact.
+    many_tx_scopes = [
+        (
+            f"company:SN;branch:HCM;role:sales;customer_group:b2b;"
+            f"product:industrial;transaction_scope:tx_variant_{idx:03d}_extended_label"
+        )
+        for idx in range(25)
+    ]
+    merged_tx = _merge_passage_scopes_bounded(many_tx_scopes, max_length=500)
+    assert len(merged_tx) <= 500
+    assert "company:sn" in merged_tx
+    assert "branch:hcm" in merged_tx
+    assert "role:sales" in merged_tx
+    assert "customer_group:b2b" in merged_tx
+    assert "product:industrial" in merged_tx
+    assert "transaction_scope:all" in merged_tx
+
+    # Extreme overflow across multiple dimensions collapses progressively down to <= 500 chars.
+    extreme_scopes = [
+        (
+            f"company:SN;branch:BR{idx:03d}_LONGBRANCH;role:ROLE_{idx:03d}_DEPARTMENT;"
+            f"customer_group:CG_{idx:03d}_SEGMENT;product:PROD_{idx:03d}_EQUIPMENT;"
+            f"transaction_scope:TX_{idx:03d}_SCENARIO"
+        )
+        for idx in range(30)
+    ]
+    merged_extreme = _merge_passage_scopes_bounded(extreme_scopes, max_length=500)
+    assert len(merged_extreme) <= 500
+    assert merged_extreme.endswith("transaction_scope:all")
+
+
+@pytest.mark.asyncio
+async def test_m07_synthetic_pv_dedup_repoints_fks_supersedes_and_prunes_orphan_policy() -> None:
+    """M-07: importing real CF for a PV-DOC:* repoints FKs/supersedes and prunes orphan policy."""
+    template_passage = _read_csv_rows((FULL_DIR / "Policy_Corpus_G1_Full.csv").read_bytes())[0]
+    template_cf = _read_csv_rows((FULL_DIR / "Critical_Fields_G1_Full.csv").read_bytes())[0]
+    t1 = datetime(2026, 11, 25, 9, 0, tzinfo=UTC)
+    t2 = t1 + timedelta(hours=1)
+
+    p1 = {
+        **template_passage,
+        "passage_id": "PAS-DEDUP-01",
+        "document_id": "DOC-099",
+        "document_version_id": "VER-001",
+        "title": "Quy trình đặc thù 099",
+        "content": "Phiên bản 1 quy trình 099.",
+        "clause_ref": "Điều 1.1",
+        "status": "superseded",
+        "supersedes": "",
+        "effective_from": "2026-01-01T00:00:00+07:00",
+        "effective_to": "2026-06-30T23:59:59+07:00",
+        "has_essential_attachments": "true",
+        "record_action": "upsert",
+    }
+    p2 = {
+        **template_passage,
+        "passage_id": "PAS-DEDUP-02",
+        "document_id": "DOC-099",
+        "document_version_id": "VER-002",
+        "title": "Quy trình đặc thù 099",
+        "content": "Phiên bản 2 quy trình 099 thay thế bản 1.",
+        "clause_ref": "Điều 1.1",
+        "status": "effective",
+        "supersedes": "VER-001",
+        "effective_from": "2026-07-01T00:00:00+07:00",
+        "effective_to": "",
+        "has_essential_attachments": "true",
+        "record_action": "upsert",
+    }
+
+    with _isolated_sqlite_db() as (session, db):
+        await seed_baseline_authority_matrix_async(db)
+        p_report = await INGESTION_SERVICE.import_csv_bytes(
+            db,
+            _serialize_csv_rows(PASSAGES_CSV_COLUMNS, [p1, p2]),
+            source_type="passages",
+            batch_type=BatchType.FULL_SNAPSHOT,
+            expected_rows=2,
+            manifest_bytes=_passage_manifest_for([p1, p2]),
+            idempotency_key="m07-dedup-passages",
+            submitted_by="steward-m07",
+            batch_timestamp=t1,
+        )
+        assert p_report.accepted_rows == 2
+
+        synth_v1_id = "PV-DOC:DOC-099:VER-001"
+        synth_v2_id = "PV-DOC:DOC-099:VER-002"
+        synth_pol_id = "POL-DOC:DOC-099"
+        assert session.get(Policy, synth_pol_id) is not None
+        assert session.get(PolicyVersion, synth_v1_id) is not None
+        synth_v2 = session.get(PolicyVersion, synth_v2_id)
+        assert synth_v2 is not None
+        assert synth_v2.supersedes_version_id == synth_v1_id
+
+        # Attach foreign references pointing to the synthetic PV before real CF import arrives.
+        session.add_all(
+            [
+                PolicyLifecycleEvent(
+                    policy_version_id=synth_v1_id,
+                    from_status="effective",
+                    to_status="superseded",
+                    actor_id="owner-01",
+                    actor_role="policy_owner",
+                    reason="Historical transition on synth PV",
+                ),
+                ChangeImpactReport(
+                    id="CIR-DEDUP-01",
+                    event_type="lifecycle_superseded",
+                    source_type="policy_lifecycle",
+                    source_id=synth_v1_id,
+                    document_version_id="DOC-099:VER-001",
+                    policy_version_id=synth_v1_id,
+                    actor_id="owner-01",
+                    reason="Impact on synth PV",
+                    stale_answers_marked=1,
+                ),
+                AnswerPackageRecord(
+                    id="ANS-DEDUP-01",
+                    task_id="TASK-DEDUP-01",
+                    user_id="reader-01",
+                    original_question="Hỏi quy trình 099?",
+                    governing_date=date(2026, 5, 1),
+                    scope="company:SN",
+                    status=AnswerStatus.ANSWERED.value,
+                    guidance_text="Theo bản 1.",
+                    is_stale=False,
+                ),
+            ]
+        )
+        session.flush()
+        session.add(
+            AnswerCitationRecord(
+                answer_package_id="ANS-DEDUP-01",
+                passage_id="PAS-DEDUP-01",
+                document_version_id="DOC-099:VER-001",
+                policy_version_id=synth_v1_id,
+                page_number=1,
+                clause_ref="Điều 1.1",
+            )
+        )
+        session.commit()
+
+        # Now import authoritative CF rows for DOC-099:VER-001 and DOC-099:VER-002.
+        cf1 = {
+            **template_cf,
+            "field_id": "CF-DEDUP-01",
+            "policy_id": "POL-099",
+            "policy_version_id": "PV-099-V1",
+            "document_version_id": "DOC-099:VER-001",
+            "field_name": "limit_v1",
+            "value": "5",
+            "status": "superseded",
+            "effective_from": "2026-01-01T00:00:00+07:00",
+            "effective_to": "2026-06-30T23:59:59+07:00",
+            "record_action": "upsert",
+        }
+        cf2 = {
+            **template_cf,
+            "field_id": "CF-DEDUP-02",
+            "policy_id": "POL-099",
+            "policy_version_id": "PV-099-V2",
+            "document_version_id": "DOC-099:VER-002",
+            "field_name": "limit_v2",
+            "value": "8",
+            "status": "effective",
+            "effective_from": "2026-07-01T00:00:00+07:00",
+            "effective_to": "",
+            "record_action": "upsert",
+        }
+        cf_report = await INGESTION_SERVICE.import_csv_bytes(
+            db,
+            _serialize_csv_rows(CRITICAL_FIELDS_CSV_COLUMNS, [cf1, cf2]),
+            source_type="critical_fields",
+            batch_type=BatchType.FULL_SNAPSHOT,
+            expected_rows=2,
+            manifest_bytes=_cf_manifest_for([cf1, cf2]),
+            idempotency_key="m07-dedup-cfs",
+            submitted_by="steward-m07",
+            batch_timestamp=t2,
+        )
+        assert cf_report.accepted_rows == 2
+
+        session.expire_all()
+        assert session.get(PolicyVersion, synth_v1_id) is None
+        assert session.get(PolicyVersion, synth_v2_id) is None
+        assert session.get(Policy, synth_pol_id) is None
+
+        real_v1 = session.get(PolicyVersion, "PV-099-V1")
+        real_v2 = session.get(PolicyVersion, "PV-099-V2")
+        assert real_v1 is not None and real_v2 is not None
+        assert real_v2.supersedes_version_id == "PV-099-V1"
+
+        # Verify all foreign references were cleanly repointed from synth_v1_id -> PV-099-V1.
+        ev = session.scalars(select(PolicyLifecycleEvent)).one()
+        assert ev.policy_version_id == "PV-099-V1"
+        cir = session.get(ChangeImpactReport, "CIR-DEDUP-01")
+        assert cir is not None and cir.policy_version_id == "PV-099-V1"
+        cit = session.scalars(select(AnswerCitationRecord)).one()
+        assert cit.policy_version_id == "PV-099-V1"
+        cf_row = session.get(CriticalField, "CF-DEDUP-01")
+        assert cf_row is not None and cf_row.policy_version_id == "PV-099-V1"
+
+
+@pytest.mark.asyncio
+async def test_m07_passage_reimport_never_revives_withdrawn_synthetic_policy_version() -> None:
+    """M-07: re-importing effective passage rows must NEVER revive a withdrawn PV-DOC:* version."""
+    template_passage = _read_csv_rows((FULL_DIR / "Policy_Corpus_G1_Full.csv").read_bytes())[0]
+    t1 = datetime(2026, 11, 26, 9, 0, tzinfo=UTC)
+    t2 = t1 + timedelta(hours=2)
+    row = {
+        **template_passage,
+        "passage_id": "PAS-NOREVIVE-01",
+        "document_id": "DOC-098",
+        "document_version_id": "VER-001",
+        "title": "Quy trình không hồi sinh",
+        "content": "Nội dung sẽ bị thu hồi.",
+        "status": "effective",
+        "supersedes": "",
+        "effective_from": "2026-01-01T00:00:00+07:00",
+        "effective_to": "",
+        "has_essential_attachments": "true",
+        "record_action": "upsert",
+    }
+
+    with _isolated_sqlite_db() as (session, db):
+        await INGESTION_SERVICE.import_csv_bytes(
+            db,
+            _serialize_csv_rows(PASSAGES_CSV_COLUMNS, [row]),
+            source_type="passages",
+            batch_type=BatchType.FULL_SNAPSHOT,
+            expected_rows=1,
+            manifest_bytes=_passage_manifest_for([row]),
+            idempotency_key="m07-norevive-1",
+            submitted_by="steward-m07",
+            batch_timestamp=t1,
+        )
+        synth_pv_id = "PV-DOC:DOC-098:VER-001"
+        pv = session.get(PolicyVersion, synth_pv_id)
+        assert pv is not None and pv.status == PolicyLifecycleStatus.EFFECTIVE.value
+
+        await AdminService().withdraw_policy_immediately(
+            db,
+            _policy_owner_user(),
+            synth_pv_id,
+            reason="Emergency withdrawal before reimport",
+            cache_purger=_NoOpCachePurger(),
+        )
+        session.expire_all()
+        assert session.get(PolicyVersion, synth_pv_id).status == (
+            PolicyLifecycleStatus.WITHDRAWN.value
+        )
+
+        # Re-import same passage CSV marked "effective" at t2 -> withdrawn PV must NOT revive.
+        await INGESTION_SERVICE.import_csv_bytes(
+            db,
+            _serialize_csv_rows(PASSAGES_CSV_COLUMNS, [row]),
+            source_type="passages",
+            batch_type=BatchType.FULL_SNAPSHOT,
+            expected_rows=1,
+            manifest_bytes=_passage_manifest_for([row]),
+            idempotency_key="m07-norevive-2",
+            submitted_by="steward-m07",
+            batch_timestamp=t2,
+        )
+        session.expire_all()
+        pv_after = session.get(PolicyVersion, synth_pv_id)
+        assert pv_after is not None
+        assert pv_after.status == PolicyLifecycleStatus.WITHDRAWN.value
+
+
+@pytest.mark.asyncio
+async def test_m06_ingestion_withdrawn_and_tombstone_passages_evict_loaded_onnx_embedder(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """M-06: ingesting withdrawn or tombstoned passages evicts them from loaded ONNX RAM cache."""
+    template_passage = _read_csv_rows((FULL_DIR / "Policy_Corpus_G1_Full.csv").read_bytes())[0]
+    t1 = datetime(2026, 11, 27, 9, 0, tzinfo=UTC)
+    t2 = t1 + timedelta(hours=1)
+
+    p_wd = {
+        **template_passage,
+        "passage_id": "PAS-ONNX-WD",
+        "document_id": "DOC-097",
+        "document_version_id": "VER-001",
+        "status": "effective",
+        "supersedes": "",
+        "record_action": "upsert",
+    }
+    p_tomb = {
+        **template_passage,
+        "passage_id": "PAS-ONNX-TOMB",
+        "document_id": "DOC-097",
+        "document_version_id": "VER-001",
+        "status": "effective",
+        "supersedes": "",
+        "record_action": "upsert",
+    }
+
+    embedder = LocalOnnxEmbedder.__new__(LocalOnnxEmbedder)
+    embedder._passage_cache = OrderedDict(
+        [
+            (("PAS-ONNX-WD", "d1"), "v1"),
+            (("PAS-ONNX-TOMB", "d2"), "v2"),
+            (("PAS-ONNX-KEEP", "d3"), "v3"),
+        ]
+    )
+    embedder._cache_epoch = 0
+    embedder._lock = threading.Lock()
+    monkeypatch.setattr(local_onnx_module, "_EMBEDDER_INSTANCE", embedder)
+
+    with _isolated_sqlite_db() as (_session, db):
+        await INGESTION_SERVICE.import_csv_bytes(
+            db,
+            _serialize_csv_rows(PASSAGES_CSV_COLUMNS, [p_wd, p_tomb]),
+            source_type="passages",
+            batch_type=BatchType.FULL_SNAPSHOT,
+            expected_rows=2,
+            manifest_bytes=_passage_manifest_for([p_wd, p_tomb]),
+            idempotency_key="m06-ingest-init",
+            submitted_by="steward-m06",
+            batch_timestamp=t1,
+        )
+        assert len(embedder._passage_cache) == 3
+
+        delta_rows = [
+            {**p_wd, "status": "withdrawn", "record_action": "upsert"},
+            {**p_tomb, "record_action": "tombstone"},
+        ]
+        await INGESTION_SERVICE.import_csv_bytes(
+            db,
+            _serialize_csv_rows(PASSAGES_CSV_COLUMNS, delta_rows),
+            source_type="passages",
+            batch_type=BatchType.DELTA,
+            expected_rows=2,
+            manifest_bytes=_passage_manifest_for(delta_rows),
+            idempotency_key="m06-ingest-evict",
+            submitted_by="steward-m06",
+            batch_timestamp=t2,
+        )
+        assert {pid for pid, _ in embedder._passage_cache} == {"PAS-ONNX-KEEP"}
+        assert embedder._cache_epoch >= 1
+
+
+@pytest.mark.asyncio
+async def test_m03_cf_ingestion_merges_policy_version_scope_across_multiple_cf_rows() -> None:
+    """m-03: _upsert_critical_field merges 6D scopes across CF rows (no row-#1 freeze)."""
+    # Part 1: Full G1 import merges PV-001 scope across all DOC-001:VER-001 CF rows.
+    with _isolated_sqlite_db() as (session, db):
+        await _import_full(
+            db,
+            batch_timestamp=datetime(2026, 11, 24, 10, 0, tzinfo=UTC),
+            key_prefix="m03-cf-scope-merge-g1",
+        )
+        pv1 = session.get(PolicyVersion, "PV-001")
+        assert pv1 is not None
+        assert len(pv1.scope) <= 500
+        parsed_pv1 = parse_scope_6dim(pv1.scope)
+        # Must NOT be frozen to row #1's single product/role/transaction_scope.
+        assert {"industrial", "motor_3phase", "mv_inverter", "explosion_proof_motor"}.issubset(
+            parsed_pv1.get("product", set())
+        )
+        assert {"sales", "sales_manager"}.issubset(parsed_pv1.get("role", set()))
+        doc_006_scope = (
+            "company:SN;branch:all;role:sales;customer_group:b2b_key_account;"
+            "product:mv_inverter;transaction_scope:contract_conflict"
+        )
+        assert scopes_overlap_6dim(pv1.scope, doc_006_scope) is True
+
+    # Part 2: Controlled 3-CF synthetic batch verifies multi-row scope & audience union.
+    template_cf = _read_csv_rows((FULL_DIR / "Critical_Fields_G1_Full.csv").read_bytes())[0]
+    t1 = datetime(2026, 11, 28, 9, 0, tzinfo=UTC)
+    cf_rows = [
+        {
+            **template_cf,
+            "field_id": "CF-MERGE-1",
+            "policy_id": "POL-MERGE",
+            "policy_version_id": "PV-MERGE-1",
+            "document_version_id": "DOC-MERGE:VER-1",
+            "field_name": "f1",
+            "scope": (
+                "company:SN;branch:all;role:sales;customer_group:b2b;"
+                "product:motor_3phase;transaction_scope:volume_quotation"
+            ),
+            "audience": "reader",
+            "record_action": "upsert",
+        },
+        {
+            **template_cf,
+            "field_id": "CF-MERGE-2",
+            "policy_id": "POL-MERGE",
+            "policy_version_id": "PV-MERGE-1",
+            "document_version_id": "DOC-MERGE:VER-1",
+            "field_name": "f2",
+            "scope": (
+                "company:SN;branch:all;role:sales_manager;customer_group:b2b;"
+                "product:mv_inverter;transaction_scope:technical_quotation"
+            ),
+            "audience": "steward",
+            "record_action": "upsert",
+        },
+        {
+            **template_cf,
+            "field_id": "CF-MERGE-3",
+            "policy_id": "POL-MERGE",
+            "policy_version_id": "PV-MERGE-1",
+            "document_version_id": "DOC-MERGE:VER-1",
+            "field_name": "f3",
+            "scope": (
+                "company:SN;branch:all;role:sales;customer_group:b2b;"
+                "product:industrial;transaction_scope:standard_discount"
+            ),
+            "audience": "reader,policy_owner",
+            "record_action": "upsert",
+        },
+    ]
+    with _isolated_sqlite_db() as (session, db):
+        report = await INGESTION_SERVICE.import_csv_bytes(
+            db,
+            _serialize_csv_rows(CRITICAL_FIELDS_CSV_COLUMNS, cf_rows),
+            source_type="critical_fields",
+            batch_type=BatchType.FULL_SNAPSHOT,
+            expected_rows=3,
+            manifest_bytes=_cf_manifest_for(cf_rows),
+            idempotency_key="m03-cf-scope-merge-synth",
+            submitted_by="steward-m03",
+            batch_timestamp=t1,
+        )
+        assert report.accepted_rows == 3
+        pv = session.get(PolicyVersion, "PV-MERGE-1")
+        assert pv is not None
+        assert len(pv.scope) <= 500
+        parsed = parse_scope_6dim(pv.scope)
+        assert parsed["product"] == {"industrial", "motor_3phase", "mv_inverter"}
+        assert parsed["role"] == {"sales", "sales_manager"}
+        assert parsed["transaction_scope"] == {
+            "standard_discount",
+            "technical_quotation",
+            "volume_quotation",
+        }
+        assert set(pv.audience.split(",")) == {"reader", "steward", "policy_owner"}

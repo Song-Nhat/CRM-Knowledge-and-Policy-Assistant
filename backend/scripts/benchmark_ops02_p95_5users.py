@@ -860,7 +860,12 @@ def _summarize_results(
     mode: str,
     target_release_tag: str = "v0.3.7-g2-rc",
 ) -> dict[str, Any]:
-    latencies = sorted(r.latency_s for r in records)
+    latency_records = (
+        [r for r in records if not r.failed and not r.throttled]
+        if mode == "http"
+        else records
+    )
+    latencies = sorted(r.latency_s for r in latency_records)
     p95_s = round(_percentile(latencies, 95.0), 6)
 
     stage_names = list(
@@ -868,9 +873,13 @@ def _summarize_results(
     )
     stage_summary: dict[str, dict[str, float]] = {}
     for sname in stage_names:
-        vals = sorted(r.stage_times_ms.get(sname, 0.0) for r in records)
+        vals = sorted(
+            r.stage_times_ms[sname]
+            for r in latency_records
+            if sname in r.stage_times_ms
+        )
         stage_summary[sname] = {
-            "mean_ms": round(statistics.mean(vals), 3),
+            "mean_ms": round(statistics.mean(vals), 3) if vals else 0.0,
             "p95_ms": round(_percentile(vals, 95.0), 3),
         }
 
@@ -941,13 +950,13 @@ def _summarize_results(
         "wall_time_s": wall_time_s,
         "throughput_rps": round(len(records) / max(wall_time_s, 1e-6), 2),
         "latency_s": {
-            "min": round(latencies[0], 6),
+            "min": round(latencies[0], 6) if latencies else 0.0,
             "p50": round(_percentile(latencies, 50.0), 6),
             "p90": round(_percentile(latencies, 90.0), 6),
             "p95": p95_s,
             "p99": round(_percentile(latencies, 99.0), 6),
-            "max": round(latencies[-1], 6),
-            "mean": round(statistics.mean(latencies), 6),
+            "max": round(latencies[-1], 6) if latencies else 0.0,
+            "mean": round(statistics.mean(latencies), 6) if latencies else 0.0,
             "sla_p95_max_s": float(settings.OPS_LATENCY_P95_SECONDS),
             "p95_passed": p95_passed,
         },
@@ -1098,12 +1107,20 @@ def main() -> int:
     parser.add_argument(
         "--json-out",
         type=Path,
-        default=_BACKEND_DIR / "tests" / "ops" / "CKPA-99_OPS02_Benchmark_Log.json",
+        default=_BACKEND_DIR.parent
+        / "ops"
+        / "evidence"
+        / "local-runs"
+        / "CKPA-99_OPS02_Benchmark_Log.json",
     )
     parser.add_argument(
         "--md-out",
         type=Path,
-        default=_BACKEND_DIR / "tests" / "ops" / "CKPA-99_OPS02_Benchmark_p95_5Users_Report.md",
+        default=_BACKEND_DIR.parent
+        / "ops"
+        / "evidence"
+        / "local-runs"
+        / "CKPA-99_OPS02_Benchmark_p95_5Users_Report.md",
     )
     args = parser.parse_args()
     summary = run_benchmark(

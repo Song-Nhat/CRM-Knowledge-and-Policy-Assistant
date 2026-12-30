@@ -5,21 +5,6 @@ import { HStack } from "@astryxdesign/core/HStack";
 import { Skeleton } from "@astryxdesign/core/Skeleton";
 import { VStack } from "@astryxdesign/core/VStack";
 
-export interface SkeletonBlockProps {
-  width?: string | number;
-  height?: string | number;
-  radius?: "none" | 0 | 1 | 2 | 3 | 4 | "rounded";
-}
-
-/** Single shimmering placeholder block built on Astryx Skeleton. */
-export function SkeletonBlock({
-  width = "100%",
-  height = 14,
-  radius = 2,
-}: SkeletonBlockProps) {
-  return <Skeleton width={width} height={height} radius={radius} />;
-}
-
 export interface SkeletonCardProps {
   lines?: number;
   showHeader?: boolean;
@@ -55,5 +40,3 @@ export function SkeletonCard({
     </Card>
   );
 }
-
-export default SkeletonCard;

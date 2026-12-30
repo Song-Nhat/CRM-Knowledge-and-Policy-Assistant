@@ -1,0 +1,7 @@
+# Graphify ignore patterns — exclude non-source lockfiles, models, fixtures, and restricted paths (CKPA-194)
+frontend/package-lock.json
+ops/evidence/
+_restricted_out_of_repo/
+models_cache/
+backend/models/
+backend/tests/**/fixtures/*.json

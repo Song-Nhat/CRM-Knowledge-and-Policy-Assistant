@@ -514,3 +514,110 @@ async def test_check_staleness_evaluates_snapshot_age(
     else:
         assert result["last_successful_import_at"] == latest_ts.isoformat()
         assert isinstance(result["snapshot_age_hours"], float)
+
+
+@pytest.mark.asyncio
+async def test_run_batch_import_invalidates_cache_and_evicts_embedder_strictly_after_commit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sys
+    import types
+
+    events: list[str] = []
+    evicted_received: list[list[str]] = []
+
+    class _TrackingTx:
+        async def __aenter__(self) -> Self:
+            events.append("tx_enter")
+            return self
+
+        async def __aexit__(self, *args: object) -> None:
+            _ = args
+            events.append("tx_commit")
+
+    class _TrackingSession:
+        async def __aenter__(self) -> Self:
+            return self
+
+        async def __aexit__(self, *args: object) -> None:
+            _ = args
+
+        def begin(self) -> _TrackingTx:
+            return _TrackingTx()
+
+    class _TrackingSessionFactory:
+        def __call__(self) -> _TrackingSession:
+            return _TrackingSession()
+
+    class _FakeIngestionService:
+        async def process_staged_batch(
+            self,
+            session: object,
+            batch_id: str,
+            *,
+            max_rows: int,
+            expected_source_type: str,
+            expected_batch_type: str,
+        ) -> dict[str, object]:
+            _ = (session, max_rows, expected_source_type, expected_batch_type)
+            events.append("process_staged_batch")
+            return {
+                "batch_id": batch_id,
+                "source_type": "passages",
+                "batch_type": "delta",
+                "status": "completed",
+                "processed_rows": 2,
+                "quarantined_rows": 0,
+                "evicted_passage_ids": ["PAS-1", "PAS-2"],
+            }
+
+    class _FakeCache:
+        async def invalidate_all(self) -> None:
+            events.append("invalidate_all")
+
+    fake_cache_mod = types.ModuleType("src.modules.knowledge.retrieval.cache")
+    fake_cache_mod.get_shared_retrieval_cache = lambda: _FakeCache()  # type: ignore[attr-defined]
+
+    fake_onnx_mod = types.ModuleType("src.ai_gateway.local_onnx")
+
+    def _fake_evict(passage_ids: list[str]) -> None:
+        events.append("evict_embedder")
+        evicted_received.append(list(passage_ids))
+
+    fake_onnx_mod.evict_loaded_embedder_passages = _fake_evict  # type: ignore[attr-defined]
+
+    for pkg_name in (
+        "src.modules",
+        "src.modules.knowledge",
+        "src.modules.knowledge.retrieval",
+        "src.ai_gateway",
+    ):
+        if pkg_name not in sys.modules:
+            pkg = types.ModuleType(pkg_name)
+            pkg.__path__ = []  # type: ignore[attr-defined]
+            monkeypatch.setitem(sys.modules, pkg_name, pkg)
+    monkeypatch.setitem(sys.modules, "src.modules.knowledge.retrieval.cache", fake_cache_mod)
+    monkeypatch.setitem(sys.modules, "src.ai_gateway.local_onnx", fake_onnx_mod)
+
+    engine = _FakeEngine(None)
+    monkeypatch.setattr(import_task, "_load_ingestion_service", lambda: _FakeIngestionService)
+    monkeypatch.setattr(import_task, "create_async_engine", lambda _: engine)
+    monkeypatch.setattr(import_task, "_session_factory", lambda _: _TrackingSessionFactory())
+
+    result = await import_task._run_batch_import_async(
+        "BATCH-POST-COMMIT", "passages", "delta", "postgresql+asyncpg://unit-test"
+    )
+
+    assert engine.disposed is True
+    assert result["status"] == "completed"
+    assert evicted_received == [["PAS-1", "PAS-2"]]
+    assert events == [
+        "tx_enter",
+        "process_staged_batch",
+        "tx_commit",
+        "invalidate_all",
+        "evict_embedder",
+    ]
+    commit_idx = events.index("tx_commit")
+    assert commit_idx < events.index("invalidate_all")
+    assert commit_idx < events.index("evict_embedder")

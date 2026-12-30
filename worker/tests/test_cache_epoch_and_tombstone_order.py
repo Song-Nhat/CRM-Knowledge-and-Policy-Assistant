@@ -51,6 +51,10 @@ def test_withdraw_and_purge_cache_writes_tombstone_before_deleting_keys() -> Non
             ops.append(f"del:{','.join(keys)}")
             return len(keys)
 
+        def incr(self, key: str) -> int:
+            ops.append(f"incr:{key}")
+            return 1
+
         def close(self) -> None:
             pass
 
@@ -63,3 +67,4 @@ def test_withdraw_and_purge_cache_writes_tombstone_before_deleting_keys() -> Non
     first_del = next(i for i, o in enumerate(ops) if o.startswith("del:"))
     assert ops.index("set:ckpa:withdrawn:pv:PV-1") < first_del
     assert ops.index("set:ckpa:withdrawn:dv:DV-1") < first_del
+    assert ops[-1] == f"incr:{index_task.RETRIEVAL_CACHE_EPOCH_KEY}"

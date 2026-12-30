@@ -1,3 +1,5 @@
+import ipaddress
+import re
 from pathlib import Path
 from typing import Literal, Self
 from urllib.parse import urlparse
@@ -9,6 +11,77 @@ _BACKEND_ROOT = Path(__file__).resolve().parents[1]
 _REPO_ROOT = _BACKEND_ROOT.parent
 _DEFAULT_OPT_MODELS_DIR = Path("/opt/ckpa/models")
 _MODEL_SUBDIRS = ("vietnamese-embedding", "bge-reranker-v2-m3")
+_DNS_LABEL_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
+_TLD_RE = re.compile(r"^(?:[a-z]{2,63}|xn--[a-z0-9-]{2,59})$")
+_LOCAL_DOMAIN_SUFFIXES: tuple[str, ...] = (
+    ".localhost",
+    ".local",
+    ".internal",
+    ".localdomain",
+    ".home.arpa",
+)
+
+
+def validate_llm_base_url(raw_url: str, *, env_norm: str) -> None:
+    """Enforce HTTPS public non-local LLM_BASE_URL in staging/production (SEC 04)."""
+    url = raw_url.strip()
+    if not url or env_norm not in {"staging", "production"}:
+        return
+
+    err_msg = f"SEC 04 violation: {env_norm} requires HTTPS non-local LLM_BASE_URL."
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in url):
+        raise ValueError(err_msg)
+    parsed = urlparse(url)
+    try:
+        _ = parsed.port
+    except ValueError as exc:
+        raise ValueError(err_msg) from exc
+
+    host = (parsed.hostname or "").strip().lower()
+    if (
+        parsed.scheme != "https"
+        or not host
+        or parsed.username
+        or parsed.password
+        or "@" in parsed.netloc
+        or parsed.query
+        or parsed.fragment
+        or "%" in host
+    ):
+        raise ValueError(err_msg)
+
+    host_clean = host.rstrip(".")
+    if not host_clean:
+        raise ValueError(err_msg)
+
+    try:
+        ip = ipaddress.ip_address(host_clean)
+    except ValueError:
+        labels = host_clean.split(".")
+        if (
+            len(labels) < 2
+            or host_clean == "localhost"
+            or host_clean == "metadata.google.internal"
+            or host_clean.endswith(_LOCAL_DOMAIN_SUFFIXES)
+            or not all(_DNS_LABEL_RE.fullmatch(lbl) for lbl in labels)
+            or not _TLD_RE.fullmatch(labels[-1])
+        ):
+            raise ValueError(err_msg) from None
+        return
+
+    mapped = getattr(ip, "ipv4_mapped", None)
+    if (
+        mapped is not None
+        or str(ip) == "168.63.129.16"
+        or not ip.is_global
+        or ip.is_private
+        or ip.is_loopback
+        or ip.is_link_local
+        or ip.is_reserved
+        or ip.is_multicast
+        or ip.is_unspecified
+    ):
+        raise ValueError(err_msg)
 
 
 def _has_model_artifacts(path: Path) -> bool:
@@ -230,6 +303,10 @@ class Settings(BaseSettings):
             raise ValueError("SEC 04 violation: LLM_TELEMETRY_ENABLED must be False.")
         if self.ENABLE_ANSWER_STREAMING:
             raise ValueError("INV-03 violation: pre-verification answer streaming is forbidden.")
+        if self.ENABLE_O1_CONTEXT_IMPORT:
+            raise ValueError(
+                "SEC 02 / DAT 07 violation: ENABLE_O1_CONTEXT_IMPORT is hard-locked False."
+            )
 
         db_lower = self.DATABASE_URL.lower()
         storage_lower = self.IMPORT_OUTPUT_DIR.lower()
@@ -286,6 +363,12 @@ class Settings(BaseSettings):
                     f"SEC 06 violation: {env_norm} environment requires "
                     "OIDC_JWKS_JSON or OIDC_SHARED_SECRET."
                 )
+            if self.LOCAL_ONNX_RETRIEVAL_ENABLED and not self.LOCAL_ONNX_STRICT_STARTUP:
+                raise ValueError(
+                    f"SEC 06 violation: {env_norm} environment requires "
+                    "LOCAL_ONNX_STRICT_STARTUP=True when LOCAL_ONNX_RETRIEVAL_ENABLED=True."
+                )
+            validate_llm_base_url(self.LLM_BASE_URL, env_norm=env_norm)
         if env_norm != "production":
             for prod_host in self.PROD_DATABASE_HOST_DENYLIST:
                 if prod_host.lower() in db_lower:

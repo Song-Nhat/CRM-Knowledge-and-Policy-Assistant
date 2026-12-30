@@ -11,7 +11,7 @@ import threading
 import time
 import unicodedata
 from collections import OrderedDict, deque
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -442,6 +442,8 @@ def _slice_sliding_windows(
 class LocalOnnxEmbedder:
     """Manifest-driven offline bi-encoder with dynamic padding & conditional sliding window."""
 
+    _cache_epoch: int = 0
+
     def __init__(
         self,
         model_dir: Path,
@@ -481,8 +483,14 @@ class LocalOnnxEmbedder:
         self._q_prefix = str(self._meta.get("query_prefix") or "")
         self._p_prefix = str(self._meta.get("passage_prefix") or "")
         max_len = int(self._meta.get("max_length") or 512)
+        h_cap = 128 if max_len >= 512 else min(128, max(16, max_len // 4))
+        w_cap = 360 if max_len >= 512 else min(360, max(32, max_len - h_cap - 4))
+        s_tok = 180 if max_len >= 512 else min(180, max(16, w_cap // 2))
         self._window_cfg = SlidingWindowConfig(
             max_length=max_len,
+            window_tokens=w_cap,
+            stride_tokens=s_tok,
+            header_max_tokens=h_cap,
             passage_max_chars=max(512, int(getattr(settings, "PASSAGE_MAX_CHARS", 6000))),
         )
 
@@ -493,6 +501,7 @@ class LocalOnnxEmbedder:
         self._cls_prefix, _, self._sep_suffix = _probe_special_layout(self._tokenizer)
 
         self._passage_cache: OrderedDict[tuple[str, str], Any] = OrderedDict()
+        self._cache_epoch: int = 0
         self._lock = threading.Lock()
 
     def _run_id_sequences(self, seqs: Sequence[tuple[list[int], list[int]]]) -> Any:
@@ -526,9 +535,14 @@ class LocalOnnxEmbedder:
             pooled = token_embeddings[:, 0, :]
         else:
             mask_expanded = attention_mask[:, :, None].astype(np.float32)
-            summed = (token_embeddings * mask_expanded).sum(axis=1)
+            masked_embeddings = np.where(mask_expanded > 0.0, token_embeddings, np.float32(0.0))
+            summed = masked_embeddings.sum(axis=1)
             counts = np.clip(mask_expanded.sum(axis=1), a_min=1e-9, a_max=None)
             pooled = summed / counts
+
+        if not np.isfinite(pooled).all():
+            logger.warning("local_embedder_non_finite_output_sanitized batch_size=%d", bsz)
+            pooled = np.nan_to_num(pooled, nan=0.0, posinf=0.0, neginf=0.0)
 
         if self._normalize:
             norms = np.clip(np.linalg.norm(pooled, axis=1, keepdims=True), a_min=1e-12, a_max=None)
@@ -589,6 +603,7 @@ class LocalOnnxEmbedder:
         misses: list[tuple[str, str, list[tuple[list[int], list[int]]]]] = []
 
         with self._lock:
+            start_epoch = self._cache_epoch
             for pid, raw_text in items:
                 cleaned = _clean_nfc(raw_text)[: cfg.passage_max_chars]
                 digest = hashlib.sha256(cleaned.encode("utf-8")).hexdigest()
@@ -601,29 +616,59 @@ class LocalOnnxEmbedder:
                     seqs = self._build_passage_windows(f"{self._p_prefix}{cleaned}")
                     misses.append((pid, digest, seqs))
 
-            if misses:
-                flat_tasks: list[tuple[int, int, list[int], list[int]]] = []
-                for item_idx, (_, _, seqs) in enumerate(misses):
-                    for win_idx, (ids, t_ids) in enumerate(seqs):
-                        flat_tasks.append((item_idx, win_idx, ids, t_ids))
-                flat_tasks.sort(key=lambda row: len(row[2]))
+        if misses:
+            flat_tasks: list[tuple[int, int, list[int], list[int]]] = []
+            for item_idx, (_, _, seqs) in enumerate(misses):
+                for win_idx, (ids, t_ids) in enumerate(seqs):
+                    flat_tasks.append((item_idx, win_idx, ids, t_ids))
+            flat_tasks.sort(key=lambda row: len(row[2]))
 
-                window_vecs: list[list[Any]] = [[None] * len(m[2]) for m in misses]
-                for off in range(0, len(flat_tasks), _EMBED_BATCH_SIZE):
-                    batch = flat_tasks[off : off + _EMBED_BATCH_SIZE]
+            window_vecs: list[list[Any]] = [[None] * len(m[2]) for m in misses]
+            for off in range(0, len(flat_tasks), _EMBED_BATCH_SIZE):
+                batch = flat_tasks[off : off + _EMBED_BATCH_SIZE]
+                # Release lock between batches so concurrent encode_query waits at most one batch.
+                with self._lock:
                     vecs = self._run_id_sequences([(row[2], row[3]) for row in batch])
-                    for row_i, (item_idx, win_idx, _, _) in enumerate(batch):
-                        window_vecs[item_idx][win_idx] = vecs[row_i]
+                for row_i, (item_idx, win_idx, _, _) in enumerate(batch):
+                    window_vecs[item_idx][win_idx] = vecs[row_i]
 
-                for item_idx, (pid, digest, _) in enumerate(misses):
-                    mat = np.stack(window_vecs[item_idx], axis=0).astype(np.float32)
-                    cache_key = (pid, digest)
-                    self._passage_cache[cache_key] = mat
-                    self._passage_cache.move_to_end(cache_key)
-                    while len(self._passage_cache) > _PASSAGE_CACHE_MAX_ENTRIES:
-                        self._passage_cache.popitem(last=False)
-                    results[pid] = mat
+            computed: list[tuple[str, str, Any]] = [
+                (pid, digest, np.stack(window_vecs[item_idx], axis=0).astype(np.float32))
+                for item_idx, (pid, digest, _) in enumerate(misses)
+            ]
+            with self._lock:
+                # Guard against TOCTOU resurrection if a passage was evicted mid-encode.
+                if self._cache_epoch == start_epoch:
+                    for pid, digest, mat in computed:
+                        cache_key = (pid, digest)
+                        self._passage_cache[cache_key] = mat
+                        self._passage_cache.move_to_end(cache_key)
+                        while len(self._passage_cache) > _PASSAGE_CACHE_MAX_ENTRIES:
+                            self._passage_cache.popitem(last=False)
+            for pid, _, mat in computed:
+                results[pid] = mat
         return results
+
+    def evict_passages(self, passage_ids: Iterable[str]) -> int:
+        """Evict cached embeddings for passage_ids and bump epoch to block in-flight writes."""
+        targets = {pid for pid in passage_ids if pid}
+        if not targets:
+            return 0
+        with self._lock:
+            keys_to_delete = [key for key in self._passage_cache if key[0] in targets]
+            for key in keys_to_delete:
+                del self._passage_cache[key]
+            # Always bump epoch when targets is non-empty to block TOCTOU writes.
+            self._cache_epoch += 1
+            return len(keys_to_delete)
+
+    def clear_passage_cache(self) -> int:
+        """Clear all cached passage embeddings and bump epoch to block in-flight writes."""
+        with self._lock:
+            count = len(self._passage_cache)
+            self._passage_cache.clear()
+            self._cache_epoch += 1
+            return count
 
     def score_passages(self, query: str, items: Sequence[tuple[str, str]]) -> dict[str, float]:
         q_vec = self.encode_query(query)
@@ -778,6 +823,8 @@ class LocalOnnxReranker:
             feed["token_type_ids"] = type_ids
 
         logits = np.asarray(self._session.run(None, feed)[0], dtype=np.float32)
+        if not np.isfinite(logits).all():
+            raise RuntimeError("Non-finite NaN/Inf logits returned by ONNX cross-encoder.")
         if logits.ndim == 2 and logits.shape[1] >= 2:
             batch_scores = logits[:, 1]
         elif logits.ndim == 2:
@@ -831,18 +878,25 @@ class LocalOnnxReranker:
                         prev = best_scores[orig_idx]
                         if prev is None or val > prev:
                             best_scores[orig_idx] = val
+            except RuntimeError as exc:
+                logger.warning("reranker_inference_failed error=%s", exc)
+                return None
             finally:
                 fifo_guard.release_query_slot(ticket)
         else:
             fallback_lock = getattr(self, "_lock", None) or threading.Lock()
             with fallback_lock:
-                for off in range(0, len(window_tasks), _RERANK_BATCH_SIZE):
-                    batch = window_tasks[off : off + _RERANK_BATCH_SIZE]
-                    vals = self._run_batch(batch)
-                    for (orig_idx, _, _), val in zip(batch, vals, strict=True):
-                        prev = best_scores[orig_idx]
-                        if prev is None or val > prev:
-                            best_scores[orig_idx] = val
+                try:
+                    for off in range(0, len(window_tasks), _RERANK_BATCH_SIZE):
+                        batch = window_tasks[off : off + _RERANK_BATCH_SIZE]
+                        vals = self._run_batch(batch)
+                        for (orig_idx, _, _), val in zip(batch, vals, strict=True):
+                            prev = best_scores[orig_idx]
+                            if prev is None or val > prev:
+                                best_scores[orig_idx] = val
+                except RuntimeError as exc:
+                    logger.warning("reranker_inference_failed error=%s", exc)
+                    return None
 
         return [float(s if s is not None else 0.0) for s in best_scores]
 
@@ -1033,6 +1087,17 @@ def get_local_onnx_embedder() -> LocalOnnxEmbedder | None:
         finally:
             _EMBEDDER_INIT_ATTEMPTED = True
         return _EMBEDDER_INSTANCE
+
+
+def evict_loaded_embedder_passages(passage_ids: Iterable[str] | None = None) -> int:
+    """Evict cached passages on an already-loaded embedder without triggering lazy init."""
+    with _SINGLETON_LOCK:
+        embedder = _EMBEDDER_INSTANCE
+    if embedder is None:
+        return 0
+    if passage_ids is None:
+        return embedder.clear_passage_cache()
+    return embedder.evict_passages(passage_ids)
 
 
 def get_local_onnx_reranker() -> LocalOnnxReranker | None:

@@ -1,7 +1,5 @@
 "use client";
 
-import type { ReactNode } from "react";
-
 import { Button } from "@astryxdesign/core/Button";
 import { EmptyState as AstryxEmptyState } from "@astryxdesign/core/EmptyState";
 import { Icon } from "@astryxdesign/core/Icon";
@@ -14,7 +12,6 @@ export interface EmptyStateProps {
   description?: string;
   actionLabel?: string;
   onAction?: () => void;
-  action?: ReactNode;
 }
 
 const ICON_MAP = {
@@ -32,13 +29,11 @@ export function EmptyState({
   description,
   actionLabel,
   onAction,
-  action,
 }: EmptyStateProps) {
   const resolvedActions =
-    action ??
-    (actionLabel && onAction ? (
+    actionLabel && onAction ? (
       <Button label={actionLabel} variant="secondary" size="sm" onClick={onAction} />
-    ) : undefined);
+    ) : undefined;
 
   return (
     <AstryxEmptyState
@@ -49,5 +44,3 @@ export function EmptyState({
     />
   );
 }
-
-export default EmptyState;

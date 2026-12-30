@@ -4,15 +4,17 @@ import csv
 import hashlib
 import io
 import json
+import re
 import uuid
 import zipfile
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 from typing import Any, Literal, cast
 from zlib import crc32
 from zoneinfo import ZoneInfo
 
 from fastapi import HTTPException, status
 from sqlalchemy import case, func, select, text
+from sqlalchemy.exc import OperationalError, ProgrammingError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.config import settings
@@ -40,6 +42,7 @@ from src.shared.contracts import QuotaStatus
 from src.shared.enums import UserRole
 from src.shared.exceptions import QuotaExceeded
 from src.shared.pii_guard import scan_query_for_pii
+from src.shared.text_utils import normalize_text_nfc
 from src.shared.token_budget_guard import evaluate_token_budget
 
 EFFORT_LOG_PRIVILEGED_ROLES: frozenset[UserRole] = frozenset(
@@ -114,6 +117,8 @@ _CRITICAL_FIELD_CSV_HEADERS: tuple[str, ...] = (
 _OPEN_EXIT_FULL_ROLES: frozenset[UserRole] = frozenset(
     {UserRole.ADMINISTRATOR, UserRole.PRIVACY_SECURITY_OWNER}
 )
+_OPEN_EXIT_K_ANONYMITY_MIN = 5
+_AUDIT_EXPORT_CHUNK_SIZE = 1000
 _DETERMINISTIC_ZIP_DT: tuple[int, int, int, int, int, int] = (2026, 1, 1, 0, 0, 0)
 
 
@@ -178,7 +183,7 @@ def _redact_pii_text(value: str | None) -> str | None:
     """Defensively redact suspected PII from free-text OPS 08 export fields (SEC 02)."""
     if not value:
         return value
-    scan = scan_query_for_pii(value)
+    scan = scan_query_for_pii(normalize_text_nfc(value))
     return scan.redacted_preview if scan.has_suspected_pii else value
 
 
@@ -250,11 +255,71 @@ class AuditService:
             total_estimated_cost_vnd=max(0.0, total_cost_vnd),
         )
 
+    @staticmethod
+    def _referral_cohort_key(r: LocalReferral) -> str:
+        """Normalize referral cohort key for k-anonymity grouping."""
+        return (r.policy_family or "").strip().lower()
+
+    @staticmethod
+    def _feedback_cohort_key(fb: FeedbackCandidate) -> str:
+        """Normalize feedback cohort key (PII-redacted NFC topic, or reason fallback)."""
+        if fb.unanswered_topic and fb.unanswered_topic.strip():
+            safe_topic = scan_query_for_pii(
+                normalize_text_nfc(fb.unanswered_topic)
+            ).redacted_preview
+            normalized_topic = re.sub(r"\s+", " ", safe_topic.strip()).casefold()
+            if normalized_topic:
+                return normalized_topic
+        return (fb.reason or "").strip().lower()
+
+    @staticmethod
+    def _normalize_actor_id(actor_id: str | None) -> str:
+        """Normalize requester/reporter identifier to NFC stripped casefolded key."""
+        return normalize_text_nfc(str(actor_id or "")).strip().casefold()
+
+    async def _count_policy_lifecycle_events_safe(
+        self,
+        db: AsyncSession,
+        *,
+        current_user: AuthenticatedUser | None,
+        is_full_exit_role: bool,
+    ) -> int:
+        """Count visible PolicyLifecycleEvent rows; returns 0 if table is absent."""
+        stmt: Any = (
+            select(func.count(PolicyLifecycleEvent.id))
+            if is_full_exit_role
+            else select(PolicyVersion.audience).join(
+                PolicyLifecycleEvent,
+                PolicyLifecycleEvent.policy_version_id == PolicyVersion.id,
+            )
+        )
+        try:
+            if isinstance(db, AsyncSession):
+                async with db.begin_nested():
+                    result = await db.execute(stmt)
+            else:
+                result = await db.execute(stmt)
+        except (OperationalError, ProgrammingError) as exc:
+            message = str(exc).lower()
+            if "no such table" in message or "does not exist" in message:
+                return 0
+            raise
+        if is_full_exit_role:
+            return int(result.scalar_one() or 0)
+        assert current_user is not None
+        event_audiences = result.scalars().all()
+        return sum(1 for aud in event_audiences if check_policy_audience(current_user, [aud]))
+
     def build_open_export_manifest(self) -> OpenExportResponse:
         """Describe open non-proprietary export bundle for OPS 08 / Gate G4 exit readiness."""
         return OpenExportResponse(
             timezone=settings.APP_TIMEZONE,
-            record_counts={"passages": 0, "critical_fields": 0, "referrals": 0},
+            record_counts={
+                "passages": 0,
+                "critical_fields": 0,
+                "referrals": 0,
+                "policy_lifecycle_events": 0,
+            },
         )
 
     async def build_open_export_manifest_async(
@@ -275,6 +340,12 @@ class AuditService:
             cf_count = int(
                 (await db.execute(select(func.count(CriticalField.id)))).scalar_one() or 0
             )
+            referral_count = int(
+                (await db.execute(select(func.count(LocalReferral.id)))).scalar_one() or 0
+            )
+            lifecycle_event_count = await self._count_policy_lifecycle_events_safe(
+                db, current_user=None, is_full_exit_role=True
+            )
         else:
             assert current_user is not None
             passage_audiences = (await db.execute(select(Passage.audience))).scalars().all()
@@ -285,15 +356,32 @@ class AuditService:
             cf_count = sum(
                 1 for aud in cf_audiences if check_policy_audience(current_user, [aud])
             )
-        referral_count = int(
-            (await db.execute(select(func.count(LocalReferral.id)))).scalar_one() or 0
-        )
+            referral_rows = (
+                await db.execute(select(LocalReferral.policy_family, LocalReferral.requester_id))
+            ).all()
+            referral_requesters: dict[str, set[str]] = {}
+            referral_cohorts: list[str] = []
+            for policy_family, requester_id in referral_rows:
+                cohort = (policy_family or "").strip().lower()
+                referral_cohorts.append(cohort)
+                requester = self._normalize_actor_id(requester_id)
+                if requester:
+                    referral_requesters.setdefault(cohort, set()).add(requester)
+            referral_count = sum(
+                1
+                for cohort in referral_cohorts
+                if len(referral_requesters.get(cohort, ())) >= _OPEN_EXIT_K_ANONYMITY_MIN
+            )
+            lifecycle_event_count = await self._count_policy_lifecycle_events_safe(
+                db, current_user=current_user, is_full_exit_role=False
+            )
         return OpenExportResponse(
             timezone=settings.APP_TIMEZONE,
             record_counts={
                 "passages": passage_count,
                 "critical_fields": cf_count,
                 "referrals": referral_count,
+                "policy_lifecycle_events": lifecycle_event_count,
             },
         )
 
@@ -869,6 +957,41 @@ class AuditService:
         await db.refresh(row)
         return self._effort_row_to_item(row)
 
+    def _build_pilot_effort_filters(
+        self,
+        user: AuthenticatedUser,
+        *,
+        date_from: date | None = None,
+        date_to: date | None = None,
+        outcome: PilotEffortOutcome | None = None,
+        pilot_arm: PilotArm | None = None,
+    ) -> list[Any]:
+        if date_from is not None and date_to is not None and date_from > date_to:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail="date_from must be less than or equal to date_to.",
+            )
+        filters: list[Any] = []
+        if not (user.roles & EFFORT_LOG_PRIVILEGED_ROLES):
+            filters.append(PilotEffortLog.actor_id == user.user_id)
+        if outcome is not None:
+            filters.append(PilotEffortLog.outcome == outcome)
+        if pilot_arm is not None:
+            filters.append(PilotEffortLog.pilot_arm == pilot_arm)
+        tz = ZoneInfo(settings.APP_TIMEZONE)
+        if date_from is not None:
+            start_utc = datetime(
+                date_from.year, date_from.month, date_from.day, tzinfo=tz
+            ).astimezone(UTC)
+            filters.append(PilotEffortLog.created_at >= start_utc)
+        if date_to is not None:
+            next_day = date_to + timedelta(days=1)
+            end_utc = datetime(
+                next_day.year, next_day.month, next_day.day, tzinfo=tz
+            ).astimezone(UTC)
+            filters.append(PilotEffortLog.created_at < end_utc)
+        return filters
+
     async def _query_pilot_effort_rows(
         self,
         db: AsyncSession,
@@ -878,32 +1001,23 @@ class AuditService:
         date_to: date | None = None,
         outcome: PilotEffortOutcome | None = None,
         pilot_arm: PilotArm | None = None,
+        limit: int | None = None,
     ) -> list[PilotEffortLog]:
-        if date_from is not None and date_to is not None and date_from > date_to:
-            raise HTTPException(
-                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
-                detail="date_from must be less than or equal to date_to.",
-            )
-        stmt = select(PilotEffortLog)
-        if not (user.roles & EFFORT_LOG_PRIVILEGED_ROLES):
-            stmt = stmt.where(PilotEffortLog.actor_id == user.user_id)
-        if outcome is not None:
-            stmt = stmt.where(PilotEffortLog.outcome == outcome)
-        if pilot_arm is not None:
-            stmt = stmt.where(PilotEffortLog.pilot_arm == pilot_arm)
-        stmt = stmt.order_by(PilotEffortLog.created_at.desc(), PilotEffortLog.id.desc())
-        rows = list((await db.execute(stmt)).scalars().all())
-        if date_from is None and date_to is None:
-            return rows
-        matched: list[PilotEffortLog] = []
-        for row in rows:
-            vn_day = _to_app_tz(row.created_at).date()
-            if date_from is not None and vn_day < date_from:
-                continue
-            if date_to is not None and vn_day > date_to:
-                continue
-            matched.append(row)
-        return matched
+        filters = self._build_pilot_effort_filters(
+            user,
+            date_from=date_from,
+            date_to=date_to,
+            outcome=outcome,
+            pilot_arm=pilot_arm,
+        )
+        stmt = (
+            select(PilotEffortLog)
+            .where(*filters)
+            .order_by(PilotEffortLog.created_at.desc(), PilotEffortLog.id.desc())
+        )
+        if limit is not None:
+            stmt = stmt.limit(limit)
+        return list((await db.execute(stmt)).scalars().all())
 
     async def list_pilot_effort_logs(
         self,
@@ -917,32 +1031,66 @@ class AuditService:
         limit: int = 200,
     ) -> PilotEffortListResponse:
         """Return Gate G3 effort summary over all matched rows plus newest-first items[:limit]."""
-        rows = await self._query_pilot_effort_rows(
-            db,
+        filters = self._build_pilot_effort_filters(
             user,
             date_from=date_from,
             date_to=date_to,
             outcome=outcome,
             pilot_arm=pilot_arm,
         )
-        total_logs = len(rows)
-        distinct_tasks = len({r.task_id for r in rows})
-        resolved_count = sum(1 for r in rows if r.outcome == "resolved")
-        lost_effort_count = sum(1 for r in rows if r.is_lost_effort)
-        total_lost_seconds = sum(
-            r.total_seconds if r.outcome != "resolved" else r.manual_rework_seconds
-            for r in rows
-        )
+        agg_stmt = select(
+            func.count(PilotEffortLog.id),
+            func.count(func.distinct(PilotEffortLog.task_id)),
+            func.coalesce(func.sum(PilotEffortLog.total_seconds), 0),
+            func.coalesce(
+                func.sum(case((PilotEffortLog.outcome == "resolved", 1), else_=0)), 0
+            ),
+            func.coalesce(
+                func.sum(case((PilotEffortLog.is_lost_effort.is_(True), 1), else_=0)), 0
+            ),
+            func.coalesce(
+                func.sum(
+                    case(
+                        (PilotEffortLog.outcome != "resolved", PilotEffortLog.total_seconds),
+                        else_=PilotEffortLog.manual_rework_seconds,
+                    )
+                ),
+                0,
+            ),
+        ).where(*filters)
+        agg_row = (await db.execute(agg_stmt)).one()
+        total_logs = int(agg_row[0] or 0)
+        distinct_tasks = int(agg_row[1] or 0)
+        sum_total_seconds = int(agg_row[2] or 0)
+        resolved_count = int(agg_row[3] or 0)
+        lost_effort_count = int(agg_row[4] or 0)
+        total_lost_seconds = int(agg_row[5] or 0)
+
         by_outcome: dict[str, int] = {key: 0 for key in _PILOT_EFFORT_OUTCOMES}
-        for row in rows:
-            by_outcome[row.outcome] = by_outcome.get(row.outcome, 0) + 1
+        if total_logs:
+            outcome_stmt = (
+                select(PilotEffortLog.outcome, func.count(PilotEffortLog.id))
+                .where(*filters)
+                .group_by(PilotEffortLog.outcome)
+            )
+            for out_key, out_count in (await db.execute(outcome_stmt)).all():
+                by_outcome[str(out_key)] = int(out_count)
+            page_rows = await self._query_pilot_effort_rows(
+                db,
+                user,
+                date_from=date_from,
+                date_to=date_to,
+                outcome=outcome,
+                pilot_arm=pilot_arm,
+                limit=limit,
+            )
+        else:
+            page_rows = []
 
         summary = PilotEffortSummary(
             distinct_tasks=distinct_tasks,
             total_logs=total_logs,
-            avg_total_seconds=(
-                round(sum(r.total_seconds for r in rows) / total_logs, 2) if total_logs else 0.0
-            ),
+            avg_total_seconds=round(sum_total_seconds / total_logs, 2) if total_logs else 0.0,
             resolved_count=resolved_count,
             resolved_rate=round(resolved_count / total_logs, 4) if total_logs else 0.0,
             lost_effort_count=lost_effort_count,
@@ -952,7 +1100,7 @@ class AuditService:
         return PilotEffortListResponse(
             timezone=settings.APP_TIMEZONE,
             summary=summary,
-            items=[self._effort_row_to_item(r) for r in rows[:limit]],
+            items=[self._effort_row_to_item(r) for r in page_rows],
         )
 
     async def export_pilot_effort_csv(
@@ -1053,6 +1201,33 @@ class AuditService:
             .scalars()
             .all()
         )
+        if not is_full_exit_role:
+            referral_requesters: dict[str, set[str]] = {}
+            for r in referrals:
+                requester = self._normalize_actor_id(r.requester_id)
+                if requester:
+                    referral_requesters.setdefault(self._referral_cohort_key(r), set()).add(
+                        requester
+                    )
+            referrals = [
+                r
+                for r in referrals
+                if len(referral_requesters.get(self._referral_cohort_key(r), ()))
+                >= _OPEN_EXIT_K_ANONYMITY_MIN
+            ]
+            feedback_reporters: dict[str, set[str]] = {}
+            for fb in feedbacks:
+                reporter = self._normalize_actor_id(fb.reporter_id)
+                if reporter:
+                    feedback_reporters.setdefault(self._feedback_cohort_key(fb), set()).add(
+                        reporter
+                    )
+            feedbacks = [
+                fb
+                for fb in feedbacks
+                if len(feedback_reporters.get(self._feedback_cohort_key(fb), ()))
+                >= _OPEN_EXIT_K_ANONYMITY_MIN
+            ]
 
         passage_rows = [
             [
@@ -1121,17 +1296,17 @@ class AuditService:
                 "to_status": ev.to_status,
                 "actor_id": ev.actor_id,
                 "actor_role": ev.actor_role,
-                "reason": ev.reason,
+                "reason": _redact_pii_text(ev.reason),
                 "created_at": _dt_iso(ev.created_at),
             }
             for ev in lifecycle_events
         ]
-        referral_records = [
-            {
+        referral_records: list[dict[str, Any]] = []
+        for r in referrals:
+            ref_entry: dict[str, Any] = {
                 "id": r.id,
                 "task_id": r.task_id,
                 "answer_package_id": r.answer_package_id,
-                "requester_id": r.requester_id,
                 "owner_role": r.owner_role,
                 "target_owner": r.target_owner,
                 "policy_family": r.policy_family,
@@ -1147,14 +1322,16 @@ class AuditService:
                 "closed_by": r.closed_by,
                 "created_at": _dt_iso(r.created_at),
             }
-            for r in referrals
-        ]
-        feedback_records = [
-            {
+            if is_full_exit_role:
+                ref_entry["requester_id"] = r.requester_id
+            referral_records.append(ref_entry)
+
+        feedback_records: list[dict[str, Any]] = []
+        for fb in feedbacks:
+            fb_entry: dict[str, Any] = {
                 "id": fb.id,
                 "task_id": fb.task_id,
                 "answer_package_id": fb.answer_package_id,
-                "reporter_id": fb.reporter_id,
                 "reason": _redact_pii_text(fb.reason),
                 "unanswered_topic": _redact_pii_text(fb.unanswered_topic),
                 "comment": _redact_pii_text(fb.comment),
@@ -1162,8 +1339,9 @@ class AuditService:
                 "auto_applied": bool(fb.auto_applied),
                 "created_at": _dt_iso(fb.created_at),
             }
-            for fb in feedbacks
-        ]
+            if is_full_exit_role:
+                fb_entry["reporter_id"] = fb.reporter_id
+            feedback_records.append(fb_entry)
 
         datasets: list[tuple[str, Literal["csv", "jsonl"], int, bytes]] = [
             (
@@ -1205,11 +1383,17 @@ class AuditService:
         ]
 
         if is_full_exit_role:
-            audit_rows = list(
-                (await db.execute(select(AuditLog).order_by(AuditLog.id.asc()))).scalars().all()
+            audit_stmt = (
+                select(AuditLog)
+                .order_by(AuditLog.id.asc())
+                .execution_options(yield_per=_AUDIT_EXPORT_CHUNK_SIZE)
             )
-            audit_records = [
-                {
+            audit_buf = io.BytesIO()
+            audit_count = 0
+
+            def _write_audit_line(a: AuditLog) -> None:
+                nonlocal audit_count
+                rec = {
                     "id": a.id,
                     "actor_id": a.actor_id,
                     "actor_role": a.actor_role,
@@ -1217,18 +1401,28 @@ class AuditService:
                     "resource_type": a.resource_type,
                     "resource_id": a.resource_id,
                     "outcome": a.outcome,
-                    "detail": a.detail,
-                    "metadata": dict(a.metadata_json or {}),
+                    "detail": _redact_pii_text(a.detail),
+                    "metadata": _redact_pii_value(dict(a.metadata_json or {})),
                     "created_at": _dt_iso(a.created_at),
                 }
-                for a in audit_rows
-            ]
+                line = json.dumps(rec, ensure_ascii=False, sort_keys=True) + "\n"
+                audit_buf.write(line.encode("utf-8"))
+                audit_count += 1
+
+            if hasattr(db, "stream_scalars"):
+                audit_stream = await db.stream_scalars(audit_stmt)
+                async for a in audit_stream:
+                    _write_audit_line(a)
+            else:
+                for a in (await db.execute(audit_stmt)).scalars():
+                    _write_audit_line(a)
+
             datasets.append(
                 (
                     "audit_logs.jsonl",
                     "jsonl",
-                    len(audit_records),
-                    _encode_jsonl_rows(audit_records),
+                    audit_count,
+                    audit_buf.getvalue(),
                 )
             )
 
