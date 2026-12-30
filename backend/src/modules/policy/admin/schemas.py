@@ -1,8 +1,32 @@
 """Pydantic schemas for lifecycle approval, instant withdrawal, and operational controls."""
 
+from datetime import datetime
+
 from pydantic import BaseModel, Field
 
 from src.shared.enums import PolicyLifecycleStatus
+
+
+class AdminPolicyVersionItem(BaseModel):
+    """Lifecycle-governed PolicyVersion inventory row for /admin governance controls (KNW 03)."""
+
+    policy_version_id: str
+    policy_id: str
+    document_id: str | None = None
+    document_version_id: str
+    title: str
+    policy_family: str
+    authority_tier: str
+    status: PolicyLifecycleStatus
+    effective_from: datetime
+    effective_to: datetime | None = None
+    owner: str
+    approver: str | None = None
+    scope: str
+    audience: list[str]
+    allowed_next_statuses: list[PolicyLifecycleStatus]
+    passage_count: int = 0
+    critical_field_count: int = 0
 
 
 class LifecycleTransitionRequest(BaseModel):

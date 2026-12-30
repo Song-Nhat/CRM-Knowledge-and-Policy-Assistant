@@ -4,9 +4,9 @@ import csv
 import hashlib
 import io
 import json
+import re
 import uuid
 import zipfile
-from collections import Counter
 from datetime import UTC, date, datetime, timedelta
 from typing import Any, Literal, cast
 from zlib import crc32
@@ -14,6 +14,7 @@ from zoneinfo import ZoneInfo
 
 from fastapi import HTTPException, status
 from sqlalchemy import case, func, select, text
+from sqlalchemy.exc import OperationalError, ProgrammingError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.config import settings
@@ -41,6 +42,7 @@ from src.shared.contracts import QuotaStatus
 from src.shared.enums import UserRole
 from src.shared.exceptions import QuotaExceeded
 from src.shared.pii_guard import scan_query_for_pii
+from src.shared.text_utils import normalize_text_nfc
 from src.shared.token_budget_guard import evaluate_token_budget
 
 EFFORT_LOG_PRIVILEGED_ROLES: frozenset[UserRole] = frozenset(
@@ -181,7 +183,7 @@ def _redact_pii_text(value: str | None) -> str | None:
     """Defensively redact suspected PII from free-text OPS 08 export fields (SEC 02)."""
     if not value:
         return value
-    scan = scan_query_for_pii(value)
+    scan = scan_query_for_pii(normalize_text_nfc(value))
     return scan.redacted_preview if scan.has_suspected_pii else value
 
 
@@ -253,11 +255,71 @@ class AuditService:
             total_estimated_cost_vnd=max(0.0, total_cost_vnd),
         )
 
+    @staticmethod
+    def _referral_cohort_key(r: LocalReferral) -> str:
+        """Normalize referral cohort key for k-anonymity grouping."""
+        return (r.policy_family or "").strip().lower()
+
+    @staticmethod
+    def _feedback_cohort_key(fb: FeedbackCandidate) -> str:
+        """Normalize feedback cohort key (PII-redacted NFC topic, or reason fallback)."""
+        if fb.unanswered_topic and fb.unanswered_topic.strip():
+            safe_topic = scan_query_for_pii(
+                normalize_text_nfc(fb.unanswered_topic)
+            ).redacted_preview
+            normalized_topic = re.sub(r"\s+", " ", safe_topic.strip()).casefold()
+            if normalized_topic:
+                return normalized_topic
+        return (fb.reason or "").strip().lower()
+
+    @staticmethod
+    def _normalize_actor_id(actor_id: str | None) -> str:
+        """Normalize requester/reporter identifier to NFC stripped casefolded key."""
+        return normalize_text_nfc(str(actor_id or "")).strip().casefold()
+
+    async def _count_policy_lifecycle_events_safe(
+        self,
+        db: AsyncSession,
+        *,
+        current_user: AuthenticatedUser | None,
+        is_full_exit_role: bool,
+    ) -> int:
+        """Count visible PolicyLifecycleEvent rows; returns 0 if table is absent."""
+        stmt: Any = (
+            select(func.count(PolicyLifecycleEvent.id))
+            if is_full_exit_role
+            else select(PolicyVersion.audience).join(
+                PolicyLifecycleEvent,
+                PolicyLifecycleEvent.policy_version_id == PolicyVersion.id,
+            )
+        )
+        try:
+            if isinstance(db, AsyncSession):
+                async with db.begin_nested():
+                    result = await db.execute(stmt)
+            else:
+                result = await db.execute(stmt)
+        except (OperationalError, ProgrammingError) as exc:
+            message = str(exc).lower()
+            if "no such table" in message or "does not exist" in message:
+                return 0
+            raise
+        if is_full_exit_role:
+            return int(result.scalar_one() or 0)
+        assert current_user is not None
+        event_audiences = result.scalars().all()
+        return sum(1 for aud in event_audiences if check_policy_audience(current_user, [aud]))
+
     def build_open_export_manifest(self) -> OpenExportResponse:
         """Describe open non-proprietary export bundle for OPS 08 / Gate G4 exit readiness."""
         return OpenExportResponse(
             timezone=settings.APP_TIMEZONE,
-            record_counts={"passages": 0, "critical_fields": 0, "referrals": 0},
+            record_counts={
+                "passages": 0,
+                "critical_fields": 0,
+                "referrals": 0,
+                "policy_lifecycle_events": 0,
+            },
         )
 
     async def build_open_export_manifest_async(
@@ -278,6 +340,12 @@ class AuditService:
             cf_count = int(
                 (await db.execute(select(func.count(CriticalField.id)))).scalar_one() or 0
             )
+            referral_count = int(
+                (await db.execute(select(func.count(LocalReferral.id)))).scalar_one() or 0
+            )
+            lifecycle_event_count = await self._count_policy_lifecycle_events_safe(
+                db, current_user=None, is_full_exit_role=True
+            )
         else:
             assert current_user is not None
             passage_audiences = (await db.execute(select(Passage.audience))).scalars().all()
@@ -288,15 +356,32 @@ class AuditService:
             cf_count = sum(
                 1 for aud in cf_audiences if check_policy_audience(current_user, [aud])
             )
-        referral_count = int(
-            (await db.execute(select(func.count(LocalReferral.id)))).scalar_one() or 0
-        )
+            referral_rows = (
+                await db.execute(select(LocalReferral.policy_family, LocalReferral.requester_id))
+            ).all()
+            referral_requesters: dict[str, set[str]] = {}
+            referral_cohorts: list[str] = []
+            for policy_family, requester_id in referral_rows:
+                cohort = (policy_family or "").strip().lower()
+                referral_cohorts.append(cohort)
+                requester = self._normalize_actor_id(requester_id)
+                if requester:
+                    referral_requesters.setdefault(cohort, set()).add(requester)
+            referral_count = sum(
+                1
+                for cohort in referral_cohorts
+                if len(referral_requesters.get(cohort, ())) >= _OPEN_EXIT_K_ANONYMITY_MIN
+            )
+            lifecycle_event_count = await self._count_policy_lifecycle_events_safe(
+                db, current_user=current_user, is_full_exit_role=False
+            )
         return OpenExportResponse(
             timezone=settings.APP_TIMEZONE,
             record_counts={
                 "passages": passage_count,
                 "critical_fields": cf_count,
                 "referrals": referral_count,
+                "policy_lifecycle_events": lifecycle_event_count,
             },
         )
 
@@ -1117,22 +1202,30 @@ class AuditService:
             .all()
         )
         if not is_full_exit_role:
-            referral_family_counts = Counter(
-                (r.policy_family or "").strip().lower() for r in referrals
-            )
+            referral_requesters: dict[str, set[str]] = {}
+            for r in referrals:
+                requester = self._normalize_actor_id(r.requester_id)
+                if requester:
+                    referral_requesters.setdefault(self._referral_cohort_key(r), set()).add(
+                        requester
+                    )
             referrals = [
                 r
                 for r in referrals
-                if referral_family_counts[(r.policy_family or "").strip().lower()]
+                if len(referral_requesters.get(self._referral_cohort_key(r), ()))
                 >= _OPEN_EXIT_K_ANONYMITY_MIN
             ]
-            feedback_topic_counts = Counter(
-                ((fb.unanswered_topic or fb.reason or "").strip().lower()) for fb in feedbacks
-            )
+            feedback_reporters: dict[str, set[str]] = {}
+            for fb in feedbacks:
+                reporter = self._normalize_actor_id(fb.reporter_id)
+                if reporter:
+                    feedback_reporters.setdefault(self._feedback_cohort_key(fb), set()).add(
+                        reporter
+                    )
             feedbacks = [
                 fb
                 for fb in feedbacks
-                if feedback_topic_counts[((fb.unanswered_topic or fb.reason or "").strip().lower())]
+                if len(feedback_reporters.get(self._feedback_cohort_key(fb), ()))
                 >= _OPEN_EXIT_K_ANONYMITY_MIN
             ]
 

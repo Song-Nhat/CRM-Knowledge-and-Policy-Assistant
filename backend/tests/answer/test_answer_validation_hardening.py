@@ -1,4 +1,4 @@
-﻿"""Focused hardening tests for answer validation, batch passage lookup, and orchestrator guards."""
+"""Focused hardening tests for answer validation, batch passage lookup, and orchestrator guards."""
 
 from datetime import UTC, date, datetime
 from unittest.mock import AsyncMock, MagicMock
@@ -474,3 +474,101 @@ async def test_execute_pipeline_passes_gate_is_historical_and_scans_all_llm_fiel
     )
     assert pkg_facts.status == AnswerStatus.HOLD
     assert "SC-09" in (pkg_facts.hold_reason or "")
+
+
+def test_scope_customer_category_and_customer_group_two_way_parity() -> None:
+    """scope_matches_filter and compute_soft_scope_overlap treat customer_category/group equally."""
+    from src.shared.scope import compute_soft_scope_overlap, scope_matches_filter
+
+    # 1. Soft-dimension normalization in scope_matches_filter (two-way alias parity)
+    for cand_key, req_key in (
+        ("customer_category", "customer_group"),
+        ("customer_group", "customer_category"),
+        ("customer_category", "customer_category"),
+        ("customer_group", "customer_group"),
+    ):
+        cand_b2b_vip = f"company:SN;{cand_key}:b2b_vip"
+        req_b2b_sme = f"company:SN;{req_key}:b2b_sme"
+        req_b2c = f"company:SN;{req_key}:b2c"
+
+        # Hard match rejects distinct sub-segments within B2B
+        assert scope_matches_filter(cand_b2b_vip, req_b2b_sme) is False
+        # Soft match with either alias allows within-family B2B match
+        assert (
+            scope_matches_filter(
+                cand_b2b_vip,
+                req_b2b_sme,
+                soft_dimensions=frozenset({"customer_category"}),
+            )
+            is True
+        )
+        assert (
+            scope_matches_filter(
+                cand_b2b_vip,
+                req_b2b_sme,
+                soft_dimensions=frozenset({"customer_group"}),
+            )
+            is True
+        )
+        # Cross-family b2b <-> b2c remains strictly blocked even in soft mode
+        assert (
+            scope_matches_filter(
+                cand_b2b_vip,
+                req_b2c,
+                soft_dimensions=frozenset({"customer_category"}),
+            )
+            is False
+        )
+        assert (
+            scope_matches_filter(
+                cand_b2b_vip,
+                req_b2c,
+                soft_dimensions=frozenset({"customer_group"}),
+            )
+            is False
+        )
+
+    # Unstructured candidate scope also respects soft_dimensions alias normalization
+    assert (
+        scope_matches_filter(
+            "general text without key",
+            "customer_category:b2b_vip",
+            soft_dimensions=frozenset({"customer_category"}),
+        )
+        is True
+    )
+
+    # 2. Soft-overlap scoring parity across both aliases & deduplication when both passed
+    for cand_key, req_key in (
+        ("customer_category", "customer_group"),
+        ("customer_group", "customer_category"),
+        ("customer_category", "customer_category"),
+        ("customer_group", "customer_group"),
+    ):
+        exact_cand = f"company:SN;{cand_key}:b2b_vip"
+        exact_req = f"company:SN;{req_key}:b2b_vip"
+        sibling_req = f"company:SN;{req_key}:b2b_sme"
+
+        score_cat = compute_soft_scope_overlap(
+            exact_cand, exact_req, dimensions=frozenset({"customer_category"})
+        )
+        score_grp = compute_soft_scope_overlap(
+            exact_cand, exact_req, dimensions=frozenset({"customer_group"})
+        )
+        score_both = compute_soft_scope_overlap(
+            exact_cand,
+            exact_req,
+            dimensions=frozenset({"customer_category", "customer_group"}),
+        )
+        assert score_cat == pytest.approx(1.0)
+        assert score_grp == pytest.approx(1.0)
+        assert score_both == pytest.approx(1.0)
+
+        sib_cat = compute_soft_scope_overlap(
+            exact_cand, sibling_req, dimensions=frozenset({"customer_category"})
+        )
+        sib_grp = compute_soft_scope_overlap(
+            exact_cand, sibling_req, dimensions=frozenset({"customer_group"})
+        )
+        assert sib_cat == pytest.approx(0.65)
+        assert sib_grp == pytest.approx(0.65)

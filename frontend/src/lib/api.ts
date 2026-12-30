@@ -6,6 +6,7 @@ import { useSyncExternalStore } from "react";
 
 import type {
   AdminOpsSummary,
+  AdminPolicyVersionItem,
   AnswerPackage,
   ChangeImpactReportItem,
   CostMeterSummary,
@@ -41,8 +42,20 @@ import type {
   VectorReindexResponse,
 } from "../types/answer";
 
-const API_BASE =
-  process.env.NEXT_PUBLIC_API_URL?.replace(/\/$/, "") ?? "http://127.0.0.1:8000";
+export function resolveApiBase(
+  rawApiUrl: string | undefined,
+  isProduction: boolean,
+): string {
+  if (typeof rawApiUrl === "string") {
+    return rawApiUrl.replace(/\/$/, "");
+  }
+  return isProduction ? "" : "http://127.0.0.1:8000";
+}
+
+const API_BASE = resolveApiBase(
+  process.env.NEXT_PUBLIC_API_URL,
+  process.env.NODE_ENV === "production",
+);
 
 const AUTH_TOKEN_KEY = "ckpa_access_token";
 const AUTH_PROFILE_KEY = "ckpa_user_profile";
@@ -490,9 +503,18 @@ export function formatApiError(
           ? `Đã vượt hạn mức ngân sách/sử dụng tháng: ${parsedDetail}`
           : "Hệ thống đã đạt hạn mức gói trả lời hoặc ngân sách LLM trong tháng. Vui lòng liên hệ Quản trị viên.";
       }
+      const isConcurrentSession =
+        codeUpper === "PILOT_SESSION_LIMIT" ||
+        codeUpper === "CONCURRENT_SESSION_LIMIT" ||
+        /concurrent|phiên đồng thời|active session/i.test(parsedDetail ?? "");
+      if (isConcurrentSession) {
+        return parsedDetail
+          ? `Đã đạt giới hạn phiên đồng thời: ${parsedDetail}`
+          : "Hệ thống đang đạt giới hạn phiên đồng thời. Vui lòng đăng xuất bớt phiên khác hoặc thử lại sau.";
+      }
       return parsedDetail
-        ? `Đã đạt giới hạn phiên đồng thời: ${parsedDetail}`
-        : "Hệ thống đang đạt giới hạn phiên đồng thời. Vui lòng đăng xuất bớt phiên khác hoặc thử lại sau.";
+        ? `Tốc độ gửi yêu cầu vượt giới hạn tạm thời (HTTP 429): ${parsedDetail}`
+        : "Tốc độ gửi yêu cầu quá nhanh (HTTP 429). Vui lòng chờ vài giây rồi thử lại.";
     }
     if (err.status === 409) {
       if (codeUpper === "STALE_ANSWER_BLOCKED") {
@@ -527,7 +549,7 @@ export function formatApiError(
       if (codeUpper === "CORPUS_CEILING_EXCEEDED") {
         return parsedDetail
           ? `Vượt giới hạn kho tri thức Phạm vi chuẩn: ${parsedDetail}`
-          : "Vượt giới hạn kho tri thức Phạm vi chuẩn (tối đa 500 đoạn / 50 tài liệu).";
+          : "Vượt giới hạn kho tri thức Phạm vi chuẩn (tối đa 300 đoạn / 30 tài liệu / 50 trường trọng yếu).";
       }
       if (codeUpper === "INSUFFICIENT_EVIDENCE") {
         return "Không đủ nguồn chính sách đã duyệt để trả lời chắc chắn. Vui lòng tra cứu tại Kho nguồn hoặc tạo phiếu Chuyển xử lý.";
@@ -842,6 +864,38 @@ export async function updateLocalReferral(
 
 export async function getAdminOpsSummary(): Promise<AdminOpsSummary> {
   return requestJson<AdminOpsSummary>("/admin/ops-summary");
+}
+
+export interface ListAdminPoliciesParams {
+  status?: PolicyLifecycleStatus;
+  policy_family?: string;
+  include_withdrawn?: boolean;
+  limit?: number;
+}
+
+/** List lifecycle-governed PolicyVersions with allowed KNW 03 transitions and counts. */
+export async function listAdminPolicies(
+  params?: ListAdminPoliciesParams,
+  signal?: AbortSignal
+): Promise<AdminPolicyVersionItem[]> {
+  const qs = new URLSearchParams();
+  if (params?.status) {
+    qs.set("status", params.status);
+  }
+  if (params?.policy_family?.trim()) {
+    qs.set("policy_family", params.policy_family.trim());
+  }
+  if (params?.include_withdrawn !== undefined) {
+    qs.set("include_withdrawn", String(params.include_withdrawn));
+  }
+  if (params?.limit !== undefined) {
+    qs.set("limit", String(params.limit));
+  }
+  const suffix = qs.toString() ? `?${qs.toString()}` : "";
+  return requestJson<AdminPolicyVersionItem[]>(
+    `/admin/policies${suffix}`,
+    signal ? { signal } : undefined
+  );
 }
 
 /** Execute an auditable KNW 03 policy lifecycle state transition. */

@@ -10,6 +10,7 @@ import pytest
 import redis
 from celery.exceptions import CeleryError
 from fastapi import HTTPException
+from sqlalchemy.exc import OperationalError, ProgrammingError
 
 from src.config import settings
 from src.modules.audit.router import export_open_handover_manifest
@@ -391,18 +392,55 @@ async def test_update_referral_blocks_self_approval() -> None:
 @pytest.mark.asyncio
 async def test_audit_open_export_manifest_async_queries_counts() -> None:
     svc = AuditService()
-    counts = iter([12, 5, 3])
+    table_counts = {
+        "passages": 12,
+        "critical_fields": 5,
+        "local_referrals": 3,
+        "policy_lifecycle_events": 7,
+    }
+    queried_tables: list[str] = []
 
     class _FakeScalar:
+        def __init__(self, value: int) -> None:
+            self._value = value
+
         def scalar_one(self) -> int:
-            return next(counts)
+            return self._value
 
     class _FakeDB:
-        async def execute(self, _stmt: object) -> _FakeScalar:
-            return _FakeScalar()
+        async def execute(self, stmt: object) -> _FakeScalar:
+            sql = str(stmt).lower()
+            for table, count in table_counts.items():
+                if table in sql:
+                    queried_tables.append(table)
+                    return _FakeScalar(count)
+            raise AssertionError(f"Unexpected SQL statement: {sql}")
 
+    expected_counts = {
+        "passages": 12,
+        "critical_fields": 5,
+        "referrals": 3,
+        "policy_lifecycle_events": 7,
+    }
     manifest = await svc.build_open_export_manifest_async(_FakeDB())  # type: ignore[arg-type]
-    assert manifest.record_counts == {"passages": 12, "critical_fields": 5, "referrals": 3}
+    assert manifest.record_counts == expected_counts
+    assert set(queried_tables) == set(table_counts)
+
+    queried_tables.clear()
+    sec_manifest = await svc.build_open_export_manifest_async(
+        _FakeDB(),  # type: ignore[arg-type]
+        current_user=_user(roles=frozenset({UserRole.PRIVACY_SECURITY_OWNER})),
+    )
+    assert sec_manifest.record_counts == expected_counts
+    assert set(queried_tables) == set(table_counts)
+
+    empty_manifest = await svc.build_open_export_manifest_async(None)
+    assert empty_manifest.record_counts == {
+        "passages": 0,
+        "critical_fields": 0,
+        "referrals": 0,
+        "policy_lifecycle_events": 0,
+    }
 
     with patch(
         "src.modules.audit.router.service.build_open_export_manifest_async",
@@ -413,7 +451,183 @@ async def test_audit_open_export_manifest_async_queries_counts() -> None:
             current_user=_user(roles=frozenset({UserRole.ADMINISTRATOR})),
         )
     mock_build.assert_awaited_once()
-    assert router_resp.record_counts["passages"] == 12
+    assert router_resp.record_counts == expected_counts
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "missing_exc",
+    [
+        OperationalError(
+            "SELECT count(policy_lifecycle_events.id) FROM policy_lifecycle_events",
+            {},
+            Exception("no such table: policy_lifecycle_events"),
+        ),
+        ProgrammingError(
+            "SELECT count(policy_lifecycle_events.id) FROM policy_lifecycle_events",
+            {},
+            Exception('relation "policy_lifecycle_events" does not exist'),
+        ),
+    ],
+)
+async def test_audit_open_export_manifest_missing_lifecycle_table_returns_zero(
+    missing_exc: Exception,
+) -> None:
+    svc = AuditService()
+
+    class _FakeScalar:
+        def __init__(self, value: int) -> None:
+            self._value = value
+
+        def scalar_one(self) -> int:
+            return self._value
+
+    class _FakeDB:
+        async def execute(self, stmt: object) -> _FakeScalar:
+            sql = str(stmt).lower()
+            if "policy_lifecycle_events" in sql:
+                raise missing_exc
+            if "passages" in sql:
+                return _FakeScalar(12)
+            if "critical_fields" in sql:
+                return _FakeScalar(5)
+            if "local_referrals" in sql:
+                return _FakeScalar(3)
+            raise AssertionError(f"Unexpected SQL statement: {sql}")
+
+    manifest = await svc.build_open_export_manifest_async(_FakeDB())  # type: ignore[arg-type]
+    assert manifest.record_counts == {
+        "passages": 12,
+        "critical_fields": 5,
+        "referrals": 3,
+        "policy_lifecycle_events": 0,
+    }
+
+
+@pytest.mark.asyncio
+async def test_audit_open_export_manifest_reraises_non_missing_table_db_error() -> None:
+    svc = AuditService()
+
+    class _FakeScalar:
+        def __init__(self, value: int) -> None:
+            self._value = value
+
+        def scalar_one(self) -> int:
+            return self._value
+
+    class _FakeDB:
+        async def execute(self, stmt: object) -> _FakeScalar:
+            sql = str(stmt).lower()
+            if "policy_lifecycle_events" in sql:
+                raise OperationalError(
+                    "SELECT count(policy_lifecycle_events.id) FROM policy_lifecycle_events",
+                    {},
+                    Exception("connection refused"),
+                )
+            return _FakeScalar(1)
+
+    with pytest.raises(OperationalError, match="connection refused"):
+        await svc.build_open_export_manifest_async(_FakeDB())  # type: ignore[arg-type]
+
+
+@pytest.mark.asyncio
+async def test_audit_open_export_manifest_non_full_exit_k_anonymity_and_audience_filter() -> None:
+    svc = AuditService()
+    referral_rows: list[tuple[str | None, str | None]] = [
+        # k = 1 (< 5): single requester submits 6 times -> 0 counted
+        *[("single_user_spam", "u-spam") for _ in range(6)],
+        # k = 4 (< 5): 4 distinct users + case/space/zero-width/NFD duplicates + blanks -> 0 counted
+        ("near_threshold", "u-1"),
+        ("near_threshold", "  U-1  "),
+        ("near_threshold", "u\u200b-1"),
+        ("near_threshold", "u-2"),
+        ("near_threshold", "u-3"),
+        ("near_threshold", "nguy\u1ec5n"),
+        ("near_threshold", "NGUY\u0045\u0302\u0303N "),
+        ("near_threshold", ""),
+        ("near_threshold", "   "),
+        ("near_threshold", None),
+        # k = 5 (== 5): 5 distinct users across 6 rows (mixed-case/whitespace family) -> 6 counted
+        ("Discount_Policy", "r-1"),
+        (" discount_policy ", "r-1"),
+        ("discount_policy", "r-2"),
+        ("DISCOUNT_POLICY", "r-3"),
+        ("discount_policy", "r-4"),
+        ("discount_policy", "r-5"),
+        # k = 6 (> 5): 6 distinct users -> 6 counted
+        *[("above_threshold", f"a-{idx}") for idx in range(1, 7)],
+    ]
+
+    class _FakeScalars:
+        def __init__(self, items: list[str]) -> None:
+            self._items = items
+
+        def all(self) -> list[str]:
+            return list(self._items)
+
+    class _FakeResult:
+        def __init__(self, rows: list[object]) -> None:
+            self._rows = rows
+
+        def scalars(self) -> _FakeScalars:
+            return _FakeScalars([str(r) for r in self._rows])
+
+        def all(self) -> list[object]:
+            return list(self._rows)
+
+    class _FakeNonFullDB:
+        def __init__(self, *, missing_lifecycle_table: bool = False) -> None:
+            self._missing_lifecycle_table = missing_lifecycle_table
+
+        async def execute(self, stmt: object) -> _FakeResult:
+            sql = str(stmt).lower()
+            if "policy_lifecycle_events" in sql:
+                if self._missing_lifecycle_table:
+                    raise ProgrammingError(
+                        sql,
+                        {},
+                        Exception('relation "policy_lifecycle_events" does not exist'),
+                    )
+                return _FakeResult(["sales", "policy_owner", "finance", ""])
+            if "passages" in sql:
+                return _FakeResult(["sales", "all", "finance", ""])
+            if "critical_fields" in sql:
+                return _FakeResult(["sales,hr", "finance", "public"])
+            if "local_referrals" in sql:
+                return _FakeResult(list(referral_rows))
+            raise AssertionError(f"Unexpected SQL statement: {sql}")
+
+    po_user = _user(
+        user_id="po-1",
+        roles=frozenset({UserRole.POLICY_OWNER}),
+        audiences=frozenset({"sales"}),
+    )
+    manifest = await svc.build_open_export_manifest_async(
+        _FakeNonFullDB(),  # type: ignore[arg-type]
+        current_user=po_user,
+    )
+    assert manifest.record_counts == {
+        "passages": 2,
+        "critical_fields": 2,
+        "referrals": 12,
+        "policy_lifecycle_events": 2,
+    }
+
+    steward_user = _user(
+        user_id="st-1",
+        roles=frozenset({UserRole.STEWARD}),
+        audiences=frozenset({"sales"}),
+    )
+    fallback_manifest = await svc.build_open_export_manifest_async(
+        _FakeNonFullDB(missing_lifecycle_table=True),  # type: ignore[arg-type]
+        current_user=steward_user,
+    )
+    assert fallback_manifest.record_counts == {
+        "passages": 2,
+        "critical_fields": 2,
+        "referrals": 12,
+        "policy_lifecycle_events": 0,
+    }
 
 
 def test_retrieval_scope_matches_6dim_wildcard_and_rejects_mismatch() -> None:

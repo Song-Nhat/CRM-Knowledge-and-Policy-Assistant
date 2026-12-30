@@ -367,3 +367,189 @@ def test_http_endpoints_fail_closed_for_ckpa70() -> None:
             assert "Nội dung tương lai" not in pas_res.text
         finally:
             app.dependency_overrides.pop(get_db, None)
+
+
+async def test_get_passage_enforces_dat08_char_bound_and_version_quarantine() -> None:
+    """Reader is blocked on DAT 08 missing attachments, >6000 chars, and version quarantine."""
+    svc = KnowledgeService()
+    reader = _reader_user()
+    owner = _owner_user()
+    now_vn = datetime.now(VN_TZ)
+
+    with _create_knowledge_session() as session:
+        db = cast(AsyncSession, _AsyncSessionAdapter(session))
+        session.add(
+            Document(
+                id="DOC-DAT08",
+                title="DAT 08 Guard Policy",
+                policy_family="commercial_quoting_approval",
+                authority_tier="policy",
+                owner="Owner X",
+                source_ref="data/DOC-DAT08.md",
+            )
+        )
+        session.add_all(
+            [
+                DocumentVersion(
+                    id="VER-EFF-OK",
+                    document_id="DOC-DAT08",
+                    status=PolicyLifecycleStatus.EFFECTIVE.value,
+                    recorded_at=now_vn - timedelta(days=2),
+                    effective_from=now_vn - timedelta(days=2),
+                ),
+                DocumentVersion(
+                    id="VER-QUAR",
+                    document_id="DOC-DAT08",
+                    status=PolicyLifecycleStatus.QUARANTINED.value,
+                    recorded_at=now_vn - timedelta(days=2),
+                    effective_from=now_vn - timedelta(days=2),
+                ),
+                Passage(
+                    id="PAS-NO-ATTACH",
+                    document_id="DOC-DAT08",
+                    document_version_id="VER-EFF-OK",
+                    title="Missing Attachment Passage",
+                    content="Nội dung thiếu phụ lục bắt buộc.",
+                    source_ref="data/DOC-DAT08.md",
+                    page_number=1,
+                    clause_ref="Điều 1",
+                    language="vi",
+                    scope="company:SN",
+                    audience="reader",
+                    status=PolicyLifecycleStatus.EFFECTIVE.value,
+                    has_essential_attachments=False,
+                    is_tombstoned=False,
+                ),
+                Passage(
+                    id="PAS-EXACT-6000",
+                    document_id="DOC-DAT08",
+                    document_version_id="VER-EFF-OK",
+                    title="Exact 6000 Char Passage",
+                    content="A" * 6000,
+                    source_ref="data/DOC-DAT08.md",
+                    page_number=2,
+                    clause_ref="Điều 2",
+                    language="vi",
+                    scope="company:SN",
+                    audience="reader",
+                    status=PolicyLifecycleStatus.EFFECTIVE.value,
+                    has_essential_attachments=True,
+                    is_tombstoned=False,
+                ),
+                Passage(
+                    id="PAS-OVER-6000",
+                    document_id="DOC-DAT08",
+                    document_version_id="VER-EFF-OK",
+                    title="Oversized Passage",
+                    content="A" * 6001,
+                    source_ref="data/DOC-DAT08.md",
+                    page_number=3,
+                    clause_ref="Điều 3",
+                    language="vi",
+                    scope="company:SN",
+                    audience="reader",
+                    status=PolicyLifecycleStatus.EFFECTIVE.value,
+                    has_essential_attachments=True,
+                    is_tombstoned=False,
+                ),
+                Passage(
+                    id="PAS-VER-QUAR",
+                    document_id="DOC-DAT08",
+                    document_version_id="VER-QUAR",
+                    title="Quarantined Version Passage",
+                    content="Phiên bản đang cách ly.",
+                    source_ref="data/DOC-DAT08.md",
+                    page_number=4,
+                    clause_ref="Điều 4",
+                    language="vi",
+                    scope="company:SN",
+                    audience="reader",
+                    status=PolicyLifecycleStatus.EFFECTIVE.value,
+                    has_essential_attachments=True,
+                    is_tombstoned=False,
+                ),
+            ]
+        )
+        session.commit()
+
+        # 1. DAT 08 missing attachments fails closed for reader; privileged owner can still inspect
+        with pytest.raises(AccessDenied, match="DAT 08"):
+            await svc.get_passage(db, reader, "PAS-NO-ATTACH")
+        owner_no_attach = await svc.get_passage(db, owner, "PAS-NO-ATTACH")
+        assert owner_no_attach.has_essential_attachments is False
+
+        # 2. Excerpt bound: exact 6000 allowed, 6001 blocked for reader
+        exact_ok = await svc.get_passage(db, reader, "PAS-EXACT-6000")
+        assert len(exact_ok.content) == 6000
+        with pytest.raises(AccessDenied, match="6,000"):
+            await svc.get_passage(db, reader, "PAS-OVER-6000")
+
+        # 3. Version quarantined blocks reader and surfaces QUARANTINED status to privileged owner
+        with pytest.raises(AccessDenied, match="quarantined"):
+            await svc.get_passage(db, reader, "PAS-VER-QUAR")
+        owner_quar = await svc.get_passage(db, owner, "PAS-VER-QUAR")
+        assert owner_quar.status == PolicyLifecycleStatus.QUARANTINED
+
+
+def test_validate_and_build_passage_summary_prefers_non_effective_version_status() -> None:
+    """Non-effective version lifecycle overrides stale passage.status=='effective'."""
+    svc = KnowledgeService()
+    reader = _reader_user()
+    owner = _owner_user()
+    now_vn = datetime.now(VN_TZ)
+
+    def _make_pair(
+        version_status: PolicyLifecycleStatus, eff_from: datetime
+    ) -> tuple[Passage, DocumentVersion]:
+        ver = DocumentVersion(
+            id=f"VER-{version_status.value}",
+            document_id="DOC-STATUS-OVERRIDE",
+            status=version_status.value,
+            recorded_at=now_vn - timedelta(days=3),
+            effective_from=eff_from,
+        )
+        pas = Passage(
+            id=f"PAS-{version_status.value}",
+            document_id="DOC-STATUS-OVERRIDE",
+            document_version_id=ver.id,
+            title=f"Passage {version_status.value}",
+            content="Nội dung kiểm thử trạng thái phiên bản.",
+            source_ref="data/DOC-STATUS-OVERRIDE.md",
+            page_number=1,
+            clause_ref="Điều 1",
+            language="vi",
+            scope="company:SN",
+            audience="reader",
+            status=PolicyLifecycleStatus.EFFECTIVE.value,
+            has_essential_attachments=True,
+            is_tombstoned=False,
+        )
+        return pas, ver
+
+    sup_passage, sup_version = _make_pair(
+        PolicyLifecycleStatus.SUPERSEDED, now_vn - timedelta(days=1)
+    )
+    with pytest.raises(AccessDenied, match="historical"):
+        svc._validate_and_build_passage_summary(
+            reader, sup_passage, sup_version, allow_historical=False
+        )
+    reader_sup = svc._validate_and_build_passage_summary(
+        reader, sup_passage, sup_version, allow_historical=True
+    )
+    assert reader_sup.status == PolicyLifecycleStatus.SUPERSEDED
+    owner_sup = svc._validate_and_build_passage_summary(
+        owner, sup_passage, sup_version, allow_historical=True
+    )
+    assert owner_sup.status == PolicyLifecycleStatus.SUPERSEDED
+
+    for expected_status, eff_from in (
+        (PolicyLifecycleStatus.DRAFT, now_vn - timedelta(days=1)),
+        (PolicyLifecycleStatus.SCHEDULED, now_vn + timedelta(days=3)),
+    ):
+        pas, ver = _make_pair(expected_status, eff_from)
+        with pytest.raises(AccessDenied):
+            svc._validate_and_build_passage_summary(reader, pas, ver, allow_historical=True)
+        owner_summary = svc._validate_and_build_passage_summary(
+            owner, pas, ver, allow_historical=True
+        )
+        assert owner_summary.status == expected_status

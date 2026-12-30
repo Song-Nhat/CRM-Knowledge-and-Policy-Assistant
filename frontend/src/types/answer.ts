@@ -258,6 +258,26 @@ export interface AdminOpsSummary {
   embedding_provider_configured?: boolean;
 }
 
+export interface AdminPolicyVersionItem {
+  policy_version_id: string;
+  policy_id: string;
+  document_id?: string | null;
+  document_version_id: string;
+  title: string;
+  policy_family: string;
+  authority_tier: string;
+  status: PolicyLifecycleStatus;
+  effective_from: string;
+  effective_to?: string | null;
+  owner: string;
+  approver?: string | null;
+  scope: string;
+  audience: string[];
+  allowed_next_statuses: PolicyLifecycleStatus[];
+  passage_count: number;
+  critical_field_count: number;
+}
+
 export interface ReferralItem {
   id: string;
   task_id: string;

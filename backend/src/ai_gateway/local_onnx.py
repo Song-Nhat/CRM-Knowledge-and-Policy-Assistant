@@ -11,7 +11,7 @@ import threading
 import time
 import unicodedata
 from collections import OrderedDict, deque
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -442,6 +442,8 @@ def _slice_sliding_windows(
 class LocalOnnxEmbedder:
     """Manifest-driven offline bi-encoder with dynamic padding & conditional sliding window."""
 
+    _cache_epoch: int = 0
+
     def __init__(
         self,
         model_dir: Path,
@@ -499,6 +501,7 @@ class LocalOnnxEmbedder:
         self._cls_prefix, _, self._sep_suffix = _probe_special_layout(self._tokenizer)
 
         self._passage_cache: OrderedDict[tuple[str, str], Any] = OrderedDict()
+        self._cache_epoch: int = 0
         self._lock = threading.Lock()
 
     def _run_id_sequences(self, seqs: Sequence[tuple[list[int], list[int]]]) -> Any:
@@ -600,6 +603,7 @@ class LocalOnnxEmbedder:
         misses: list[tuple[str, str, list[tuple[list[int], list[int]]]]] = []
 
         with self._lock:
+            start_epoch = self._cache_epoch
             for pid, raw_text in items:
                 cleaned = _clean_nfc(raw_text)[: cfg.passage_max_chars]
                 digest = hashlib.sha256(cleaned.encode("utf-8")).hexdigest()
@@ -633,14 +637,38 @@ class LocalOnnxEmbedder:
                 for item_idx, (pid, digest, _) in enumerate(misses)
             ]
             with self._lock:
-                for pid, digest, mat in computed:
-                    cache_key = (pid, digest)
-                    self._passage_cache[cache_key] = mat
-                    self._passage_cache.move_to_end(cache_key)
-                    while len(self._passage_cache) > _PASSAGE_CACHE_MAX_ENTRIES:
-                        self._passage_cache.popitem(last=False)
-                    results[pid] = mat
+                # Guard against TOCTOU resurrection if a passage was evicted mid-encode.
+                if self._cache_epoch == start_epoch:
+                    for pid, digest, mat in computed:
+                        cache_key = (pid, digest)
+                        self._passage_cache[cache_key] = mat
+                        self._passage_cache.move_to_end(cache_key)
+                        while len(self._passage_cache) > _PASSAGE_CACHE_MAX_ENTRIES:
+                            self._passage_cache.popitem(last=False)
+            for pid, _, mat in computed:
+                results[pid] = mat
         return results
+
+    def evict_passages(self, passage_ids: Iterable[str]) -> int:
+        """Evict cached embeddings for passage_ids and bump epoch to block in-flight writes."""
+        targets = {pid for pid in passage_ids if pid}
+        if not targets:
+            return 0
+        with self._lock:
+            keys_to_delete = [key for key in self._passage_cache if key[0] in targets]
+            for key in keys_to_delete:
+                del self._passage_cache[key]
+            # Always bump epoch when targets is non-empty to block TOCTOU writes.
+            self._cache_epoch += 1
+            return len(keys_to_delete)
+
+    def clear_passage_cache(self) -> int:
+        """Clear all cached passage embeddings and bump epoch to block in-flight writes."""
+        with self._lock:
+            count = len(self._passage_cache)
+            self._passage_cache.clear()
+            self._cache_epoch += 1
+            return count
 
     def score_passages(self, query: str, items: Sequence[tuple[str, str]]) -> dict[str, float]:
         q_vec = self.encode_query(query)
@@ -1059,6 +1087,17 @@ def get_local_onnx_embedder() -> LocalOnnxEmbedder | None:
         finally:
             _EMBEDDER_INIT_ATTEMPTED = True
         return _EMBEDDER_INSTANCE
+
+
+def evict_loaded_embedder_passages(passage_ids: Iterable[str] | None = None) -> int:
+    """Evict cached passages on an already-loaded embedder without triggering lazy init."""
+    with _SINGLETON_LOCK:
+        embedder = _EMBEDDER_INSTANCE
+    if embedder is None:
+        return 0
+    if passage_ids is None:
+        return embedder.clear_passage_cache()
+    return embedder.evict_passages(passage_ids)
 
 
 def get_local_onnx_reranker() -> LocalOnnxReranker | None:

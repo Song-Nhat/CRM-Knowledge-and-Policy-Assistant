@@ -25,6 +25,7 @@ async function selectAstryxOption(
 
 import type {
   AdminOpsSummary,
+  AdminPolicyVersionItem,
   AnswerPackage,
   ChangeImpactReportItem,
   CostMeterSummary,
@@ -58,7 +59,7 @@ const MOCK_PASSAGE: PassageSummary = {
   scope: "company:SN;branch:all;role:sales;customer_category:B2B;product:all;transaction_scope:all",
   audience: ["sales", "steward"],
   status: "effective",
-  has_essential_attachments: false,
+  has_essential_attachments: true,
   effective_from: "2026-01-01",
   effective_to: null,
   supersedes: null,
@@ -268,6 +269,85 @@ const MOCK_ADMIN_SUMMARY: AdminOpsSummary = {
   corpus_max_passages: 300,
   corpus_max_critical_fields: 50,
 };
+
+const MOCK_ADMIN_POLICIES: AdminPolicyVersionItem[] = [
+  {
+    policy_version_id: "PV-DRAFT-01",
+    policy_id: "POL-001",
+    document_id: "DOC-001",
+    document_version_id: "DOC-001:DOC001-VER-003-DRAFT",
+    title: "Dự thảo chính sách chiết khấu thanh toán sớm",
+    policy_family: "commercial_quoting_approval",
+    authority_tier: "policy",
+    status: "draft",
+    effective_from: "2026-12-15T00:00:00+07:00",
+    effective_to: null,
+    owner: "policy_owner",
+    approver: null,
+    scope: "company:SN;branch:all;role:sales;customer_group:b2b;product:industrial;transaction_scope:early_payment_discount",
+    audience: ["reader", "sales"],
+    allowed_next_statuses: ["owner_reviewed", "withdrawn"],
+    passage_count: 2,
+    critical_field_count: 1,
+  },
+  {
+    policy_version_id: "PVER-001",
+    policy_id: "POL-001",
+    document_id: "DOC-001",
+    document_version_id: "DVER-001",
+    title: "Chính sách Chiết khấu Thương mại B2B",
+    policy_family: "commercial_quoting_approval",
+    authority_tier: "policy",
+    status: "owner_reviewed",
+    effective_from: "2026-01-01T00:00:00+07:00",
+    effective_to: null,
+    owner: "policy_owner",
+    approver: null,
+    scope: "company:SN;branch:all;role:sales;customer_group:b2b;product:industrial;transaction_scope:standard_discount",
+    audience: ["reader", "sales"],
+    allowed_next_statuses: ["draft", "approved", "withdrawn"],
+    passage_count: 5,
+    critical_field_count: 3,
+  },
+  {
+    policy_version_id: "PV-EFF-01",
+    policy_id: "POL-002",
+    document_id: "DOC-002",
+    document_version_id: "DOC-002:VER-001",
+    title: "Chính sách Quản lý Thông tin Khách hàng CRM",
+    policy_family: "customer_info_handling",
+    authority_tier: "policy",
+    status: "effective",
+    effective_from: "2026-01-01T00:00:00+07:00",
+    effective_to: null,
+    owner: "policy_owner",
+    approver: "director",
+    scope: "company:SN;branch:all;role:crm;customer_group:b2b;product:all;transaction_scope:contact_update",
+    audience: ["reader", "crm"],
+    allowed_next_statuses: ["superseded", "withdrawn"],
+    passage_count: 10,
+    critical_field_count: 9,
+  },
+  {
+    policy_version_id: "PV-WD-01",
+    policy_id: "POL-001",
+    document_id: "DOC-001",
+    document_version_id: "DOC-001:DOC001-VER-001-WD",
+    title: "Thông báo khuyến mãi đã thu hồi",
+    policy_family: "commercial_quoting_approval",
+    authority_tier: "policy",
+    status: "withdrawn",
+    effective_from: "2025-01-01T00:00:00+07:00",
+    effective_to: "2025-12-31T23:59:59+07:00",
+    owner: "policy_owner",
+    approver: "director",
+    scope: "company:SN;branch:all;role:sales;customer_group:b2b;product:industrial;transaction_scope:promo_discount",
+    audience: ["reader", "sales"],
+    allowed_next_statuses: [],
+    passage_count: 1,
+    critical_field_count: 1,
+  },
+];
 
 const MOCK_USER_PROFILE = {
   user_id: "p5-anh-khoa",
@@ -660,6 +740,19 @@ async function setupApiMocks(page: Page) {
     }
     if (method === "GET" && path.endsWith("/api/v1/admin/ops-summary")) {
       return route.fulfill({ json: MOCK_ADMIN_SUMMARY });
+    }
+    if (method === "GET" && path.endsWith("/api/v1/admin/policies")) {
+      const statusParam = url.searchParams.get("status");
+      const familyParam = url.searchParams.get("policy_family");
+      const includeWithdrawn = url.searchParams.get("include_withdrawn") !== "false";
+      const limitParam = Number(url.searchParams.get("limit") ?? "100");
+      const filtered = MOCK_ADMIN_POLICIES.filter((item) => {
+        if (statusParam && item.status !== statusParam) return false;
+        if (familyParam && item.policy_family !== familyParam) return false;
+        if (!includeWithdrawn && item.status === "withdrawn") return false;
+        return true;
+      }).slice(0, Number.isFinite(limitParam) && limitParam > 0 ? limitParam : 100);
+      return route.fulfill({ json: filtered });
     }
     if (method === "POST" && /\/api\/v1\/admin\/policies\/.+\/transition$/.test(path)) {
       const segments = path.split("/");
@@ -3608,4 +3701,173 @@ test("Slice 6: /admin/users zero-CLS aria-busy search with URL sync, Enter dialo
     releaseStaleSearch();
     releaseLatestSearch();
   }
+});
+
+test("Spec 032 (CKPA-154): /admin quick-select policy dropdowns, allowed_next_statuses filter, terminal withdrawn guard, manual fallback, and /referrals distinct-user copy", async ({
+  page,
+}) => {
+  await seedAuthSession(page, MOCK_USER_PROFILE);
+
+  const policiesReqPromise = page.waitForRequest(
+    (req) => req.method() === "GET" && new URL(req.url()).pathname.endsWith("/api/v1/admin/policies")
+  );
+  await page.goto("/admin");
+  await policiesReqPromise;
+
+  // 1. Quick-select draft policy syncs TextInput, renders metadata, and filters target statuses.
+  const lifecycleSelector = page.getByRole("button", {
+    name: /^Chọn nhanh phiên bản vòng đời/,
+  });
+  const lifecycleInput = page.getByLabel("Mã phiên bản chuyển trạng thái");
+  const targetStatusSelector = page.getByRole("combobox", { name: "Trạng thái đích" });
+
+  await selectAstryxOption(page, lifecycleSelector, /PV-DRAFT-01/);
+  await expect(lifecycleInput).toHaveValue("PV-DRAFT-01");
+  const lifecycleMeta = page.getByTestId("lifecycle-policy-meta");
+  await expect(lifecycleMeta).toBeVisible();
+  await expect(lifecycleMeta).toContainText("Dự thảo chính sách chiết khấu thanh toán sớm");
+  await expect(lifecycleMeta).toContainText("2 đoạn · 1 CF");
+  await expect(page.getByTestId("lifecycle-terminal-note")).toHaveCount(0);
+
+  // Target status auto-adjusts to first allowed_next_status and exposes only allowed transitions.
+  await expect(targetStatusSelector).toContainText("Chủ sở hữu đã rà soát (owner_reviewed)");
+  await targetStatusSelector.click();
+  await expect(
+    page.getByRole("option", { name: "Chủ sở hữu đã rà soát (owner_reviewed)", exact: true })
+  ).toBeVisible();
+  await expect(
+    page.getByRole("option", { name: "Đã thu hồi (withdrawn)", exact: true })
+  ).toBeVisible();
+  await expect(
+    page.getByRole("option", { name: "Đang hiệu lực (effective)", exact: true })
+  ).toHaveCount(0);
+  await expect(
+    page.getByRole("option", { name: "Đã phê duyệt (approved)", exact: true })
+  ).toHaveCount(0);
+  await page.keyboard.press("Escape");
+
+  // 2. Selecting terminal withdrawn policy displays terminal guard note.
+  await selectAstryxOption(page, lifecycleSelector, /PV-WD-01/);
+  await expect(lifecycleInput).toHaveValue("PV-WD-01");
+  await expect(page.getByTestId("lifecycle-terminal-note")).toBeVisible();
+  await expect(page.getByTestId("lifecycle-terminal-note")).toContainText("trạng thái cuối");
+  await expect(page.getByTestId("lifecycle-terminal-note")).toContainText(
+    "không còn bước chuyển trạng thái hợp lệ"
+  );
+
+  // 3. Withdraw quick-select excludes withdrawn PV-WD-01 and syncs selectable PV-EFF-01.
+  const withdrawSelector = page.getByRole("button", {
+    name: /^Chọn nhanh phiên bản cần thu hồi/,
+  });
+  const withdrawInput = page.getByLabel("Mã phiên bản chính sách");
+  await withdrawSelector.click();
+  await expect(page.getByRole("option", { name: /PV-WD-01/ })).toHaveCount(0);
+  await page.getByRole("option", { name: /PV-EFF-01/ }).click();
+  await expect(withdrawInput).toHaveValue("PV-EFF-01");
+  const withdrawMeta = page.getByTestId("withdraw-policy-meta");
+  await expect(withdrawMeta).toBeVisible();
+  await expect(withdrawMeta).toContainText("Chính sách Quản lý Thông tin Khách hàng CRM");
+  await expect(withdrawMeta).toContainText("10 đoạn · 9 CF");
+
+  // 4. Manual unlisted ID fallback clears matched metadata and restores all 7 lifecycle options.
+  await lifecycleInput.fill("PV-MANUAL-UNLISTED-99");
+  await expect(lifecycleInput).toHaveValue("PV-MANUAL-UNLISTED-99");
+  await expect(page.getByTestId("lifecycle-policy-meta")).toHaveCount(0);
+  await targetStatusSelector.click();
+  await expect(
+    page.getByRole("option", { name: "Đang hiệu lực (effective)", exact: true })
+  ).toBeVisible();
+  await expect(
+    page.getByRole("option", { name: "Đã lên lịch (scheduled)", exact: true })
+  ).toBeVisible();
+  await page.keyboard.press("Escape");
+
+  await withdrawInput.fill("PV-MANUAL-WD-99");
+  await expect(withdrawInput).toHaveValue("PV-MANUAL-WD-99");
+  await expect(page.getByTestId("withdraw-policy-meta")).toHaveCount(0);
+
+  // 5. /referrals unanswered topics copy reflects distinct users (k >= 5), not raw submissions.
+  await page.goto("/referrals");
+  await page.getByRole("tab", { name: /Hàng đợi phản hồi/ }).click();
+  await expect(
+    page.getByRole("heading", {
+      name: "Chủ đề chưa trả lời (từ 5 người dùng khác nhau trở lên)",
+    })
+  ).toBeVisible();
+  await expect(
+    page.getByText("ít nhất 5 người dùng khác nhau phản hồi", { exact: false })
+  ).toBeVisible();
+  await expect(page.getByText("6 người dùng", { exact: true })).toBeVisible();
+  await expect(page.getByText("6 lượt", { exact: true })).toHaveCount(0);
+
+  // Empty-state copy when no topic clears k >= 5 distinct users.
+  await page.route("**/api/v1/feedback/unanswered-topics", async (route) => {
+    await route.fulfill({ json: [] });
+  });
+  await page.reload();
+  await page.getByRole("tab", { name: /Hàng đợi phản hồi/ }).click();
+  await expect(
+    page.getByRole("heading", { name: "Chưa có chủ đề đạt ngưỡng hiển thị ẩn danh" })
+  ).toBeVisible();
+  await expect(page.getByText(/k ≥ 5.*người dùng khác nhau/).first()).toBeVisible();
+});
+
+test("CKPA-239: EvidenceDrawer fail-closed blocks passages missing DAT 08 attachments or quarantined", async ({
+  page,
+}) => {
+  await seedAuthSession(page);
+
+  let mockedPassage: PassageSummary = {
+    ...MOCK_PASSAGE,
+    has_essential_attachments: false,
+  };
+  await page.route("**/api/v1/knowledge/passages/PSG-001*", async (route) => {
+    return route.fulfill({ json: mockedPassage });
+  });
+
+  await page.goto("/chat");
+  await page.getByRole("button", { name: "Chiết khấu 12% B2B" }).click();
+  await page.getByRole("button", { name: "Tra cứu chính sách" }).click();
+
+  // 1. Missing essential attachments (DAT 08) must block verbatim content and show error alert banner.
+  await page.getByTestId("open-evidence-drawer").click();
+  const drawer = page.getByTestId("evidence-drawer");
+  await expect(drawer).toBeVisible();
+  await expect(drawer).not.toContainText(MOCK_PASSAGE.content);
+  await expect(drawer.getByRole("alert")).toBeVisible();
+  await expect(drawer.getByRole("alert")).toContainText(/DAT 08|phụ lục bắt buộc/i);
+  await page.keyboard.press("Escape");
+  await expect(drawer).toBeHidden();
+
+  // 2. Quarantined passage must also block verbatim content and show quarantine fail-closed alert.
+  mockedPassage = {
+    ...MOCK_PASSAGE,
+    status: "quarantined",
+    has_essential_attachments: true,
+  };
+  await page.getByTestId("open-evidence-drawer").click();
+  await expect(drawer).toBeVisible();
+  await expect(drawer).not.toContainText(MOCK_PASSAGE.content);
+  await expect(drawer.getByRole("alert")).toBeVisible();
+  await expect(drawer.getByRole("alert")).toContainText(/quarantined|cách ly/i);
+});
+
+test("Admin Ops tab disables transition button and shows terminal lifecycle notice for withdrawn policy version", async ({
+  page,
+}) => {
+  await seedAuthSession(page);
+  await page.goto("/admin");
+
+  await expect(page.getByTestId("admin-tab-ops")).toHaveAttribute("aria-selected", "true");
+
+  const versionInput = page.getByLabel("Mã phiên bản chuyển trạng thái");
+  await versionInput.fill("PV-WD-01");
+
+  const terminalNote = page.getByTestId("lifecycle-terminal-note");
+  await expect(terminalNote).toBeVisible();
+  await expect(terminalNote).toContainText("Phiên bản đang ở trạng thái cuối");
+  await expect(terminalNote).toContainText("không còn bước chuyển trạng thái hợp lệ");
+
+  await expect(page.getByRole("button", { name: "Chuyển trạng thái" })).toBeDisabled();
+  await expect(page.getByRole("combobox", { name: "Trạng thái đích" })).toBeDisabled();
 });

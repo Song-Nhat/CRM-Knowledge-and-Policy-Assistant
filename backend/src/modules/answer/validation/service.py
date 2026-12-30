@@ -280,6 +280,7 @@ class ValidationService:
         *,
         cited_clause_refs: set[str] | None = None,
         cited_document_version_ids: set[str] | None = None,
+        cited_version_clause_pairs: set[tuple[str, str]] | None = None,
     ) -> tuple[str, ...]:
         """Verify deterministic critical fields are active and reflected in guidance."""
         if not critical_fields:
@@ -289,6 +290,15 @@ class ValidationService:
         nfc_guidance = unicodedata.normalize("NFC", guidance_text or "")
         normalized_guidance = _normalize_numeric_text(nfc_guidance)
         lowered_guidance = nfc_guidance.lower()
+
+        clauses_by_dv: dict[str, set[str]] | None = None
+        if cited_version_clause_pairs is not None:
+            clauses_by_dv = {}
+            for dv_id, clause_ref in cited_version_clause_pairs:
+                dv_clean = dv_id.strip()
+                clause_clean = clause_ref.strip()
+                if dv_clean and clause_clean:
+                    clauses_by_dv.setdefault(dv_clean, set()).add(clause_clean)
 
         for cf in critical_fields:
             if cf.status in (
@@ -303,7 +313,24 @@ class ValidationService:
                 )
                 continue
 
-            if cited_clause_refs and cf.source_clause.strip():
+            if clauses_by_dv is not None:
+                if clauses_by_dv:
+                    cf_dv = cf.document_version_id.strip()
+                    if cf.source_clause.strip():
+                        version_clauses = clauses_by_dv.get(cf_dv)
+                        clause_matches = bool(
+                            version_clauses
+                            and _clause_ref_matches(cf.source_clause, version_clauses)
+                        )
+                    else:
+                        clause_matches = not cf_dv or cf_dv in clauses_by_dv
+                    field_name_norm = (
+                        unicodedata.normalize("NFC", cf.field_name or "").strip().lower()
+                    )
+                    name_referenced = bool(field_name_norm) and field_name_norm in lowered_guidance
+                    if not (clause_matches or name_referenced):
+                        continue
+            elif cited_clause_refs and cf.source_clause.strip():
                 version_matches = (
                     cited_document_version_ids is None
                     or cf.document_version_id in cited_document_version_ids
@@ -475,11 +502,17 @@ class ValidationService:
 
         cited_clause_refs = {c.clause_ref for c in package.citations if c.clause_ref}
         cited_document_version_ids = {c.document_version_id for c in package.citations}
+        cited_version_clause_pairs = {
+            (c.document_version_id, c.clause_ref)
+            for c in package.citations
+            if c.document_version_id and c.clause_ref
+        }
         cf_errors = self.verify_critical_fields_integrity(
             package.guidance_text,
             package.critical_fields,
             cited_clause_refs=cited_clause_refs,
             cited_document_version_ids=cited_document_version_ids,
+            cited_version_clause_pairs=cited_version_clause_pairs,
         )
         if cf_errors:
             return self._fail_closed_package(

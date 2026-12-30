@@ -99,4 +99,3 @@ models_cache/
 
 # Local knowledge graph output
 graphify-out/
-.graphifyignore

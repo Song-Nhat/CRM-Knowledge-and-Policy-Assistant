@@ -958,3 +958,120 @@ async def test_worker_stale_check_only_considers_completed_batches(
         assert result["status"] == expected_status
         expected_batch_state = "rejected" if newer_status == "completed" else "completed"
         assert session.get(ImportBatch, batch_id).status == expected_batch_state
+
+
+@pytest.mark.asyncio
+async def test_process_staged_batch_returns_evicted_passage_ids_without_premature_eviction(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import src.modules.knowledge.ingestion.service as ingestion_module
+
+    evicted_calls: list[list[str]] = []
+    monkeypatch.setattr(
+        ingestion_module,
+        "evict_loaded_embedder_passages",
+        lambda ids: evicted_calls.append(sorted(ids)),
+    )
+
+    _, rows = _read_csv((FAMILY1 / "Policy_Corpus_Family1.csv").read_bytes())
+    row = dict(rows[0])
+    row["record_action"] = "tombstone"
+    batch_id = "BATCH-WORKER-EVICT-DEFER"
+    now = datetime.now(UTC)
+    engine = create_engine("sqlite+pysqlite:///:memory:")
+    tables = [
+        ImportBatch.__table__,
+        ImportManifest.__table__,
+        ImportRecord.__table__,
+        QuarantineRow.__table__,
+        Document.__table__,
+        DocumentVersion.__table__,
+        Passage.__table__,
+        Policy.__table__,
+        PolicyVersion.__table__,
+        CriticalField.__table__,
+    ]
+    Base.metadata.create_all(engine, tables=[*tables, *_CHANGE_IMPACT_TABLES])
+    with Session(engine) as session:
+        session.add(
+            Document(
+                id=row["document_id"],
+                title=row["title"],
+                policy_family=PolicyFamily.COMMERCIAL_QUOTING_APPROVAL.value,
+                authority_tier=row.get("authority_tier") or "policy",
+                owner=row["owner"],
+                source_ref=row["source_ref"],
+            )
+        )
+        session.add(
+            DocumentVersion(
+                id=row["document_version_id"],
+                document_id=row["document_id"],
+                status=PolicyLifecycleStatus.EFFECTIVE.value,
+                recorded_at=now - timedelta(days=2),
+                effective_from=now - timedelta(days=2),
+            )
+        )
+        session.add(
+            Passage(
+                id=row["passage_id"],
+                document_id=row["document_id"],
+                document_version_id=row["document_version_id"],
+                title=row["title"],
+                content="Old passage content before staged delta update.",
+                source_ref=row["source_ref"],
+                page_number=int(row["page_number"]),
+                clause_ref=row["clause_ref"],
+                language=row["language"],
+                scope=row["scope"],
+                audience=row["audience"],
+                status=PolicyLifecycleStatus.EFFECTIVE.value,
+                has_essential_attachments=True,
+                is_tombstoned=False,
+            )
+        )
+        session.add(
+            ImportBatch(
+                id=batch_id,
+                source_type="passages",
+                batch_type=BatchType.DELTA.value,
+                batch_timestamp=now,
+                idempotency_key="worker-evict-defer-test",
+                submitted_by="worker-test",
+                status="validated",
+            )
+        )
+        session.add(
+            ImportManifest(
+                batch_id=batch_id,
+                expected_rows=1,
+                received_rows=1,
+                accepted_rows=1,
+                rejected_rows=0,
+                quarantined_rows=0,
+                summary_json={},
+            )
+        )
+        session.add(
+            ImportRecord(
+                batch_id=batch_id,
+                source_type="passages",
+                record_id=row["passage_id"],
+                row_number=2,
+                raw_payload=row,
+            )
+        )
+        session.commit()
+
+        db = _AsyncSessionAdapter(session)
+        result = await IngestionService().process_staged_batch(
+            db,
+            batch_id,
+            max_rows=500,
+            expected_source_type="passages",
+            expected_batch_type=BatchType.DELTA.value,
+        )
+
+        assert result["status"] == "completed"
+        assert result["evicted_passage_ids"] == [row["passage_id"]]
+        assert evicted_calls == []

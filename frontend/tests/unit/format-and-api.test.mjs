@@ -14,7 +14,7 @@ const apiMod = require(path.join(distRoot, "lib", "api.js"));
 const { createLatestDebouncedLoader } = require(path.join(distRoot, "lib", "latestLoader.js"));
 
 const { detectSuspectedPii, buildInternalCopyText } = formatMod;
-const { ApiError, fetchWithTimeout, formatApiError, getSnapshotAge } = apiMod;
+const { ApiError, fetchWithTimeout, formatApiError, getSnapshotAge, resolveApiBase } = apiMod;
 
 test("detectSuspectedPii matches VN mobile, 024/028 landlines, email, and 9/12-digit IDs", () => {
   assert.deepEqual(detectSuspectedPii("Liên hệ 0912345678"), ["SĐT"]);
@@ -151,7 +151,7 @@ test("formatApiError parses JSON detail/error_code before formatting 401/403/409
   assert.match(formatApiError(err409Csv), /Xung đột dữ liệu/);
   assert.doesNotMatch(formatApiError(err409Csv), /thu hồi/i);
 
-  // 429 distinguishes QUOTA_EXCEEDED vs concurrent sessions
+  // 429 distinguishes QUOTA_EXCEEDED vs concurrent sessions vs generic rate-limit (Nginx/API)
   const err429Quota = new ApiError(
     429,
     'API 429: {"error_code":"QUOTA_EXCEEDED","detail":"Monthly AnswerPackage quota reached"}'
@@ -163,6 +163,32 @@ test("formatApiError parses JSON detail/error_code before formatting 401/403/409
     'API 429: {"detail":"Concurrent session limit (5) reached"}'
   );
   assert.match(formatApiError(err429Session), /phiên đồng thời/i);
+
+  const err429SessionCode = new ApiError(429, "API 429: {}", {
+    errorCode: "PILOT_SESSION_LIMIT",
+  });
+  assert.match(formatApiError(err429SessionCode), /phiên đồng thời/i);
+
+  const err429NginxHtml = new ApiError(
+    429,
+    "API 429: <html><head><title>429 Too Many Requests</title></head><body><h1>429 Too Many Requests</h1></body></html>"
+  );
+  assert.match(formatApiError(err429NginxHtml), /Tốc độ gửi yêu cầu quá nhanh \(HTTP 429\)/);
+  assert.doesNotMatch(formatApiError(err429NginxHtml), /phiên đồng thời|<html>/i);
+
+  const err429Empty = new ApiError(429, "API 429: ");
+  assert.match(formatApiError(err429Empty), /Tốc độ gửi yêu cầu quá nhanh \(HTTP 429\)/);
+  assert.doesNotMatch(formatApiError(err429Empty), /phiên đồng thời/i);
+
+  const err429RateDetail = new ApiError(
+    429,
+    'API 429: {"detail":"Rate limit exceeded: 30 requests per minute"}'
+  );
+  assert.match(
+    formatApiError(err429RateDetail),
+    /Tốc độ gửi yêu cầu vượt giới hạn tạm thời \(HTTP 429\): Rate limit exceeded: 30 requests per minute/
+  );
+  assert.doesNotMatch(formatApiError(err429RateDetail), /phiên đồng thời/i);
 
   // 503 fail-closed guidance
   const err503 = new ApiError(
@@ -207,9 +233,17 @@ test("formatApiError handles Spec 005 error codes, network/timeout, and support 
 
   const err422Ceiling = new ApiError(
     422,
-    'API 422: {"error_code":"CORPUS_CEILING_EXCEEDED","detail":"Limit 500 passages exceeded"}'
+    'API 422: {"error_code":"CORPUS_CEILING_EXCEEDED","detail":"Limit 300 passages exceeded"}'
   );
   assert.match(formatApiError(err422Ceiling), /giới hạn kho tri thức/i);
+
+  const err422CeilingDefault = new ApiError(422, "API 422: {}", {
+    errorCode: "CORPUS_CEILING_EXCEEDED",
+  });
+  assert.match(
+    formatApiError(err422CeilingDefault),
+    /300 đoạn \/ 30 tài liệu \/ 50 trường trọng yếu/
+  );
 
   const err422Evidence = new ApiError(422, "API 422: {}", { errorCode: "INSUFFICIENT_EVIDENCE" });
   assert.match(formatApiError(err422Evidence), /Không đủ nguồn chính sách/i);
@@ -1466,4 +1500,11 @@ test("T007-03 revokeTokenBestEffort passes bounded fetchWithTimeout AbortSignal 
     globalThis.setTimeout = originalSetTimeout;
     globalThis.fetch = originalFetch;
   }
+});
+
+test("resolveApiBase defaults to same-origin in production when unset and trims trailing slashes", () => {
+  assert.equal(resolveApiBase(undefined, true), "");
+  assert.equal(resolveApiBase(undefined, false), "http://127.0.0.1:8000");
+  assert.equal(resolveApiBase("", true), "");
+  assert.equal(resolveApiBase("https://api.songnhat.vn/", true), "https://api.songnhat.vn");
 });

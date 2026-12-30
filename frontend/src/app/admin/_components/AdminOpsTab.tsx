@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useRef, useState, type DragEvent } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type DragEvent } from "react";
 
 import { Button } from "@astryxdesign/core/Button";
 import { Card } from "@astryxdesign/core/Card";
@@ -31,15 +31,23 @@ import {
   getAdminOpsSummary,
   getSnapshotAge,
   importCsvBatch,
+  listAdminPolicies,
   listChangeImpacts,
   listQuarantineItems,
   reindexEmbeddings,
   transitionPolicyLifecycle,
   withdrawPolicyImmediately,
 } from "../../../lib/api";
-import { formatVnDateTime } from "../../../lib/format";
+import {
+  formatOwnerRoleVi,
+  formatVnDate,
+  formatVnDateTime,
+  LIFECYCLE_STATUS_META,
+  normalizeVi,
+} from "../../../lib/format";
 import type {
   AdminOpsSummary,
+  AdminPolicyVersionItem,
   ChangeImpactReportItem,
   CsvValidationReport,
   PolicyLifecycleStatus,
@@ -76,6 +84,15 @@ const TABULAR_NOWRAP_STYLE = {
 const CLAMP_REASON_STYLE = {
   maxWidth: "32ch",
   whiteSpace: "normal",
+} as const;
+
+const MIN_W_0_STYLE = {
+  minWidth: 0,
+} as const;
+
+const FLEX_TITLE_STYLE = {
+  flex: "1 1 180px",
+  minWidth: 0,
 } as const;
 
 // Solid error tokens ensure crisp button boundary inside <Card variant="red">.
@@ -131,11 +148,16 @@ export default function AdminOpsTab({
   const [withdrawVersionId, setWithdrawVersionId] = useState("");
   const [withdrawReason, setWithdrawReason] = useState("");
 
+  const [policies, setPolicies] = useState<AdminPolicyVersionItem[]>([]);
+  const [policiesLoading, setPoliciesLoading] = useState(false);
+
   const mountedRef = useRef(true);
   const snapshotSeqRef = useRef(0);
   const summarySeqRef = useRef(0);
   const quarantineSeqRef = useRef(0);
   const impactsSeqRef = useRef(0);
+  const policiesSeqRef = useRef(0);
+  const policiesAbortRef = useRef<AbortController | null>(null);
 
   const fetchSnapshotAge = useCallback(
     async (options?: { reportOnError?: boolean; clearError?: boolean }) => {
@@ -228,6 +250,39 @@ export default function AdminOpsTab({
     }
   }, [onClearError, onReportError]);
 
+  const fetchPolicies = useCallback(
+    async (options?: { reportOnError?: boolean; clearError?: boolean }) => {
+      if (!canManagePolicies) return;
+      const seq = ++policiesSeqRef.current;
+      policiesAbortRef.current?.abort();
+      const controller = new AbortController();
+      policiesAbortRef.current = controller;
+      if (options?.clearError) onClearError?.();
+      setPoliciesLoading(true);
+      try {
+        const items = await listAdminPolicies(
+          { include_withdrawn: true, limit: 100 },
+          controller.signal
+        );
+        if (!mountedRef.current || seq !== policiesSeqRef.current) return;
+        setPolicies(Array.isArray(items) ? items : []);
+      } catch (err) {
+        if (!mountedRef.current || seq !== policiesSeqRef.current) return;
+        if (options?.reportOnError) {
+          onReportError(formatApiError(err, "Không thể tải danh sách phiên bản chính sách."));
+        }
+      } finally {
+        if (mountedRef.current && seq === policiesSeqRef.current) {
+          setPoliciesLoading(false);
+          if (policiesAbortRef.current === controller) {
+            policiesAbortRef.current = null;
+          }
+        }
+      }
+    },
+    [canManagePolicies, onClearError, onReportError]
+  );
+
   // Prevent browser from opening dropped files if user misses the dropzone by a few pixels
   useEffect(() => {
     const preventWindowDrop = (e: globalThis.DragEvent) => {
@@ -247,14 +302,97 @@ export default function AdminOpsTab({
     void fetchSnapshotAge({ reportOnError: false });
     void fetchSummary({ reportOnError: false });
     void fetchQuarantine({ reportOnError: false });
+    if (canManagePolicies) {
+      void fetchPolicies({ reportOnError: false });
+    }
     return () => {
       mountedRef.current = false;
       snapshotSeqRef.current += 1;
       summarySeqRef.current += 1;
       quarantineSeqRef.current += 1;
       impactsSeqRef.current += 1;
+      policiesSeqRef.current += 1;
+      policiesAbortRef.current?.abort();
+      policiesAbortRef.current = null;
     };
-  }, [fetchSnapshotAge, fetchSummary, fetchQuarantine]);
+  }, [canManagePolicies, fetchPolicies, fetchSnapshotAge, fetchSummary, fetchQuarantine]);
+
+  const policiesById = useMemo(() => {
+    const map = new Map<string, AdminPolicyVersionItem>();
+    for (const item of policies) {
+      map.set(item.policy_version_id, item);
+    }
+    return map;
+  }, [policies]);
+
+  const lifecyclePolicyOptions = useMemo(
+    () =>
+      policies.map((item) => {
+        const statusLabel = LIFECYCLE_STATUS_META[item.status]?.label ?? item.status;
+        return {
+          value: item.policy_version_id,
+          label: `${item.policy_version_id} — ${statusLabel} (${item.document_version_id})`,
+        };
+      }),
+    [policies]
+  );
+
+  const withdrawablePolicyOptions = useMemo(
+    () =>
+      policies
+        .filter((item) => item.status !== "withdrawn")
+        .map((item) => {
+          const statusLabel = LIFECYCLE_STATUS_META[item.status]?.label ?? item.status;
+          return {
+            value: item.policy_version_id,
+            label: `${item.policy_version_id} — ${statusLabel} (${item.document_version_id})`,
+          };
+        }),
+    [policies]
+  );
+
+  const selectedLifecyclePolicy = policiesById.get(lifecycleVersionId.trim()) ?? null;
+  const isTerminalLifecycle = Boolean(
+    selectedLifecyclePolicy && selectedLifecyclePolicy.allowed_next_statuses.length === 0
+  );
+
+  const selectedWithdrawPolicy = useMemo(() => {
+    const matched = policiesById.get(withdrawVersionId.trim());
+    return matched && matched.status !== "withdrawn" ? matched : null;
+  }, [policiesById, withdrawVersionId]);
+
+  const lifecycleTargetOptions = useMemo(() => {
+    if (!selectedLifecyclePolicy) {
+      return LIFECYCLE_STATUS_OPTIONS;
+    }
+    const allowed = selectedLifecyclePolicy.allowed_next_statuses;
+    if (allowed.length === 0) {
+      return [];
+    }
+    const allowedSet = new Set<PolicyLifecycleStatus>(allowed);
+    return LIFECYCLE_STATUS_OPTIONS.filter((opt) => allowedSet.has(opt.value));
+  }, [selectedLifecyclePolicy]);
+
+  // Keep target status aligned if policies finish loading or refresh after a matching ID is typed.
+  useEffect(() => {
+    if (!selectedLifecyclePolicy) return;
+    const allowed = selectedLifecyclePolicy.allowed_next_statuses;
+    if (allowed.length > 0 && !allowed.includes(lifecycleTargetStatus)) {
+      setLifecycleTargetStatus(allowed[0]);
+    }
+  }, [selectedLifecyclePolicy, lifecycleTargetStatus]);
+
+  function handleLifecycleVersionChange(nextId: string) {
+    setLifecycleVersionId(nextId);
+    const matched = policiesById.get(nextId.trim());
+    if (
+      matched &&
+      matched.allowed_next_statuses.length > 0 &&
+      !matched.allowed_next_statuses.includes(lifecycleTargetStatus)
+    ) {
+      setLifecycleTargetStatus(matched.allowed_next_statuses[0]);
+    }
+  }
 
   function requestReindexEmbeddings() {
     onClearError?.();
@@ -335,6 +473,7 @@ export default function AdminOpsTab({
         fetchQuarantine({ reportOnError: true, clearError: false }),
         fetchSnapshotAge({ reportOnError: true, clearError: false }),
       ]);
+      void fetchPolicies({ reportOnError: false, clearError: false });
     } catch (err) {
       if (!mountedRef.current) return;
       onReportError(formatApiError(err, "Không thể nhập dữ liệu CSV."));
@@ -346,6 +485,7 @@ export default function AdminOpsTab({
   }
 
   async function handleLifecycleTransition() {
+    if (isTerminalLifecycle) return;
     onClearError?.();
     const versionId = lifecycleVersionId.trim();
     const reason = lifecycleReason.trim();
@@ -378,6 +518,7 @@ export default function AdminOpsTab({
           onReportSuccess(
             `Đã chuyển phiên bản ${res.policy_version_id} từ ${res.previous_status} sang ${res.current_status}.`
           );
+          void fetchPolicies({ reportOnError: false, clearError: false });
         },
       });
       return;
@@ -395,6 +536,7 @@ export default function AdminOpsTab({
       onReportSuccess(
         `Đã chuyển phiên bản ${res.policy_version_id} từ ${res.previous_status} sang ${res.current_status}.`
       );
+      void fetchPolicies({ reportOnError: false, clearError: false });
     } catch (err) {
       if (!mountedRef.current) return;
       onReportError(formatApiError(err, "Không thể chuyển trạng thái vòng đời chính sách."));
@@ -435,6 +577,7 @@ export default function AdminOpsTab({
         onReportSuccess(
           `Đã thu hồi ngay phiên bản ${versionId} (đánh dấu hết hiệu lực ${result.stale_answers_marked} câu trả lời liên quan).`
         );
+        void fetchPolicies({ reportOnError: false, clearError: false });
       },
     });
   }
@@ -442,6 +585,22 @@ export default function AdminOpsTab({
   const vectorFullyIndexed =
     (summary?.active_passages_count ?? 0) > 0 &&
     (summary?.indexed_passages_count ?? 0) >= (summary?.active_passages_count ?? 0);
+
+  const selectedLifecycleStatusMeta = selectedLifecyclePolicy
+    ? (LIFECYCLE_STATUS_META[selectedLifecyclePolicy.status] ?? {
+        label: selectedLifecyclePolicy.status,
+        shortLabel: selectedLifecyclePolicy.status,
+        tone: "neutral" as const,
+      })
+    : null;
+
+  const selectedWithdrawStatusMeta = selectedWithdrawPolicy
+    ? (LIFECYCLE_STATUS_META[selectedWithdrawPolicy.status] ?? {
+        label: selectedWithdrawPolicy.status,
+        shortLabel: selectedWithdrawPolicy.status,
+        tone: "neutral" as const,
+      })
+    : null;
 
   return (
     <VStack id="admin-panel-ops" role="tabpanel" aria-labelledby="admin-tab-ops" gap={4}>
@@ -788,9 +947,9 @@ export default function AdminOpsTab({
       </Card>
 
       {canManagePolicies && (
-        <Grid columns={{ minWidth: 300 }} gap={4}>
-          <Card padding={4}>
-            <VStack gap={3}>
+        <Grid columns={{ minWidth: 280, max: 2 }} gap={4}>
+          <Card padding={4} style={MIN_W_0_STYLE}>
+            <VStack gap={3} style={MIN_W_0_STYLE}>
               <VStack gap={1}>
                 <Heading level={2} textWrap="balance">
                   Chuyển trạng thái vòng đời (7 trạng thái)
@@ -800,17 +959,86 @@ export default function AdminOpsTab({
                 </Text>
               </VStack>
 
+              <Selector
+                label="Chọn nhanh phiên bản vòng đời"
+                placeholder="Chọn phiên bản từ danh sách hoặc nhập mã bên dưới..."
+                options={lifecyclePolicyOptions}
+                value={selectedLifecyclePolicy?.policy_version_id ?? null}
+                hasClear
+                hasSearch
+                searchPlaceholder="Tìm mã phiên bản, mã tài liệu..."
+                emptyText="Chưa có phiên bản trong danh sách (có thể nhập mã thủ công bên dưới)"
+                emptySearchText="Không tìm thấy phiên bản phù hợp"
+                isLoading={policiesLoading}
+                width="100%"
+                containerStyle={MIN_W_0_STYLE}
+                onChange={(val) => handleLifecycleVersionChange(val ?? "")}
+              />
+
               <TextInput
                 label="Mã phiên bản chuyển trạng thái"
                 placeholder="VD: PVER-001"
                 value={lifecycleVersionId}
-                onChange={setLifecycleVersionId}
+                onChange={handleLifecycleVersionChange}
               />
+
+              {selectedLifecyclePolicy && selectedLifecycleStatusMeta && (
+                <Card
+                  variant="muted"
+                  padding={3}
+                  style={MIN_W_0_STYLE}
+                  data-testid="lifecycle-policy-meta"
+                >
+                  <VStack gap={1.5} style={MIN_W_0_STYLE}>
+                    <HStack justify="between" align="center" wrap="wrap" gap={2}>
+                      <VStack style={FLEX_TITLE_STYLE}>
+                        <Text size="sm" weight="semibold" maxLines={2} display="block">
+                          {normalizeVi(selectedLifecyclePolicy.title)}
+                        </Text>
+                      </VStack>
+                      <StatusBadge
+                        tone={selectedLifecycleStatusMeta.tone}
+                        label={selectedLifecycleStatusMeta.label}
+                      />
+                    </HStack>
+                    <HStack wrap="wrap" gap={3} align="center">
+                      <Text type="supporting" color="secondary">
+                        Chủ sở hữu: {formatOwnerRoleVi(selectedLifecyclePolicy.owner)}
+                      </Text>
+                      <Text type="supporting" color="secondary" hasTabularNumbers>
+                        Hiệu lực: {formatVnDate(selectedLifecyclePolicy.effective_from)}
+                        {selectedLifecyclePolicy.effective_to
+                          ? ` → ${formatVnDate(selectedLifecyclePolicy.effective_to)}`
+                          : ""}
+                      </Text>
+                      <Text type="supporting" color="secondary" hasTabularNumbers>
+                        {selectedLifecyclePolicy.passage_count} đoạn ·{" "}
+                        {selectedLifecyclePolicy.critical_field_count} CF
+                      </Text>
+                    </HStack>
+                    {isTerminalLifecycle && (
+                      <Text
+                        type="supporting"
+                        color="secondary"
+                        textWrap="pretty"
+                        data-testid="lifecycle-terminal-note"
+                      >
+                        Phiên bản đang ở trạng thái cuối ({selectedLifecycleStatusMeta.label}),
+                        không còn bước chuyển trạng thái hợp lệ.
+                      </Text>
+                    )}
+                  </VStack>
+                </Card>
+              )}
 
               <Selector
                 label="Trạng thái đích"
-                options={LIFECYCLE_STATUS_OPTIONS}
-                value={lifecycleTargetStatus}
+                placeholder={isTerminalLifecycle ? "Không còn trạng thái chuyển tiếp" : undefined}
+                options={lifecycleTargetOptions}
+                value={isTerminalLifecycle ? undefined : lifecycleTargetStatus}
+                isDisabled={transitionBusy || isTerminalLifecycle}
+                width="100%"
+                containerStyle={MIN_W_0_STYLE}
                 onChange={(val) => {
                   if (val) setLifecycleTargetStatus(val as PolicyLifecycleStatus);
                 }}
@@ -827,7 +1055,7 @@ export default function AdminOpsTab({
                 <Button
                   label={transitionBusy ? "Đang chuyển..." : "Chuyển trạng thái"}
                   variant="primary"
-                  isDisabled={transitionBusy}
+                  isDisabled={transitionBusy || isTerminalLifecycle}
                   isLoading={transitionBusy}
                   onClick={() => void handleLifecycleTransition()}
                 />
@@ -835,10 +1063,10 @@ export default function AdminOpsTab({
             </VStack>
           </Card>
 
-          <Card variant="red" padding={4}>
-            <VStack gap={3}>
+          <Card variant="red" padding={4} style={MIN_W_0_STYLE}>
+            <VStack gap={3} style={MIN_W_0_STYLE}>
               <HStack justify="between" align="start" wrap="wrap" gap={2}>
-                <VStack gap={1}>
+                <VStack gap={1} style={MIN_W_0_STYLE}>
                   <Heading level={2} textWrap="balance">
                     Thu hồi khẩn cấp
                   </Heading>
@@ -849,12 +1077,53 @@ export default function AdminOpsTab({
                 <StatusBadge tone="err" label="Cam kết ≤ 5 phút" />
               </HStack>
 
+              <Selector
+                label="Chọn nhanh phiên bản cần thu hồi"
+                placeholder="Chọn phiên bản chưa thu hồi hoặc nhập mã bên dưới..."
+                options={withdrawablePolicyOptions}
+                value={selectedWithdrawPolicy?.policy_version_id ?? null}
+                hasClear
+                hasSearch
+                searchPlaceholder="Tìm mã phiên bản, mã tài liệu..."
+                emptyText="Không có phiên bản khả dụng (có thể nhập mã thủ công bên dưới)"
+                emptySearchText="Không tìm thấy phiên bản phù hợp"
+                isLoading={policiesLoading}
+                width="100%"
+                containerStyle={MIN_W_0_STYLE}
+                onChange={(val) => setWithdrawVersionId(val ?? "")}
+              />
+
               <TextInput
                 label="Mã phiên bản chính sách"
                 placeholder="VD: PVER-001"
                 value={withdrawVersionId}
                 onChange={setWithdrawVersionId}
               />
+
+              {selectedWithdrawPolicy && selectedWithdrawStatusMeta && (
+                <VStack gap={1} style={MIN_W_0_STYLE} data-testid="withdraw-policy-meta">
+                  <HStack justify="between" align="center" wrap="wrap" gap={2}>
+                    <VStack style={FLEX_TITLE_STYLE}>
+                      <Text size="sm" weight="semibold" maxLines={2} display="block">
+                        {normalizeVi(selectedWithdrawPolicy.title)}
+                      </Text>
+                    </VStack>
+                    <StatusBadge
+                      tone={selectedWithdrawStatusMeta.tone}
+                      label={selectedWithdrawStatusMeta.label}
+                    />
+                  </HStack>
+                  <HStack wrap="wrap" gap={3} align="center">
+                    <Text type="supporting" color="secondary">
+                      Chủ sở hữu: {formatOwnerRoleVi(selectedWithdrawPolicy.owner)}
+                    </Text>
+                    <Text type="supporting" color="secondary" hasTabularNumbers>
+                      {selectedWithdrawPolicy.passage_count} đoạn ·{" "}
+                      {selectedWithdrawPolicy.critical_field_count} CF
+                    </Text>
+                  </HStack>
+                </VStack>
+              )}
 
               <TextInput
                 label="Lý do thu hồi bắt buộc"

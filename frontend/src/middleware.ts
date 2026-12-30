@@ -6,7 +6,10 @@ function generateNonce(): string {
   return btoa(String.fromCharCode(...bytes));
 }
 
-function buildConnectSrc(rawApiUrl: string | undefined): string {
+export function buildConnectSrc(
+  rawApiUrl: string | undefined,
+  isProduction: boolean,
+): string {
   if (rawApiUrl === "") {
     return "connect-src 'self'";
   }
@@ -19,6 +22,9 @@ function buildConnectSrc(rawApiUrl: string | undefined): string {
     } catch {
       // Relative or malformed URL falls back to same-origin.
     }
+    return "connect-src 'self'";
+  }
+  if (isProduction) {
     return "connect-src 'self'";
   }
   return "connect-src 'self' http://127.0.0.1:8000 http://localhost:8000";
@@ -39,7 +45,7 @@ function buildContentSecurityPolicy(
     "style-src 'self' 'unsafe-inline'",
     "img-src 'self' data:",
     "font-src 'self'",
-    buildConnectSrc(rawApiUrl),
+    buildConnectSrc(rawApiUrl, isProduction),
     "object-src 'none'",
     "base-uri 'self'",
     "form-action 'self'",
@@ -74,10 +80,6 @@ export const config = {
   matcher: [
     {
       source: "/((?!api(?:/|$)|_next/static|_next/image|favicon.ico|icon.svg).*)",
-      missing: [
-        { type: "header", key: "next-router-prefetch" },
-        { type: "header", key: "purpose", value: "prefetch" },
-      ],
     },
   ],
 };
