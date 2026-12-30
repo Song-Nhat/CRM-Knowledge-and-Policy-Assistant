@@ -3,7 +3,7 @@ name: SoD Guard (RULE-11-05 S4 Boundary)
 on:
   pull_request:
     branches: ["main", "develop"]
-    types: [opened, synchronize, reopened, ready_for_review]
+    types: [opened, synchronize, reopened, ready_for_review, edited]
   pull_request_review:
     types: [submitted, edited, dismissed]
 

@@ -20,6 +20,31 @@ function assertOfflineFontAndCspPrefetchGuards() {
     /next\/font\/google/,
     "layout.tsx must not import next/font/google (breaks offline/air-gapped Docker builds)"
   );
+  assert.match(
+    layoutSource,
+    /from\s+["']next\/font\/local["']/,
+    "layout.tsx must import localFont from next/font/local for offline self-hosted typography"
+  );
+  assert.match(
+    layoutSource,
+    /variable:\s*["']--font-be-vietnam-pro["']/,
+    "layout.tsx must bind --font-be-vietnam-pro via next/font/local"
+  );
+  assert.match(
+    layoutSource,
+    /variable:\s*["']--font-jetbrains-mono["']/,
+    "layout.tsx must bind --font-jetbrains-mono via next/font/local"
+  );
+
+  const globalsCssSource = fs.readFileSync(
+    path.join(frontendRoot, "src", "app", "globals.css"),
+    "utf8"
+  );
+  assert.doesNotMatch(
+    globalsCssSource,
+    /Figtree/i,
+    "globals.css must not reference Figtree (use self-hosted --font-be-vietnam-pro)"
+  );
 
   const middlewareSource = fs.readFileSync(
     path.join(frontendRoot, "src", "middleware.ts"),

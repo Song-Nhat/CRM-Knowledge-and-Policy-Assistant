@@ -352,6 +352,9 @@ export default function AdminOpsTab({
   );
 
   const selectedLifecyclePolicy = policiesById.get(lifecycleVersionId.trim()) ?? null;
+  const isTerminalLifecycle = Boolean(
+    selectedLifecyclePolicy && selectedLifecyclePolicy.allowed_next_statuses.length === 0
+  );
 
   const selectedWithdrawPolicy = useMemo(() => {
     const matched = policiesById.get(withdrawVersionId.trim());
@@ -359,13 +362,15 @@ export default function AdminOpsTab({
   }, [policiesById, withdrawVersionId]);
 
   const lifecycleTargetOptions = useMemo(() => {
-    const allowed = selectedLifecyclePolicy?.allowed_next_statuses ?? [];
-    if (allowed.length === 0) {
+    if (!selectedLifecyclePolicy) {
       return LIFECYCLE_STATUS_OPTIONS;
     }
+    const allowed = selectedLifecyclePolicy.allowed_next_statuses;
+    if (allowed.length === 0) {
+      return [];
+    }
     const allowedSet = new Set<PolicyLifecycleStatus>(allowed);
-    const filtered = LIFECYCLE_STATUS_OPTIONS.filter((opt) => allowedSet.has(opt.value));
-    return filtered.length > 0 ? filtered : LIFECYCLE_STATUS_OPTIONS;
+    return LIFECYCLE_STATUS_OPTIONS.filter((opt) => allowedSet.has(opt.value));
   }, [selectedLifecyclePolicy]);
 
   // Keep target status aligned if policies finish loading or refresh after a matching ID is typed.
@@ -480,6 +485,7 @@ export default function AdminOpsTab({
   }
 
   async function handleLifecycleTransition() {
+    if (isTerminalLifecycle) return;
     onClearError?.();
     const versionId = lifecycleVersionId.trim();
     const reason = lifecycleReason.trim();
@@ -1010,7 +1016,7 @@ export default function AdminOpsTab({
                         {selectedLifecyclePolicy.critical_field_count} CF
                       </Text>
                     </HStack>
-                    {selectedLifecyclePolicy.allowed_next_statuses.length === 0 && (
+                    {isTerminalLifecycle && (
                       <Text
                         type="supporting"
                         color="secondary"
@@ -1027,8 +1033,10 @@ export default function AdminOpsTab({
 
               <Selector
                 label="Trạng thái đích"
+                placeholder={isTerminalLifecycle ? "Không còn trạng thái chuyển tiếp" : undefined}
                 options={lifecycleTargetOptions}
-                value={lifecycleTargetStatus}
+                value={isTerminalLifecycle ? undefined : lifecycleTargetStatus}
+                isDisabled={transitionBusy || isTerminalLifecycle}
                 width="100%"
                 containerStyle={MIN_W_0_STYLE}
                 onChange={(val) => {
@@ -1047,7 +1055,7 @@ export default function AdminOpsTab({
                 <Button
                   label={transitionBusy ? "Đang chuyển..." : "Chuyển trạng thái"}
                   variant="primary"
-                  isDisabled={transitionBusy}
+                  isDisabled={transitionBusy || isTerminalLifecycle}
                   isLoading={transitionBusy}
                   onClick={() => void handleLifecycleTransition()}
                 />

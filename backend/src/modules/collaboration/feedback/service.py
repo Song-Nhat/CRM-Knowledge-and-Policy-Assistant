@@ -22,9 +22,7 @@ from src.shared.pii_guard import scan_query_for_pii
 from src.shared.text_utils import normalize_text_nfc
 
 _ANONYMOUS_TOPIC_MIN_COUNT = 5
-_PRIVILEGED_REPORTER_VIEW_ROLES = frozenset(
-    {UserRole.ADMINISTRATOR, UserRole.PRIVACY_SECURITY_OWNER}
-)
+_PRIVILEGED_REPORTER_VIEW_ROLES = frozenset({UserRole.ADMINISTRATOR})
 _REDACTED_IDENTIFIER = "[REDACTED]"
 
 

@@ -720,31 +720,56 @@ async def test_m02_feedback_endpoints_redact_reporter_and_task_id_by_role() -> N
                 assert export_body["candidates"][0]["task_id"] == "[REDACTED]"
                 assert export_body["candidates"][0]["answer_package_id"] == "[REDACTED]"
 
-            for privileged_role in (UserRole.ADMINISTRATOR, UserRole.PRIVACY_SECURITY_OWNER):
-                cand_resp = await client.get(
-                    "/api/v1/feedback/candidates",
-                    headers=_auth_headers(privileged_role),
-                )
-                assert cand_resp.status_code == 200
-                candidates = cand_resp.json()
-                assert len(candidates) == 1
-                assert candidates[0]["reporter_id"] == reader_user.user_id
-                assert candidates[0]["task_id"] == "TASK-M02-SECRET"
-                assert candidates[0]["answer_package_id"] == "ANS-M02-01"
+            admin_cand_resp = await client.get(
+                "/api/v1/feedback/candidates",
+                headers=_auth_headers(UserRole.ADMINISTRATOR),
+            )
+            assert admin_cand_resp.status_code == 200
+            admin_candidates = admin_cand_resp.json()
+            assert len(admin_candidates) == 1
+            assert admin_candidates[0]["reporter_id"] == reader_user.user_id
+            assert admin_candidates[0]["task_id"] == "TASK-M02-SECRET"
+            assert admin_candidates[0]["answer_package_id"] == "ANS-M02-01"
 
-                export_resp = await client.get(
-                    "/api/v1/feedback/curation-export",
-                    headers=_auth_headers(privileged_role),
-                )
-                assert export_resp.status_code == 200
-                export_body = export_resp.json()
-                assert len(export_body["candidates"]) == 1
-                assert export_body["candidates"][0]["reporter_id"] == reader_user.user_id
-                assert export_body["candidates"][0]["task_id"] == "TASK-M02-SECRET"
-                assert export_body["candidates"][0]["answer_package_id"] == "ANS-M02-01"
+            admin_export_resp = await client.get(
+                "/api/v1/feedback/curation-export",
+                headers=_auth_headers(UserRole.ADMINISTRATOR),
+            )
+            assert admin_export_resp.status_code == 200
+            admin_export_body = admin_export_resp.json()
+            assert len(admin_export_body["candidates"]) == 1
+            assert admin_export_body["candidates"][0]["reporter_id"] == reader_user.user_id
+            assert admin_export_body["candidates"][0]["task_id"] == "TASK-M02-SECRET"
+            assert admin_export_body["candidates"][0]["answer_package_id"] == "ANS-M02-01"
 
-        # Fail-closed default when service is invoked without an explicit viewer.
+            # CKPA-17 EP-22: PRIVACY_SECURITY_OWNER is denied (HTTP 403) on both curation endpoints.
+            pso_cand_resp = await client.get(
+                "/api/v1/feedback/candidates",
+                headers=_auth_headers(UserRole.PRIVACY_SECURITY_OWNER),
+            )
+            assert pso_cand_resp.status_code == 403
+
+            pso_export_resp = await client.get(
+                "/api/v1/feedback/curation-export",
+                headers=_auth_headers(UserRole.PRIVACY_SECURITY_OWNER),
+            )
+            assert pso_export_resp.status_code == 403
+
+        # Fail-closed default and strict ADMINISTRATOR-only reporter identity visibility.
         service = FeedbackService()
+        assert (
+            service._can_view_reporter_identity(
+                DEV_ROLE_USERS_DIRECTORY[UserRole.ADMINISTRATOR.value]
+            )
+            is True
+        )
+        assert (
+            service._can_view_reporter_identity(
+                DEV_ROLE_USERS_DIRECTORY[UserRole.PRIVACY_SECURITY_OWNER.value]
+            )
+            is False
+        )
+        assert service._can_view_reporter_identity(None) is False
         direct_candidates = await service.list_candidates(adapter)  # type: ignore[arg-type]
         assert len(direct_candidates) == 1
         assert direct_candidates[0].reporter_id == "[REDACTED]"

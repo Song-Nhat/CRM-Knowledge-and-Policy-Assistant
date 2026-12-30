@@ -37,7 +37,6 @@ async def list_feedback_candidates(
             UserRole.STEWARD,
             UserRole.POLICY_OWNER,
             UserRole.ADMINISTRATOR,
-            UserRole.PRIVACY_SECURITY_OWNER,
         )
     ),
 ) -> list[FeedbackCandidateResponse]:
@@ -66,7 +65,6 @@ async def export_curation_review_queue(
             UserRole.STEWARD,
             UserRole.POLICY_OWNER,
             UserRole.ADMINISTRATOR,
-            UserRole.PRIVACY_SECURITY_OWNER,
         )
     ),
 ) -> CurationExportResponse:

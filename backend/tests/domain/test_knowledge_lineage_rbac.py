@@ -490,3 +490,66 @@ async def test_get_passage_enforces_dat08_char_bound_and_version_quarantine() ->
         owner_quar = await svc.get_passage(db, owner, "PAS-VER-QUAR")
         assert owner_quar.status == PolicyLifecycleStatus.QUARANTINED
 
+
+def test_validate_and_build_passage_summary_prefers_non_effective_version_status() -> None:
+    """Non-effective version lifecycle overrides stale passage.status=='effective'."""
+    svc = KnowledgeService()
+    reader = _reader_user()
+    owner = _owner_user()
+    now_vn = datetime.now(VN_TZ)
+
+    def _make_pair(
+        version_status: PolicyLifecycleStatus, eff_from: datetime
+    ) -> tuple[Passage, DocumentVersion]:
+        ver = DocumentVersion(
+            id=f"VER-{version_status.value}",
+            document_id="DOC-STATUS-OVERRIDE",
+            status=version_status.value,
+            recorded_at=now_vn - timedelta(days=3),
+            effective_from=eff_from,
+        )
+        pas = Passage(
+            id=f"PAS-{version_status.value}",
+            document_id="DOC-STATUS-OVERRIDE",
+            document_version_id=ver.id,
+            title=f"Passage {version_status.value}",
+            content="Nội dung kiểm thử trạng thái phiên bản.",
+            source_ref="data/DOC-STATUS-OVERRIDE.md",
+            page_number=1,
+            clause_ref="Điều 1",
+            language="vi",
+            scope="company:SN",
+            audience="reader",
+            status=PolicyLifecycleStatus.EFFECTIVE.value,
+            has_essential_attachments=True,
+            is_tombstoned=False,
+        )
+        return pas, ver
+
+    sup_passage, sup_version = _make_pair(
+        PolicyLifecycleStatus.SUPERSEDED, now_vn - timedelta(days=1)
+    )
+    with pytest.raises(AccessDenied, match="historical"):
+        svc._validate_and_build_passage_summary(
+            reader, sup_passage, sup_version, allow_historical=False
+        )
+    reader_sup = svc._validate_and_build_passage_summary(
+        reader, sup_passage, sup_version, allow_historical=True
+    )
+    assert reader_sup.status == PolicyLifecycleStatus.SUPERSEDED
+    owner_sup = svc._validate_and_build_passage_summary(
+        owner, sup_passage, sup_version, allow_historical=True
+    )
+    assert owner_sup.status == PolicyLifecycleStatus.SUPERSEDED
+
+    for expected_status, eff_from in (
+        (PolicyLifecycleStatus.DRAFT, now_vn - timedelta(days=1)),
+        (PolicyLifecycleStatus.SCHEDULED, now_vn + timedelta(days=3)),
+    ):
+        pas, ver = _make_pair(expected_status, eff_from)
+        with pytest.raises(AccessDenied):
+            svc._validate_and_build_passage_summary(reader, pas, ver, allow_historical=True)
+        owner_summary = svc._validate_and_build_passage_summary(
+            owner, pas, ver, allow_historical=True
+        )
+        assert owner_summary.status == expected_status

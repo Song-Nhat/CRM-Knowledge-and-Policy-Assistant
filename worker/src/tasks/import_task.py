@@ -1,6 +1,7 @@
 """Celery ingestion & snapshot staleness check tasks (DAT 01, DAT 02, OPS 01)."""
 
 import asyncio
+import inspect
 import os
 from datetime import UTC, datetime
 from zoneinfo import ZoneInfo
@@ -74,6 +75,38 @@ async def _run_batch_import_async(
                 expected_batch_type=batch_type,
             )
         _bump_retrieval_cache_epoch()
+        if result.get("status") == "completed":
+            try:
+                from src.modules.knowledge.retrieval.cache import (
+                    get_shared_retrieval_cache,
+                )
+            except ModuleNotFoundError as exc:
+                if exc.name is None or not exc.name.startswith("src.modules"):
+                    raise
+            else:
+                invalidate_all = get_shared_retrieval_cache().invalidate_all
+                if inspect.iscoroutinefunction(invalidate_all):
+                    await invalidate_all()
+                else:
+                    maybe_awaitable = await asyncio.to_thread(invalidate_all)
+                    if inspect.isawaitable(maybe_awaitable):
+                        await maybe_awaitable
+        raw_evicted = result.get("evicted_passage_ids")
+        evicted_ids = (
+            [item for item in raw_evicted if isinstance(item, str) and item]
+            if isinstance(raw_evicted, (list, set, tuple))
+            else []
+        )
+        if evicted_ids:
+            try:
+                from src.ai_gateway.local_onnx import (
+                    evict_loaded_embedder_passages,
+                )
+            except ModuleNotFoundError as exc:
+                if exc.name is None or not exc.name.startswith("src.ai_gateway"):
+                    raise
+            else:
+                evict_loaded_embedder_passages(evicted_ids)
         result["executed_at"] = executed_at
         return result
     finally:

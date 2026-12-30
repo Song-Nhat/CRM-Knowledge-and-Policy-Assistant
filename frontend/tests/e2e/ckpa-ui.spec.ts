@@ -3851,3 +3851,23 @@ test("CKPA-239: EvidenceDrawer fail-closed blocks passages missing DAT 08 attach
   await expect(drawer.getByRole("alert")).toBeVisible();
   await expect(drawer.getByRole("alert")).toContainText(/quarantined|cách ly/i);
 });
+
+test("Admin Ops tab disables transition button and shows terminal lifecycle notice for withdrawn policy version", async ({
+  page,
+}) => {
+  await seedAuthSession(page);
+  await page.goto("/admin");
+
+  await expect(page.getByTestId("admin-tab-ops")).toHaveAttribute("aria-selected", "true");
+
+  const versionInput = page.getByLabel("Mã phiên bản chuyển trạng thái");
+  await versionInput.fill("PV-WD-01");
+
+  const terminalNote = page.getByTestId("lifecycle-terminal-note");
+  await expect(terminalNote).toBeVisible();
+  await expect(terminalNote).toContainText("Phiên bản đang ở trạng thái cuối");
+  await expect(terminalNote).toContainText("không còn bước chuyển trạng thái hợp lệ");
+
+  await expect(page.getByRole("button", { name: "Chuyển trạng thái" })).toBeDisabled();
+  await expect(page.getByRole("combobox", { name: "Trạng thái đích" })).toBeDisabled();
+});

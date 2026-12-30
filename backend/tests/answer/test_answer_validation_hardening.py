@@ -572,4 +572,3 @@ def test_scope_customer_category_and_customer_group_two_way_parity() -> None:
         )
         assert sib_cat == pytest.approx(0.65)
         assert sib_grp == pytest.approx(0.65)
-

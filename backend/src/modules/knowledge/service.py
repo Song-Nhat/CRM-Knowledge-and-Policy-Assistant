@@ -49,6 +49,12 @@ _READER_BLOCKED_PASSAGE_STATUSES: frozenset[str] = frozenset(
     }
 )
 
+_NON_EFFECTIVE_VERSION_STATUSES: frozenset[str] = frozenset(
+    status.value
+    for status in PolicyLifecycleStatus
+    if status != PolicyLifecycleStatus.EFFECTIVE
+)
+
 
 def _today_vn() -> date:
     return datetime.now(ZoneInfo(settings.APP_TIMEZONE)).date()
@@ -86,8 +92,9 @@ class KnowledgeService:
 
         is_reader_only = not bool(user.roles & _PRIVILEGED_KNOWLEDGE_ROLES)
         effective_status = (
-            PolicyLifecycleStatus.QUARANTINED
-            if version_status == PolicyLifecycleStatus.QUARANTINED.value
+            PolicyLifecycleStatus(version_status)
+            if isinstance(version_status, str)
+            and version_status in _NON_EFFECTIVE_VERSION_STATUSES
             else PolicyLifecycleStatus(passage.status)
         )
         if is_reader_only and (

@@ -766,8 +766,6 @@ class IngestionService:
             },
         )
         batch.status = "completed"
-        if evicted_passage_ids:
-            evict_loaded_embedder_passages(evicted_passage_ids)
         return {
             "batch_id": batch_id,
             "source_type": batch.source_type,
@@ -775,6 +773,7 @@ class IngestionService:
             "status": "completed",
             "processed_rows": applied_rows,
             "quarantined_rows": quarantined_count,
+            "evicted_passage_ids": sorted(evicted_passage_ids),
         }
 
     def _validate_batch(
